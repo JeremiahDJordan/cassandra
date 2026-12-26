@@ -61,10 +61,15 @@ public class Columns extends AbstractCollection<ColumnMetadata> implements Colle
     public static final Columns NONE = new Columns(BTree.empty(), 0);
     static final long EMPTY_SIZE = ObjectSizes.measure(NONE);
 
+    // Sorts before the name of any column. ColumnMetadata compares the first byte of the names as a signed value, so
+    // the empty name sorts after those that begin with a non-ASCII character. No UTF-8 string begins with 0x80.
+    private static final ColumnIdentifier FIRST_NAME =
+        new ColumnIdentifier(ByteBuffer.wrap(new byte[]{ (byte) 0x80 }), "");
+
     public static final ColumnMetadata FIRST_COMPLEX_STATIC =
         new ColumnMetadata("",
                            "",
-                           ColumnIdentifier.getInterned(ByteBufferUtil.EMPTY_BYTE_BUFFER, UTF8Type.instance),
+                           FIRST_NAME,
                            SetType.getInstance(UTF8Type.instance, true),
                            ColumnMetadata.NO_POSITION,
                            ColumnMetadata.Kind.STATIC,
@@ -73,7 +78,7 @@ public class Columns extends AbstractCollection<ColumnMetadata> implements Colle
     public static final ColumnMetadata FIRST_COMPLEX_REGULAR =
         new ColumnMetadata("",
                            "",
-                           ColumnIdentifier.getInterned(ByteBufferUtil.EMPTY_BYTE_BUFFER, UTF8Type.instance),
+                           FIRST_NAME,
                            SetType.getInstance(UTF8Type.instance, true),
                            ColumnMetadata.NO_POSITION,
                            ColumnMetadata.Kind.REGULAR,
@@ -372,14 +377,27 @@ public class Columns extends AbstractCollection<ColumnMetadata> implements Colle
     public Iterator<ColumnMetadata> selectOrderIterator()
     {
         // In wildcard selection, we want to return all columns in alphabetical order,
-        // irregarding of whether they are complex or not
+        // irregarding of whether they are complex or not.
+        // The complex columns whose name begins with a non-ASCII character come after the simple ones, though. Clients
+        // keep the metadata of a prepared SELECT *, so its columns must have the same order in every version.
+        int size = size();
+        int idx = complexIdx;
+        while (idx < size && beginsWithNonAscii(BTree.<ColumnMetadata>findByIndex(columns, idx).name.bytes))
+            idx++;
+
         return Iterators.<ColumnMetadata>
-                         mergeSorted(ImmutableList.of(simpleColumns(), complexColumns()),
+                         mergeSorted(ImmutableList.of(BTree.<ColumnMetadata>iterator(columns, 0, idx - 1, BTree.Dir.ASC),
+                                                      BTree.<ColumnMetadata>iterator(columns, idx, size - 1, BTree.Dir.ASC)),
                                      (s, c) ->
                                      {
                                          assert !s.kind.isPrimaryKeyKind();
                                          return s.name.bytes.compareTo(c.name.bytes);
                                      });
+    }
+
+    private static boolean beginsWithNonAscii(ByteBuffer name)
+    {
+        return name.hasRemaining() && name.get(name.position()) < 0;
     }
 
     /**

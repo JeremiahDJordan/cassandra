@@ -122,7 +122,7 @@ public class PostingListKeyRangeIterator extends KeyRangeIterator
                 return endOfData();
 
             long rowId = getNextRowId();
-            if (rowId == PostingList.END_OF_STREAM)
+            if (rowId < 0)
                 return endOfData();
 
             return primaryKeyMap.primaryKeyFromRowId(rowId, searcherContext.minimumKey, searcherContext.maximumKey);
@@ -164,20 +164,29 @@ public class PostingListKeyRangeIterator extends KeyRangeIterator
 
     /**
      * reads the next sstable row ID from the underlying posting list, potentially skipping to get there.
+     *
+     * @return the row ID, which can be PostingList.END_OF_STREAM in a large sstable, or -1 if there is none
      */
     private long getNextRowId() throws IOException
     {
         long segmentRowId;
         if (needsSkipping)
         {
-            long targetSstableRowId = primaryKeyMap.ceiling(skipToKey);
+            long targetSstableRowId = primaryKeyMap.ceilingOfToken(skipToKey);
             // skipToKey is larger than max token in token file
             if (targetSstableRowId < 0)
             {
-                return PostingList.END_OF_STREAM;
+                return -1;
             }
-            int targetSegmentRowId = Math.toIntExact(targetSstableRowId - searcherContext.getSegmentRowIdOffset());
+            // the target can be in an earlier segment
+            int targetSegmentRowId = Math.toIntExact(Math.max(0, targetSstableRowId - searcherContext.getSegmentRowIdOffset()));
             segmentRowId = postingList.advance(targetSegmentRowId);
+            // ceilingOfToken can be an earlier row of the token of skipToKey: pass the postings before skipToKey
+            while (segmentRowId != PostingList.END_OF_STREAM
+                   && primaryKeyMap.isBefore(segmentRowId + searcherContext.getSegmentRowIdOffset(), skipToKey))
+            {
+                segmentRowId = postingList.nextPosting();
+            }
             needsSkipping = false;
         }
         else
@@ -191,6 +200,6 @@ public class PostingListKeyRangeIterator extends KeyRangeIterator
         lastSegmentRowId = segmentRowId;
         return segmentRowId != PostingList.END_OF_STREAM
                ? segmentRowId + searcherContext.getSegmentRowIdOffset()
-               : PostingList.END_OF_STREAM;
+               : -1;
     }
 }

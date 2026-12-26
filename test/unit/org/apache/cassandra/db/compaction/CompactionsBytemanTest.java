@@ -22,10 +22,12 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -42,19 +44,25 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.Throwables;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -152,6 +160,44 @@ public class CompactionsBytemanTest extends CQLTester
         createPossiblyExpiredSSTable(cfs, false);
         createPossiblyExpiredSSTable(cfs, false);
         cfs.forceMajorCompaction(false);
+        dropTable("DROP TABLE %s");
+    }
+
+    /*
+    Always return false for hasDiskSpaceForCompactionsAndStreams. A garbage collection task has no compaction strategy,
+    so it must still fail with the "Not enough space" error rather than a NullPointerException.
+     */
+    @Test
+    @BMRules(rules = { @BMRule(name = "No disk space for garbage collection test",
+    targetClass = "Directories",
+    targetMethod = "hasDiskSpaceForCompactionsAndStreams",
+    action = "return false;") } )
+    public void testNotEnoughSpaceErrorWithoutCompactionStrategy() throws Throwable
+    {
+        createLowGCGraceTable();
+        final ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createPossiblyExpiredSSTable(cfs, false);
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        long abortedBefore = CompactionManager.instance.getMetrics().compactionsAborted.getCount();
+
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.GARBAGE_COLLECT))
+        {
+            AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfs,
+                                                                              txn,
+                                                                              FBUtilities.nowInSeconds(),
+                                                                              CompactionParams.TombstoneOption.ROW);
+            task.execute(CompactionManager.instance.active);
+            fail("Expected the garbage collection to fail for lack of disk space");
+        }
+        catch (RuntimeException e)
+        {
+            assertEquals(RuntimeException.class, e.getClass());
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Not enough space for compaction"));
+            assertTrue(e.getMessage(), e.getMessage().contains("estimated sstables = 1,"));
+        }
+
+        assertEquals(abortedBefore + 1, CompactionManager.instance.getMetrics().compactionsAborted.getCount());
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
         dropTable("DROP TABLE %s");
     }
 
@@ -285,6 +331,101 @@ public class CompactionsBytemanTest extends CQLTester
         Util.spinAssertEquals(true, () -> cfs.getCompactingSSTables().size() == 0, 5);
         FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(cfs));
         assertEquals(0, CompactionManager.instance.getOngoingBackgroundCompactionsCount());
+    }
+
+    static volatile String FAIL_COMPACTIONS_OF_TABLE;
+    static final AtomicInteger FAILED_COMPACTIONS = new AtomicInteger();
+
+    public static boolean failCompaction(String table)
+    {
+        if (!table.equals(FAIL_COMPACTIONS_OF_TABLE))
+            return false;
+        FAILED_COMPACTIONS.incrementAndGet();
+        return true;
+    }
+
+    @Test
+    @BMRule(name = "Fail compaction tasks",
+            targetClass = "CompactionTask",
+            targetMethod = "runMayThrow",
+            targetLocation = "AT ENTRY",
+            condition = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.failCompaction($0.realm.getTableName())",
+            action = "throw new java.lang.IllegalStateException(\"Injected compaction failure\")")
+    public void testFailedBackgroundCompactionBacksOff() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k INT, c INT, v INT, PRIMARY KEY (k, c)) WITH compaction = {'class':'UnifiedCompactionStrategy', 'num_shards':'1'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, i, i);
+            Util.flush(cfs);
+        }
+
+        FAILED_COMPACTIONS.set(0);
+        FAIL_COMPACTIONS_OF_TABLE = currentTable();
+        try
+        {
+            cfs.enableAutoCompaction(false);
+            Util.spinAssertEquals(true, () -> FAILED_COMPACTIONS.get() > 0, 5);
+            FBUtilities.sleepQuietly(2000);
+            // a check can still pick the SSTables between the failure and the start of the backoff
+            assertTrue("Failed compactions: " + FAILED_COMPACTIONS.get(), FAILED_COMPACTIONS.get() <= 2);
+        }
+        finally
+        {
+            FAIL_COMPACTIONS_OF_TABLE = null;
+        }
+
+        // the compaction is retried when the backoff ends
+        Util.spinAssertEquals(1, () -> cfs.getLiveSSTables().size(), (int) BackgroundCompactionRunner.FAILURE_BACKOFF_SECONDS + 10);
+    }
+
+    @Test
+    @BMRule(name = "Pause the disk space check in a read of a compaction scanner",
+            targetClass = "RandomAccessReader",
+            targetMethod = "current",
+            targetLocation = "AT ENTRY",
+            condition = "Thread.currentThread().getName().equals(\"DiskSpaceCheck\") && !flagged(\"paused\")",
+            action = "flag(\"paused\");\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testDiskSpaceCheckWhileCompactionScannerCloses() throws Throwable
+    {
+        STARTED = new Semaphore(0);
+        PROCEED = new Semaphore(0);
+
+        createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        long nowInSec = FBUtilities.nowInSeconds();
+
+        try (ISSTableScanner scanner = Iterables.getOnlyElement(sstables).getScanner();
+             CompactionController controller = new CompactionController(cfs, sstables, cfs.gcBefore(nowInSec));
+             CompactionIterator ci = new CompactionIterator(OperationType.COMPACTION, Collections.singletonList(scanner), controller, nowInSec, nextTimeUUID());
+             NonThrowingCloseable operation = CompactionManager.instance.active.onOperationStart(ci.getOperation()))
+        {
+            Util.consume(ci);
+            assertEquals(1, CompactionManager.instance.active.getTableOperations().size());
+            FutureTask<Map<File, Long>> check = new FutureTask<>(CompactionManager.instance.active::estimatedRemainingWriteToDiskBytes);
+            try
+            {
+                new Thread(check, "DiskSpaceCheck").start();
+                Util.spinAssertEquals(true, () -> check.isDone() || STARTED.availablePermits() > 0, 10);
+
+                // the compaction closes its scanner while the check may be reading the scanner's position
+                scanner.close();
+            }
+            finally
+            {
+                PROCEED.release();
+            }
+            Map<File, Long> remainingWrites = check.get(1, TimeUnit.MINUTES);
+            for (File directory : cfs.getDirectoriesForFiles(sstables))
+                assertEquals(Long.valueOf(0), remainingWrites.get(directory));
+        }
     }
 
     private void createPossiblyExpiredSSTable(final ColumnFamilyStore cfs, final boolean expired) throws Throwable
@@ -487,5 +628,26 @@ public class CompactionsBytemanTest extends CQLTester
             PROCEED.release();
             dropTable("DROP TABLE %s");
         }
+    }
+
+    @Test
+    @BMRule(name = "The row with clustering 2 has an overflowed local expiration time",
+    targetClass = "SortedTableScrubber$RowMergingSSTableIterator",
+    targetMethod = "hasOverflowedLocalExpirationTimeRow",
+    condition = "$1.clustering().size() == 1 && $1.clustering().bufferAt(0).equals(org.apache.cassandra.utils.ByteBufferUtil.bytes(2))",
+    action = "return true;")
+    public void testScrubDroppingRowsMarksOutputUnrepaired() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int c = 1; c <= 3; c++)
+            execute("INSERT INTO %s (k, c, v) VALUES (0, ?, ?)", c, c);
+        flush();
+        cfs.mutateRepaired(cfs.getLiveSSTables(), 1234, null, false);
+
+        cfs.scrub(true, IScrubber.options().build(), 1);
+        assertRows(execute("SELECT * FROM %s"), row(0, 1, 1), row(0, 3, 3));
+        assertFalse(Iterables.getOnlyElement(cfs.getLiveSSTables()).isRepaired());
     }
 }

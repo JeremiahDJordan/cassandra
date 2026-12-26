@@ -30,10 +30,12 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionStrategyFactory;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.ShardManager;
+import org.apache.cassandra.db.compaction.ShardManagerDiskAware;
 import org.apache.cassandra.db.compaction.ShardManagerNoDisks;
 import org.apache.cassandra.db.compaction.SharedCompactionObserver;
 import org.apache.cassandra.db.compaction.SharedCompactionProgress;
@@ -43,6 +45,10 @@ import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.lifecycle.CompositeLifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.PartialLifecycleTransaction;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -81,6 +87,54 @@ public class ParallelizedTasksTest extends ShardingTestBase
         testParallelized(numShards, PARTITIONS, numShards, false, true);
     }
 
+    @Test
+    public void testInputOutsideLocalRanges() throws Throwable
+    {
+        int rowCount = 100;
+        ColumnFamilyStore cfs = getColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        populate(rowCount, false);
+
+        // the sstables cover the whole ring, the node owns less of it
+        for (Range<Token> owned : List.of(new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(1L << 62)),
+                                          new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(2))))
+        {
+            SortedLocalRanges localRanges = SortedLocalRanges.forTesting(cfs, List.of(new Splitter.WeightedRange(1.0, owned)));
+            for (ShardManager shardManager : List.of(new ShardManagerNoDisks(localRanges),
+                                                     new ShardManagerDiskAware(localRanges, localRanges.split(2))))
+            {
+                for (boolean useCursors : new boolean[]{ false, true })
+                {
+                    CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(useCursors);
+                    compactParallelized(cfs, shardManager, 4);
+                    validateData(rowCount);
+                }
+            }
+        }
+        cfs.truncateBlocking();
+    }
+
+    @Test
+    public void testRejectedTask() throws Throwable
+    {
+        ColumnFamilyStore cfs = getColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        populate(PARTITIONS, false);
+
+        ShardManager shardManager = new ShardManagerNoDisks(SortedLocalRanges.forTestingFull(cfs));
+        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
+        List<AbstractCompactionTask> tasks = createParallelizedTasks(cfs, transaction, shardManager, 3);
+        for (AbstractCompactionTask task : tasks.subList(1, tasks.size()))
+            task.execute(CompactionManager.instance.active);
+        tasks.get(0).rejected(new CompactionInterruptedException(transaction.opId(), TableOperation.StopTrigger.UNIT_TESTS));
+
+        assertEquals(Transactional.AbstractTransactional.State.ABORTED, transaction.state());
+        assertEquals(List.of(), CompactionManager.instance.getOperationsInvolving(List.of(cfs.metadata()), sstable -> true));
+        cfs.truncateBlocking();
+    }
+
     private void testParallelized(int numShards, int rowCount, int numOutputSSTables, boolean compact, boolean useCursors) throws Throwable
     {
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(useCursors);
@@ -89,10 +143,32 @@ public class ParallelizedTasksTest extends ShardingTestBase
 
         populate(rowCount, compact);
 
-        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
-
         ShardManager shardManager = new ShardManagerNoDisks(SortedLocalRanges.forTestingFull(cfs));
+        assertEquals(numOutputSSTables, compactParallelized(cfs, shardManager, numShards));
 
+        verifySharding(numShards, rowCount, numOutputSSTables, cfs);
+        cfs.truncateBlocking();
+    }
+
+    private int compactParallelized(ColumnFamilyStore cfs, ShardManager shardManager, int numShards)
+    {
+        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
+        List<AbstractCompactionTask> tasks = createParallelizedTasks(cfs, transaction, shardManager, numShards);
+
+        List<Future<?>> futures = tasks.stream()
+                                       .map(t -> ForkJoinPool.commonPool()
+                                                             .submit(() -> {
+                                                                 t.execute(CompactionManager.instance.active);
+                                                             }))
+                                       .collect(Collectors.toList());
+
+        FBUtilities.waitOnFutures(futures);
+        assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
+        return tasks.size();
+    }
+
+    private List<AbstractCompactionTask> createParallelizedTasks(ColumnFamilyStore cfs, LifecycleTransaction transaction, ShardManager shardManager, int numShards)
+    {
         Controller mockController = Mockito.mock(Controller.class);
         Mockito.when(mockController.getNumShards(Mockito.anyDouble())).thenReturn(numShards);
         Mockito.when(mockController.getScalingParameter(Mockito.anyInt(), Mockito.any())).thenCallRealMethod();
@@ -128,19 +204,6 @@ public class ParallelizedTasksTest extends ShardingTestBase
                                       sharedOperation)
         );
         compositeTransaction.completeInitialization();
-        assertEquals(numOutputSSTables, tasks.size());
-
-        List<Future<?>> futures = tasks.stream()
-                                       .map(t -> ForkJoinPool.commonPool()
-                                                             .submit(() -> {
-                                                                 t.execute(CompactionManager.instance.active);
-                                                             }))
-                                       .collect(Collectors.toList());
-
-        FBUtilities.waitOnFutures(futures);
-        assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
-
-        verifySharding(numShards, rowCount, numOutputSSTables, cfs);
-        cfs.truncateBlocking();
+        return tasks;
     }
 }

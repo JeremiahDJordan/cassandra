@@ -188,6 +188,9 @@ public class CassandraRoleManager implements IRoleManager
     @Override
     public String roleForIdentity(String identity)
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            return null;
+
         QueryOptions options = QueryOptions.forInternalCalls(CassandraAuthorizer.authReadConsistencyLevel(),
                                                              Collections.singletonList(byteBuf(identity)));
         ResultMessage.Rows rows = select(loadIdentityStatement, options);

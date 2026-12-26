@@ -60,6 +60,7 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
     private DeletionTime partitionLevelDeletion;
     private ClusteringPrefix<?> currentClusteringKey;
     private DeletionTime rowLevelDeletion;
+    private boolean rowLevelDeletionIsShadowable;
     private LivenessInfo currentLivenessInfo;
     private DeletionTime activeRangeDeletion; // uses partitionLevelDeletion as base instead of LIVE (which makes the logic a little simpler)
     private DeletionTime mergedRowDeletion; // the deletion that applies to this row, merge(activeRangeDeletion, rowLevelDeletion)
@@ -123,6 +124,11 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
         // partition-level deletion if no (newer) range tombstone is in effect, but we must report this case
         // as LIVE to any consumer.
         return rowLevelDeletion == partitionLevelDeletion ? DeletionTime.LIVE : rowLevelDeletion;
+    }
+
+    public boolean rowLevelDeletionIsShadowable()
+    {
+        return rowLevelDeletionIsShadowable;
     }
 
     public DeletionTime activeRangeDeletion()
@@ -210,6 +216,7 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
                     currentClusteringKey = current.clusteringKey();
                     currentLivenessInfo = current.clusteringKeyLivenessInfo();
                     rowLevelDeletion = current.rowLevelDeletion();
+                    rowLevelDeletionIsShadowable = current.rowLevelDeletionIsShadowable();
                     return;
                 case RANGE_TOMBSTONE:
                     currentClusteringKey = current.clusteringKey();
@@ -244,7 +251,10 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
                     return;
                 case ROW:
                     currentLivenessInfo = LivenessInfo.merge(currentLivenessInfo, current.clusteringKeyLivenessInfo());
-                    rowLevelDeletion = DeletionTime.merge(rowLevelDeletion, current.rowLevelDeletion());
+                    DeletionTime mergedDeletion = DeletionTime.merge(rowLevelDeletion, current.rowLevelDeletion());
+                    if (mergedDeletion != rowLevelDeletion)
+                        rowLevelDeletionIsShadowable = current.rowLevelDeletionIsShadowable();
+                    rowLevelDeletion = mergedDeletion;
                     return;
                 case RANGE_TOMBSTONE:
                     rowLevelDeletion = DeletionTime.merge(rowLevelDeletion, current.rowLevelDeletion());
@@ -285,6 +295,9 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
                 columnMetadata = currentCell.column();
                 break;
             case ROW:
+                if (rowLevelDeletionIsShadowable && currentLivenessInfo.timestamp() > rowLevelDeletion.markedForDeleteAt())
+                    rowLevelDeletion = DeletionTime.LIVE;
+
                 if (rowLevelDeletion.supersedes(activeRangeDeletion))
                     mergedRowDeletion = rowLevelDeletion;
                 else
@@ -452,6 +465,12 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
                     return a.column().compareTo(b.column());
                 case ROW:
                 case RANGE_TOMBSTONE:
+                    // The clustering comparator puts a bound with an empty prefix, which opens a deletion at the start
+                    // of the partition, before the static row, but the static row comes first in a partition.
+                    boolean aStatic = a.clusteringKey().kind() == ClusteringPrefix.Kind.STATIC_CLUSTERING;
+                    boolean bStatic = b.clusteringKey().kind() == ClusteringPrefix.Kind.STATIC_CLUSTERING;
+                    if (aStatic || bStatic)
+                        return Boolean.compare(bStatic, aStatic);
                     return clusteringComparator.compare(a.clusteringKey(), b.clusteringKey());
                 case PARTITION:
                     return a.partitionKey().compareTo(b.partitionKey());

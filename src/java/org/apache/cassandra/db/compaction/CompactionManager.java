@@ -214,12 +214,21 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         for (String keyspace : Schema.instance.getKeyspaces())
         {
-            if (Schema.instance.getKeyspaceInstance(keyspace) != null)
+            Keyspace ks = Schema.instance.getKeyspaceInstance(keyspace);
+            if (ks != null)
             {
-                for (ColumnFamilyStore cfs : Schema.instance.getKeyspaceInstance(keyspace).getColumnFamilyStores())
+                for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
                 {
-                    CompactionStrategy strat = cfs.getCompactionStrategy();
-                    strat.periodicReport();
+                    try
+                    {
+                        CompactionStrategy strat = cfs.getCompactionStrategy();
+                        strat.periodicReport();
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.error("Error in the periodic compaction report of {}.{}", keyspace, cfs.name, t);
+                    }
                 }
             }
         }
@@ -232,20 +241,37 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         if (!Keyspace.isInitialized())
             return;
 
-        cleanupControllerConfig();
+        try
+        {
+            cleanupControllerConfig();
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.error("Failed to clean up the compaction controller configuration files", t);
+        }
 
         for (String keyspace : Schema.instance.getKeyspaces())
         {
+            Keyspace ks = Schema.instance.getKeyspaceInstance(keyspace);
             //don't store config files for system tables
-            if (Schema.instance.getKeyspaceInstance(keyspace) != null && !SchemaConstants.isSystemKeyspace(keyspace))
+            if (ks != null && !SchemaConstants.isSystemKeyspace(keyspace))
             {
-                for (ColumnFamilyStore cfs : Schema.instance.getKeyspaceInstance(keyspace).getColumnFamilyStores())
+                for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
                 {
-                    CompactionStrategy strat = cfs.getCompactionStrategy();
-                    if (strat instanceof UnifiedCompactionContainer)
+                    try
                     {
-                        UnifiedCompactionStrategy ucs = (UnifiedCompactionStrategy) ((UnifiedCompactionContainer) strat).getStrategies().get(0);
-                        ucs.storeControllerConfig();
+                        CompactionStrategy strat = cfs.getCompactionStrategy();
+                        if (strat instanceof UnifiedCompactionContainer)
+                        {
+                            UnifiedCompactionStrategy ucs = (UnifiedCompactionStrategy) ((UnifiedCompactionContainer) strat).getStrategies().get(0);
+                            ucs.storeControllerConfig();
+                        }
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.error("Error storing the compaction controller config of {}.{}", keyspace, cfs.name, t);
                     }
                 }
             }
@@ -258,9 +284,10 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         Pattern fileNamePattern = Pattern.compile(CONTROLLER_CONFIG_JSON_SUFFIX, Pattern.LITERAL);
         Pattern keyspaceNameSeparator = Pattern.compile("\\.");
         File dir = DatabaseDescriptor.getMetadataDirectory();
-        if (dir != null)
+        File[] files = dir == null ? null : dir.tryList();
+        if (files != null)
         {
-            for (File file : dir.tryList())
+            for (File file : files)
             {
                 if (file.name().contains(CONTROLLER_CONFIG_JSON_SUFFIX))
                 {
@@ -277,12 +304,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                             //table does not exist so delete the file
                             logger.debug("Removing {} because it does not correspond to an existing table", file);
                             file.delete();
-                        }
-                        catch (Throwable e)
-                        {
-                            logger.error("Encountered an exception while cleaning up the orphaned compaction settings file ({}) for {}.{}", file, names[0], names[1], e);
-                            logger.error("Encountered an exception while cleaning up the orphaned compaction settings file ({}) for {}.{}", file, names[0], names[1]);
-                            throw e;
                         }
                     }
                     else if (names.length == 3) // if keyspace/table names are long, we include table id as a 3rd component while the keyspace and table names are abbreviated
@@ -673,7 +694,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     {
         assert !cfStore.isIndex();
         Keyspace keyspace = cfStore.keyspace;
-        if (!StorageService.instance.getTokenMetadata().getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
+        if (!StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
         {
             logger.info("Cleanup cannot run while node has pending ranges for keyspace {} table {}, wait for node addition/decommission to complete and try again", cfStore.keyspace.getName(), cfStore.getTableName());
             return AllSSTableOpStatus.ABORTED;
@@ -963,6 +984,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
             Set<SSTableReader> sstables = new HashSet<>(validatedForRepair);
             validateSSTableBoundsForAnticompaction(sessionID, sstables, replicas);
+            // don't mark sstables pending repair for a session that has already failed
+            if (isCancelled.getAsBoolean())
+                throw new CompactionInterruptedException(PreviewKind.NONE.logPrefix(sessionID) + " anticompaction cancelled", TableOperation.StopTrigger.ANTICOMPACTION);
             mutateFullyContainedSSTables(cfs, validatedForRepair, sstables.iterator(), replicas.onlyFull().ranges(), txn, sessionID, false);
             mutateFullyContainedSSTables(cfs, validatedForRepair, sstables.iterator(), replicas.onlyTransient().ranges(), txn, sessionID, true);
 
@@ -1521,11 +1545,12 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         List<SSTableReader> finished;
 
         long nowInSec = FBUtilities.nowInSeconds();
-        try (SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge);
-             ISSTableScanner scanner = cleanupStrategy.getScanner(sstable);
+        try (ISSTableScanner scanner = cleanupStrategy.getScanner(sstable);
              CompactionController controller = new CompactionController(cfs, txn.originals(), getDefaultGcBefore(cfs, nowInSec));
              Refs<SSTableReader> refs = Refs.ref(singleton(sstable));
-             CompactionIterator ci = new CompactionIterator(OperationType.CLEANUP, Collections.singletonList(scanner), controller, nowInSec, nextTimeUUID()))
+             CompactionIterator ci = new CompactionIterator(OperationType.CLEANUP, Collections.singletonList(scanner), controller, nowInSec, nextTimeUUID());
+             NonThrowingCloseable c = active.onOperationStart(ci.getOperation());
+             SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge))
         {
             StatsMetadata metadata = sstable.getSSTableMetadata();
             writer.switchWriter(createWriter(cfs, compactionFileLocation, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, txn));
@@ -1543,7 +1568,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                     if (writer.append(notCleaned) != null)
                         totalkeysWritten++;
 
-                    long bytesScanned = scanner.getBytesScanned();
+                    long bytesScanned = ci.currentBytesRead();
 
                     if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
                         lastBytesScanned = bytesScanned;
@@ -1878,53 +1903,52 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         CompactionStrategy strategy = cfs.getCompactionStrategy();
         try (SharedTxn sharedTxn = new SharedTxn(txn);
-             SSTableRewriter fullWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-             SSTableRewriter transWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-             SSTableRewriter unrepairedWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-
              ScannerList scanners = strategy.getScanners(txn.originals());
              CompactionController controller = new CompactionController(cfs, sstableAsSet, getDefaultGcBefore(cfs, nowInSec));
-             CompactionIterator ci = getAntiCompactionIterator(scanners.scanners, controller, nowInSec, nextTimeUUID(), isCancelled))
+             CompactionIterator ci = getAntiCompactionIterator(scanners.scanners, controller, nowInSec, nextTimeUUID(), isCancelled);
+
+             // The writers are closed first, so whoever waits for this operation, such as the initial build of an index, sees
+             // it until its results are in the table or rolled back.
+             NonThrowingCloseable cls = active.onOperationStart(ci.getOperation());
+             SSTableRewriter fullWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
+             SSTableRewriter transWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
+             SSTableRewriter unrepairedWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge))
         {
-            TableOperation op = ci.getOperation();
-            try (NonThrowingCloseable cls = active.onOperationStart(op))
+            int expectedBloomFilterSize = Math.max(cfs.metadata().params.minIndexInterval, (int)(SSTableReader.getApproximateKeyCount(sstableAsSet)));
+
+            fullWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, pendingRepair, false, sstableAsSet, txn));
+            transWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, pendingRepair, true, sstableAsSet, txn));
+            unrepairedWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, NO_PENDING_REPAIR, false, sstableAsSet, txn));
+
+            Predicate<Token> fullChecker = !ranges.onlyFull().isEmpty() ? new Range.OrderedRangeContainmentChecker(ranges.onlyFull().ranges()) : t -> false;
+            Predicate<Token> transChecker = !ranges.onlyTransient().isEmpty() ? new Range.OrderedRangeContainmentChecker(ranges.onlyTransient().ranges()) : t -> false;
+            double compressionRatio = scanners.getCompressionRatio();
+            if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
+                compressionRatio = 1.0;
+
+            long lastBytesScanned = 0;
+            while (ci.hasNext())
             {
-                int expectedBloomFilterSize = Math.max(cfs.metadata().params.minIndexInterval, (int)(SSTableReader.getApproximateKeyCount(sstableAsSet)));
-
-                fullWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, pendingRepair, false, sstableAsSet, txn));
-                transWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, pendingRepair, true, sstableAsSet, txn));
-                unrepairedWriter.switchWriter(CompactionManager.createWriterForAntiCompaction(cfs, destination, expectedBloomFilterSize, UNREPAIRED_SSTABLE, NO_PENDING_REPAIR, false, sstableAsSet, txn));
-
-                Predicate<Token> fullChecker = !ranges.onlyFull().isEmpty() ? new Range.OrderedRangeContainmentChecker(ranges.onlyFull().ranges()) : t -> false;
-                Predicate<Token> transChecker = !ranges.onlyTransient().isEmpty() ? new Range.OrderedRangeContainmentChecker(ranges.onlyTransient().ranges()) : t -> false;
-                double compressionRatio = scanners.getCompressionRatio();
-                if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
-                    compressionRatio = 1.0;
-
-                long lastBytesScanned = 0;
-                while (ci.hasNext())
+                try (UnfilteredRowIterator partition = ci.next())
                 {
-                    try (UnfilteredRowIterator partition = ci.next())
+                    Token token = partition.partitionKey().getToken();
+                    // if this row is contained in the full or transient ranges, append it to the appropriate sstable
+                    if (fullChecker.test(token))
                     {
-                        Token token = partition.partitionKey().getToken();
-                        // if this row is contained in the full or transient ranges, append it to the appropriate sstable
-                        if (fullChecker.test(token))
-                        {
-                            fullWriter.append(partition);
-                        }
-                        else if (transChecker.test(token))
-                        {
-                            transWriter.append(partition);
-                        }
-                        else
-                        {
-                            // otherwise, append it to the unrepaired sstable
-                            unrepairedWriter.append(partition);
-                        }
-                        long bytesScanned = scanners.getTotalBytesScanned();
-                        if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
-                            lastBytesScanned = bytesScanned;
+                        fullWriter.append(partition);
                     }
+                    else if (transChecker.test(token))
+                    {
+                        transWriter.append(partition);
+                    }
+                    else
+                    {
+                        // otherwise, append it to the unrepaired sstable
+                        unrepairedWriter.append(partition);
+                    }
+                    long bytesScanned = ci.currentBytesRead();
+                    if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
+                        lastBytesScanned = bytesScanned;
                 }
             }
 
@@ -2560,7 +2584,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         for (TableOperation holder : active.getTableOperations())
         {
             TableOperation.Progress progress = holder.getProgress();
-            if (progress.metadata() == null || Iterables.contains(columnFamilies, progress.metadata()))
+            if (progress.metadata() == null || Iterables.any(columnFamilies, table -> isSameTable(table, progress.metadata())))
             {
                 if (progressPredicate.test(progress) && holder.shouldStop(sstablePredicate))
                     matched.add(holder);
@@ -2661,7 +2685,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if ((info.operationType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
-            if (info.metadata() == null || Iterables.contains(columnFamilies, info.metadata()))
+            if (info.metadata() == null || Iterables.any(columnFamilies, table -> isSameTable(table, info.metadata())))
             {
                 if (operationSource.shouldStop(sstablePredicate))
                 {
@@ -2733,6 +2757,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
      * marked compacting and only create the tasks that process them later (e.g. {@code parallelAllSSTableOperation}
      * creates one task per sstable when it is executed), so they are not visible to the initial cancellation done by
      * {@link ColumnFamilyStore#runWithCompactionsDisabled} and would otherwise run to completion while we wait.
+     * It also waits for the interrupted operations of the tables to end, as some don't mark their sstables compacting
+     * (e.g. index builds).
      *
      * @param trigger the cause for interrupting compactions; if null, new operations are not interrupted
      */
@@ -2755,7 +2781,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         while (nanoTime() - start < delay)
         {
-            if (!CompactionManager.instance.isCompacting(cfss, sstablePredicate))
+            if (!CompactionManager.instance.isCompacting(cfss, sstablePredicate)
+                && (trigger == null || !hasOperationToInterrupt(cfss, sstablePredicate, interruptValidation, interruptViewBuilds)))
                 break;
 
             if (trigger != null)
@@ -2765,6 +2792,35 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             }
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
         }
+    }
+
+    /**
+     * Whether an operation of the tables that {@link #interruptCompactionForCFs} interrupts is still running.
+     */
+    private boolean hasOperationToInterrupt(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation, boolean interruptViewBuilds)
+    {
+        for (TableOperation operation : active.getTableOperations())
+        {
+            TableOperation.Progress info = operation.getProgress();
+            if (info.operationType() == OperationType.VALIDATION && !interruptValidation)
+                continue;
+
+            if (info.operationType() == OperationType.VIEW_BUILD && !interruptViewBuilds)
+                continue;
+
+            if (info.metadata() != null && Iterables.any(cfss, cfs -> isSameTable(cfs.metadata(), info.metadata())) && operation.shouldStop(sstablePredicate))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether both are the metadata of the same table, also across schema changes. Legacy index tables have the id of
+     * their base table.
+     */
+    private static boolean isSameTable(TableMetadata table, TableMetadata other)
+    {
+        return table.id.equals(other.id) && table.name.equals(other.name);
     }
 
 

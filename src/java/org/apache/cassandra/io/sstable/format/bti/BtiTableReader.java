@@ -146,7 +146,9 @@ public class BtiTableReader extends SSTableReaderWithFilter
 
         if (operator == GT || operator == GE)
         {
-            if (filterLast() && getLast().compareTo(key) < 0)
+            // a slice's index goes on past its last key
+            int lastComparison = filterLast() ? getLast().compareTo(key) : 1;
+            if (lastComparison < 0 || lastComparison == 0 && operator == GT)
             {
                 notifySkipped(SkippingReason.MIN_MAX_KEYS, listener, operator, updateStats);
                 return null;
@@ -394,8 +396,7 @@ public class BtiTableReader extends SSTableReaderWithFilter
                                         dfile,
                                         bounds.left, bounds.inclusiveLeft() ? -1 : 0,
                                         bounds.right, bounds.inclusiveRight() ? 0 : -1,
-                                        descriptor.version,
-                                        false);
+                                        descriptor.version);
     }
 
     public ScrubPartitionIterator scrubPartitionsIterator() throws IOException
@@ -407,6 +408,12 @@ public class BtiTableReader extends SSTableReaderWithFilter
     public PartitionIterator keyReader() throws IOException
     {
         return PartitionIterator.create(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
+    }
+
+    @Override
+    public PartitionIterator keyReaderForScan() throws IOException
+    {
+        return PartitionIterator.createForScan(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
     }
 
     @Override

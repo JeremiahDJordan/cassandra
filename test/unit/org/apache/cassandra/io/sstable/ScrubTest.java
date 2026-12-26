@@ -315,6 +315,47 @@ public class ScrubTest
     }
 
     @Test
+    public void testScrubOneBrokenPartitionInTheMiddleOfUncompressedFile() throws IOException
+    {
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        int partitions = 5;
+        int rowsPerPartition = 10000;
+        fillCF(cfs, partitions, rowsPerPartition);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+
+        // cannot test this with compression
+        assumeFalse(sstable.metadata().params.compression.isEnabled());
+
+        // corrupt the end of the third partition, so that scrub fails after it wrote a part of it to disk
+        long end;
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            for (int i = 0; i < 3; i++)
+                scanner.next().close();
+            end = sstable.getPosition(scanner.next().partitionKey(), SSTableReader.Operator.EQ);
+        }
+        overrideWithGarbage(sstable, end - 1000, end);
+
+        performScrub(cfs, true, true, false, 1);
+
+        assertThat(assertRowsOrdered(Util.cmd(cfs).build())).isEqualTo((partitions - 1) * rowsPerPartition);
+        SSTableReader scrubbed = cfs.getLiveSSTables().iterator().next();
+        assertNotNull(scrubbed.maybeGetDigestValidator());
+        try (IVerifier verifier = scrubbed.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(false).build()))
+        {
+            verifier.verify();
+        }
+        // as streaming does for the chunks it reads
+        try (DataIntegrityMetadata.ChecksumValidator validator = scrubbed.maybeGetChecksumValidator())
+        {
+            byte[] data = Files.readAllBytes(scrubbed.getDataFile().toPath());
+            for (int start = 0; start < data.length; start += validator.chunkSize)
+                validator.validate(ByteBuffer.wrap(data, start, Math.min(validator.chunkSize, data.length - start)));
+        }
+    }
+
+    @Test
     public void testScrubCorruptedCounterPartition() throws IOException, WriteTimeoutException
     {
         // When compression is enabled, for testing corrupted chunks we need enough partitions to cover
@@ -1192,5 +1233,65 @@ public class ScrubTest
         builder.addCell(BufferCell.expiring(mapCol, timestamp, ttl, nowInSec, ByteBufferUtil.bytes("val2"), CellPath.create(ByteBufferUtil.bytes("key2"))));
         Row rowWithMixedComplexCells = builder.build();
         assertTrue(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithMixedComplexCells));
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "skip partition order verification",
+                               targetClass = "SortedTableWriter",
+                               targetMethod = "verifyPartition",
+                               action = "return true"),
+                       @BMRule(name = "the rows of a have an overflowed local expiration time",
+                               targetClass = "SortedTableScrubber$RowMergingSSTableIterator",
+                               targetMethod = "hasOverflowedLocalExpirationTimeRow",
+                               condition = "$0.partitionKey().getKey().equals(org.apache.cassandra.utils.ByteBufferUtil.bytes(\"a\"))",
+                               action = "return true") })
+    public void testScrubOutOfOrderPartitionWithOnlyDroppedRows()
+    {
+        Assume.assumeTrue(BigFormat.isSelected());
+
+        IPartitioner oldPartitioner = DatabaseDescriptor.getPartitioner();
+        DatabaseDescriptor.setPartitionerUnsafe(new ByteOrderedPartitioner());
+        File tempDataDir = new File(FileUtils.createTempFile("ScrubTest.testScrubOutOfOrderPartitionWithOnlyDroppedRows", "").parent(),
+                                    String.join(File.pathSeparator(), ksName, CF));
+        assertTrue(tempDataDir.tryCreateDirectories());
+        try
+        {
+            CompactionManager.instance.disableAutoCompaction();
+            ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+            List<String> keys = Arrays.asList("t", "a");
+            Descriptor desc = cfs.newSSTableDescriptor(tempDataDir);
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
+                 SSTableTxnWriter writer = new SSTableTxnWriter(txn, createTestWriter(desc, keys.size(), cfs, txn)))
+            {
+                for (String k : keys)
+                    writer.append(UpdateBuilder.create(cfs.metadata(), Util.dk(k)).newRow("someName").add("val", "someValue").build().unfilteredIterator());
+                writer.finish(false, null);
+            }
+
+            Set<Component> components = new HashSet<>(Arrays.asList(Components.DATA, Components.PRIMARY_INDEX, Components.FILTER,
+                                                                    Components.STATS, Components.SUMMARY, Components.TOC));
+            if (desc.fileFor(Components.COMPRESSION_INFO).exists())
+                components.add(Components.COMPRESSION_INFO);
+            SSTableReader sstable = SSTableReader.openNoValidation(desc, components, cfs);
+
+            // a is out of order and empty once its row is dropped
+            IScrubber.ScrubResult result;
+            try (LifecycleTransaction scrubTxn = LifecycleTransaction.offline(OperationType.SCRUB, sstable);
+                 IScrubber scrubber = sstable.descriptor.getFormat().getScrubber(cfs, scrubTxn, new OutputHandler.LogOutput(), new IScrubber.Options.Builder().checkData().build()))
+            {
+                result = scrubber.scrubWithResult();
+            }
+            assertEquals(1, result.goodPartitions);
+            assertEquals(1, result.emptyPartitions);
+            assertEquals(0, result.badPartitions);
+            LifecycleTransaction.waitForDeletions();
+            cfs.loadNewSSTables();
+            assertOrderedAll(cfs, 1);
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(tempDataDir);
+            DatabaseDescriptor.setPartitionerUnsafe(oldPartitioner);
+        }
     }
 }

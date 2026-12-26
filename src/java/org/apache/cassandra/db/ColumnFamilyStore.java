@@ -414,8 +414,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private volatile DefaultValue<Integer> maxCompactionThreshold;
     private volatile DefaultValue<Double> crcCheckChance;
 
+    // also the lock that makes the replacement of the strategy container atomic with the pause and resume of compactions
     private final CompactionStrategyFactory strategyFactory;
     private volatile CompactionStrategyContainer strategyContainer;
+    // guarded by strategyFactory
+    private boolean compactionStrategyPaused;
 
     private final Directories directories;
 
@@ -538,13 +541,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void reloadCompactionStrategy(CompactionParams compactionParams, CompactionStrategyContainer.ReloadReason reason)
     {
-        CompactionStrategyContainer previous = strategyContainer;
-        strategyContainer = strategyFactory.reload(strategyContainer, compactionParams, reason, storageHandler.enableAutoCompaction());
-        if (strategyContainer != previous)
+        synchronized (strategyFactory)
         {
-            getTracker().subscribe(strategyContainer);
-            if (previous != null)
-                getTracker().unsubscribe(previous);
+            CompactionStrategyContainer previous = strategyContainer;
+            CompactionStrategyContainer reloaded = strategyFactory.reload(previous, compactionParams, reason, storageHandler.enableAutoCompaction());
+            if (reloaded != previous)
+            {
+                // a container that replaces a paused one stays paused until the operation that paused it resumes it
+                if (compactionStrategyPaused)
+                    reloaded.pause();
+                strategyContainer = reloaded;
+                getTracker().subscribe(reloaded);
+                if (previous != null)
+                    getTracker().unsubscribe(previous);
+            }
         }
     }
 
@@ -582,7 +592,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         try
         {
-            reloadCompactionStrategy(CompactionParams.fromMap(options), CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
+            CompactionParams params = CompactionParams.fromMap(options);
+            params.validateAllowed();
+            reloadCompactionStrategy(params, CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
         }
         catch (Throwable t)
         {
@@ -718,18 +730,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             this.strategyContainer.disable();
         }
 
-        // create the private ColumnFamilyStores for the secondary column indexes
         indexManager = new SecondaryIndexManager(this);
-        for (IndexMetadata info : metadata.get().indexes)
-        {
-            initialBuilds.add(indexManager.addIndex(info, true));
-        }
 
+        // The metrics must exist before the indexes are added: adding an index can start its initial build, which
+        // records metrics, and SAI loads (and may invalidate, which updates the tracked size of) the index components
+        // of the SSTables right away when the node starts. The index manager is created first, as some gauges read it.
         metric = new TableMetrics(this, memtableMetrics);
 
         if (data.loadsstables && sstables != null)
         {
             data.updateInitialSSTableSize(sstables);
+        }
+
+        // create the private ColumnFamilyStores for the secondary column indexes
+        for (IndexMetadata info : metadata.get().indexes)
+        {
+            initialBuilds.add(indexManager.addIndex(info, true));
         }
 
         if (registerBookeeping)
@@ -1125,7 +1141,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * #{@inheritDoc}
      */
     @Override
-    public synchronized List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify, boolean copyData)
+    public List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify, boolean copyData)
     {
         return sstableImporter.importNewSSTables(SSTableImporter.Options.options(srcPaths)
                                                                         .resetLevel(resetLevel)
@@ -1260,6 +1276,32 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             else
                 elseNotify.accept(currentMemtable);
         }
+    }
+
+    /**
+     * Switches the memtable that a write started with the given operation group would be applied to, if it predates
+     * columns of the update (see {@link Memtable#predatesColumnsOf}), as {@link #reload} is about to do. Must be called
+     * before the commit log append: a write with a commit log position has to go to the memtable that owns it.
+     *
+     * @return true if the write has to be started again with a new operation group, which is after the switch's barrier
+     */
+    public boolean switchMemtableIfOutdatedFor(PartitionUpdate update, OpOrder.Group opGroup)
+    {
+        if (data.getView().liveMemtables.isEmpty())
+            return false;
+
+        Memtable memtable = data.getMemtableFor(opGroup, null);
+        if (!memtable.predatesColumnsOf(update))
+            return false;
+
+        // If the memtable has been switched already, this only waits for that switch to have issued its barrier.
+        // Unlike switchMemtableIfCurrent, nothing waits for the flushes.
+        synchronized (data)
+        {
+            if (data.getView().getCurrentMemtable() == memtable)
+                switchMemtable(FlushReason.SCHEMA_CHANGE);
+        }
+        return true;
     }
 
     /**
@@ -1536,13 +1578,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
                 metric.memtableSwitchCount.inc();
 
-                boolean first = true;
-                // Flush "data" memtable with non-cf 2i first;
+                // Flush the 2i tables first. Commit log replay skips the data that has been flushed, so if we crash with
+                // only the "data" memtable flushed, its rows have no index entries. Sync the commit log before, as the 2i
+                // tables must not have deletions of entries for writes that a crash can still lose.
+                // If that fails, flush anyway, as sstables keep the data that the commit log may not have.
+                if (!truncate && has2iDataToFlush())
+                    CommitLog.instance.syncAndHandleErrors();
+
                 for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
                 {
-                    flushMemtable(entry.getKey(), entry.getValue(), first);
-                    first = false;
+                    if (entry.getKey() != ColumnFamilyStore.this)
+                        flushMemtable(entry.getKey(), entry.getValue(), false);
                 }
+
+                // Flush "data" memtable with non-cf 2i
+                flushMemtable(ColumnFamilyStore.this, memtables.get(ColumnFamilyStore.this), true);
             }
             catch (Throwable t)
             {
@@ -1566,6 +1616,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                         logger.trace("Flush task task {}@{} finished successfully", hashCode(), name);
                 }
             }
+        }
+
+        private boolean has2iDataToFlush()
+        {
+            for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
+            {
+                if ((entry.getKey() != ColumnFamilyStore.this || isIndex()) && !entry.getValue().isClean())
+                    return true;
+            }
+            return false;
         }
 
         public Collection<SSTableReader> flushMemtable(ColumnFamilyStore cfs, Memtable memtable, boolean flushNonCf2i)
@@ -1755,7 +1815,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public Memtable createMemtable(AtomicReference<CommitLogPosition> commitLogUpperBound)
     {
-        return memtableFactory.create(commitLogUpperBound, metadata, this);
+        // The factory of the table's current metadata: reload sets memtableFactory only after the metadata is updated,
+        // and would keep a memtable created in between with the old one. Cached as reload does, for the flags read
+        // from it.
+        Memtable.Factory factory = metadata().params.memtable.factory();
+        memtableFactory = factory;
+        return factory.create(commitLogUpperBound, metadata, this);
     }
 
     // atomically set the upper bound for the commit log
@@ -3459,6 +3524,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             FBUtilities.waitOnFuture(dumpMemtable());
     }
 
+    /**
+     * @return whether an operation runs with compactions disabled on this table (see {@link #runWithCompactionsDisabled})
+     */
+    public boolean isRunningWithCompactionsDisabled()
+    {
+        return longRunningSerializedOperationsLock.isLocked();
+    }
+
     @Override
     public <V> V runWithCompactionsDisabled(Callable<V> callable, OperationType operationType, boolean interruptValidation, boolean interruptViews, TableOperation.StopTrigger trigger)
     {
@@ -3589,7 +3662,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             for (ColumnFamilyStore cfs : toPause)
             {
                 successfullyPaused.ensureCapacity(successfullyPaused.size() + 1); // to avoid OOM:ing after pausing the strategies
-                cfs.getCompactionStrategy().pause();
+                cfs.pauseCompactionStrategy();
                 successfullyPaused.add(cfs);
             }
             return () -> maybeFail(resumeAll(null, toPause));
@@ -3601,13 +3674,31 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    private void pauseCompactionStrategy()
+    {
+        synchronized (strategyFactory)
+        {
+            strategyContainer.pause();
+            compactionStrategyPaused = true;
+        }
+    }
+
+    private void resumeCompactionStrategy()
+    {
+        synchronized (strategyFactory)
+        {
+            compactionStrategyPaused = false;
+            strategyContainer.resume();
+        }
+    }
+
     private static Throwable resumeAll(Throwable accumulate, Iterable<ColumnFamilyStore> cfss)
     {
         for (ColumnFamilyStore cfs : cfss)
         {
             try
             {
-                cfs.getCompactionStrategy().resume();
+                cfs.resumeCompactionStrategy();
             }
             catch (Throwable t)
             {
@@ -4596,7 +4687,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public Set<SSTableReader> getPendingRepairSSTables(TimeUUID sessionID)
     {
-        return Sets.filter(data.getLiveSSTables(), pendingRepairPredicate(sessionID));
+        return ImmutableSet.copyOf(Iterables.filter(data.getLiveSSTables(), pendingRepairPredicate(sessionID)));
     }
 
     public static Predicate<SSTableReader> pendingRepairPredicate(@Nonnull TimeUUID sessionID)

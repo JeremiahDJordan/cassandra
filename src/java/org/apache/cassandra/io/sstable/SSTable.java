@@ -18,19 +18,21 @@
 package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Striped;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +51,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -74,6 +77,9 @@ public abstract class SSTable
     public static final int TOMBSTONE_HISTOGRAM_BIN_SIZE = 100;
     public static final int TOMBSTONE_HISTOGRAM_SPOOL_SIZE = 100000;
     public static final int TOMBSTONE_HISTOGRAM_TTL_ROUND_SECONDS = CassandraRelevantProperties.STREAMING_HISTOGRAM_ROUND_SECONDS.getInt();
+
+    // The readers of an sstable register and unregister its components in the same TOC
+    private static final Striped<Lock> TOC_LOCKS = Striped.lock(64);
 
     public final Descriptor descriptor;
     private volatile ImmutableSet<Component> components;
@@ -126,12 +132,32 @@ public abstract class SSTable
                   .forEach(c -> tmpdesc.fileFor(c).tryMove(newdesc.fileFor(c)));
     }
 
+    /**
+     * The copy can be for another table than the one that the sstable was written for.
+     */
+    private static void clearCommitLogIntervals(Descriptor descriptor)
+    {
+        if (!descriptor.fileFor(Components.STATS).exists())
+            return;
+
+        try
+        {
+            descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
     {
         components.stream()
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
                   .filter(c -> !c.equals(Components.DATA))
                   .forEach(c -> FileUtils.copyWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.copyWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
@@ -148,6 +174,8 @@ public abstract class SSTable
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
                   .filter(c -> !c.equals(Components.DATA))
                   .forEach(c -> FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
@@ -367,14 +395,29 @@ public abstract class SSTable
      */
     public synchronized void registerComponents(Collection<Component> newComponents, Tracker tracker)
     {
-        Collection<Component> componentsToAdd = new HashSet<>(Collections2.filter(newComponents, x -> !components.contains(x)));
-        if (componentsToAdd.isEmpty())
-            return;
+        // The TOC can have components whose files were missing when this reader was opened, so their size isn't tracked
+        Set<Component> componentsToTrack = new HashSet<>(newComponents);
+        componentsToTrack.removeAll(components);
+        Lock lock = TOC_LOCKS.get(descriptor);
+        lock.lock();
+        try
+        {
+            Set<Component> registered = componentsInTOC();
+            for (Component component : newComponents)
+            {
+                if (!registered.contains(component))
+                    componentsToTrack.add(component);
+            }
+            if (registered.addAll(newComponents))
+                TOCComponent.rewriteTOC(descriptor, registered);
+        }
+        finally
+        {
+            lock.unlock();
+        }
+        components = ImmutableSet.<Component>builder().addAll(components).addAll(newComponents).build();
 
-        TOCComponent.updateTOC(descriptor, componentsToAdd);
-        components = ImmutableSet.<Component>builder().addAll(components).addAll(componentsToAdd).build();
-
-        updateComponentsTracking(componentsToAdd, tracker, 1);
+        updateComponentsTracking(componentsToTrack, tracker, 1);
     }
 
     /**
@@ -384,11 +427,44 @@ public abstract class SSTable
      */
     public synchronized void unregisterComponents(Collection<Component> removeComponents, Tracker tracker)
     {
-        Set<Component> componentsToRemove = new HashSet<>(Collections2.filter(removeComponents, components::contains));
-        components = Sets.difference(components, componentsToRemove).immutableCopy();
-        TOCComponent.rewriteTOC(descriptor, components);
+        Set<Component> componentsToRemove = new HashSet<>(removeComponents);
+        Lock lock = TOC_LOCKS.get(descriptor);
+        lock.lock();
+        try
+        {
+            Set<Component> registered = componentsInTOC();
+            componentsToRemove.retainAll(registered);
+            if (registered.removeAll(componentsToRemove))
+                TOCComponent.rewriteTOC(descriptor, registered);
+        }
+        finally
+        {
+            lock.unlock();
+        }
+        components = Sets.difference(components, new HashSet<>(removeComponents)).immutableCopy();
 
         updateComponentsTracking(componentsToRemove, tracker, -1);
+    }
+
+    /**
+     * @return the components in the TOC. Those of this reader can be older, as components are also registered and
+     * unregistered with the other readers of the sstable. They are only used if the TOC is missing or incomplete.
+     */
+    private Set<Component> componentsInTOC()
+    {
+        try
+        {
+            Set<Component> registered = TOCComponent.loadTOC(descriptor, false);
+            if (registered.containsAll(descriptor.getFormat().requiredComponents()))
+                return registered;
+
+            logger.warn("The TOC file for {} doesn't contain all the required components; using the known components", descriptor);
+        }
+        catch (IOException e)
+        {
+            logger.warn("Failed to read TOC file for {}; using the known components", descriptor, e);
+        }
+        return new HashSet<>(components);
     }
 
     private void updateComponentsTracking(Collection<Component> toUpdate, Tracker tracker, long multiplier)

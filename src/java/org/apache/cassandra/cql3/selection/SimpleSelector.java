@@ -218,6 +218,13 @@ public final class SimpleSelector extends Selector
     }
 
     @Override
+    public Selector copy()
+    {
+        // the rows are grouped by the real values
+        return new SimpleSelector(column, idx, true, ProtocolVersion.CURRENT);
+    }
+
+    @Override
     public boolean equals(Object o)
     {
         if (this == o)

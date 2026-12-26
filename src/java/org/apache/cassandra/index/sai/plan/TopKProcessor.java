@@ -23,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.SortedMap;
-import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import javax.annotation.Nullable;
@@ -73,7 +72,6 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  * On a replica:
  * <ul>
  *     <li>filter(ScoreOrderedResultRetriever) is used to collect up to the top-K rows.</li>
- *     <li>We store any tombstones as well, to avoid losing them during coordinator reconciliation.</li>
  *     <li>The result is returned in PK order so that coordinator can merge from multiple replicas.</li>
  * </ul>
  * On a coordinator:
@@ -98,6 +96,8 @@ public class TopKProcessor
     private VectorFloat<?> queryVector = null;
 
     private final int limit;
+    // The most rows of a partition that the query returns: PER PARTITION LIMIT, or 1 for SELECT DISTINCT
+    private final int perPartitionLimit;
 
     public TopKProcessor(ReadCommand command)
     {
@@ -111,6 +111,7 @@ public class TopKProcessor
         this.indexContext = indexAndExpression.left;
         this.expression = indexAndExpression.right;
         this.limit = command.limits().count();
+        this.perPartitionLimit = command.limits().perPartitionCount();
         this.scoreColumn = ColumnMetadata.syntheticScoreColumn(expression.column(), FloatType.instance);
     }
 
@@ -139,17 +140,18 @@ public class TopKProcessor
                 {
                     if (expression.operator() == Operator.ANN || expression.operator() == Operator.BM25)
                     {
-                        PartitionResults pr = processScoredPartition(partitionRowIterator);
-                        topK.addAll(pr.rows);
+                        addPartitionRows(topK, processScoredPartition(partitionRowIterator), comparator);
                     }
                     else
                     {
+                        List<Triple<PartitionInfo, Row, ?>> rows = new ArrayList<>();
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
                             ByteBuffer value = row.getCell(expression.column()).buffer();
-                            topK.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
+                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
                         }
+                        addPartitionRows(topK, rows, comparator);
                     }
                 }
             }
@@ -163,6 +165,23 @@ public class TopKProcessor
     }
 
     /**
+     * Adds the rows of a partition to the top-k selection. Only the first {@link #perPartitionLimit} rows of the
+     * partition can be in the results, so we don't let the others take the place of rows of other partitions: the
+     * per-partition limit is only applied after this processor (see {@code RangeCommands#partitions}).
+     */
+    private <T extends Triple<PartitionInfo, Row, ?>> void addPartitionRows(TopKSelector<Triple<PartitionInfo, Row, ?>> topK,
+                                                                            List<T> rows,
+                                                                            Comparator<Triple<PartitionInfo, Row, ?>> comparator)
+    {
+        if (rows.size() > perPartitionLimit)
+        {
+            rows.sort(comparator);
+            rows = rows.subList(0, perPartitionLimit);
+        }
+        topK.addAll(rows);
+    }
+
+    /**
      * Sort the specified unfiltered rows according to the {@code ORDER BY} clause, keep the first {@link #limit} rows,
      * and then order them again by primary key.
      * </p>
@@ -172,7 +191,7 @@ public class TopKProcessor
      * same row in the coordinator even with CL=ONE. Reconciliation should remove those duplicates, but it needs the
      * rows to be ordered by primary key to do so. See CNDB-12308 for details.
      * </p>
-     * All tombstones will be kept. Caller must close the supplied iterator.
+     * Caller must close the supplied iterator.
      *
      * @param partitions the partitions collected in the replica side of a query. It will be closed as a side-effect.
      * @return the provided rows, sorted by the requested {@code ORDER BY} chriteria, trimmed to {@link #limit} rows,
@@ -185,13 +204,14 @@ public class TopKProcessor
             TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition = new TreeMap<>(Comparator.comparing(pi -> pi.key));
 
             int rowsMatched = 0;
-            // Because each “partition” from ScoreOrderedResultRetriever is actually a single row
-            // or tombstone, we can simply read them until we have enough.
+            // Because each “partition” from ScoreOrderedResultRetriever is actually a single row, or the rows of a
+            // partition that share the score of its static row or of its partition key, we can simply read them until
+            // we have enough.
             while (rowsMatched < limit && partitions.hasNext())
             {
                 try (BaseRowIterator<?> partitionRowIterator = partitions.next())
                 {
-                    rowsMatched += processSingleRowPartition(unfilteredByPartition, partitionRowIterator);
+                    rowsMatched += processSortedPartition(unfilteredByPartition, partitionRowIterator, limit - rowsMatched);
                 }
             }
 
@@ -219,77 +239,58 @@ public class TopKProcessor
     }
 
     /**
-     * Simple holder for partial results of a single partition (score-based path).
-     */
-    private class PartitionResults
-    {
-        final PartitionInfo partitionInfo;
-        final SortedSet<Unfiltered> tombstones = new TreeSet<>(command.metadata().comparator);
-        final List<Triple<PartitionInfo, Row, Float>> rows = new ArrayList<>();
-
-        PartitionResults(PartitionInfo partitionInfo)
-        {
-            this.partitionInfo = partitionInfo;
-        }
-
-        void addTombstone(Unfiltered uf)
-        {
-            tombstones.add(uf);
-        }
-
-        void addRow(Triple<PartitionInfo, Row, Float> triple)
-        {
-            rows.add(triple);
-        }
-    }
-
-    /**
      * Processes all rows in a single partition to compute scores (for ANN or BM25)
      */
-    private PartitionResults processScoredPartition(BaseRowIterator<?> partitionRowIterator)
+    private List<Triple<PartitionInfo, Row, Float>> processScoredPartition(BaseRowIterator<?> partitionRowIterator)
     {
         // Compute key and static row score once per partition
         DecoratedKey key = partitionRowIterator.partitionKey();
         Row staticRow = partitionRowIterator.staticRow();
         PartitionInfo partitionInfo = PartitionInfo.create(partitionRowIterator);
         float keyAndStaticScore = getScoreForRow(key, staticRow);
-        PartitionResults pr = new PartitionResults(partitionInfo);
+        List<Triple<PartitionInfo, Row, Float>> rows = new ArrayList<>();
 
+        // A partition with only static content takes part in the top-k selection through an empty static row, which
+        // InMemoryPartitionIterator removes, so the partition is returned with its static content and no rows.
         if (!partitionRowIterator.hasNext())
-            pr.addRow(Triple.of(partitionInfo, BTreeRow.emptyRow(Clustering.EMPTY), keyAndStaticScore));
+            rows.add(Triple.of(partitionInfo, BTreeRow.emptyRow(Clustering.STATIC_CLUSTERING), keyAndStaticScore));
 
+        // The coordinator's partitions are filtered, so they hold rows only
         while (partitionRowIterator.hasNext())
         {
-            Unfiltered unfiltered = partitionRowIterator.next();
-            // Always include tombstones for coordinator. It relies on ReadCommand#withMetricsRecording to throw
-            // TombstoneOverwhelmingException to prevent OOM.
-            if (unfiltered.isRangeTombstoneMarker())
-            {
-                pr.addTombstone(unfiltered);
-                continue;
-            }
-
-            Row row = (Row) unfiltered;
+            Row row = (Row) partitionRowIterator.next();
             float rowScore = getScoreForRow(null, row);
-            pr.addRow(Triple.of(partitionInfo, row, keyAndStaticScore + rowScore));
+            rows.add(Triple.of(partitionInfo, row, keyAndStaticScore + rowScore));
         }
 
-        return pr;
+        return rows;
     }
 
     /**
-     * Processes a single partition, without scoring it.
+     * Processes a partition of {@link StorageAttachedIndexSearcher.ScoreOrderedResultRetriever}, without scoring it. It
+     * has a single row, or none if only its static row matches, unless the ordered column is static or in the partition
+     * key: then its rows are tied, and the first ones in clustering order are kept, as the coordinator does.
+     *
+     * @return the number of rows added, counting a partition with only a static row as one row
      */
-    private int processSingleRowPartition(TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition,
-                                          BaseRowIterator<?> partitionRowIterator)
+    private int processSortedPartition(TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition,
+                                       BaseRowIterator<?> partitionRowIterator,
+                                       int maxRows)
     {
-        Unfiltered unfiltered = partitionRowIterator.hasNext() ? partitionRowIterator.next() : null;
-        assert !partitionRowIterator.hasNext() : "Only one row should be returned";
-        // Always include tombstones for coordinator. It relies on ReadCommand#withMetricsRecording to throw
-        // TombstoneOverwhelmingException to prevent OOM.
         PartitionInfo partitionInfo = PartitionInfo.create(partitionRowIterator);
-        addUnfiltered(unfilteredByPartition, partitionInfo, unfiltered);
-        return unfiltered != null && unfiltered.isRangeTombstoneMarker() ? 0 : 1;
+        if (!partitionRowIterator.hasNext())
+        {
+            addUnfiltered(unfilteredByPartition, partitionInfo, null);
+            return 1;
+        }
+
+        int rows = 0;
+        while (rows < maxRows && partitionRowIterator.hasNext())
+        {
+            addUnfiltered(unfilteredByPartition, partitionInfo, partitionRowIterator.next());
+            rows++;
+        }
+        return rows;
     }
 
     private void addUnfiltered(SortedMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition,
@@ -331,6 +332,11 @@ public class TopKProcessor
         ByteBuffer value = indexContext.getValueOf(key, row, FBUtilities.nowInSeconds());
         if (value != null)
         {
+            // The replica sends the BM25 score of a row with the row: there is nothing to compute it from here.
+            if (expression.operator() == Operator.BM25)
+                throw new IllegalStateException(indexContext.logMessage("Got row " + row.clustering().toString(command.metadata()) +
+                                                                        " without its BM25 score from the replica"));
+
             if (queryVector == null)
                 queryVector = vts.createFloatVector(TypeUtil.decomposeVector(indexContext, expression.getIndexValue().duplicate()));
             var vector = vts.createFloatVector(TypeUtil.decomposeVector(indexContext, value));

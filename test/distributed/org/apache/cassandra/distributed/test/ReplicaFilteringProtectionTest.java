@@ -399,6 +399,64 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
     }
 
     /**
+     * Row c = 0 of partition 0 has s = {5, 7} and m = {5: 1, 7: 1} on node 1, and only the deletion of the element or
+     * entry 5 on node 2, so it reconciles to s = {7} and m = {7: 1}, which each negation selects. Node 1 leaves the row
+     * out, and node 2 returns it with only its deletions. Partition 1 has s = {5} and m = {5: 1} on both nodes.
+     */
+    @Test
+    public void testNegationsOfRowWithOnlyDeletionsOnOneReplica()
+    {
+        String plain = createTable("negations_of_row_with_only_deletions", "(k int, c int, s set<int>, m map<int, int>, PRIMARY KEY (k, c))");
+        String indexed = createTable("indexed_negations_of_row_with_only_deletions", "(k int, c int, s set<int>, m map<int, int>, PRIMARY KEY (k, c))");
+        cluster.schemaChange("CREATE INDEX ON " + indexed + " (s) USING 'sai'");
+        cluster.schemaChange("CREATE INDEX ON " + indexed + " (keys(m)) USING 'sai'");
+        cluster.schemaChange("CREATE INDEX ON " + indexed + " (entries(m)) USING 'sai'");
+        SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, 1);
+
+        for (String table : new String[]{ plain, indexed })
+        {
+            write(1, "INSERT INTO %s (k, c, s, m) VALUES (0, 0, {5, 7}, {5: 1, 7: 1}) USING TIMESTAMP 1", table);
+            write(2, "UPDATE %s USING TIMESTAMP 2 SET s = s - {5} WHERE k = 0 AND c = 0", table);
+            write(2, "DELETE m[5] FROM %s USING TIMESTAMP 2 WHERE k = 0 AND c = 0", table);
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, s, m) VALUES (1, 0, {5}, {5: 1})", ALL);
+
+            for (String restriction : new String[]{ "s NOT CONTAINS 5", "m NOT CONTAINS KEY 5", "m[5] != 1" })
+            {
+                String query = "SELECT k, c FROM " + table + " WHERE " + restriction + " ALLOW FILTERING";
+                assertRows(cluster.coordinator(1).execute(query, ALL), row(0, 0));
+                assertRows(cluster.coordinator(1).executeWithPaging(query, ALL, 1), row(0, 0));
+                assertRows(cluster.coordinator(1).execute("SELECT k, c FROM " + table + " WHERE k = 0 AND " + restriction + " LIMIT 1 ALLOW FILTERING", ALL),
+                           row(0, 0));
+            }
+        }
+    }
+
+    /**
+     * Reads of partition 0 limited to one row. Row c = 0 reconciles to s = {5} and fails the negation, but its version
+     * on node 2, s = {7}, fills the first batch. Row c = 1 has s = {5, 7} on node 1 and only the deletion of 5 on node
+     * 2, so it reconciles to s = {7}, and only short read protection reaches it. Partition 1 has a static value on
+     * node 2 alone, which keeps the partition in the first phase, and a row with s = {5, 7} on node 1 and only the
+     * deletion of 5 on node 2.
+     */
+    @Test
+    public void testLimitedNegationReadsOfRowsWithOnlyDeletionsOnOneReplica()
+    {
+        String table = createTable("limited_negations_of_rows_with_only_deletions", "(k int, c int, v int static, s set<int>, PRIMARY KEY (k, c))");
+        write(1, "INSERT INTO %s (k, c, s) VALUES (0, 0, {5}) USING TIMESTAMP 2", table);
+        write(2, "INSERT INTO %s (k, c, s) VALUES (0, 0, {7}) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, s) VALUES (0, 1, {5, 7}) USING TIMESTAMP 2", table);
+        write(2, "UPDATE %s USING TIMESTAMP 3 SET s = s - {5} WHERE k = 0 AND c = 1", table);
+        write(1, "INSERT INTO %s (k, c, s) VALUES (1, 0, {5, 7}) USING TIMESTAMP 1", table);
+        write(2, "UPDATE %s USING TIMESTAMP 2 SET s = s - {5}, v = 9 WHERE k = 1 AND c = 0", table);
+
+        String query = "SELECT k, c, v FROM " + table + " WHERE k = ? AND s NOT CONTAINS 5 LIMIT 1 ALLOW FILTERING";
+        assertRows(cluster.coordinator(1).execute(query, ALL, 0), row(0, 1, null));
+        assertRows(cluster.coordinator(1).executeWithPaging(query, ALL, 1, 0), row(0, 1, null));
+        assertRows(cluster.coordinator(1).execute(query, ALL, 1), row(1, 0, 9));
+        assertRows(cluster.coordinator(1).executeWithPaging(query, ALL, 1, 1), row(1, 0, 9));
+    }
+
+    /**
      * Rows c = 0 of partitions 1 and 0 have a list [7, 7, 8] from which each node deletes another 7, so they match
      * l CONTAINS 7 on each node but not once reconciled. Partition 1 has c = 1, 2 and 3 on both nodes, and partition 0
      * c = 1, so short read protection reads c = 2 and c = 3 of partition 1 from both nodes.

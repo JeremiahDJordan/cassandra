@@ -18,18 +18,25 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.Assert;
 import org.junit.Test;
 
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class ReprepareNewBehaviourTest extends ReprepareTestBase
 {
@@ -73,6 +80,43 @@ public class ReprepareNewBehaviourTest extends ReprepareTestBase
 
                 resultsKs1 = session.execute(selectKs1.bind());
                 Assert.assertEquals(0, resultsKs1.all().size());
+            }
+        }
+    }
+
+    @Test
+    public void testUseWithMultipleKeyspacesBeforeClusterIsStable() throws Throwable
+    {
+        // the cluster version provider does not yet consider the cluster stable after the start
+        try (WithProperties properties = new WithProperties().set(CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION, TimeUnit.MINUTES.toMillis(10));
+             ICluster<IInvokableInstance> c = init(builder().withNodes(1)
+                                                            .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL))
+                                                            .start()))
+        {
+            try (com.datastax.driver.core.Cluster cluster = com.datastax.driver.core.Cluster.builder()
+                                                                                            .addContactPoint("127.0.0.1")
+                                                                                            .build();
+                 Session session = cluster.connect())
+            {
+                c.schemaChange(withKeyspace("CREATE KEYSPACE ks1 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};"));
+                c.schemaChange(withKeyspace("CREATE TABLE ks1.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck));"));
+                c.schemaChange(withKeyspace("CREATE KEYSPACE ks2 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};"));
+                c.schemaChange(withKeyspace("CREATE TABLE ks2.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck));"));
+
+                String query = "INSERT INTO tbl (pk, ck, v) VALUES (?, ?, ?)";
+
+                session.execute("USE ks1");
+                PreparedStatement insertKs1 = session.prepare(query);
+
+                session.execute("USE ks2");
+                PreparedStatement insertKs2 = session.prepare(query);
+                session.execute(insertKs2.bind(2, 2, 2));
+
+                session.execute("USE ks1");
+                session.execute(insertKs1.bind(1, 1, 1));
+
+                assertRows(c.coordinator(1).execute("SELECT * FROM ks1.tbl", ConsistencyLevel.ALL), row(1, 1, 1));
+                assertRows(c.coordinator(1).execute("SELECT * FROM ks2.tbl", ConsistencyLevel.ALL), row(2, 2, 2));
             }
         }
     }

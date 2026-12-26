@@ -128,7 +128,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * fixture selects, set with {@link SAIUtil#setCurrentVersion}, the trie version {@code bb} that the mode sets is set by
  * {@link #TRIE_VERSION}, and the sstables flushed here keep the identifiers of the test configuration, not the numeric
  * generations of the mode; SAI file names are compared without the sstable's own prefix. Of the SAI code only the
- * default version selector reads the storage mode, which the node of the test does not run in.
+ * default version selector and the completion marker of the column, which holds the digest of the index definition
+ * outside the DSE 6 modes ({@link #assertDigestMarker}), read the storage mode, which the node of the test does not
+ * run in.
  * <p>
  * Whether DSE reads the files this tree writes needs a DSE binary and is not tested here.
  */
@@ -174,17 +176,20 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     /** The highest {@code k} of the values {@code 'val<k>'} of either fixture. */
     private static final int MAX_VALUE = 202;
 
+    /** The length of the column's completion marker: this node doesn't run in a DSE 6 mode, which writes it empty. */
+    private static final String MARKER_LENGTH = "COLUMN_COMPLETION_MARKER.length";
     /**
      * The facts that follow from the postings, compared through them instead: the root, offset and length of the
-     * terms and postings in their files, and, for {@code aa}, the row count and the row id bounds, and so the max key:
+     * terms and postings in their files, the row count, and, for {@code aa}, the row id bounds, and so the max key:
      * this tree's last posting is the one kept at the static row of partition 3, the last partition in token order
-     * ({@link #assertAaPostings}).
+     * ({@link #assertAaPostings}). Also the length of the column's completion marker, which holds the digest of the
+     * index definition outside the DSE 6 modes ({@link #MARKER_LENGTH}).
      */
-    private static final Set<String> CA_RELAXED = Set.of(".componentLayout");
+    private static final Set<String> CA_RELAXED = Set.of(".componentLayout", ".numRows", MARKER_LENGTH);
     private static final Set<String> AA_RELAXED = Set.of(".componentLayout", ".numRows", ".minSSTableRowId",
-                                                         ".maxSSTableRowId", ".maxKey");
+                                                         ".maxSSTableRowId", ".maxKey", MARKER_LENGTH);
     /**
-     * The facts of an index build that follow from its extra per-sstable key, partition 1, and from the stale posting
+     * The facts of an index build that follow from the stale posting
      * DSE's flush keeps ({@link #rebuildWritesOnePostingPerRow}): the per-sstable keys and their counts, the sizes and
      * offsets of the per-sstable components, the row count and row id bounds, the root, offset and length of the
      * terms and postings; and the min term, which DSE's flush took from {@code 'val1'} of partition 1 before its
@@ -195,22 +200,20 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     private static final Set<String> BUILD_RELAXED = Set.of("primaryKeys", ".count", ".valueCount", ".blockMetaOffset",
                                                             ".trieFP", ".componentLayout", ".numRows",
                                                             ".segmentRowIdOffset", ".maxSSTableRowId", ".minTerm",
-                                                            ".storedMaxKey");
+                                                            ".storedMaxKey", MARKER_LENGTH);
     /**
      * The facts of a compaction that follow from the stale posting DSE's flush keeps, from where the segment starts
      * and from its last posting, as for a build ({@link #BUILD_RELAXED}); a compaction writes no key for partition 1.
      */
     private static final Set<String> COMPACTION_RELAXED = Set.of(".componentLayout", ".numRows", ".segmentRowIdOffset",
-                                                                 ".minTerm", ".storedMaxKey");
+                                                                 ".minTerm", ".storedMaxKey", MARKER_LENGTH);
 
     /** The SAI components a flush of this tree writes byte for byte as DSE did, by version. */
     private static final Map<Version, SortedSet<String>> IDENTICAL =
-        Map.of(Version.AA, new TreeSet<>(List.of("SAI_GroupComplete.db", "SAI_GroupMeta.db", "SAI_TokenValues.db",
-                                                 "SAI_t_v_sai_ColumnComplete.db")),
+        Map.of(Version.AA, new TreeSet<>(List.of("SAI_GroupComplete.db", "SAI_GroupMeta.db", "SAI_TokenValues.db")),
                Version.CA, new TreeSet<>(List.of("SAI+ca+GroupComplete.db", "SAI+ca+GroupMeta.db",
                                                  "SAI+ca+PrimaryKeyBlockOffsets.db", "SAI+ca+PrimaryKeyBlocks.db",
-                                                 "SAI+ca+PrimaryKeyTrie.db", "SAI+ca+TokenValues.db",
-                                                 "SAI+ca+t_v_sai+ColumnComplete.db")));
+                                                 "SAI+ca+PrimaryKeyTrie.db", "SAI+ca+TokenValues.db")));
 
     private static final String EQ = "SELECT id, ck FROM test_ks.t WHERE v = ?";
     private static final String IN = "SELECT id, ck FROM test_ks.t WHERE v IN ('val4', 'val50', 'val3', 'val6', " +
@@ -553,7 +556,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
      * DSE's sstable is built from its data ({@link #assertBuiltFromTheData}): the postings of DSE's files, by key, but
      * the stale one of (2, ck1), whose value was deleted after it was indexed (DSE keeps it in {@code ca},
      * {@link #assertCaPostings}, and in {@code aa}, where the flush of this tree keeps it too), and the per-sstable
-     * keys of DSE's flush and partition 1; the other facts are DSE's ({@link #BUILD_RELAXED}).
+     * keys of DSE's flush; the other facts are DSE's ({@link #BUILD_RELAXED}).
      */
     private void rebuildWritesOnePostingPerRow(ColumnFamilyStore cfs,
                                                DseVersion fixture,
@@ -568,11 +571,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         IndexFiles rebuilt = assertBuiltFromTheData(cfs, fixture, dseSSTable);
         Version version = releaseVersionOf(fixture);
 
-        // the per-sstable keys of DSE's flush, and partition 1, so the per-sstable components are not DSE's bytes
-        assertThat(dse.keys).doesNotContain("1");
-        List<String> keys = new ArrayList<>(rebuilt.keys);
-        assertThat(keys.remove("1")).isTrue();
-        assertThat(keys).isEqualTo(dse.keys);
+        assertThat(rebuilt.keys).isEqualTo(dse.keys);
 
         // DSE's postings, by key, but the stale one
         Map<String, List<String>> dsePostings = keysOfPostings(dse);
@@ -587,10 +586,9 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
     /**
      * The index of {@code sstable}, the one of {@code fixture}, was built from its data: under DSE's file names, at
      * DSE's version, whatever the version the node writes for new sstables, with one posting for each live row
-     * holding the value, counted by {@code numRows} (unlike a flush of {@code aa}, {@link #assertAaPostings}), and a
-     * per-sstable key for partition 1, which only its deletion holds: on a table with static columns,
-     * {@code StorageAttachedIndexBuilder} passes the static row of every partition to the writer, empty or not, while
-     * a flush skips an empty static row.
+     * holding the value, counted by {@code numRows} (unlike a flush of {@code aa}, {@link #assertAaPostings}), and no
+     * per-sstable key for partition 1, which only its deletion holds: a build skips an empty static row, as a flush
+     * does.
      */
     private static IndexFiles assertBuiltFromTheData(ColumnFamilyStore cfs, DseVersion fixture, SSTableReader sstable)
     throws IOException
@@ -601,7 +599,8 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         assertThat(saiFileNames(sstable.descriptor)).isEqualTo(fixtureSaiDigests(fixture).keySet());
         IndexFiles built = describe(cfs, sstable);
         assertThat(built.facts.get("version")).isEqualTo(version.toString());
-        assertThat(built.keys).contains("1");
+        assertThat(built.keys).doesNotContain("1");
+        assertDigestMarker(built);
         assertThat(keysOfPostings(built)).as("the keys of the postings of each term, after a build")
                                          .isEqualTo(livePostings(fixture));
         assertOnePostingPerRow(built);
@@ -670,10 +669,12 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         assertThat(index(cfs).getIndexContext().getView().getSSTableIndex(written.descriptor).getVersion())
         .isEqualTo(release);
         IndexFiles ours = describe(cfs, written);
+        assertDigestMarker(ours);
         Map<String, String> ourDigests = digests(written.descriptor);
 
         // the components whose bytes are identical to DSE's: the per-sstable ones except the aa partition offsets,
-        // which point into the data file, plus the column's completion marker
+        // which point into the data file (outside the DSE 6 modes, which this node doesn't run in, the column's
+        // completion marker holds the digest of the index definition)
         SortedSet<String> identical = new TreeSet<>();
         ourDigests.forEach((name, digest) -> {
             if (digest.equals(dseDigests.get(name)))
@@ -705,6 +706,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         .isEqualTo(release);
         assertThat(saiFileNames(compacted.descriptor)).isEqualTo(fixtureSaiDigests(fixture).keySet());
         IndexFiles compactedFiles = describe(cfs, compacted);
+        assertDigestMarker(compactedFiles);
         assertThat(compactedFiles.keys).isEqualTo(dse.keys);
         assertThat(keysOfPostings(compactedFiles)).as("the keys of the postings of each term, after a compaction")
                                                   .isEqualTo(livePostings(fixture));
@@ -801,6 +803,17 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
             }
         }
         assertThat(missing).isEqualTo(Map.of("val3", List.of("97=2:ck1")));
+        // the row count of each counts its postings, DSE's the stale one too
+        assertThat(ours.facts.get("segment.0.numRows")).isEqualTo(Integer.toString(postingCount(ours)));
+        assertThat(dse.facts.get("segment.0.numRows")).isEqualTo(Integer.toString(postingCount(dse)));
+    }
+
+    private static int postingCount(IndexFiles files)
+    {
+        int count = 0;
+        for (List<Posting> postings : files.postings.values())
+            count += postings.size();
+        return count;
     }
 
     /** The row id bounds of each segment are those of its postings, and the max key that of the last one. */
@@ -834,6 +847,12 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         assertThat(files.facts.get("segment.0.segmentRowIdOffset"))
         .isEqualTo(files.facts.get("segment.0.minSSTableRowId"));
         assertThat(files.facts.get("segment.0.minTerm")).isEqualTo(Collections.min(files.postings.keySet()));
+    }
+
+    /** The completion marker of the column holds the digest of the index definition: the node isn't in a DSE 6 mode. */
+    private static void assertDigestMarker(IndexFiles files)
+    {
+        assertThat(files.facts.get("perIndex." + MARKER_LENGTH)).isEqualTo("33");
     }
 
     /** {@code facts} without those whose name ends with one of {@code relaxed}. */

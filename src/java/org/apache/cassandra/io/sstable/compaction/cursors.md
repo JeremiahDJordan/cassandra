@@ -63,13 +63,16 @@ active range deletion before the position on the sources that are positioned lat
 takes care of applying the active deletion (the newest of complex-column, range, row- and partition-level deletion) to
 the data it processes to remove any deleted data and tombstones.
 
+A row deletion can be "shadowable" (see `Row.Deletion`). Nothing creates such deletions any more, but the materialized
+views of old Cassandra versions can still hold them. `rowLevelDeletionIsShadowable()` reports them, and the merge cursor
+drops a shadowable deletion when the merged row has a newer timestamp, as `Row.Merger` does.
+
 There are a couple of further differences with iterators:
 
 - Static rows are listed as the first row in a partition, only if they are not empty &mdash; separating them is only
   useful for reverse iteration which cursors don't aim to support.
 - Cursors only iterate on data files, which avoids walking the partition index. This means less resilience to error, but
   in compactions this is not a problem as we abort on error.
-- "Shadowable row deletions" (a deprecated feature which is no longer in use) are not reported as such.
 
 Cursors don't currently support all of the functionality of merging over sstable iterators. For details of the
 limitations, see the TODO list below.

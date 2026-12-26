@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -358,6 +359,26 @@ public class VersionPerTableTest extends VectorTester
     }
 
     @Test
+    public void testOrderByWithStaticRestrictionAfterRuntimeChangeToPartitionAwareVersion()
+    {
+        SAIUtil.setCurrentVersion(Version.LATEST);
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, n int, m int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 0, 1, 2)");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 1, 1, 1)");
+        flush();
+
+        setVersion(Version.AA);
+        createIndex("CREATE INDEX ON %s(m) USING 'sai'");
+        String query = "SELECT ck FROM %s WHERE s = 1 ORDER BY n ASC LIMIT 2 WITH optimizer_options = {'hybrid_sort_order': ";
+        assertRows(execute(query + "'sort_then_filter'}"), row(1), row(0));
+        // the static row found by the index on s has to be replaced by the rows of its partition
+        assertThatThrownBy(() -> execute(query + "'filter_then_sort'}"))
+        .hasMessageContaining("FEATURE_NEEDS_INDEX_REBUILD");
+    }
+
+    @Test
     public void testWriteAfterPlanningQueryOfEmptyTable() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.AA);
@@ -387,6 +408,34 @@ public class VersionPerTableTest extends VectorTester
             search.disable();
         }
         assertRowsIgnoringOrder(read.get(1, TimeUnit.MINUTES), row(0), row(1));
+    }
+
+    @Test
+    public void testRebuildOfLargeMapEntryAfterRuntimeVersionChange()
+    {
+        String warn = Guardrails.instance.getSaiStringTermSizeWarnThreshold();
+        String fail = Guardrails.instance.getSaiStringTermSizeFailThreshold();
+        Guardrails.instance.setSaiStringTermSizeThreshold(null, "32KiB");
+        try
+        {
+            SAIUtil.setCurrentVersion(Version.CA);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, text>, n int)");
+            String index = createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+            // fits the term size limit as ca stores it, but not once byte-comparable encoded in the latest version
+            String value = "a\0".repeat(12000);
+            execute("INSERT INTO %s (k, m) VALUES (0, ?)", map("x", value));
+            flush();
+
+            setVersion(Version.LATEST);
+            createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+            rebuildIndexes(index);
+            waitForTableIndexesQueryable();
+            assertRows(execute("SELECT k FROM %s WHERE m['x'] = ?", value), row(0));
+        }
+        finally
+        {
+            Guardrails.instance.setSaiStringTermSizeThreshold(warn, fail);
+        }
     }
 
     @Test
