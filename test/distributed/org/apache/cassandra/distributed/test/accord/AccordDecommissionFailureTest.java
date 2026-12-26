@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.distributed.test.accord;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -82,8 +83,10 @@ public class AccordDecommissionFailureTest extends AccordDecommissionTestBase
     {
         try (Cluster cluster = start(5, 2, "1s"))
         {
+            CompletableFuture<NodeToolResult> decommission = decommissionWaitingFor(cluster, 3);
+            cluster.filters().reset();
             IMessageFilters.Filter notifications = cluster.filters().verbs(Verb.ACCORD_SYNC_NOTIFY_REQ.id).from(2).drop();
-            cluster.get(2).nodetoolResult("decommission").asserts().failure().errorContains("did not confirm");
+            decommission.get(5, TimeUnit.MINUTES).asserts().failure().errorContains("did not confirm");
             notifications.off();
             cluster.get(2).runOnInstance(() -> spinUntilTrue(() -> {
                 TxnId min = TxnId.minForEpoch(ClusterMetadata.current().epoch.getEpoch());
@@ -107,7 +110,8 @@ public class AccordDecommissionFailureTest extends AccordDecommissionTestBase
             cluster.get(1).runOnInstance(() -> ClusterMetadataService.instance().commit(new CancelInProgressSequence(new NodeId(id))));
             cluster.get(2).runOnInstance(() -> spinUntilTrue(() -> ClusterMetadata.current().inProgressSequences.isEmpty(), WAIT_SECONDS));
             CompletableFuture<NodeToolResult> another = CompletableFuture.supplyAsync(() -> cluster.get(2).nodetoolResult("decommission"));
-            awaitFinishLeave(cluster);
+            // the other nodes have lost the ranges again with the cancellation, so this one waits before its first step
+            cluster.get(2).logs().watchFor(Duration.ofSeconds(WAIT_SECONDS), "go back to nodes that lost them");
             cluster.get(3).shutdown(false).get();
             decommission.get(WAIT_SECONDS, TimeUnit.SECONDS).asserts().failure().errorContains("cancelled");
             another.get(WAIT_SECONDS, TimeUnit.SECONDS).asserts().failure().errorContains("have not applied all transactions");
@@ -126,6 +130,27 @@ public class AccordDecommissionFailureTest extends AccordDecommissionTestBase
             cluster.filters().reset();
             decommission.get(5, TimeUnit.MINUTES).asserts().failure().errorContains("cancelled");
             assertMode(cluster.get(2), StorageService.Mode.NORMAL);
+        }
+    }
+
+    @Test
+    public void testAbortBeforeFirstStep() throws Throwable
+    {
+        try (Cluster cluster = start(4, 3))
+        {
+            keepFromSyncing(cluster, 3);
+            cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
+            decommissionWaitingFor(cluster, 3);
+            cluster.get(2).nodetoolResult("decommission").asserts().failure().errorContains("already waits for Accord");
+            assertMode(cluster.get(2), StorageService.Mode.NORMAL);
+
+            cluster.get(2).shutdown(false).get();
+            cluster.filters().reset();
+            cluster.get(2).startup();
+            assertMode(cluster.get(2), StorageService.Mode.DECOMMISSION_FAILED);
+            cluster.get(2).nodetoolResult("abortdecommission").asserts().success();
+            assertMode(cluster.get(2), StorageService.Mode.NORMAL);
+            assertTrue(cluster.get(2).callOnInstance(() -> ClusterMetadata.current().inProgressSequences.isEmpty()));
         }
     }
 

@@ -119,6 +119,16 @@ during the wait, the decommission fails, usually after one or two times
 `nodetool decommission` again to resume, or run
 `nodetool abortdecommission`.
 
+The decommission waits in the same way before its first step if it
+returns a range to a node that lost it shortly before, for example because
+the replication factor was decreased, or because an earlier decommission
+was aborted. Until this wait ends, the node is still reported as normal.
+The replication factor of a keyspace can't be changed meanwhile, and other
+nodes can't join, move or leave if this affects the same ranges.
+
+Both waits fail if Accord hasn't caught up with the cluster metadata
+within `accord.expire_epoch_wait`. Run `nodetool decommission` again then.
+
 The same goes for a node that has left without this wait, through
 `nodetool removenode`, `nodetool assassinate` or `--skip-accord-wait`. It
 can't respond any more, but the epochs from before still need it.

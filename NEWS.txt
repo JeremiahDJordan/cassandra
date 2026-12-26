@@ -176,13 +176,17 @@ Upgrading
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
-      aborted. A replica marked with nodetool accord mark_stale is not waited for. A node that left through removenode,
-      assassinate or --skip-accord-wait has to be marked as well before the next decommission. With a replication factor
-      of 2 this is not possible, and transactions on its ranges time out. Mark the node with nodetool accord
-      mark_hard_removed instead if it never starts again, and wait with the next decommission until the other nodes have
-      taken over its ranges. The decommission is also refused if too few other replicas would remain, which is the case
-      with a replication factor of 1, and of 3 if another replica is marked stale. The new option --skip-accord-wait
-      leaves without waiting and without these checks, and transactions on the keys that the node owned can time out
+      aborted. It waits in the same way before its first step if it returns a range to a node that lost it shortly
+      before, for example because the replication factor was decreased or a decommission was aborted. Until then the
+      node is reported as normal, and changes of a replication factor are refused. Both waits fail if Accord has not
+      caught up with the cluster metadata within accord.expire_epoch_wait (10 seconds by default). A replica marked
+      with nodetool accord mark_stale is not waited for. A node that left through removenode, assassinate or
+      --skip-accord-wait has to be marked as well before the next decommission. With a replication factor of 2 this is
+      not possible, and transactions on its ranges time out. Mark the node with nodetool accord mark_hard_removed
+      instead if it never starts again, and wait with the next decommission until the other nodes have taken over its
+      ranges. The decommission is also refused if too few other replicas would remain, which is the case with a
+      replication factor of 1, and of 3 if another replica is marked stale. The new option --skip-accord-wait leaves
+      without waiting and without these checks, and transactions on the keys that the node owned can time out
       afterwards. Once the node has left, it marks itself stale.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)

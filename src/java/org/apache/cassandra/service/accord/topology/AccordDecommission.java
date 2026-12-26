@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.annotation.Nullable;
 
@@ -44,6 +45,7 @@ import accord.topology.ActiveEpoch;
 import accord.topology.Shard;
 import accord.topology.Topology;
 import accord.topology.TopologyManager;
+import accord.topology.TopologyManager.RegainingEpochRange;
 import accord.utils.SortedArrays.SortedArrayList;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -89,6 +91,11 @@ public class AccordDecommission
 
     private static final String SKIP = "Use nodetool decommission --skip-accord-wait to leave without waiting, " +
                                        "after which Accord transactions can fail until the remaining nodes no longer need this one";
+
+    /**
+     * The decommission of this node that waits for Accord at the moment, if any
+     */
+    public static final AtomicReference<MultiStepOperation<?>> waiting = new AtomicReference<>();
 
     private AccordDecommission() {}
 
@@ -152,20 +159,53 @@ public class AccordDecommission
     }
 
     /**
+     * To be called before the first step of the decommission. A node that gets back ranges refuses all requests for the
+     * epoch in which it lost them until this is retired, which needs its response to some of them.
+     */
+    public static void prepareToMoveRanges(MultiStepOperation<?> decommission)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        // the caller checks whether it was cancelled
+        if (!isRequired(metadata) || !decommission.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
+            return;
+
+        TopologyManager topology = AccordService.instance().topology();
+        awaitEpoch(topology, metadata.epoch.getEpoch());
+        RegainingEpochRange regaining = topology.computeRegaining(AccordTopology.createAccordTopology(metadata),
+                                                                  AccordTopology.createAccordTopology(decommission.applyTo(metadata).success().metadata));
+        if (regaining == null)
+        {
+            // the epoch can be retired here, but not yet on the nodes whose requests would be refused
+            notifyRetired();
+            return;
+        }
+
+        logger.info("Ranges {} go back to nodes that lost them after epoch {}, which has to be retired by all replicas first", regaining.ranges(), regaining.epoch());
+        retireEarlierEpochs(metadata);
+    }
+
+    /**
      * To be called before the last step of the decommission. Can be repeated if it fails.
      */
     public static void prepareToLeave()
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        if (!isRequired(metadata))
+        if (!isRequired(metadata) || !retireEarlierEpochs(metadata))
             return;
 
+        // another replica can have been marked stale meanwhile
+        metadata = ClusterMetadata.current();
+        checkCanBeMarked(metadata, AccordTopology.createAccordTopology(metadata), metadata.myNodeId());
+    }
+
+    private static boolean retireEarlierEpochs(ClusterMetadata metadata)
+    {
         long startedAt = nanoTime();
         logger.info("Waiting for Accord to retire the epochs before {}", metadata.epoch);
         DurabilityResults applied = awaitApplied(metadata.epoch.getEpoch());
         // there are no ranges any more
         if (applied == null)
-            return;
+            return false;
 
         TopologyManager topology = AccordService.instance().topology();
         for (Map.Entry<TxnId, Ranges> e : applied.rangesByTxnId().entrySet())
@@ -175,16 +215,22 @@ public class AccordDecommission
         }
         Set<InetAddressAndPort> down = notifyRetired();
         logger.info("Retired the Accord epochs before {} on all nodes that are up. Nodes that are down: {}. Took {}s", metadata.epoch, down, NANOSECONDS.toSeconds(nanoTime() - startedAt));
-        // another replica can have been marked stale meanwhile
-        metadata = ClusterMetadata.current();
-        checkCanBeMarked(metadata, AccordTopology.createAccordTopology(metadata), metadata.myNodeId());
+        return true;
+    }
+
+    private static void awaitEpoch(TopologyManager topology, long epoch)
+    {
+        Future<Void> caughtUp = AccordService.toFuture(topology.await(epoch, null));
+        if (!caughtUp.awaitThrowUncheckedOnInterrupt(AccordService.instance().agent().expireEpochWait(NANOSECONDS), NANOSECONDS))
+            throw new IllegalStateException(String.format("Accord is at epoch %d and has not caught up with epoch %d of the cluster metadata. Resume when it has. %s.", topology.epoch(), epoch, SKIP));
+        caughtUp.rethrowIfFailed();
     }
 
     private static DurabilityResults awaitApplied(long epoch)
     {
         Node node = AccordService.instance().node();
         TopologyManager topology = AccordService.instance().topology();
-        AccordService.getBlocking(topology.await(epoch, null));
+        awaitEpoch(topology, epoch);
         SortedArrayList<Node.Id> unable = unableToRespond(ClusterMetadata.current(), openShards(topology.current()));
         SortedArrayList<Node.Id> stale = null;
         Future<DurabilityResults> applied = null;
