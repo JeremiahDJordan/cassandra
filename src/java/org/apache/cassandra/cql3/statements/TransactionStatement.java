@@ -79,6 +79,7 @@ import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
 import org.apache.cassandra.service.accord.serializers.TableMetadatasAndKeys;
@@ -95,6 +96,9 @@ import org.apache.cassandra.service.accord.txn.TxnUpdate;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
 import org.apache.cassandra.service.accord.txn.TxnWrite;
 import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingDecision;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingTarget;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -104,6 +108,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
 
 import static accord.primitives.Txn.Kind.Read;
 import static com.google.common.base.Preconditions.checkArgument;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -476,24 +481,19 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return merged;
     }
 
-    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, TableMetadatas.Complete tables, Keys keys, @Nullable ConsistencyLevel consistencyLevel)
+    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, TableMetadatas.Complete tables, List<TxnNamedRead> reads, @Nullable ConsistencyLevel consistencyLevel)
     {
-        // Write transactions are read/write so it creates a read and ends up needing a consistency level
-        // which is fine to leave null
-        if (keys.isEmpty())
-            return null;
-
         // Null means no specific consistency behavior is required from Accord, it's functionally similar to
         // reading at ONE if you are reading data that wasn't written via Accord
         if (consistencyLevel == null)
             return null;
 
-        for (Key key : keys)
+        for (TxnNamedRead read : reads)
         {
             // readCLForMode should return either null or the supplied consistency level
             // in which case we will read everything at that CL since Accord doesn't support per table
             // read consistency
-            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, tables, key, consistencyLevel);
+            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, tables, read.key().asKey(), consistencyLevel);
             if (readCL != null)
                 return readCL;
         }
@@ -559,7 +559,12 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
     @Nullable
     public Txn createTxn(ClientState state, QueryOptions options)
     {
-        ClusterMetadata cm = ClusterMetadata.current();
+        return createTxn(ClusterMetadata.current(), state, options);
+    }
+
+    @Nullable
+    private Txn createTxn(ClusterMetadata cm, ClientState state, QueryOptions options)
+    {
         TableMetadatas.Complete tables = collectTables();
         TableMetadatasAndKeys.KeyCollector keyCollector = new TableMetadatasAndKeys.KeyCollector(tables);
 
@@ -572,7 +577,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             Preconditions.checkState(hasNoConditions, "No condition should exist without updates present");
             List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
             Keys keys = keyCollector.build();
-            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency()), Domain.Key);
+            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, reads, options.getSerialConsistency()), Domain.Key);
             Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
             return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
         }
@@ -615,7 +620,10 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
             boolean returnsNoResult = returningSelect == null && returningReferences == null;
             AccordUpdate update = TxnUpdate.create(tables, writeKeys, builder.build(), commitCL, AccordTimestamps.NORMALISED, returnsNoResult);
-            TxnRead read = createTxnRead(tables, reads, null, Domain.Key);
+            // While a table migrates, data that wasn't written via Accord can be on a quorum of the replicas only. The serial
+            // consistency of the request isn't used, as Accord doesn't support LOCAL_SERIAL.
+            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, tables, reads, ConsistencyLevel.SERIAL);
+            TxnRead read = createTxnRead(tables, reads, readCL, Domain.Key);
             return new Txn.InMemory(keys, read, returnsNoResult ? TxnQuery.NONE : TxnQuery.ALL, update, new TableMetadatasAndKeys(tables, keys));
         }
     }
@@ -640,7 +648,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
         // Return a read only txn
         Keys keys = keyCollector.build();
-        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency()), Domain.Key);
+        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, reads, options.getSerialConsistency()), Domain.Key);
         Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
         return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
     }
@@ -665,6 +673,27 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return select.getLimit(options) != 1;
     }
 
+    /**
+     * Repairs the Paxos state of the keys that are read, if their range is migrating to Accord, as conditional updates and
+     * SERIAL reads do.
+     *
+     * @return the lowest HLC of the transaction, so that its writes are newer than those of Paxos
+     */
+    private static long migrateReadKeys(ClusterMetadata cm, Txn txn, Dispatcher.RequestTime requestTime)
+    {
+        long minHLC = IAccordService.NO_HLC;
+        for (Key key : (Keys) txn.read().keys())
+        {
+            PartitionKey pk = (PartitionKey) key;
+            ConsensusRoutingDecision decision = ConsensusRequestRouter.instance.routeAndMaybeMigrate(cm, pk.partitionKey(), pk.table(), ConsistencyLevel.SERIAL, requestTime,
+                                                                                                     DatabaseDescriptor.getCasContentionTimeout(NANOSECONDS), txn.isWrite());
+            if (decision.target != ConsensusRoutingTarget.accord)
+                throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
+            minHLC = Math.max(minHLC, decision.minHLC);
+        }
+        return minHLC;
+    }
+
     @Override
     public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
@@ -682,11 +711,14 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             checkTrue(returningSelect.select.getLimit(options) == DataLimits.NO_LIMIT, NO_PARTITION_IN_CLAUSE_WITH_LIMIT, "SELECT", returningSelect.select.source);
         }
 
-        Txn txn = createTxn(state.getClientState(), options);
+        // the read level and the repair of the keys have to go by the same state of the migration
+        ClusterMetadata cm = ClusterMetadata.current();
+        Txn txn = createTxn(cm, state.getClientState(), options);
         if (txn == null)
             return new ResultMessage.Void();
 
-        TxnResult txnResult = AccordService.instance().coordinate(minEpoch, txn, options.getConsistency(), requestTime);
+        long minHLC = migrateReadKeys(cm, txn, requestTime);
+        TxnResult txnResult = AccordService.instance().coordinate(Math.max(minEpoch, cm.epoch.getEpoch()), txn, options.getConsistency(), requestTime, minHLC);
         if (txnResult.kind() == retry_new_protocol)
             throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
         TxnValidationRejection.maybeThrow(txnResult);
