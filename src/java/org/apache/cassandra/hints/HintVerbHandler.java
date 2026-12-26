@@ -35,7 +35,9 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 
+import static org.apache.cassandra.exceptions.RequestFailureReason.INVALID_ROUTING;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
 /**
@@ -69,6 +71,15 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                              hostId,
                              message.payload.unknownTableID);
             respond(message);
+            return;
+        }
+
+        NodeState localState = ClusterMetadata.current().myNodeState();
+        if (localState == NodeState.LEAVING || localState == NodeState.LEFT)
+        {
+            // The new owners may have streamed the data of this node already, and it may not get to send them the hint any
+            // more. The sender keeps the hint and writes it for them when this node has left.
+            MessagingService.instance().respondWithFailure(INVALID_ROUTING, message);
             return;
         }
 
@@ -110,6 +121,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 hint.applyFuture().addCallback(
                 o -> {
                     HintsServiceMetrics.hintsApplySucceeded.mark();
+                    HintsService.instance.writeForPendingReplicas(hint);
                     respond(message);
                 },
                 e -> {

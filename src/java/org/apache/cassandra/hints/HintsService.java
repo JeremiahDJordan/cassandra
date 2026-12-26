@@ -52,6 +52,7 @@ import org.apache.cassandra.metrics.HintedHandoffMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -210,14 +211,34 @@ public final class HintsService implements HintsServiceMBean
 
     /**
      * Write a hint for all replicas. Used to re-dispatch hints whose destination is either missing or no longer correct.
+     *
+     * @return host ids of the nodes that the hint was written for, which this node isn't one of
      */
-    void writeForAllReplicas(Hint hint)
+    Collection<UUID> writeForAllReplicas(Hint hint)
     {
         String keyspaceName = hint.mutation.getKeyspaceName();
         Token token = hint.mutation.key().getToken();
 
-        EndpointsForToken replicas = ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token).all();
+        return writeForReplicas(ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token).all(), hint);
+    }
 
+    /**
+     * Write a hint for the nodes that are taking over the hint's token from its replicas. If the data that they
+     * stream from this node was read before the hint was applied, they get the write only this way.
+     */
+    void writeForPendingReplicas(Hint hint)
+    {
+        String keyspaceName = hint.mutation.getKeyspaceName();
+        Token token = hint.mutation.key().getToken();
+
+        ReplicaLayout.ForTokenWrite replicas = ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token);
+        // a pending replica passes nothing on, or two of them would send the hint back and forth
+        if (!replicas.pending().isEmpty() && replicas.natural().endpoints().contains(FBUtilities.getBroadcastAddressAndPort()))
+            writeForReplicas(replicas.pending(), hint);
+    }
+
+    private Collection<UUID> writeForReplicas(EndpointsForToken replicas, Hint hint)
+    {
         // judicious use of streams: eagerly materializing probably cheaper
         // than performing filters / translations 2x extra via Iterables.filter/transform
         List<UUID> hostIds = replicas.stream()
@@ -226,6 +247,7 @@ public final class HintsService implements HintsServiceMBean
                 .collect(Collectors.toList());
 
         write(hostIds, hint);
+        return hostIds;
     }
 
     /**

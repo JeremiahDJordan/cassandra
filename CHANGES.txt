@@ -18,6 +18,7 @@
 Merged from 6.0:
  * Don't write to a hints file any more after a write, sync or close has failed (CASSANDRA-XXXXX)
  * Don't delete replayed batches whose hints aren't on disk (CASSANDRA-XXXXX)
+ * Pass hints on to the nodes that take over their tokens (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)
