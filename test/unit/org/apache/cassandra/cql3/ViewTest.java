@@ -38,6 +38,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
@@ -635,6 +636,25 @@ public class ViewTest extends ViewAbstractTest
                                              "k = " + keyspace() + ".\"token\"(2) AND v IS NOT NULL",
                                              "INSERT INTO %s(k, v) VALUES (0, 1)",
                                              "INSERT INTO %s(k, v) VALUES (2, 3)"), row(3, 2));
+    }
+
+    /**
+     * A truncate of the base table clears the row cache of the view.
+     */
+    @Test
+    public void testTruncateWithRowCache() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY(k, c))");
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL " +
+                   "PRIMARY KEY (v, c, k) " +
+                   "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        updateView("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 0, 0);
+        assertRows(executeView("SELECT k, c, v FROM %s WHERE v = 0"), row(0, 0, 0));
+
+        updateView("TRUNCATE %s");
+        assertRows(executeView("SELECT k, c, v FROM %s WHERE v = 0"));
     }
 
     /**
