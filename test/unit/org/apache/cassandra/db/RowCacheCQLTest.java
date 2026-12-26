@@ -22,7 +22,13 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.CacheService;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 public class RowCacheCQLTest extends CQLTester
@@ -107,5 +113,66 @@ public class RowCacheCQLTest extends CQLTester
                    row(2, 1, 2, 1),
                    row(2, 2, 2, 2),
                    row(2, 3, 2, 3));
+    }
+
+    /**
+     * A write whose index fails removes the partition from the cache, as the memtable can have applied it.
+     */
+    @Test
+    public void testIndexFailureDuringWrite()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                        "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' } AND memtable = '" + memtable + '\'');
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+            FailingIndex.shouldFail = true;
+            try
+            {
+                assertThatThrownBy(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)")).hasMessageContaining("Index failure");
+            }
+            finally
+            {
+                FailingIndex.shouldFail = false;
+            }
+
+            // whether the memtable has applied the write or not
+            Object[][] cached = getRows(execute("SELECT ck FROM %s WHERE pk = 0"));
+            CacheService.instance.invalidateRowCache();
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), cached);
+        }
+    }
+
+    public static class FailingIndex extends StubIndex
+    {
+        static volatile boolean shouldFail;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  long nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            return new Indexer()
+            {
+                @Override
+                public void finish()
+                {
+                    if (shouldFail)
+                        throw new RuntimeException("Index failure");
+                }
+            };
+        }
     }
 }
