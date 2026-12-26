@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Report a write that fails in the replay of the Accord journal, and try it again in the next start (CASSANDRA-XXXXX)
  * Apply an Accord write that took a value from a table that has been dropped since (CASSANDRA-XXXXX)
  * Let the Accord journal be compacted after a table of a transaction has been dropped (CASSANDRA-XXXXX)
  * Refuse topology changes and new Accord tables while Accord is behind the cluster metadata (CASSANDRA-XXXXX)
