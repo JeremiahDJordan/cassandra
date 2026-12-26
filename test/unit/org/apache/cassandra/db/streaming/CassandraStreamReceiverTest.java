@@ -20,6 +20,8 @@ package org.apache.cassandra.db.streaming;
 
 import java.util.Collections;
 
+import com.google.common.collect.Iterables;
+
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mock;
@@ -30,9 +32,13 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.RowCacheCQLTest;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.when;
@@ -149,5 +155,41 @@ public class CassandraStreamReceiverTest extends CQLTester
         DatabaseDescriptor.setCDCOnRepairEnabled(true);
         CassandraStreamReceiver receiver2 = new CassandraStreamReceiver(cfs, session, Collections.EMPTY_LIST, 1);
         assertTrue(receiver2.requiresWritePath(cfs));
+    }
+
+    /**
+     * A stream whose index build fails removes the received partitions from the row cache, because the sstables are live.
+     */
+    @Test
+    public void testIndexFailureInvalidatesRowCache()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        // the sstable already has the links of an incremental backup from its flush
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' } AND incremental_backups = false");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + RowCacheCQLTest.FailingIndex.class.getName() + '\'');
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        cfs.clearUnsafe();
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        when(session.streamOperation()).thenReturn(StreamOperation.REPAIR);
+        CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.emptyList(), 1);
+        receiver.sstables.add(sstable);
+        RowCacheCQLTest.FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(receiver::finished).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            RowCacheCQLTest.FailingIndex.shouldFail = false;
+        }
+
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0), row(1));
     }
 }
