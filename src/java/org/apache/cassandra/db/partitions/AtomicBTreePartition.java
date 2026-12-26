@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.Consumer;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -114,12 +115,26 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
     /**
      * Adds a given update to this in-memtable partition.
      *
-     * @return an array containing first the difference in size seen after merging the updates, and second the minimum
-     * time delta between updates.
+     * @param onApplied called with the updater once the update is applied. The index transaction can still fail after
+     * that, which fails the write but leaves the update in the partition.
+     * @return the updater, with the difference in size seen after merging the updates and the minimum time delta between
+     * updates.
      */
-    public BTreePartitionUpdater addAll(final PartitionUpdate update, Cloner cloner, OpOrder.Group writeOp, UpdateTransaction indexer)
+    public BTreePartitionUpdater addAll(final PartitionUpdate update,
+                                        Cloner cloner,
+                                        OpOrder.Group writeOp,
+                                        UpdateTransaction indexer,
+                                        Consumer<BTreePartitionUpdater> onApplied)
     {
-        return new Updater(allocator, cloner, writeOp, indexer).addAll(update);
+        return new Updater(allocator, cloner, writeOp, indexer).addAll(update, onApplied);
+    }
+
+    public BTreePartitionUpdater addAll(final PartitionUpdate update,
+                                        Cloner cloner,
+                                        OpOrder.Group writeOp,
+                                        UpdateTransaction indexer)
+    {
+        return addAll(update, cloner, writeOp, indexer, updater -> {});
     }
 
     @VisibleForTesting
@@ -137,13 +152,14 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
     class Updater extends BTreePartitionUpdater
     {
         BTreePartitionData current;
+        private boolean applied;
 
         public Updater(MemtableAllocator allocator, Cloner cloner, OpOrder.Group writeOp, UpdateTransaction indexer)
         {
             super(allocator, cloner, writeOp, indexer);
         }
 
-        Updater addAll(final PartitionUpdate update)
+        Updater addAll(final PartitionUpdate update, Consumer<BTreePartitionUpdater> onApplied)
         {
             try
             {
@@ -156,13 +172,13 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
                     {
                         synchronized (this)
                         {
-                            if (tryUpdateData(update))
+                            if (tryUpdateData(update, onApplied))
                                 return this;
                         }
                     }
                     else
                     {
-                        if (tryUpdateData(update))
+                        if (tryUpdateData(update, onApplied))
                             return this;
 
                         shouldLock = shouldLock(heapSize, writeOp);
@@ -171,18 +187,22 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
             }
             finally
             {
+                if (applied)
+                    reportAllocatedMemory();
                 indexer.commit();
-                reportAllocatedMemory();
             }
         }
 
-        private boolean tryUpdateData(PartitionUpdate update)
+        private boolean tryUpdateData(PartitionUpdate update, Consumer<BTreePartitionUpdater> onApplied)
         {
             current = ref;
             this.dataSize = 0;
             this.heapSize = 0;
             BTreePartitionData result = makeMergedPartition(current, update);
-            return refUpdater.compareAndSet(AtomicBTreePartition.this, current, result);
+            applied = refUpdater.compareAndSet(AtomicBTreePartition.this, current, result);
+            if (applied)
+                onApplied.accept(this);
+            return applied;
         }
     }
 
