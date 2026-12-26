@@ -32,6 +32,7 @@ import accord.api.ExclusiveAsyncExecutor;
 import accord.api.Result;
 import accord.coordinate.CoordinationAdapter;
 import accord.coordinate.ExecuteFlag.CoordinationFlags;
+import accord.coordinate.ExecutePath;
 import accord.local.Node;
 import accord.local.Node.Id;
 import accord.messages.Commit;
@@ -123,6 +124,7 @@ public class AccordInteropExecution implements ReadCoordinator
     private final Txn txn;
     private final FullRoute<?> route;
     private final Ballot ballot;
+    private final ExecutePath path;
     private final Timestamp executeAt;
     private final Deps deps;
     private final BiConsumer<? super Result, Throwable> callback;
@@ -141,16 +143,18 @@ public class AccordInteropExecution implements ReadCoordinator
     private final AccordUpdate.Kind updateKind;
     private volatile long uniqueHlc;
 
-    public AccordInteropExecution(Node node, TxnId txnId, Txn txn, AccordUpdate.Kind updateKind, FullRoute<?> route, Ballot ballot, Timestamp executeAt, Deps deps, BiConsumer<? super Result, Throwable> callback,
+    public AccordInteropExecution(Node node, TxnId txnId, Txn txn, AccordUpdate.Kind updateKind, FullRoute<?> route, Ballot ballot, ExecutePath path, Timestamp executeAt, Deps deps, BiConsumer<? super Result, Throwable> callback,
                                   ExclusiveAsyncExecutor executor, ConsistencyLevel consistencyLevel, AccordEndpointMap endpointMapper) throws TopologyException
     {
         requireArgument(!txn.read().keys().isEmpty() || updateKind == AccordUpdate.Kind.UNRECOVERABLE_REPAIR);
-        // TODO (required): this does not support privileged coordinator optimisation, as must apply local stable before any other message is sent
+        // must apply local stable before any other message is sent, see AccordInteropAdapter.doInteropExecute
+        requireArgument(path != ExecutePath.FAST || !txnId.hasPrivilegedCoordinator());
         this.node = node;
         this.txnId = txnId;
         this.txn = txn;
         this.route = route;
         this.ballot = ballot;
+        this.path = ballot.equals(Ballot.ZERO) ? path : ExecutePath.RECOVER;
         this.executeAt = executeAt;
         this.deps = deps;
         this.callback = callback;
@@ -416,9 +420,20 @@ public class AccordInteropExecution implements ReadCoordinator
         });
     }
 
-    private static Commit.Kind commitKind()
+    private Commit.Kind commitKind()
     {
-        return sendMinimal() ? Kind.StableFastPath : Kind.StableWithTxnAndDeps;
+        if (!sendMinimal())
+            return Kind.StableWithTxnAndDeps;
+
+        switch (path)
+        {
+            default: throw UnhandledEnum.unknown(path);
+            case FAST: return Kind.StableFastPath;
+            case MEDIUM: return Kind.StableMediumPath;
+            case SLOW: return Kind.StableSlowPath;
+            // a replica that has promised the recovery refuses StableFastPath
+            case RECOVER: return Kind.StableWithTxnAndDeps;
+        }
     }
 
     private AsyncChain<Data> executeUnrecoverableRepairUpdate()
