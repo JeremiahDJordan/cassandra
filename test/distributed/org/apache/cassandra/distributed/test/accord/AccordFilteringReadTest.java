@@ -19,10 +19,13 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.awaitility.Awaitility;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -33,11 +36,16 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.LOCAL_SERIAL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.ACCORD_APPLY_AND_WAIT_REQ;
+import static org.apache.cassandra.net.Verb.ACCORD_APPLY_REQ;
+import static org.apache.cassandra.net.Verb.ACCORD_INTEROP_APPLY_REQ;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Reads of a partition with filters, by Accord.
@@ -52,6 +60,12 @@ public class AccordFilteringReadTest extends TestBaseImpl
         cluster = init(Cluster.build(3).withConfig(config -> config.set("paxos_variant", "v2")
                                                                    .set("dynamic_snitch", false)
                                                                    .with(GOSSIP).with(NETWORK)).start(), 3);
+    }
+
+    @After
+    public void resetFilters()
+    {
+        cluster.filters().reset();
     }
 
     @AfterClass
@@ -129,19 +143,41 @@ public class AccordFilteringReadTest extends TestBaseImpl
     }
 
     @Test
-    public void testTransactionWithIndexes()
+    public void testIndexes()
     {
-        String table = createIndexedTable("indexed", " WITH transactional_mode = 'full'");
-        insertRowsMatchingOneOrBothColumns(table);
-        assertOnlyRowsMatchingBothColumns(table);
+        for (String mode : new String[]{ "mixed_reads", "full" })
+        {
+            String table = createIndexedTable("indexed_" + mode, " WITH transactional_mode = '" + mode + '\'');
+            insertRowsMatchingOneOrBothColumns(table);
+            assertOnlyRowsMatchingBothColumns(table);
+            assertThatThrownBy(() -> cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE k = 1 AND a = 1 AND b = 1", LOCAL_SERIAL))
+                .hasMessageContaining("LOCAL_SERIAL is unsupported with Accord");
+        }
     }
 
     /**
-     * The transaction reads from a quorum, whose replicas all return the rows that match one of the columns too, as these
-     * haven't been repaired.
+     * Only one replica has applied an update. The coordinators read from different replicas.
      */
     @Test
-    public void testTransactionWithIndexesOnMigratingTable()
+    public void testUpdateAppliedOnOneReplica() throws Exception
+    {
+        String table = createIndexedTable("indexed_one_replica", " WITH transactional_mode = 'mixed_reads'");
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, a, b, d) VALUES (1, 1, 1, 1, 1)", ALL);
+        cluster.filters().verbs(ACCORD_APPLY_REQ.id, ACCORD_APPLY_AND_WAIT_REQ.id, ACCORD_INTEROP_APPLY_REQ.id).to(1, 2).drop();
+        Future<?> update = cluster.coordinator(3).asyncExecuteWithResult("UPDATE " + table + " SET d = 2 WHERE k = 1 AND c = 1 IF d = 1", ConsistencyLevel.QUORUM);
+        Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> cluster.get(3).executeInternal("SELECT d FROM " + table + " WHERE k = 1")[0][0].equals(2));
+
+        for (int node = 1; node <= 3; node++)
+            assertRows(cluster.coordinator(node).execute("SELECT d FROM " + table + " WHERE k = 1 AND a = 1 AND b = 1", SERIAL), row(2));
+        update.cancel(true);
+    }
+
+    /**
+     * Accord reads from a quorum, whose replicas all return the rows that match one of the columns too, as these haven't
+     * been repaired.
+     */
+    @Test
+    public void testIndexesOnMigratingTable()
     {
         String table = createIndexedTable("indexed_migrating", "");
         migrateKey("indexed_migrating");
@@ -167,6 +203,8 @@ public class AccordFilteringReadTest extends TestBaseImpl
         String select = "SELECT c FROM " + table + " WHERE k = 1 AND a = 1 AND b = 1";
         for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, SERIAL })
             assertRows(executeTransaction(select + " LIMIT 1", cl), row(2));
+        assertRows(cluster.coordinator(1).execute(select + " LIMIT 1", SERIAL), row(2));
+        assertRows(cluster.coordinator(1).executeWithPaging(select, SERIAL, 1), row(2));
     }
 
     private static String createIndexedTable(String name, String options)
@@ -195,6 +233,9 @@ public class AccordFilteringReadTest extends TestBaseImpl
             assertRows(executeTransaction(select + "b = 1 LIMIT 1", cl), row(2));
             assertRows(executeTransaction(select + "d > 1 ALLOW FILTERING", cl), row(2), row(4));
         }
+        assertRows(cluster.coordinator(1).execute(select + "b = 1", SERIAL), row(2), row(4));
+        assertRows(cluster.coordinator(1).execute(select + "b = 1 LIMIT 1", SERIAL), row(2));
+        assertRows(cluster.coordinator(1).executeWithPaging(select + "b = 1", SERIAL, 1), row(2), row(4));
     }
 
     /**
