@@ -194,10 +194,11 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
                 Tracing.trace("Accord txn uses dropped tables {}", txnDroppedTables);
                 logger.debug("Accord txn uses dropped tables {}", txnDroppedTables);
                 // do not throw, as we are typically invoked as a callback and must complete
+                long elapsedNanos = nanoTime() - startedAtNanos;
                 if (!super.tryFailure(new InvalidRequestException("Accord transaction uses dropped tables", fail)))
                     return false;
 
-                bookkeeping.markElapsedNanos(nanoTime() - startedAtNanos);
+                bookkeeping.markElapsedNanos(elapsedNanos);
                 return true;
             }
             trySuccess((V) RetryWithNewProtocolResult.instance);
@@ -216,20 +217,23 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             report = bookkeeping.newFailed(txnId, keysOrRanges);
         }
         report.addSuppressed(fail);
+        long elapsedNanos = nanoTime() - startedAtNanos;
         if (!super.tryFailure(report))
             return false;
 
-        bookkeeping.markElapsedNanos(nanoTime() - startedAtNanos);
+        bookkeeping.markElapsedNanos(elapsedNanos);
         return true;
     }
 
     @Override
     protected boolean trySuccess(V success)
     {
+        // before the client gets its answer, or the latency can be longer than what it measures
+        long elapsedNanos = nanoTime() - startedAtNanos;
         if (!super.trySuccess(success))
             return false;
 
-        bookkeeping.markElapsedNanos(nanoTime() - startedAtNanos);
+        bookkeeping.markElapsedNanos(elapsedNanos);
         if (success == RetryWithNewProtocolResult.instance)
         {
             bookkeeping.markRetryDifferentSystem();
