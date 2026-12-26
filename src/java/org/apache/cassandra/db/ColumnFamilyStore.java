@@ -1108,9 +1108,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 
         private boolean has2iDataToFlush()
         {
-            for (int i = 1; i < memtables.size(); i++)
+            for (Memtable memtable : memtables)
             {
-                if (!memtables.get(i).isClean())
+                if ((memtable.cfs != ColumnFamilyStore.this || isIndex()) && !memtable.isClean())
                     return true;
             }
             return false;

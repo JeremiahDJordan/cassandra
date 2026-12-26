@@ -1,4 +1,5 @@
 4.0.22
+ * Sync the commit log before the table of a legacy secondary index is flushed alone (CASSANDRA-XXXXX)
  * Apply the stop policy also when gossip can't be stopped (CASSANDRA-XXXXX)
  * Flush the tables of legacy secondary indexes before the table they index (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
