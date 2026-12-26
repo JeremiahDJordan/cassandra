@@ -1528,24 +1528,31 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
             UpdateTransaction indexer = newUpdateTransaction(update, context, updateIndexes, mt);
             long timeDelta;
-            // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
-            if (context.enterMemtableWrite())
-            {
-                try
-                {
-                    timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
-                }
-                finally
-                {
-                    context.exitMemtableWrite();
-                }
-            }
-            else
-            {
-                timeDelta = mt.put(update, indexer, opGroup);
-            }
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            try
+            {
+                // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
+                if (context.enterMemtableWrite())
+                {
+                    try
+                    {
+                        timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
+                    }
+                    finally
+                    {
+                        context.exitMemtableWrite();
+                    }
+                }
+                else
+                {
+                    timeDelta = mt.put(update, indexer, opGroup);
+                }
+            }
+            finally
+            {
+                // also if the put throws, because an index can fail after the memtable applied the update
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
                 metric.topWritePartitionSize.addSample(key.getKey(), update.dataSize());
