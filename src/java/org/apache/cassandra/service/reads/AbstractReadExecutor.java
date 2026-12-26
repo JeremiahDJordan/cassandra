@@ -181,7 +181,9 @@ public abstract class AbstractReadExecutor
     public void executeAsync()
     {
         EndpointsForToken selected = replicaPlan().contacts();
-        EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, initialDataRequestCount);
+        // the coordinator filters the rows of such reads after it has reconciled them, so it needs the data of all replicas
+        int dataRequestCount = command.returnsCandidateRows() ? selected.size() : initialDataRequestCount;
+        EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, dataRequestCount);
         makeFullDataRequests(fullDataRequests);
         EndpointsForToken transientRequests = selected.filter(Replica::isTransient);
         makeTransientDataRequests(transientRequests);
@@ -336,9 +338,12 @@ public abstract class AbstractReadExecutor
                     // we should only use a SpeculatingReadExecutor if we have an extra replica to speculate against
                     assert extraReplica != null;
 
-                    retryCommand = extraReplica.isTransient()
-                            ? command.copyAsTransientQuery(extraReplica)
-                            : command.copyAsDigestQuery(extraReplica);
+                    if (extraReplica.isTransient())
+                        retryCommand = command.copyAsTransientQuery(extraReplica);
+                    else if (command.returnsCandidateRows())
+                        retryCommand = command;
+                    else
+                        retryCommand = command.copyAsDigestQuery(extraReplica);
                 }
                 else
                 {
