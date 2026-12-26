@@ -546,8 +546,11 @@ public abstract class Constants
             {
                 @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
                 ByteBuffer increment = t.bindAndGet(params.options);
+                // an unset value is empty too
+                if (increment == null || !increment.hasRemaining())
+                    return;
                 ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
-                if (current == null)
+                if (current == null || !current.hasRemaining())
                     return;
                 ByteBuffer newValue = type.add(type.compose(current), type.compose(increment));
                 params.addCell(column, newValue);
@@ -555,6 +558,8 @@ public abstract class Constants
             else if (column.type instanceof StringType)
             {
                 ByteBuffer append = t.bindAndGet(params.options);
+                if (append == null || append == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                    return;
                 ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
                 if (current == null)
                     return;
