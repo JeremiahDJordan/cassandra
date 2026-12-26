@@ -130,7 +130,7 @@ public class AccordHardRemovedNodeTest extends TestBaseImpl
 
     private static Cluster start(int rf) throws Throwable
     {
-        Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(NETWORK, GOSSIP)).start(), rf);
+        Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "10s")).start(), rf);
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int, s set<int>) WITH transactional_mode='full'"));
         for (int k = 0; k < KEYS; k++)
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v, s) VALUES (?, 0, {})"), ConsistencyLevel.QUORUM, k);
