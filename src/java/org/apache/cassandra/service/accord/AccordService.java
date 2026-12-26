@@ -824,22 +824,26 @@ public class AccordService implements IAccordService, Shutdownable
                                                Ints.checkedCast(getAccordShardDurabilityMaxSplits()),
                                                Ints.checkedCast(getAccordShardDurabilityCycle(SECONDS)), SECONDS);
         node.durability().global().setGlobalCycleTime(Ints.checkedCast(getAccordGlobalDurabilityCycle(SECONDS)), SECONDS);
-        node.durability().start();
+        BootstrapReason rebootstrap = rebootstrapOnStart;
+        if (rebootstrap == null)
+            node.durability().start();
 
         // we start progress log before rebootstrap to help reduce the time to recover transactions we miss during the
         // period between deciding our log bound and ensuring it has reached a global quorum
         node.commandStores().forAllUnsafe(cs -> cs.unsafeProgressLog().start());
 
-        BootstrapReason rebootstrap = rebootstrapOnStart;
         if (rebootstrap != null)
         {
-            // rebootstrap requires durability service (which requires TCM)
             rebootstrapOnStart = null;
             logger.info("Rebootstrapping ({}) in epoch {}", rebootstrap, node.epoch());
             EpochReady ready = node.commandStores().rebootstrap(node, null, rebootstrap);
 
             // once every store is refusing to process requests we are safe to open up the network (we wrote the start marker earlier)
             getBlocking(ready.refusing());
+
+            // rebootstrap requires durability service (which requires TCM), but as our log is incomplete this mustn't
+            // sync the epochs we have replayed before we refuse requests
+            node.durability().start();
 
             logger.info("Rebootstrap: Begin processing Accord messages from peers (unsafe queries will be rejected)");
             instance = requestInstance = this;
