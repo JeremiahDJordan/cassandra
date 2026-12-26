@@ -416,6 +416,12 @@ public class CollectionsTest extends CQLTester
                    row(l)
         );
 
+        // append
+        execute("UPDATE %s SET l = l + ? WHERE k = 10", unset());
+        assertRows(execute("SELECT l FROM %s WHERE k = 10"),
+                   row(l)
+        );
+
         // set in index
         assertInvalidMessage("Invalid unset value for list index", "UPDATE %s SET l[?] = 'foo' WHERE k = 10", unset());
 
