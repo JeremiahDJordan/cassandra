@@ -16,7 +16,9 @@
 package org.apache.cassandra.crypto;
 
 import java.io.IOException;
-import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileAttribute;
@@ -33,10 +35,13 @@ import javax.crypto.SecretKey;
 
 import java.util.Base64;
 
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.SyncUtil;
+import org.apache.cassandra.utils.Throwables;
 
 import static java.nio.file.StandardOpenOption.APPEND;
+import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.attribute.PosixFilePermission.OWNER_READ;
 import static java.nio.file.attribute.PosixFilePermission.OWNER_WRITE;
 
@@ -68,17 +73,70 @@ public class LocalSystemKey
         Files.createDirectories(keyPath.getParent());
         Path createdKeyPath = Files.createFile(keyPath, KEY_DEFAULT_PERMISSIONS);
 
-        PrintStream ps = null;
         try
         {
-            ps = new PrintStream(Files.newOutputStream(keyPath, APPEND));
-            ps.println(cipherName + ":" + keyStrength + ":" + Base64.getEncoder().encodeToString(key.getEncoded()));
+            appendKey(createdKeyPath, cipherName, keyStrength, key);
         }
-        finally
+        catch (IOException e)
         {
-            FileUtils.closeQuietly(ps);
+            // so that it can be created again
+            Throwables.perform(e, () -> Files.deleteIfExists(createdKeyPath));
+            throw e;
         }
         return createdKeyPath;
+    }
+
+    /**
+     * Adds a line with the key to a file and forces it to the disk. If that fails, the file is cut back if possible.
+     */
+    static void appendKey(Path keyPath, String cipherName, int keyStrength, SecretKey key) throws IOException
+    {
+        String line = cipherName + ':' + keyStrength + ':' + Base64.getEncoder().encodeToString(key.getEncoded()) + System.lineSeparator();
+        if (!endsWithNewline(keyPath))
+            line = System.lineSeparator() + line;
+
+        ByteBuffer bytes = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
+        try (FileChannel channel = FileChannel.open(keyPath, APPEND))
+        {
+            long end = channel.size();
+            try
+            {
+                while (bytes.hasRemaining())
+                    channel.write(bytes);
+                SyncUtil.force(channel, true);
+                syncDirectory(keyPath.getParent());
+            }
+            catch (IOException e)
+            {
+                // a part of a line would make the file unreadable, but a key that another process has added has to stay
+                Throwables.perform(e, () -> {
+                    if (channel.size() == end + bytes.position())
+                        channel.truncate(end);
+                });
+                throw e;
+            }
+        }
+    }
+
+    private static boolean endsWithNewline(Path keyPath) throws IOException
+    {
+        try (FileChannel channel = FileChannel.open(keyPath, READ))
+        {
+            ByteBuffer last = ByteBuffer.allocate(1);
+            return channel.size() == 0 || channel.read(last, channel.size() - 1) < 1 || last.get(0) == '\n';
+        }
+    }
+
+    private static void syncDirectory(Path directory) throws IOException
+    {
+        try
+        {
+            SyncUtil.trySyncDir(new File(directory));
+        }
+        catch (FSWriteError e)
+        {
+            throw new IOException("Failed to sync the directory of the key file", e);
+        }
     }
 
     protected static String getKeyType(String cipherName)
