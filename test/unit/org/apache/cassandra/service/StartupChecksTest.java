@@ -178,13 +178,48 @@ public class StartupChecksTest
     }
 
     @Test
-    public void testGetReadAheadKBPath()
+    public void testGetReadAheadKBPath() throws Exception
     {
-        Path root = Paths.get("/");
-        Assert.assertEquals(Paths.get("/sys/block/sda/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/sda12"));
-        Assert.assertEquals(Paths.get("/sys/block/scsi/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/scsi1"));
-        Assert.assertEquals(Paths.get("/sys/block/sca/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/sca"));
-        Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "ext4", "/invaliddir/xpto"));
+        Path root = Files.createTempDirectory("root").toRealPath();
+        try
+        {
+            Path devices = Files.createDirectories(root.resolve("dev/mapper")).getParent();
+            Files.createSymbolicLink(devices.resolve("mapper/data"), Files.createFile(devices.resolve("dm-0")));
+            for (String device : new String[]{ "sda", "sda/sda12", "nvme0n1", "nvme0n1/nvme0n1p2", "dm-0", "md0", "md0/md0p1" })
+                createBlockDevice(root, device);
+
+            assertReadAheadOf("sda", root, "sda12");
+            assertReadAheadOf("sda", root, "sda");
+            assertReadAheadOf("nvme0n1", root, "nvme0n1p2");
+            assertReadAheadOf("nvme0n1", root, "nvme0n1");
+            assertReadAheadOf("dm-0", root, "dm-0");
+            assertReadAheadOf("dm-0", root, "mapper/data");
+            assertReadAheadOf("md0", root, "md0p1");
+            assertReadAheadOf("md0", root, "md0");
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "ext4", devices + "/sdb1"));
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "ext4", devices + "/mapper/sda"));
+        }
+        finally
+        {
+            new File(root).deleteRecursive();
+        }
+    }
+
+    /**
+     * @param path that of a partition is below its disk
+     */
+    private static void createBlockDevice(Path root, String path) throws Exception
+    {
+        Path device = Files.createDirectories(root.resolve("sys/devices").resolve(path));
+        Files.createSymbolicLink(Files.createDirectories(root.resolve("sys/class/block")).resolve(device.getFileName()), device);
+        if (path.contains("/"))
+            Files.createFile(device.resolve("partition"));
+    }
+
+    private static void assertReadAheadOf(String disk, Path root, String device)
+    {
+        Assert.assertEquals(root.resolve("sys/class/block").resolve(disk).resolve("queue/read_ahead_kb"),
+                            StartupChecks.getReadAheadKBPath(root, "ext4", root.resolve("dev").resolve(device).toString()));
     }
 
     @Test
@@ -196,7 +231,8 @@ public class StartupChecksTest
             Path devices = Files.createDirectories(root.resolve("dev/mapper")).getParent();
             Path device = Files.createFile(devices.resolve("sda1"));
             Files.createSymbolicLink(devices.resolve("mapper/data"), device);
-            Files.createDirectories(root.resolve("sys/block/sda/queue"));
+            createBlockDevice(root, "sda");
+            createBlockDevice(root, "sda/sda1");
             Path fileSystems = Files.createDirectories(root.resolve("sys/fs/btrfs/features")).getParent();
             Files.createDirectories(fileSystems.resolve("1cd41d89/devices/sdc1"));
             Files.createDirectories(fileSystems.resolve("59c1d382/devices/sda1"));
@@ -206,7 +242,7 @@ public class StartupChecksTest
             Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", device.toString()));
             Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/mapper/data"));
             // the setting of the device, which has both
-            Assert.assertEquals(root.resolve("sys/block/sda/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", device.toString()));
+            Assert.assertEquals(root.resolve("sys/class/block/sda/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", device.toString()));
 
             // not in the container
             Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/sdb1"));
@@ -237,7 +273,8 @@ public class StartupChecksTest
         {
             Files.createDirectories(root.resolve("dev/sda1"));
             Files.createFile(root.resolve("sda1"));
-            Files.createDirectories(root.resolve("sys/block/sda/queue"));
+            createBlockDevice(root, "sda");
+            createBlockDevice(root, "sda/sda1");
             Files.createDirectories(root.resolve("sys/fs/btrfs/59c1d382/devices/sda1"));
             for (String type : new String[]{ "btrfs", "ext4" })
             {

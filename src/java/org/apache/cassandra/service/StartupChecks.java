@@ -776,12 +776,6 @@ public class StartupChecks
             if (!device.startsWith(devices))
                 return null;
 
-            if (!fileSystemType.equals("btrfs"))
-            {
-                String deviceName = devices.relativize(device).getName(0).toString().replaceAll("[0-9]*$", "");
-                return deviceName.isEmpty() ? null : root.resolve("sys/block").resolve(deviceName).resolve("queue/read_ahead_kb");
-            }
-
             // a container may not have the device
             if (Files.exists(device))
                 device = device.toRealPath();
@@ -789,7 +783,9 @@ public class StartupChecks
             if (!device.getParent().equals(devices))
                 return null;
 
-            return getBtrfsReadAheadKBPath(root.resolve("sys/fs/btrfs"), device.getFileName().toString());
+            String deviceName = device.getFileName().toString();
+            return fileSystemType.equals("btrfs") ? getBtrfsReadAheadKBPath(root.resolve("sys/fs/btrfs"), deviceName)
+                                                  : getDiskReadAheadKBPath(root.resolve("sys/class/block"), deviceName);
         }
         catch (Exception e)
         {
@@ -809,6 +805,16 @@ public class StartupChecks
             }
         }
         return null;
+    }
+
+    /**
+     * The kernel tells which devices are partitions. Their names don't: {@code sda1} is one, and {@code nvme0n1} isn't.
+     */
+    private static Path getDiskReadAheadKBPath(Path blockDevicesDirectory, String deviceName) throws IOException
+    {
+        Path device = blockDevicesDirectory.resolve(deviceName).toRealPath();
+        Path disk = Files.exists(device.resolve("partition")) ? device.getParent() : device;
+        return blockDevicesDirectory.resolve(disk.getFileName()).resolve("queue/read_ahead_kb");
     }
 
     @VisibleForTesting
