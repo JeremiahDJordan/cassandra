@@ -21,9 +21,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import javax.crypto.SecretKey;
 
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.io.util.FileUtils;
@@ -242,5 +248,96 @@ public class LocalFileSystemKeyProviderTest
         Assertions.assertThatThrownBy(() -> new LocalFileSystemKeyProvider(Path.of("foobar")))
                   .isInstanceOf(IllegalArgumentException.class)
                   .hasMessage("The key path must be absolute");
+    }
+
+    @Test
+    public void testKeyFileIsMissing() throws Exception
+    {
+        testKeyThatCannotBeWritten(Files::delete);
+    }
+
+    @Test
+    public void testDiskIsFull() throws Exception
+    {
+        Path full = Path.of("/dev/full");
+        Assume.assumeTrue(Files.exists(full));
+        testKeyThatCannotBeWritten(link -> {
+            Files.delete(link);
+            Files.createSymbolicLink(link, full);
+        });
+    }
+
+    @Test
+    public void testLastLineWithoutNewline() throws Exception
+    {
+        Path keyFile = createTempFile();
+        SecretKey first = new LocalFileSystemKeyProvider(keyFile).getSecretKey("AES", 128);
+        Files.writeString(keyFile, Files.readString(keyFile).trim());
+
+        SecretKey second = new LocalFileSystemKeyProvider(keyFile).getSecretKey("AES", 256);
+        LocalFileSystemKeyProvider afterRestart = new LocalFileSystemKeyProvider(keyFile);
+        assertEquals(first, afterRestart.getSecretKey("AES", 128));
+        assertEquals(second, afterRestart.getSecretKey("AES", 256));
+    }
+
+    @Test
+    public void testTwoProvidersOfOneFile() throws Exception
+    {
+        Path keyFile = createTempFile();
+        Path link = Files.createSymbolicLink(createTempDir().resolve("keys"), keyFile);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            List<Callable<Map<Integer, SecretKey>>> tasks = List.of(makeKeys(keyFile, 32), makeKeys(link, 40));
+            List<Future<Map<Integer, SecretKey>>> results = executor.invokeAll(tasks);
+
+            LocalFileSystemKeyProvider afterRestart = new LocalFileSystemKeyProvider(keyFile);
+            for (Future<Map<Integer, SecretKey>> result : results)
+                for (Map.Entry<Integer, SecretKey> key : result.get().entrySet())
+                    assertEquals(key.getValue(), afterRestart.getSecretKey("Blowfish", key.getKey()));
+        }
+        finally
+        {
+            executor.shutdown();
+        }
+    }
+
+    private static Callable<Map<Integer, SecretKey>> makeKeys(Path keyFile, int firstStrength) throws IOException
+    {
+        LocalFileSystemKeyProvider provider = new LocalFileSystemKeyProvider(keyFile);
+        return () -> {
+            Map<Integer, SecretKey> keys = new HashMap<>();
+            for (int strength = firstStrength; strength <= 448; strength += 16)
+                keys.put(strength, provider.getSecretKey("Blowfish", strength));
+            return keys;
+        };
+    }
+
+    /**
+     * Such a key isn't used, also when it is asked for again.
+     */
+    private void testKeyThatCannotBeWritten(ThrowingConsumer<Path> damage) throws Exception
+    {
+        Path directory = createTempDir();
+        Path target = Files.createFile(directory.resolve("target"));
+        Path keyFile = Files.createSymbolicLink(directory.resolve("keys"), target);
+        LocalFileSystemKeyProvider provider = new LocalFileSystemKeyProvider(keyFile);
+        SecretKey first = provider.getSecretKey("AES", 128);
+
+        damage.accept(keyFile);
+        for (int i = 0; i < 2; i++)
+            Assertions.assertThatThrownBy(() -> provider.getSecretKey("AES", 256)).isInstanceOf(KeyGenerationException.class);
+
+        Files.deleteIfExists(keyFile);
+        Files.createSymbolicLink(keyFile, target);
+        SecretKey second = provider.getSecretKey("AES", 256);
+        LocalFileSystemKeyProvider afterRestart = new LocalFileSystemKeyProvider(keyFile);
+        assertEquals(first, afterRestart.getSecretKey("AES", 128));
+        assertEquals(second, afterRestart.getSecretKey("AES", 256));
+    }
+
+    private interface ThrowingConsumer<T>
+    {
+        void accept(T value) throws Exception;
     }
 }
