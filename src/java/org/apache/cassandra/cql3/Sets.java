@@ -443,6 +443,8 @@ public abstract class Sets
             Term.Terminal elt = t.bind(params.options);
             if (elt == null)
                 throw new InvalidRequestException("Invalid null set element");
+            if (elt == Constants.UNSET_VALUE)
+                throw new InvalidRequestException("Invalid unset set element");
 
             params.addTombstone(column, CellPath.create(elt.get(params.options.getProtocolVersion())));
         }
