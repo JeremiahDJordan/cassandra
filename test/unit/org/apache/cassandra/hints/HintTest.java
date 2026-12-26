@@ -18,7 +18,9 @@
 package org.apache.cassandra.hints;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -45,13 +47,17 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundSink;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.transformations.Register;
@@ -64,6 +70,7 @@ import static org.apache.cassandra.hints.HintsTestUtil.assertPartitionsEqual;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class HintTest
 {
@@ -306,6 +313,46 @@ public class HintTest
         {
             DatabaseDescriptor.setHintedHandoffEnabled(true);
         }
+    }
+
+    /**
+     * This node was behind the sender when it decoded the hint, and has caught up before it handles it.
+     */
+    @Test
+    public void testHintDecodedBeforeCatchUp() throws IOException
+    {
+        long now = FBUtilities.timestampMicros();
+        String key = "testHintDecodedBeforeCatchUp";
+        Hint hint = Hint.create(createMutation(key, now), now / 1000);
+        Epoch decodedAt = Epoch.create(ClusterMetadata.current().epoch.getEpoch() - 1);
+
+        assertTrue(isRefused(new HintMessage(StorageService.instance.getLocalHostUUID(), hint, decodedAt)));
+        assertNoPartitions(key, TABLE0);
+
+        assertTrue(isRefused(new HintMessage(StorageService.instance.getLocalHostUUID(), TableId.generate(), decodedAt)));
+
+        // a hint for another node is only stored
+        assertFalse(isRefused(new HintMessage(UUID.randomUUID(), hint, decodedAt)));
+    }
+
+    private static boolean isRefused(HintMessage message) throws IOException
+    {
+        List<Message<?>> responses = new ArrayList<>();
+        OutboundSink.Filter sink = (response, to, type) -> {
+            responses.add(response);
+            return false;
+        };
+        MessagingService.instance().outboundSink.add(sink);
+        try
+        {
+            HINT_REQ.<HintMessage>handler().doVerb(Message.builder(HINT_REQ, message).from(FBUtilities.getBroadcastAddressAndPort()).build());
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.remove(sink);
+        }
+        assertEquals(1, responses.size());
+        return responses.get(0).isFailureResponse();
     }
 
     @Test
