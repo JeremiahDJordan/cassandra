@@ -130,7 +130,13 @@ public class CompactionController extends AbstractCompactionController
     {
         if (overlapTracker == null)
             return Collections.emptySet();
-        return getFullyExpiredSSTables(realm, compacting, c -> overlapTracker.overlaps(), gcBefore, ignoreOverlaps());
+        return getFullyExpiredSSTables(realm, compacting, c -> refreshedOverlaps(), gcBefore, ignoreOverlaps());
+    }
+
+    private Collection<? extends CompactionSSTable> refreshedOverlaps()
+    {
+        refreshOverlaps();
+        return overlapTracker.overlaps();
     }
 
     /**
@@ -168,10 +174,12 @@ public class CompactionController extends AbstractCompactionController
         long minTimestamp;
         if (!ignoreOverlaps)
         {
-            var overlapping = overlappingSupplier.apply(compacting);
+            // The memtables first, as data that is flushed after the overlaps were collected would be in neither
+            long memtablesMinTimestamp = minTimestamp(realm.getAllMemtables());
+            Iterable<? extends CompactionSSTable> overlapping = overlappingSupplier.apply(compacting);
             minTimestamp = Math.min(Math.min(minSurvivingTimestamp(overlapping, gcBefore),
                                              minSurvivingTimestamp(compacting, gcBefore)),
-                                    minTimestamp(realm.getAllMemtables()));
+                                    memtablesMinTimestamp);
         }
         else
         {
@@ -245,35 +253,37 @@ public class CompactionController extends AbstractCompactionController
         if (overlapTracker == null || !compactingRepaired())
             return time -> false;
 
-        Collection<? extends CompactionSSTable> filteredSSTables = overlapTracker.overlaps(key);
-        Iterable<Memtable> memtables = realm.getAllMemtables();
         long minTimestampSeen = Long.MAX_VALUE;
         boolean hasTimestamp = false;
 
-        // TODO: Evaluate if doing this in sort order to minimize mayContainAssumingKeyIsRange calls is a performance improvement.
-        for (CompactionSSTable sstable: filteredSSTables)
+        // The read order is the same for all memtables of a CFS. The group has to start before they are taken, as one that is
+        // flushed in between could be discarded while it is read.
+        Memtable anyMemtable = Iterables.getFirst(realm.getAllMemtables(), null);
+        OpOrder readOrdering = anyMemtable == null ? null : anyMemtable.readOrdering();
+        try (OpOrder.Group readGroup = readOrdering == null ? null : readOrdering.start())
         {
-            long sstableMinTimestamp = sstable.getMinTimestamp();
-            // if we don't have bloom filter(bf_fp_chance=1.0 or filter file is missing),
-            // we check index file instead.
-            if (sstableMinTimestamp < minTimestampSeen && sstable.mayContainAssumingKeyIsInRange(key))
-            {
-                minTimestampSeen = sstableMinTimestamp;
-                hasTimestamp = true;
-            }
-        }
+            // The memtables first, as data that is flushed after the overlaps were collected would be in neither
+            Iterable<Memtable> memtables = realm.getAllMemtables();
+            Collection<? extends CompactionSSTable> filteredSSTables = overlapTracker.overlaps(key);
 
-        OpOrder.Group readGroup = null;
-        try
-        {
+            // TODO: Evaluate if doing this in sort order to minimize mayContainAssumingKeyIsRange calls is a performance improvement.
+            for (CompactionSSTable sstable: filteredSSTables)
+            {
+                long sstableMinTimestamp = sstable.getMinTimestamp();
+                // if we don't have bloom filter(bf_fp_chance=1.0 or filter file is missing),
+                // we check index file instead.
+                if (sstableMinTimestamp < minTimestampSeen && sstable.mayContainAssumingKeyIsInRange(key))
+                {
+                    minTimestampSeen = sstableMinTimestamp;
+                    hasTimestamp = true;
+                }
+            }
+
             for (Memtable memtable : memtables)
             {
                 long memtableMinTimestamp = memtable.getMinTimestamp();
                 if (memtableMinTimestamp >= minTimestampSeen || memtableMinTimestamp == Memtable.NO_MIN_TIMESTAMP)
                     continue;
-
-                if (readGroup == null)
-                    readGroup = memtable.readOrdering().start(); // the read order is the same for all memtables of a CFS
 
                 Partition partition = memtable.getPartition(key);
                 if (partition != null)
@@ -282,11 +292,6 @@ public class CompactionController extends AbstractCompactionController
                     hasTimestamp = true;
                 }
             }
-        }
-        finally
-        {
-            if (readGroup != null)
-                readGroup.close();
         }
 
         if (!hasTimestamp)
