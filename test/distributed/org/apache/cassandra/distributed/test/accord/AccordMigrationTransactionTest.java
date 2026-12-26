@@ -35,14 +35,21 @@ import org.slf4j.LoggerFactory;
 
 import accord.messages.PreAccept;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.impl.Instance;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.paxos.Paxos;
+import org.apache.cassandra.utils.AssertionUtils;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * Transactions that read a table while it migrates to Accord. Node 1 coordinates them and doesn't have the latest value.
@@ -57,7 +64,10 @@ public class AccordMigrationTransactionTest extends AccordTestBase
         // without the dynamic snitch node 1 reads from itself and node 2 at a quorum
         setupCluster(builder -> builder.withConfig(config -> config.set("dynamic_snitch", false)
                                                                    .set("accord.migration_concurrency", "2")
-                                                                   .set("paxos_variant", "v2")), 3);
+                                                                   .set("paxos_variant", "v2")
+                                                                   .set("write_request_timeout", "60s")
+                                                                   .set("native_transport_timeout", "90s")
+                                                                   .set("hinted_handoff_enabled", false)), 3);
     }
 
     @Override
@@ -144,6 +154,74 @@ public class AccordMigrationTransactionTest extends AccordTestBase
         assertRows(read(qualifiedRegularTableName, 2), row(2));
     }
 
+    @Test
+    public void testPaxosUpdateWithoutCommit() throws Exception
+    {
+        createTables();
+        IMessageFilters.Filter commits = paxosCommitsOfNode3().drop();
+        repair(() -> assertRows(updateWithPaxos(ConsistencyLevel.ANY), row(true)));
+        commits.off();
+
+        executeConditionally();
+        assertRows(read(qualifiedAccordTableName, 1), row(2));
+    }
+
+    /**
+     * Paxos has accepted a conditional update, and commits it only after a transaction with the same condition
+     */
+    @Test
+    public void testPaxosUpdateInProgress() throws Exception
+    {
+        createTables();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            List<IMessage> held = new CopyOnWriteArrayList<>();
+            IMessageFilters.Filter commits = paxosCommitsOfNode3().messagesMatching((from, to, message) -> {
+                if (to == 1)
+                    held.add(message);
+                return true;
+            }).drop();
+            Future<Object[][]>[] update = new Future[1];
+            repair(() -> {
+                update[0] = executor.submit(() -> updateWithPaxos(ConsistencyLevel.QUORUM));
+                Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !held.isEmpty());
+            });
+
+            executeConditionally();
+            commits.off();
+            for (IMessage message : held)
+                SHARED_CLUSTER.get(1).receiveMessage(message);
+            assertRows(update[0].get(1, TimeUnit.MINUTES), row(true));
+            assertRows(read(qualifiedAccordTableName, 1), row(2));
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testPaxosV1() throws Exception
+    {
+        createTables();
+        repair();
+        SHARED_CLUSTER.get(1).runOnInstance(() -> Paxos.setPaxosVariant(Config.PaxosVariant.v1));
+        try
+        {
+            executeConditionally();
+            fail("Paxos v1 can't be repaired");
+        }
+        catch (RuntimeException e)
+        {
+            assertTrue(e.toString(), AssertionUtils.isInstanceof(InvalidRequestException.class).matches(e) && e.getMessage().contains("paxos_variant"));
+        }
+        finally
+        {
+            SHARED_CLUSTER.get(1).runOnInstance(() -> Paxos.setPaxosVariant(Config.PaxosVariant.v2));
+        }
+    }
+
     private void createTables()
     {
         SHARED_CLUSTER.schemaChange("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int)");
@@ -161,12 +239,46 @@ public class AccordMigrationTransactionTest extends AccordTestBase
         SHARED_CLUSTER.get(1).nodetoolResult("repair", "-full", "-skip-paxos", "-skip-accord", KEYSPACE, accordTableName).asserts().success();
     }
 
+    /**
+     * Runs the task when node 3 has compared its data for the repair, so the repair doesn't bring its updates to the others
+     */
+    private void repair(Runnable task) throws Exception
+    {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            List<IMessage> held = new CopyOnWriteArrayList<>();
+            IMessageFilters.Filter validation = SHARED_CLUSTER.filters().outbound().verbs(Verb.VALIDATION_RSP.id).from(3).messagesMatching((from, to, message) -> held.add(message)).drop();
+            Future<NodeToolResult> repair = executor.submit(() -> SHARED_CLUSTER.get(1).nodetoolResult("repair", "-full", "-skip-paxos", "-skip-accord", KEYSPACE, accordTableName));
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> !held.isEmpty());
+            task.run();
+            validation.off();
+            for (IMessage message : held)
+                SHARED_CLUSTER.get(1).receiveMessage(message);
+            repair.get(2, TimeUnit.MINUTES).asserts().success();
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
     // as after a Paxos commit at QUORUM
     private void writeOnNodes2And3()
     {
         for (int node = 2; node <= 3; node++)
             for (int k = 1; k <= 2; k++)
                 SHARED_CLUSTER.get(node).executeInternal("UPDATE " + qualifiedAccordTableName + " SET v = 2 WHERE k = ?", k);
+    }
+
+    private static IMessageFilters.Builder paxosCommitsOfNode3()
+    {
+        return SHARED_CLUSTER.filters().outbound().verbs(Verb.PAXOS_COMMIT_REQ.id, Verb.PAXOS2_COMMIT_REMOTE_REQ.id, Verb.PAXOS2_COMMIT_AND_PREPARE_REQ.id).from(3);
+    }
+
+    private Object[][] updateWithPaxos(ConsistencyLevel commit)
+    {
+        return SHARED_CLUSTER.coordinator(3).execute("UPDATE " + qualifiedAccordTableName + " SET v = 2 WHERE k = 1 IF v = 1", ConsistencyLevel.SERIAL, commit);
     }
 
     private void executeConditionally()
