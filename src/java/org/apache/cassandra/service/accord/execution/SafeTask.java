@@ -620,31 +620,25 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
 
             AccordCache.Type<RoutingKey, CommandsForKey, SaferCommandsForKey>.Instance commandsForKeysCache = commandStore.cachesUnsafe().commandsForKeys();
-            if (keysOrRanges.equals(parentKeysOrRanges))
+            // the parent also has references to keys that it took from the cache while running, of which we only inherit those we declare
+            switch (keysOrRanges.domain())
             {
-                // TODO (desired): custom map we can more cheaply fork/copy
-                parent.refs.forEach((key, val) -> {
-                    if (val instanceof SaferCommandsForKey)
-                        preSetup(inheritLoadedKeys, (RoutingKey) key, parent.refs, commandsForKeysCache);
-                });
-            }
-            else
-            {
-                switch (keysOrRanges.domain())
-                {
-                    case Key:
-                        for (RoutingKey key : (AbstractUnseekableKeys) keysOrRanges)
-                            preSetup(inheritLoadedKeys, key, parent.refs, commandsForKeysCache);
+                case Key:
+                    for (RoutingKey key : (AbstractUnseekableKeys) keysOrRanges)
+                        preSetup(inheritLoadedKeys, key, parent.refs, commandsForKeysCache);
+                    break;
+
+                case Range:
+                    // otherwise our own scan finds the keys
+                    if (!hasInheritedRangeScan())
                         break;
 
-                    case Range:
-                        AbstractRanges ranges = (AbstractRanges) keysOrRanges;
-                        parent.refs.forEach((key, val) -> {
-                            if (val instanceof SaferCommandsForKey && ranges.contains((RoutingKey) key))
-                                preSetup(inheritLoadedKeys, (RoutingKey) key, (SaferCommandsForKey) val, commandsForKeysCache);
-                        });
-                        break;
-                }
+                    AbstractRanges ranges = (AbstractRanges) keysOrRanges;
+                    parent.refs.forEach((key, val) -> {
+                        if (val instanceof SaferCommandsForKey && ranges.contains((RoutingKey) key))
+                            preSetup(inheritLoadedKeys, (RoutingKey) key, (SaferCommandsForKey) val, commandsForKeysCache);
+                    });
+                    break;
             }
         }
 
@@ -801,7 +795,8 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
     private <K, V, S extends SafeState<V> & SaferState<K, V, S>> void preSetup(boolean inheritLoaded, K k, S ref, AccordCache.Type<K, V, S>.Instance cache)
     {
-        if (!inheritLoaded && ref.isSafe())
+        // the parent may not have processed keys that it took from the cache while running, so we only skip those it was given
+        if (!inheritLoaded && ref.isSafe() && !ref.global().isLockedUnqueued())
         {
             Invariants.require(cache.isCommandsForKey());
             keys++;
