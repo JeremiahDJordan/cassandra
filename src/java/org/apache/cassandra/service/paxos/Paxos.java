@@ -677,6 +677,7 @@ public class Paxos
         consistencyForConsensus.validateForCas(metadata.keyspace, clientState);
         consistencyForCommit.validateForCasCommit(Keyspace.open(metadata.keyspace).getReplicationStrategy(), metadata.keyspace, clientState);
 
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(start);
         Ballot minimumBallot = null;
         int failedAttemptsDueToContention = 0;
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(metadata.keyspace);
@@ -689,7 +690,7 @@ public class Paxos
                 // read the current values and check they validate the conditions
                 Tracing.trace("Reading existing values for CAS precondition");
 
-                BeginResult begin = begin(proposeDeadline, readCommand, consistencyForConsensus,
+                BeginResult begin = begin(requestTime, proposeDeadline, readCommand, consistencyForConsensus,
                         true, minimumBallot, failedAttemptsDueToContention);
                 Participants participants = begin.participants;
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
@@ -1056,7 +1057,7 @@ public class Paxos
             while (true)
             {
                 // does the work of applying in-progress writes; throws UAE or timeout if it can't
-                final BeginResult begin = begin(deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
+                final BeginResult begin = begin(requestTime, deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
 
                 switch (PAXOS_VARIANT)
@@ -1171,7 +1172,8 @@ public class Paxos
      * @return the Paxos ballot promised by the replicas if no in-progress requests were seen and a quorum of
      * nodes have seen the mostRecentCommit.  Otherwise, return null.
      */
-    private static BeginResult begin(long deadline,
+    private static BeginResult begin(Dispatcher.RequestTime requestTime,
+                                     long deadline,
                                      SinglePartitionReadCommand query,
                                      ConsistencyLevel consistencyForConsensus,
                                      final boolean isWrite,
@@ -1264,7 +1266,7 @@ public class Paxos
                 case PROMISED: isPromised = true;
                 case READ_PERMITTED:
                 {
-                    BeginResult result = resolveBeginRead(prepare.success(), query, isPromised, failedAttemptsDueToContention);
+                    BeginResult result = resolveBeginRead(requestTime, prepare.success(), query, isPromised, failedAttemptsDueToContention);
                     if (result == null)
                     {
                         // we need to propose an empty update to linearize our short read, but only had read success
@@ -1362,14 +1364,15 @@ public class Paxos
      * linearizing the short read can be proposed.
      */
     @Nullable
-    private static BeginResult resolveBeginRead(PaxosPrepare.Success success,
+    private static BeginResult resolveBeginRead(Dispatcher.RequestTime requestTime,
+                                                PaxosPrepare.Success success,
                                                 SinglePartitionReadCommand query,
                                                 boolean isPromised,
                                                 int failedAttemptsDueToContention)
     {
         // We have received a quorum of promises (or read permissions) that have all witnessed the commit of the prior paxos
         // round's proposal (if any).
-        DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, new Dispatcher.RequestTime(query.creationTimeNanos()), QueryInfoTracker.ReadTracker.NOOP);
+        DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, requestTime, QueryInfoTracker.ReadTracker.NOOP);
         for (int i = 0 ; i < success.responses.size() ; ++i)
             resolver.preprocess(success.responses.get(i));
 
