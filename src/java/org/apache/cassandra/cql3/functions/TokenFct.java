@@ -36,7 +36,7 @@ public class TokenFct extends NativeScalarFunction
 
     public TokenFct(TableMetadata metadata)
     {
-        super("token", metadata.partitioner.getTokenValidator(), getKeyTypes(metadata));
+        super("token", metadata.partitioner.getTokenValidator().unwrap(), getKeyTypes(metadata));
         this.metadata = metadata;
     }
 
