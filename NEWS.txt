@@ -99,10 +99,17 @@ Upgrading
 ---------
     - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
       -Dcassandra.unsafe_boot_with_clustermetadata), Accord doesn't follow later changes of the schema and the
-      topology until its state is removed on all nodes. Before that, the replacement of a node fails, and after a
-      decommission the new owners can lack rows of these tables. Removing the state too early loses acknowledged
-      writes. nodetool cms dump and the start with a dump warn about it. See "Recovery of the cluster metadata" in the
-      documentation on operating Accord for the steps.
+      topology until its state is removed on all nodes. Before that, topology changes and some schema changes are
+      refused, see the next entry. Removing the state too early loses acknowledged writes. nodetool cms dump and the
+      start with a dump warn about it. See "Recovery of the cluster metadata" in the documentation on operating Accord
+      for the steps.
+      (CASSANDRA-XXXXX)
+    - In a cluster with Accord tables, nodetool decommission, removenode and move and the start of a joining or
+      replacing node wait until Accord on this node has caught up with the cluster metadata, and are refused if it
+      doesn't within accord.expire_epoch_wait (10 seconds). The same goes for schema changes that create an Accord
+      table, change the transactional mode of a table, or change the replication of a keyspace with Accord tables.
+      All of these are also refused if no member of the CMS answers within cms_await_timeout. nodetool assassinate isn't
+      refused, but says in the log if Accord is behind.
       (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
