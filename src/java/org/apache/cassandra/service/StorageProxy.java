@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import com.google.common.base.Preconditions;
@@ -458,7 +459,10 @@ public class StorageProxy implements StorageProxyMBean
 
                 Commit proposal = Commit.newProposal(ballot, proposalPair.left);
                 Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", ballot);
-                if (proposePaxos(proposal, replicaPlan, true, queryStartNanoTime))
+                // An empty update has no effect, so if only some of the replicas accepted it, we can just try again. It is
+                // proposed after a read, which can take longer than the timeout of a write, so its time starts here.
+                boolean isEmpty = proposal.update.isEmpty();
+                if (proposePaxos(proposal, replicaPlan, !isEmpty, isEmpty ? System.nanoTime() : queryStartNanoTime))
                 {
                     // We skip committing accepted updates when they are empty. This is an optimization which works
                     // because we also skip replaying those same empty update in beginAndRepairPaxos (see the longer
@@ -1722,6 +1726,7 @@ public class StorageProxy implements StorageProxyMBean
              : readRegular(group, consistencyLevel, queryStartNanoTime);
     }
 
+    @SuppressWarnings("resource") // the iterators are closed by the caller or by readFully
     private static PartitionIterator readWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState state, long queryStartNanoTime)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
@@ -1764,6 +1769,30 @@ public class StorageProxy implements StorageProxyMBean
                         start,
                         casReadMetrics,
                         updateProposer);
+
+                result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, queryStartNanoTime, !disableSerialReadLinearizability);
+
+                // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
+                // result is consumed (for short read protection or replica filtering protection). Another update could be
+                // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                if (result == null)
+                {
+                    AtomicReference<PartitionIterator> read = new AtomicReference<>();
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            state,
+                            System.nanoTime(),
+                            casReadMetrics,
+                            () -> {
+                                PartitionIterator rows = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, queryStartNanoTime);
+                                read.set(PartitionIterators.readFully(rows, command.nowInSec()));
+                                return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                            });
+                    result = read.get();
+                }
             }
             catch (WriteTimeoutException e)
             {
@@ -1773,8 +1802,6 @@ public class StorageProxy implements StorageProxyMBean
             {
                 throw new ReadFailureException(consistencyLevel, e.received, e.blockFor, false, e.failureReasonByEndpoint);
             }
-
-            result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, queryStartNanoTime);
         }
         catch (UnavailableException e)
         {
@@ -1897,6 +1924,15 @@ public class StorageProxy implements StorageProxyMBean
     private static PartitionIterator fetchRows(List<SinglePartitionReadCommand> commands, ConsistencyLevel consistencyLevel, long queryStartNanoTime)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        return fetchRows(commands, consistencyLevel, queryStartNanoTime, false);
+    }
+
+    /**
+     * @return the result, or null if {@code onlyIfDigestsMatch} is set and the digests of the replicas don't match
+     */
+    private static PartitionIterator fetchRows(List<SinglePartitionReadCommand> commands, ConsistencyLevel consistencyLevel, long queryStartNanoTime, boolean onlyIfDigestsMatch)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
         int cmdCount = commands.size();
 
         AbstractReadExecutor[] reads = new AbstractReadExecutor[cmdCount];
@@ -1926,7 +1962,9 @@ public class StorageProxy implements StorageProxyMBean
         // repair process by sending full data reads to all replicas we received responses from.
         for (int i=0; i<cmdCount; i++)
         {
-            reads[i].awaitResponses();
+            reads[i].awaitResponses(!onlyIfDigestsMatch);
+            if (!reads[i].isDone() && onlyIfDigestsMatch)
+                return null;
         }
 
         // read repair - if it looks like we may not receive enough full data responses to meet CL, send
