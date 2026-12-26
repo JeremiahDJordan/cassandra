@@ -103,6 +103,7 @@ extends SkipListMemtable        // to test framework
             return false;
 
         case VIEW_BUILD_STARTED:
+        case VIEW_BUILD_COMPLETED:
         case INDEX_BUILD_STARTED:
             // TODO: Figure out secondary indexes and views.
             return false;
