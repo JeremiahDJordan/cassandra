@@ -40,6 +40,7 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -82,7 +83,8 @@ public class CassandraDiskAnn
     @Nullable
     private final ProductQuantization pq;
     private final VectorCompression compression;
-    private final boolean pqUnitVectors;
+    /** Whether compressed vectors are compared by cosine, unless the query vector is zero. */
+    private final boolean canSwitchToCosine;
 
     private final ExplicitThreadLocal<GraphSearcherAccessManager> searchers;
 
@@ -112,6 +114,7 @@ public class CassandraDiskAnn
              var reader = pqFile.createReader())
         {
             reader.seek(pqSegmentOffset);
+            boolean pqUnitVectors;
             if (reader.readInt() == PQ_MAGIC)
             {
                 var version = PQVersion.values()[reader.readInt()];
@@ -153,6 +156,7 @@ public class CassandraDiskAnn
                     compression = VectorCompression.NO_COMPRESSION;
                 }
             }
+            canSwitchToCosine = pqUnitVectors && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT && pq != null && !canCompressToZero(pq);
         }
 
         SegmentMetadata.ComponentMetadata postingListsMetadata = this.componentMetadatas.get(IndexComponentType.POSTING_LISTS);
@@ -245,9 +249,11 @@ public class CassandraDiskAnn
             boolean switchedToCosine = false;
             if (features.contains(FeatureId.FUSED_PQ))
             {
-                var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
+                VectorSimilarityFunction sf = approximateSimilarityFunction(queryVector);
+                var asf = view.approximateScoreFunctionFor(queryVector, sf);
                 var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
                 ssp = new DefaultSearchScoreProvider(asf, rr);
+                switchedToCosine = sf != similarityFunction;
             }
             else if (compressedVectors == null)
             {
@@ -299,11 +305,21 @@ public class CassandraDiskAnn
         // unit vectors defined with dot product should switch to cosine similarity for compressed
         // comparisons, since the compression does not maintain unit length. Cosine is undefined for a
         // zero query vector, which dot product accepts.
-        return pqUnitVectors
-               && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT
-               && !VectorValidation.isEffectivelyZero(queryVector)
+        return canSwitchToCosine && !VectorValidation.isEffectivelyZero(queryVector)
                ? VectorSimilarityFunction.COSINE
                : similarityFunction;
+    }
+
+    /**
+     * A segment can reuse a codebook that was made for other vectors. If it has a centroid of zeros for each part of a
+     * vector, a vector can be compressed to zero, for which cosine is undefined.
+     */
+    private static boolean canCompressToZero(ProductQuantization pq)
+    {
+        VectorFloat<?> vector = VectorizationProvider.getInstance().getVectorTypeSupport().createFloatVector(pq.getOriginalDimension());
+        // the result has the centroids nearest to zero
+        pq.decode(pq.encode(vector), vector);
+        return VectorValidation.isEffectivelyZero(vector);
     }
 
     /**
