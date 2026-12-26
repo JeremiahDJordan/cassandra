@@ -92,8 +92,10 @@ public class AccordDecommission
     private static final String SKIP = "Use nodetool decommission --skip-accord-wait to leave without waiting, " +
                                        "after which Accord transactions can fail until the remaining nodes no longer need this one";
 
+    private static final String RESUME_MOVE = "Use nodetool move --resume to resume the move, or nodetool abortmove to abort it";
+
     /**
-     * The decommission of this node that waits for Accord at the moment, if any
+     * The decommission or move of this node that waits for Accord at the moment, if any
      */
     public static final AtomicReference<MultiStepOperation<?>> waiting = new AtomicReference<>();
 
@@ -159,20 +161,20 @@ public class AccordDecommission
     }
 
     /**
-     * To be called before the first step of the decommission. A node that gets back ranges refuses all requests for the
-     * epoch in which it lost them until this is retired, which needs its response to some of them.
+     * To be called before the first step of a decommission or a move. A node that gets back ranges refuses all requests
+     * for the epoch in which it lost them until this is retired, which needs its response to some of them.
      */
-    public static void prepareToMoveRanges(MultiStepOperation<?> decommission)
+    public static void prepareToMoveRanges(MultiStepOperation<?> operation)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         // the caller checks whether it was cancelled
-        if (!isRequired(metadata) || !decommission.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
+        if (!isRequired(metadata) || !operation.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
             return;
 
         TopologyManager topology = AccordService.instance().topology();
         awaitEpoch(topology, metadata.epoch.getEpoch());
         RegainingEpochRange regaining = topology.computeRegaining(AccordTopology.createAccordTopology(metadata),
-                                                                  AccordTopology.createAccordTopology(decommission.applyTo(metadata).success().metadata));
+                                                                  AccordTopology.createAccordTopology(operation.applyTo(metadata).success().metadata));
         if (regaining == null)
         {
             // the epoch can be retired here, but not yet on the nodes whose requests would be refused
@@ -222,7 +224,7 @@ public class AccordDecommission
     {
         Future<Void> caughtUp = AccordService.toFuture(topology.await(epoch, null));
         if (!caughtUp.awaitThrowUncheckedOnInterrupt(AccordService.instance().agent().expireEpochWait(NANOSECONDS), NANOSECONDS))
-            throw new IllegalStateException(String.format("Accord is at epoch %d and has not caught up with epoch %d of the cluster metadata. Resume when it has. %s.", topology.epoch(), epoch, SKIP));
+            throw new IllegalStateException(String.format("Accord is at epoch %d and has not caught up with epoch %d of the cluster metadata. Resume when it has. %s.", topology.epoch(), epoch, wayOut()));
         caughtUp.rethrowIfFailed();
     }
 
@@ -242,7 +244,7 @@ public class AccordDecommission
             {
                 stale = currentStale;
                 // the progress of a request is lost when it times out, so this does not use the timeout for a single sync point
-                applied = AccordService.toFuture(node.durability().sync("Decommission", ExclusiveSyncPoint, TxnId.minForEpoch(epoch), topology.current().ranges(),
+                applied = AccordService.toFuture(node.durability().sync("Range movement", ExclusiveSyncPoint, TxnId.minForEpoch(epoch), topology.current().ranges(),
                                                                         null, null, NoLocal, All, UnknownReadable, 1L, TimeUnit.HOURS));
             }
 
@@ -262,7 +264,7 @@ public class AccordDecommission
             if (!unable.isEmpty())
                 throw new IllegalStateException(String.format("Accord replicas have not applied all transactions from before epoch %d. %s", epoch, describe(metadata, shards, unable)));
             logger.info("Accord replicas have not applied all transactions from before epoch {} yet, still waiting. Nodes that are down or have left: {}. " +
-                        "To stop waiting restart this node, then resume or abort the decommission.", epoch, stillUnable);
+                        "To stop waiting restart this node, then resume or abort the operation.", epoch, stillUnable);
             unable = stillUnable;
         }
     }
@@ -309,7 +311,7 @@ public class AccordDecommission
                 return down;
 
             if (nanoTime() >= deadline)
-                throw new IllegalStateException(String.format("%s did not confirm that they have retired earlier Accord epochs. Resume when they respond. %s.", unconfirmed, SKIP));
+                throw new IllegalStateException(String.format("%s did not confirm that they have retired earlier Accord epochs. Resume when they respond. %s.", unconfirmed, wayOut()));
 
             logger.info("{} did not confirm that they have retired earlier Accord epochs, trying again", unconfirmed);
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
@@ -449,7 +451,13 @@ public class AccordDecommission
                          "and try again once the newest epochs are ready in system_views.accord_epochs on every node. " +
                          "If a node has just restarted, try again after a minute";
         }
-        return String.format("Accord needs a response from nodes %s, which are down, have left or are marked stale. %s. %s.", nodes, remedy, SKIP);
+        return String.format("Accord needs a response from nodes %s, which are down, have left or are marked stale. %s. %s.", nodes, remedy, wayOut());
+    }
+
+    private static String wayOut()
+    {
+        MultiStepOperation<?> operation = waiting.get();
+        return operation != null && operation.kind() == MultiStepOperation.Kind.MOVE ? RESUME_MOVE : SKIP;
     }
 
     private static InetAddressAndPort self()
