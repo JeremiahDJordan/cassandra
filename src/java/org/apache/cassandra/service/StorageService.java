@@ -3553,6 +3553,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void shutdownNetworking()
     {
         shutdownClientServers();
+        // before the transfer, which can take long, as a restart would join the ring again without this state
+        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
+        transferRemainingHints();
         Gossiper.instance.stop();
         try
         {
@@ -3564,10 +3567,36 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
 
         Stage.shutdownNow();
-        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
         transientMode = Optional.of(Mode.DECOMMISSIONED);
         logger.info("{}", Mode.DECOMMISSIONED);
         // let op be responsible for killing the process
+    }
+
+    /**
+     * Transfers the hints that were written after {@link #streamHints()}, as this node coordinates writes until its
+     * client servers are stopped. It has left the ring already, so a failure is only logged.
+     */
+    private void transferRemainingHints()
+    {
+        if (!DatabaseDescriptor.getTransferHintsOnDecommission() || !DatabaseDescriptor.hintedHandoffEnabled())
+            return;
+
+        try
+        {
+            // writes in flight are hinted when their callbacks expire, which is checked every getMinRpcTimeout() / 2
+            long delay = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS)
+                         + Math.max(DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS),
+                                    DatabaseDescriptor.getCounterWriteRpcTimeout(MILLISECONDS));
+            logger.info("waiting {} ms for writes in flight before streaming remaining hints to other nodes", delay);
+            Uninterruptibles.sleepUninterruptibly(delay, MILLISECONDS);
+            logger.info("streaming remaining hints to other nodes");
+            streamHints().get();
+        }
+        catch (Exception e)
+        {
+            logger.error("Failed to transfer the hints written during the decommission; " +
+                         "run a full repair, as the replicas they are for lack these writes", e);
+        }
     }
 
     public Future<?> streamHints()
