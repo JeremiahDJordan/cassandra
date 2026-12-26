@@ -59,6 +59,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.service.accord.AccordDataStore;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.TimeOnlyRequestBookkeeping.LatencyRequestBookkeeping;
@@ -274,30 +275,38 @@ public class CassandraStreamReceiver implements StreamReceiver
         txn.finish();
     }
 
+    private void awaitEarlierTransactions(Ranges accordRanges)
+    {
+        IAccordService accordService = AccordService.instance();
+        long startedAtNanos = nanoTime();
+        long timeoutNanos = DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos();
+        long deadlineNanos = startedAtNanos + timeoutNanos;
+        try
+        {
+            // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
+            AccordService.getBlocking(accordService.maxConflict(accordRanges)
+                                                   .flatMap(min -> accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, timeoutNanos, NANOSECONDS).chain())
+                                      , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair.tableOrKeyspaceMetric()), startedAtNanos, deadlineNanos);
+        }
+        catch (RuntimeException e)
+        {
+            abort();
+            throw new RuntimeException(String.format("Could not add the streamed data of %s.%s, as Accord could not apply the earlier transactions of %s. " +
+                                                     "This needs a quorum of the replicas, and this node must have fetched the ranges for Accord ('Completed bootstrap of' in its log), " +
+                                                     "within accord.range_syncpoint_timeout. Repair the ranges again once both are the case.",
+                                                     cfs.getKeyspaceName(), cfs.getTableName(), ranges), e);
+        }
+    }
+
     @Override
     public void finished()
     {
         if (session.streamOperation().requiresBarrierTransaction() && cfs.metadata().requiresAccordSupport())
         {
-            IAccordService accordService = AccordService.instance();
-            Ranges accordRanges = AccordTopology.toAccordRanges(cfs.getTableId(), ranges);
-            long startedAtNanos = nanoTime();
-            long timeoutNanos = DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos();
-            long deadlineNanos = startedAtNanos + timeoutNanos;
-            try
-            {
-                // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
-                AccordService.getBlocking(accordService.maxConflict(accordRanges)
-                                                       .flatMap(min -> accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, timeoutNanos, NANOSECONDS).chain())
-                                          , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair.tableOrKeyspaceMetric()), startedAtNanos, deadlineNanos);
-            }
-            catch (RuntimeException e)
-            {
-                abort();
-                throw new RuntimeException(String.format("Could not add the streamed data of %s.%s, as Accord could not apply the earlier transactions of %s. " +
-                                                         "This needs a quorum of the replicas within accord.range_syncpoint_timeout. Repair the ranges again once it is available.",
-                                                         cfs.getKeyspaceName(), cfs.getTableName(), ranges), e);
-            }
+            // Accord doesn't apply transactions of these before their repair has finished, so waiting would never end
+            Ranges accordRanges = AccordTopology.toAccordRanges(cfs.getTableId(), ranges).without(AccordDataStore.syncing());
+            if (!accordRanges.isEmpty())
+                awaitEarlierTransactions(accordRanges);
         }
 
         // decided when all files are received, as a view or CDC can be added to the table while they are streamed

@@ -22,6 +22,7 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -32,6 +33,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertEquals;
 
 @RequiresClusterMetadataService
 public class AccordStreamBarrierTest extends TestBaseImpl
@@ -67,6 +69,41 @@ public class AccordStreamBarrierTest extends TestBaseImpl
             cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().success();
             assertRows(cluster.get(3).executeInternal(SELECT), row(1, 1));
         }
+    }
+
+    /**
+     * The repair that a higher replication factor needs, while Accord still fetches the data of the new replicas
+     */
+    @Test
+    public void testRepairOfNewReplicaWaitsForAccord() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                             .set("accord.range_syncpoint_timeout", "10s")
+                                                             .set("accord.retry_bootstrap", "1s"))
+                                           .start(), 2))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
+            for (int k = 0; k < 20; k++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, 1)"), ConsistencyLevel.QUORUM, k);
+            Util.spinAssertEquals(40, () -> rows(cluster), 30);
+
+            IMessageFilters.Filter fetch = cluster.filters().verbs(Verb.ACCORD_FETCH_DATA_REQ.id).drop();
+            cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}"));
+            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().failure();
+            assertEquals(40, rows(cluster));
+
+            fetch.off();
+            Util.spinAssertEquals(60, () -> rows(cluster), 60);
+        }
+    }
+
+    private static int rows(Cluster cluster)
+    {
+        int rows = 0;
+        for (int i = 1; i <= cluster.size(); i++)
+            rows += cluster.get(i).executeInternal(SELECT).length;
+        return rows;
     }
 
     private static int filesOnDisk()
