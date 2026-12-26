@@ -30,6 +30,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL;
@@ -125,6 +126,75 @@ public class AccordFilteringReadTest extends TestBaseImpl
         Uninterruptibles.sleepUninterruptibly(3, TimeUnit.SECONDS);
 
         assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table, ConsistencyLevel.QUORUM));
+    }
+
+    @Test
+    public void testTransactionWithIndexes()
+    {
+        String table = createIndexedTable("indexed", " WITH transactional_mode = 'full'");
+        insertRowsMatchingOneOrBothColumns(table);
+        assertOnlyRowsMatchingBothColumns(table);
+    }
+
+    /**
+     * The transaction reads from a quorum, whose replicas all return the rows that match one of the columns too, as these
+     * haven't been repaired.
+     */
+    @Test
+    public void testTransactionWithIndexesOnMigratingTable()
+    {
+        String table = createIndexedTable("indexed_migrating", "");
+        migrateKey("indexed_migrating");
+        insertRowsMatchingOneOrBothColumns(table);
+        assertOnlyRowsMatchingBothColumns(table);
+    }
+
+    /**
+     * The replicas have to be asked for more rows, as the first one that they return matches only one of the columns. The
+     * values of the other row are on different replicas.
+     */
+    @Test
+    public void testLimitWithValuesOnDifferentReplicas()
+    {
+        String table = createIndexedTable("indexed_limited", "");
+        migrateKey("indexed_limited");
+        for (int node = 1; node <= 3; node++)
+        {
+            cluster.get(node).executeInternal("INSERT INTO " + table + " (k, c, a) VALUES (1, 1, 1)");
+            cluster.get(node).executeInternal("INSERT INTO " + table + " (k, c, " + (node == 1 ? "a" : "b") + ") VALUES (1, 2, 1)");
+        }
+
+        String select = "SELECT c FROM " + table + " WHERE k = 1 AND a = 1 AND b = 1";
+        for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, SERIAL })
+            assertRows(executeTransaction(select + " LIMIT 1", cl), row(2));
+    }
+
+    private static String createIndexedTable(String name, String options)
+    {
+        String table = KEYSPACE + '.' + name;
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, a int, b int, d int, PRIMARY KEY (k, c))" + options);
+        for (String column : new String[]{ "a", "b" })
+            cluster.schemaChange("CREATE INDEX ON " + table + '(' + column + ") USING 'sai'");
+        SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+        return table;
+    }
+
+    private static void insertRowsMatchingOneOrBothColumns(String table)
+    {
+        int[][] rows = { { 1, 1, 2 }, { 2, 1, 1 }, { 3, 2, 1 }, { 4, 1, 1 } };
+        for (int[] row : rows)
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, a, b, d) VALUES (1, ?, ?, ?, ?)", ALL, row[0], row[1], row[2], row[0]);
+    }
+
+    private static void assertOnlyRowsMatchingBothColumns(String table)
+    {
+        String select = "SELECT c FROM " + table + " WHERE k = 1 AND a = 1 AND ";
+        for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM, SERIAL })
+        {
+            assertRows(executeTransaction(select + "b = 1", cl), row(2), row(4));
+            assertRows(executeTransaction(select + "b = 1 LIMIT 1", cl), row(2));
+            assertRows(executeTransaction(select + "d > 1 ALLOW FILTERING", cl), row(2), row(4));
+        }
     }
 
     /**

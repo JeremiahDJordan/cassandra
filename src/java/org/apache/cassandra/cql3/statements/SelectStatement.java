@@ -499,6 +499,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                         PotentialTxnConflicts.DISALLOW);
     }
 
+    /**
+     * The read of a transaction, which Accord executes by partition key whatever its filter
+     */
+    ReadQuery getQueryForTransaction(QueryOptions options)
+    {
+        // While the table is migrated, Accord reads from a quorum whatever the consistency level is
+        if (table.params.transactionalMigrationFrom.isMigrating())
+            options = QueryOptions.withConsistencyLevel(options, options.getSerialConsistency());
+
+        ClientState state = ClientState.forInternalCalls();
+        ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
+        RowFilter rowFilter = getRowFilter(options, state);
+        DataLimits limit = getDataLimits(getLimit(options), getPerPartitionLimit(options), getAggregationSpec(options));
+        return getSliceCommands(options, state, columnFilter, rowFilter, limit, 0, PotentialTxnConflicts.DISALLOW);
+    }
+
     public ReadQuery getQuery(QueryOptions options,
                               ClientState state,
                               ColumnFilter columnFilter,
