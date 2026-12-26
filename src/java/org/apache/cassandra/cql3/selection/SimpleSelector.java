@@ -220,7 +220,8 @@ public final class SimpleSelector extends Selector
     @Override
     public Selector copy()
     {
-        return new SimpleSelector(column, idx, masker == null, ProtocolVersion.CURRENT);
+        // the rows are grouped by the real values
+        return new SimpleSelector(column, idx, true, ProtocolVersion.CURRENT);
     }
 
     @Override
