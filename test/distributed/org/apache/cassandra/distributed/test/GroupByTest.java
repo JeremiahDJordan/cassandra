@@ -18,12 +18,16 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.IOException;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.concurrent.Callable;
 
 import com.google.common.collect.Iterators;
+import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.Row;
@@ -41,7 +45,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
-import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
@@ -51,6 +54,7 @@ import org.apache.cassandra.service.reads.ShortReadProtection;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -58,29 +62,63 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class GroupByTest extends TestBaseImpl
 {
+    private static Cluster twoNodes;
+    private static Cluster threeNodes;
+
+    @BeforeClass
+    public static void setupClusters() throws IOException
+    {
+        twoNodes = Cluster.build(2)
+                          .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)
+                                                      .set("user_defined_functions_enabled", "true"))
+                          .start();
+        threeNodes = Cluster.build(3).start();
+    }
+
+    @AfterClass
+    public static void closeClusters()
+    {
+        // in reverse order, as each cluster restores the uncaught exception handler that it found when it started
+        try
+        {
+            if (threeNodes != null)
+                threeNodes.close();
+        }
+        finally
+        {
+            if (twoNodes != null)
+                twoNodes.close();
+        }
+    }
+
+    @After
+    public void dropKeyspace()
+    {
+        twoNodes.schemaChange(withKeyspace("DROP KEYSPACE IF EXISTS %s"));
+        threeNodes.schemaChange(withKeyspace("DROP KEYSPACE IF EXISTS %s"));
+    }
+
     @Test
     public void groupByWithDeletesAndSrpOnPartitions() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).withConfig((cfg) -> cfg.set("user_defined_functions_enabled", "true")).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck text, PRIMARY KEY (pk, ck))"));
+        initFunctions(cluster);
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (1, '1') USING TIMESTAMP 0"));
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (2, '2') USING TIMESTAMP 0"));
+        cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='0'"));
+
+        cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '0') USING TIMESTAMP 0"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=1 AND ck='1'"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=2 AND ck='2'"));
+
+        for (String limitClause : new String[]{ "", "LIMIT 1", "LIMIT 10", "PER PARTITION LIMIT 1", "PER PARTITION LIMIT 10" })
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck text, PRIMARY KEY (pk, ck))"));
-            initFunctions(cluster);
-            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (1, '1') USING TIMESTAMP 0"));
-            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (2, '2') USING TIMESTAMP 0"));
-            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='0'"));
-
-            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '0') USING TIMESTAMP 0"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=1 AND ck='1'"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=2 AND ck='2'"));
-
-            for (String limitClause : new String[]{ "", "LIMIT 1", "LIMIT 10", "PER PARTITION LIMIT 1", "PER PARTITION LIMIT 10" })
+            String query = withKeyspace("SELECT concat(ck) FROM %s.tbl GROUP BY pk " + limitClause);
+            for (int i = 1; i <= 4; i++)
             {
-                String query = withKeyspace("SELECT concat(ck) FROM %s.tbl GROUP BY pk " + limitClause);
-                for (int i = 1; i <= 4; i++)
-                {
-                    Iterator<Object[]> rows = cluster.coordinator(2).executeWithPaging(query, ConsistencyLevel.ALL, i);
-                    assertRows(Iterators.toArray(rows, Object[].class));
-                }
+                Iterator<Object[]> rows = cluster.coordinator(2).executeWithPaging(query, ConsistencyLevel.ALL, i);
+                assertRows(Iterators.toArray(rows, Object[].class));
             }
         }
     }
@@ -88,26 +126,24 @@ public class GroupByTest extends TestBaseImpl
     @Test
     public void groupByWithDeletesAndSrpOnRows() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).withConfig((cfg) -> cfg.set("user_defined_functions_enabled", "true")).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck text, PRIMARY KEY (pk, ck))"));
+        initFunctions(cluster);
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '1') USING TIMESTAMP 0"));
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '2') USING TIMESTAMP 0"));
+        cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='0'"));
+
+        cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '0') USING TIMESTAMP 0"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='1'"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='2'"));
+
+        for (String limitClause : new String[]{ "", "LIMIT 1", "LIMIT 10", "PER PARTITION LIMIT 1", "PER PARTITION LIMIT 10" })
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck text, PRIMARY KEY (pk, ck))"));
-            initFunctions(cluster);
-            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '1') USING TIMESTAMP 0"));
-            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '2') USING TIMESTAMP 0"));
-            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='0'"));
-
-            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, '0') USING TIMESTAMP 0"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='1'"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck='2'"));
-
-            for (String limitClause : new String[]{ "", "LIMIT 1", "LIMIT 10", "PER PARTITION LIMIT 1", "PER PARTITION LIMIT 10" })
+            String query = withKeyspace("SELECT concat(ck) FROM %s.tbl GROUP BY pk " + limitClause);
+            for (int i = 1; i <= 4; i++)
             {
-                String query = withKeyspace("SELECT concat(ck) FROM %s.tbl GROUP BY pk " + limitClause);
-                for (int i = 1; i <= 4; i++)
-                {
-                    Iterator<Object[]> rows = cluster.coordinator(2).executeWithPaging(query, ConsistencyLevel.ALL, i);
-                    assertRows(Iterators.toArray(rows, Object[].class));
-                }
+                Iterator<Object[]> rows = cluster.coordinator(2).executeWithPaging(query, ConsistencyLevel.ALL, i);
+                assertRows(Iterators.toArray(rows, Object[].class));
             }
         }
     }
@@ -115,63 +151,59 @@ public class GroupByTest extends TestBaseImpl
     @Test
     public void groupByWithLimitAfterRangeTombstone() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, PRIMARY KEY (pk, ck0, ck1)) WITH read_repair = 'NONE'"));
+        ICoordinator coordinator = cluster.coordinator(1);
+
+        // a range tombstone on both nodes
+        coordinator.execute(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND ck0 > 2"), ConsistencyLevel.ALL);
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (1, 1, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (1, 3, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
+
+        // a range tombstone on one node only
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (2, 1, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
+        cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 2 AND ck0 = 2"));
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (2, 2, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
+
+        for (int pk = 1; pk <= 2; pk++)
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, PRIMARY KEY (pk, ck0, ck1)) WITH read_repair = 'NONE'"));
-            ICoordinator coordinator = cluster.coordinator(1);
-
-            // a range tombstone on both nodes
-            coordinator.execute(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND ck0 > 2"), ConsistencyLevel.ALL);
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (1, 1, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (1, 3, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
-
-            // a range tombstone on one node only
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (2, 1, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
-            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 2 AND ck0 = 2"));
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1) VALUES (2, 2, 1) USING TIMESTAMP 3"), ConsistencyLevel.ALL);
-
-            for (int pk = 1; pk <= 2; pk++)
+            int ck0 = pk == 1 ? 3 : 2;
+            for (int pageSize = 1; pageSize <= 4; pageSize++)
             {
-                int ck0 = pk == 1 ? 3 : 2;
-                for (int pageSize = 1; pageSize <= 4; pageSize++)
-                {
-                    assertRows(coordinator.executeWithPaging(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0"),
-                                                             ConsistencyLevel.ALL, pageSize, pk),
-                               row(pk, 1, 1), row(pk, ck0, 1));
-                    assertRows(coordinator.executeWithPaging(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0 LIMIT 1"),
-                                                             ConsistencyLevel.ALL, pageSize, pk),
-                               row(pk, 1, 1));
-                }
-                assertRows(coordinator.execute(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0 LIMIT 1"),
-                                               ConsistencyLevel.ALL, pk),
+                assertRows(coordinator.executeWithPaging(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0"),
+                                                         ConsistencyLevel.ALL, pageSize, pk),
+                           row(pk, 1, 1), row(pk, ck0, 1));
+                assertRows(coordinator.executeWithPaging(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0 LIMIT 1"),
+                                                         ConsistencyLevel.ALL, pageSize, pk),
                            row(pk, 1, 1));
             }
+            assertRows(coordinator.execute(withKeyspace("SELECT pk, ck0, ck1 FROM %s.tbl WHERE pk = ? GROUP BY pk, ck0 LIMIT 1"),
+                                           ConsistencyLevel.ALL, pk),
+                       row(pk, 1, 1));
         }
     }
 
     @Test
     public void groupByWithSrpAfterRangeTombstone() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(3).start()))
+        Cluster cluster = init(threeNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
+                                          "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
+
+        // on node 2, the row that ends group (1, 2) follows the opening bound of a range tombstone, and node 3 has
+        // a newer deletion of group (1, 2)
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 1 WHERE pk = 1 AND ck0 = 3"));
+        for (int i = 2; i <= 3; i++)
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 2"));
+        cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 2, 2, 0) USING TIMESTAMP 3"));
+        cluster.get(3).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 4 WHERE pk = 1 AND ck0 = 2 AND ck1 = 2"));
+
+        for (String limit : new String[]{ "", "PER PARTITION LIMIT 1", "LIMIT 1" })
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
-                                              "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
-
-            // on node 2, the row that ends group (1, 2) follows the opening bound of a range tombstone, and node 3 has
-            // a newer deletion of group (1, 2)
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 1 WHERE pk = 1 AND ck0 = 3"));
-            for (int i = 2; i <= 3; i++)
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 2"));
-            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 2, 2, 0) USING TIMESTAMP 3"));
-            cluster.get(3).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 4 WHERE pk = 1 AND ck0 = 2 AND ck1 = 2"));
-
-            for (String limit : new String[]{ "", "PER PARTITION LIMIT 1", "LIMIT 1" })
-            {
-                String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl GROUP BY pk, ck0 " + limit);
-                assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL), row(1, 3, 1L));
-                for (int pageSize = 1; pageSize <= 4; pageSize++)
-                    assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 3, 1L));
-            }
+            String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl GROUP BY pk, ck0 " + limit);
+            assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL), row(1, 3, 1L));
+            for (int pageSize = 1; pageSize <= 4; pageSize++)
+                assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 3, 1L));
         }
     }
 
@@ -191,52 +223,48 @@ public class GroupByTest extends TestBaseImpl
 
     private void testGroupByWithLimitAndRangeTombstoneOnSomeReplicas(String deletion) throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(3).start()))
+        Cluster cluster = init(threeNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
+                                          "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
+
+        // nodes 1 and 3 delete row (1, 3, 1) of node 2 with a range tombstone that covers rows (1, 3, 1) and
+        // (1, 4, 0), and row (1, 4, 0) is newer
+        for (int i : new int[]{ 1, 3 })
+            cluster.get(i).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND " + deletion));
+        for (int i = 1; i <= 3; i++)
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
-                                              "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
-
-            // nodes 1 and 3 delete row (1, 3, 1) of node 2 with a range tombstone that covers rows (1, 3, 1) and
-            // (1, 4, 0), and row (1, 4, 0) is newer
-            for (int i : new int[]{ 1, 3 })
-                cluster.get(i).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND " + deletion));
-            for (int i = 1; i <= 3; i++)
-            {
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 3"));
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 0, 0) USING TIMESTAMP 3"));
-            }
-            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 1, 0) USING TIMESTAMP 1"));
-
-            String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl WHERE pk = 1 GROUP BY pk, ck0");
-            assertRows(cluster.coordinator(1).execute(query + " LIMIT 1", ConsistencyLevel.ALL), row(1, 3, 1L));
-            for (int pageSize = 1; pageSize <= 3; pageSize++)
-                assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 3, 1L), row(1, 4, 1L));
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 3"));
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 0, 0) USING TIMESTAMP 3"));
         }
+        cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 1, 0) USING TIMESTAMP 1"));
+
+        String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl WHERE pk = 1 GROUP BY pk, ck0");
+        assertRows(cluster.coordinator(1).execute(query + " LIMIT 1", ConsistencyLevel.ALL), row(1, 3, 1L));
+        for (int pageSize = 1; pageSize <= 3; pageSize++)
+            assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 3, 1L), row(1, 4, 1L));
     }
 
     @Test
     public void groupByWithPagingInReverseOrderAfterRangeTombstoneOnSomeReplicas() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(3).start()))
-        {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
-                                              "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
+        Cluster cluster = init(threeNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck0 int, ck1 int, v int, PRIMARY KEY (pk, ck0, ck1)) " +
+                                          "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
 
-            // nodes 1 and 3 delete row (1, 4, 0) of node 2 with a range tombstone, so the second page of group (1, 4)
-            // has no row of theirs before row (1, 3, 0)
-            for (int i = 1; i <= 3; i++)
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 0, 0) USING TIMESTAMP 1"));
-            for (int i : new int[]{ 1, 3 })
-                cluster.get(i).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND ck0 > 2"));
-            for (int i : new int[]{ 1, 2 })
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 1, 0) USING TIMESTAMP 3"));
-            for (int i = 1; i <= 3; i++)
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 4"));
+        // nodes 1 and 3 delete row (1, 4, 0) of node 2 with a range tombstone, so the second page of group (1, 4)
+        // has no row of theirs before row (1, 3, 0)
+        for (int i = 1; i <= 3; i++)
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 0, 0) USING TIMESTAMP 1"));
+        for (int i : new int[]{ 1, 3 })
+            cluster.get(i).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 1 AND ck0 > 2"));
+        for (int i : new int[]{ 1, 2 })
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 4, 1, 0) USING TIMESTAMP 3"));
+        for (int i = 1; i <= 3; i++)
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck0, ck1, v) VALUES (1, 3, 0, 0) USING TIMESTAMP 4"));
 
-            String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl WHERE pk = 1 GROUP BY pk, ck0 ORDER BY ck0 DESC");
-            for (int pageSize = 1; pageSize <= 3; pageSize++)
-                assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 4, 1L), row(1, 3, 1L));
-        }
+        String query = withKeyspace("SELECT pk, ck0, count(*) FROM %s.tbl WHERE pk = 1 GROUP BY pk, ck0 ORDER BY ck0 DESC");
+        for (int pageSize = 1; pageSize <= 3; pageSize++)
+            assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 4, 1L), row(1, 3, 1L));
     }
 
     @Test
@@ -341,82 +369,76 @@ public class GroupByTest extends TestBaseImpl
     @Test
     public void groupByWithPerPartitionLimitAndSrpOnPartitionWithOnlyRangeTombstones() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'"));
+        // partition 2 comes before partition 4 in token order
+        for (int i = 1; i <= 2; i++)
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'"));
-            // partition 2 comes before partition 4 in token order
-            for (int i = 1; i <= 2; i++)
-            {
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck, v) VALUES (2, 2, 1) USING TIMESTAMP 0"));
-                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck, v) VALUES (2, 5, 1) USING TIMESTAMP 0"));
-            }
-            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 4 AND ck < 1"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 1 WHERE pk = 4 AND ck < 2"));
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck, v) VALUES (2, 2, 1) USING TIMESTAMP 0"));
+            cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, ck, v) VALUES (2, 5, 1) USING TIMESTAMP 0"));
+        }
+        cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = 4 AND ck < 1"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 1 WHERE pk = 4 AND ck < 2"));
 
-            for (String filter : new String[]{ "", "WHERE v = 1 " })
-            {
-                String query = withKeyspace("SELECT pk, ck, count(*) FROM %s.tbl " + filter + "GROUP BY pk, ck PER PARTITION LIMIT 1 LIMIT 2" +
-                                            (filter.isEmpty() ? "" : " ALLOW FILTERING"));
-                assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL), row(2, 2, 1L));
-                for (int i = 1; i <= 4; i++)
-                    assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, i), row(2, 2, 1L));
-            }
+        for (String filter : new String[]{ "", "WHERE v = 1 " })
+        {
+            String query = withKeyspace("SELECT pk, ck, count(*) FROM %s.tbl " + filter + "GROUP BY pk, ck PER PARTITION LIMIT 1 LIMIT 2" +
+                                        (filter.isEmpty() ? "" : " ALLOW FILTERING"));
+            assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL), row(2, 2, 1L));
+            for (int i = 1; i <= 4; i++)
+                assertRows(cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, i), row(2, 2, 1L));
         }
     }
 
     @Test
     public void testGroupByWithAggregatesAndPaging() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).withConfig((cfg) -> cfg.set("user_defined_functions_enabled", "true")).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v1 text, v2 text, v3 text, primary key (pk, ck))"));
+        initFunctions(cluster);
+
+        cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,1,'1','1','1')"), ConsistencyLevel.ALL);
+        cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,2,'2','2','2')"), ConsistencyLevel.ALL);
+        cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,3,'3','3','3')"), ConsistencyLevel.ALL);
+
+        for (int i = 1; i <= 4; i++)
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, v1 text, v2 text, v3 text, primary key (pk, ck))"));
-            initFunctions(cluster);
+            assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select concat(v1), concat(v2), concat(v3) from %s.tbl where pk = 1 group by pk"),
+                                                                ConsistencyLevel.ALL, i),
+                       row("_ 1 2 3", "_ 1 2 3", "_ 1 2 3"));
 
-            cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,1,'1','1','1')"), ConsistencyLevel.ALL);
-            cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,2,'2','2','2')"), ConsistencyLevel.ALL);
-            cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (pk, ck, v1, v2, v3) values (1,3,'3','3','3')"), ConsistencyLevel.ALL);
+            assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select concat(v1), concat(v2), concat(v3) from %s.tbl where pk = 1 group by pk limit 1"),
+                                                                ConsistencyLevel.ALL, i),
+                       row("_ 1 2 3", "_ 1 2 3", "_ 1 2 3"));
 
-            for (int i = 1; i <= 4; i++)
-            {
-                assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select concat(v1), concat(v2), concat(v3) from %s.tbl where pk = 1 group by pk"),
-                                                                    ConsistencyLevel.ALL, i),
-                           row("_ 1 2 3", "_ 1 2 3", "_ 1 2 3"));
-
-                assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select concat(v1), concat(v2), concat(v3) from %s.tbl where pk = 1 group by pk limit 1"),
-                                                                    ConsistencyLevel.ALL, i),
-                           row("_ 1 2 3", "_ 1 2 3", "_ 1 2 3"));
-
-                assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select * from %s.tbl where pk = 1 group by pk"),
-                                                                    ConsistencyLevel.ALL, i),
-                           row(1, 1, "1", "1", "1"));
-            }
+            assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("select * from %s.tbl where pk = 1 group by pk"),
+                                                                ConsistencyLevel.ALL, i),
+                       row(1, 1, "1", "1", "1"));
         }
     }
 
     @Test
     public void testGroupWithDeletesAndPaging() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).withConfig(cfg -> cfg.with(Feature.GOSSIP, NETWORK, NATIVE_PROTOCOL)).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, PRIMARY KEY (pk, ck))"));
+        ICoordinator coordinator = cluster.coordinator(1);
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, 0)"), ConsistencyLevel.ALL);
+        coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (1, 1)"), ConsistencyLevel.ALL);
+
+        cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck=0"));
+        cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=1 AND ck=1"));
+        String query = withKeyspace("SELECT * FROM %s.tbl GROUP BY pk");
+        Iterator<Object[]> rows = coordinator.executeWithPaging(query, ConsistencyLevel.ALL, 1);
+        assertRows(Iterators.toArray(rows, Object[].class));
+
+        try (com.datastax.driver.core.Cluster c = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1").build();
+             Session session = c.connect())
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int, ck int, PRIMARY KEY (pk, ck))"));
-            ICoordinator coordinator = cluster.coordinator(1);
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (0, 0)"), ConsistencyLevel.ALL);
-            coordinator.execute(withKeyspace("INSERT INTO %s.tbl (pk, ck) VALUES (1, 1)"), ConsistencyLevel.ALL);
-
-            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=0 AND ck=0"));
-            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.tbl WHERE pk=1 AND ck=1"));
-            String query = withKeyspace("SELECT * FROM %s.tbl GROUP BY pk");
-            Iterator<Object[]> rows = coordinator.executeWithPaging(query, ConsistencyLevel.ALL, 1);
-            assertRows(Iterators.toArray(rows, Object[].class));
-
-            try (com.datastax.driver.core.Cluster c = com.datastax.driver.core.Cluster.builder().addContactPoint("127.0.0.1").build();
-                 Session session = c.connect())
-            {
-                SimpleStatement stmt = new SimpleStatement(withKeyspace("select * from %s.tbl where pk = 1 group by pk"));
-                stmt.setFetchSize(1);
-                Iterator<Row> rs = session.execute(stmt).iterator();
-                Assert.assertFalse(rs.hasNext());
-            }
+            SimpleStatement stmt = new SimpleStatement(withKeyspace("select * from %s.tbl where pk = 1 group by pk"));
+            stmt.setFetchSize(1);
+            Iterator<Row> rs = session.execute(stmt).iterator();
+            Assert.assertFalse(rs.hasNext());
         }
     }
 
@@ -427,104 +449,100 @@ public class GroupByTest extends TestBaseImpl
     @Test
     public void testGroupByWithFilteringOnTableWithCollection() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(2).withConfig(cfg -> cfg.with(Feature.GOSSIP, NETWORK)).start()))
+        Cluster cluster = init(twoNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.filtered (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck))"));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.indexed (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck))"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.indexed(v) USING 'sai'"));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.no_clustering (pk int PRIMARY KEY, v int, s set<int>)"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+
+        ICoordinator coordinator = cluster.coordinator(1);
+        for (int pk = 0; pk < 4; pk++)
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.filtered (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck))"));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.indexed (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck))"));
-            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.indexed(v) USING 'sai'"));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.no_clustering (pk int PRIMARY KEY, v int, s set<int>)"));
-            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
-
-            ICoordinator coordinator = cluster.coordinator(1);
-            for (int pk = 0; pk < 4; pk++)
+            for (int ck = 0; ck < 2; ck++)
             {
-                for (int ck = 0; ck < 2; ck++)
-                {
-                    coordinator.execute(withKeyspace("INSERT INTO %s.filtered (pk, ck, v, s) VALUES (?, ?, 1, {1})"), ConsistencyLevel.ALL, pk, ck);
-                    coordinator.execute(withKeyspace("INSERT INTO %s.indexed (pk, ck, v, s) VALUES (?, ?, 1, {1})"), ConsistencyLevel.ALL, pk, ck);
-                }
-                coordinator.execute(withKeyspace("INSERT INTO %s.no_clustering (pk, v, s) VALUES (?, 1, {1})"), ConsistencyLevel.ALL, pk);
+                coordinator.execute(withKeyspace("INSERT INTO %s.filtered (pk, ck, v, s) VALUES (?, ?, 1, {1})"), ConsistencyLevel.ALL, pk, ck);
+                coordinator.execute(withKeyspace("INSERT INTO %s.indexed (pk, ck, v, s) VALUES (?, ?, 1, {1})"), ConsistencyLevel.ALL, pk, ck);
             }
+            coordinator.execute(withKeyspace("INSERT INTO %s.no_clustering (pk, v, s) VALUES (?, 1, {1})"), ConsistencyLevel.ALL, pk);
+        }
 
-            for (boolean flush : new boolean[]{ false, true })
+        for (boolean flush : new boolean[]{ false, true })
+        {
+            if (flush)
+                cluster.forEach(node -> node.flush(KEYSPACE));
+
+            // partitions in token order: 1, 0, 2, 3
+            for (String table : new String[]{ "filtered", "indexed" })
             {
-                if (flush)
-                    cluster.forEach(node -> node.flush(KEYSPACE));
-
-                // partitions in token order: 1, 0, 2, 3
-                for (String table : new String[]{ "filtered", "indexed" })
-                {
-                    String query = withKeyspace("SELECT pk, count(*) FROM %s." + table + " WHERE v = 1 GROUP BY pk LIMIT 2 ALLOW FILTERING");
-                    assertRows(coordinator.execute(query, ConsistencyLevel.ALL), row(1, 2L), row(0, 2L));
-                    for (int pageSize = 1; pageSize <= 4; pageSize++)
-                        assertRows(coordinator.executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 2L), row(0, 2L));
-                }
-
-                String query = withKeyspace("SELECT pk, count(*) FROM %s.no_clustering WHERE v = 1 GROUP BY pk LIMIT 2 ALLOW FILTERING");
-                assertRows(coordinator.execute(query, ConsistencyLevel.ALL), row(1, 1L), row(0, 1L));
+                String query = withKeyspace("SELECT pk, count(*) FROM %s." + table + " WHERE v = 1 GROUP BY pk LIMIT 2 ALLOW FILTERING");
+                assertRows(coordinator.execute(query, ConsistencyLevel.ALL), row(1, 2L), row(0, 2L));
                 for (int pageSize = 1; pageSize <= 4; pageSize++)
-                    assertRows(coordinator.executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 1L), row(0, 1L));
+                    assertRows(coordinator.executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 2L), row(0, 2L));
             }
+
+            String query = withKeyspace("SELECT pk, count(*) FROM %s.no_clustering WHERE v = 1 GROUP BY pk LIMIT 2 ALLOW FILTERING");
+            assertRows(coordinator.execute(query, ConsistencyLevel.ALL), row(1, 1L), row(0, 1L));
+            for (int pageSize = 1; pageSize <= 4; pageSize++)
+                assertRows(coordinator.executeWithPaging(query, ConsistencyLevel.ALL, pageSize), row(1, 1L), row(0, 1L));
         }
     }
 
     @Test
     public void testGroupByTimeRangesWithTimestampType() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(3).start()))
+        Cluster cluster = init(threeNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithTimestamp (pk int, time timestamp, v int, primary key (pk, time))"));
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:12:00 UTC', 2)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:14:00 UTC', 3)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:15:00 UTC', 4)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:21:00 UTC', 5)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:22:00 UTC', 6)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:26:00 UTC', 7)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:26:20 UTC', 8)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (2, '2016-09-27 16:26:20 UTC', 10)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (2, '2016-09-27 16:30:00 UTC', 11)"), ConsistencyLevel.QUORUM);
+
+        for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithTimestamp (pk int, time timestamp, v int, primary key (pk, time))"));
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:12:00 UTC', 2)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:14:00 UTC', 3)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:15:00 UTC', 4)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:21:00 UTC', 5)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:22:00 UTC', 6)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:26:00 UTC', 7)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (1, '2016-09-27 16:26:20 UTC', 8)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (2, '2016-09-27 16:26:20 UTC', 10)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTimestamp (pk, time, v) VALUES (2, '2016-09-27 16:30:00 UTC', 11)"), ConsistencyLevel.QUORUM);
-
-            for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
+            for (String startingTime : new String[] {"", ", '2016-09-27 UTC'"} )
             {
-                for (String startingTime : new String[] {"", ", '2016-09-27 UTC'"} )
-                {
-                    String stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ")";
-                    Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
-                               row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L),
-                               row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L),
-                               row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
-                               row(2, toTimestamp("2016-09-27 16:25:00 UTC"), 10, 10, 1L),
-                               row(2, toTimestamp("2016-09-27 16:30:00 UTC"), 11, 11, 1L));
+                String stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ")";
+                Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
+                           row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L),
+                           row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L),
+                           row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
+                           row(2, toTimestamp("2016-09-27 16:25:00 UTC"), 10, 10, 1L),
+                           row(2, toTimestamp("2016-09-27 16:30:00 UTC"), 11, 11, 1L));
 
-                    stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ") LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
-                               row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L));
+                stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ") LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
+                           row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L));
 
-                    stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ") PER PARTITION LIMIT 1";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
-                               row(2, toTimestamp("2016-09-27 16:25:00 UTC"), 10, 10, 1L));
+                stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp GROUP BY pk, floor(time, 5m" + startingTime + ") PER PARTITION LIMIT 1";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L),
+                           row(2, toTimestamp("2016-09-27 16:25:00 UTC"), 10, 10, 1L));
 
-                    stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp WHERE pk = 1 GROUP BY pk, floor(time, 5m" + startingTime + ") ORDER BY time DESC";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
-                               row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L),
-                               row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L),
-                               row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L));
+                stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp WHERE pk = 1 GROUP BY pk, floor(time, 5m" + startingTime + ") ORDER BY time DESC";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
+                           row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L),
+                           row(1, toTimestamp("2016-09-27 16:15:00 UTC"), 4, 4, 1L),
+                           row(1, toTimestamp("2016-09-27 16:10:00 UTC"), 1, 3, 3L));
 
-                    stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp WHERE pk = 1 GROUP BY pk, floor(time, 5m" + startingTime + ") ORDER BY time DESC LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
-                               row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L));
-                }
+                stmt = "SELECT pk, floor(time, 5m" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithTimestamp WHERE pk = 1 GROUP BY pk, floor(time, 5m" + startingTime + ") ORDER BY time DESC LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toTimestamp("2016-09-27 16:25:00 UTC"), 7, 8, 2L),
+                           row(1, toTimestamp("2016-09-27 16:20:00 UTC"), 5, 6, 2L));
             }
         }
     }
@@ -532,60 +550,57 @@ public class GroupByTest extends TestBaseImpl
     @Test
     public void testGroupByTimeRangesWithDateType() throws Throwable
     {
-        try (Cluster cluster = init(builder().withNodes(3).start()))
+        Cluster cluster = init(threeNodes);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithDate (pk int, time date, v int, primary key (pk, time))"));
+
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-27', 1)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-28', 2)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-29', 3)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-30', 4)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-01', 5)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-04', 6)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-20', 7)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-11-27', 8)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (2, '2016-11-01', 10)"), ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (2, '2016-11-02', 11)"), ConsistencyLevel.QUORUM);
+
+        for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
         {
-
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithDate (pk int, time date, v int, primary key (pk, time))"));
-
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-27', 1)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-28', 2)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-29', 3)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-09-30', 4)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-01', 5)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-04', 6)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-10-20', 7)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (1, '2016-11-27', 8)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (2, '2016-11-01', 10)"), ConsistencyLevel.QUORUM);
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithDate (pk, time, v) VALUES (2, '2016-11-02', 11)"), ConsistencyLevel.QUORUM);
-
-            for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
+            for (String startingTime : new String[] {"", ", '2016-06-01'"} )
             {
-                for (String startingTime : new String[] {"", ", '2016-06-01'"} )
-                {
 
-                    String stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ")";
-                    Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
-                               row(1, toLocalDate("2016-10-01"), 5, 7, 3L),
-                               row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
-                               row(2, toLocalDate("2016-11-01"), 10, 11, 2L));
+                String stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ")";
+                Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
+                           row(1, toLocalDate("2016-10-01"), 5, 7, 3L),
+                           row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
+                           row(2, toLocalDate("2016-11-01"), 10, 11, 2L));
 
-                    stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ") LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
-                               row(1, toLocalDate("2016-10-01"), 5, 7, 3L));
+                stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ") LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
+                           row(1, toLocalDate("2016-10-01"), 5, 7, 3L));
 
-                    stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ") PER PARTITION LIMIT 1";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
-                               row(2, toLocalDate("2016-11-01"), 10, 11, 2L));
+                stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate GROUP BY pk, floor(time, 1mo" + startingTime + ") PER PARTITION LIMIT 1";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-01"), 1, 4, 4L),
+                           row(2, toLocalDate("2016-11-01"), 10, 11, 2L));
 
-                    stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate WHERE pk = 1 GROUP BY pk, floor(time, 1mo" + startingTime + ") ORDER BY time DESC";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
-                               row(1, toLocalDate("2016-10-01"), 5, 7, 3L),
-                               row(1, toLocalDate("2016-09-01"), 1, 4, 4L));
+                stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate WHERE pk = 1 GROUP BY pk, floor(time, 1mo" + startingTime + ") ORDER BY time DESC";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
+                           row(1, toLocalDate("2016-10-01"), 5, 7, 3L),
+                           row(1, toLocalDate("2016-09-01"), 1, 4, 4L));
 
-                    stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate WHERE pk = 1 GROUP BY pk, floor(time, 1mo" + startingTime + ") ORDER BY time DESC LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
-                               row(1, toLocalDate("2016-10-01"), 5, 7, 3L));
-                }
+                stmt = "SELECT pk, floor(time, 1mo" + startingTime + "), min(v), max(v), count(v) FROM %s.testWithDate WHERE pk = 1 GROUP BY pk, floor(time, 1mo" + startingTime + ") ORDER BY time DESC LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-11-01"), 8, 8, 1L),
+                           row(1, toLocalDate("2016-10-01"), 5, 7, 3L));
             }
         }
     }
@@ -593,55 +608,52 @@ public class GroupByTest extends TestBaseImpl
         @Test
         public void testGroupByTimeRangesWithTimeType() throws Throwable
         {
-            try (Cluster cluster = init(builder().withNodes(3).start()))
+            Cluster cluster = init(threeNodes);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithTime (pk int, date date, time time, v int, primary key (pk, date, time))"));
+
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:10:00', 1)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:12:00', 2)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:14:00', 3)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:15:00', 4)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:21:00', 5)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:22:00', 6)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:26:00', 7)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:26:20', 8)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-28', '16:26:20', 9)"), ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-28', '16:26:30', 10)"), ConsistencyLevel.QUORUM);
+
+            for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
             {
 
-                cluster.schemaChange(withKeyspace("CREATE TABLE %s.testWithTime (pk int, date date, time time, v int, primary key (pk, date, time))"));
+                String stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime GROUP BY pk, date, floor(time, 5m)";
+                Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:20:00"), 5, 6, 2L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L),
+                           row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L));
 
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:10:00', 1)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:12:00', 2)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:14:00', 3)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:15:00', 4)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:21:00', 5)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:22:00', 6)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:26:00', 7)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-27', '16:26:20', 8)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-28', '16:26:20', 9)"), ConsistencyLevel.QUORUM);
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.testWithTime (pk, date, time, v) VALUES (1, '2016-09-28', '16:26:30', 10)"), ConsistencyLevel.QUORUM);
+                stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime GROUP BY pk, date, floor(time, 5m) LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L));
 
-                for (int pageSize : new int[] {2, 3, 4, 5, 7, 10})
-                {
+                stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime WHERE pk = 1 GROUP BY pk, date, floor(time, 5m) ORDER BY date DESC, time DESC";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:20:00"), 5, 6, 2L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L));
 
-                    String stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime GROUP BY pk, date, floor(time, 5m)";
-                    Iterator<Object[]> pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:20:00"), 5, 6, 2L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L),
-                               row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L));
-
-                    stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime GROUP BY pk, date, floor(time, 5m) LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L));
-
-                    stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime WHERE pk = 1 GROUP BY pk, date, floor(time, 5m) ORDER BY date DESC, time DESC";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:20:00"), 5, 6, 2L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:15:00"), 4, 4, 1L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:10:00"), 1, 3, 3L));
-
-                    stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime WHERE pk = 1 GROUP BY pk, date, floor(time, 5m) ORDER BY date DESC, time DESC LIMIT 2";
-                    pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
-                    assertRows(pagingRows, 
-                               row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L),
-                               row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L));
-                }
+                stmt = "SELECT pk, date, floor(time, 5m), min(v), max(v), count(v) FROM %s.testWithTime WHERE pk = 1 GROUP BY pk, date, floor(time, 5m) ORDER BY date DESC, time DESC LIMIT 2";
+                pagingRows = cluster.coordinator(1).executeWithPaging(withKeyspace(stmt), QUORUM, pageSize);
+                assertRows(pagingRows, 
+                           row(1, toLocalDate("2016-09-28"), toTime("16:25:00"), 9, 10, 2L),
+                           row(1, toLocalDate("2016-09-27"), toTime("16:25:00"), 7, 8, 2L));
             }
         }
 
