@@ -36,11 +36,13 @@ final class HintsCleanupTrigger implements Runnable
 {
     private static final Logger logger = LoggerFactory.getLogger(HintsCleanupTrigger.class);
     private final HintsCatalog hintsCatalog;
+    private final HintsWriteExecutor writeExecutor;
     private final HintsDispatchExecutor dispatchExecutor;
 
-    HintsCleanupTrigger(HintsCatalog catalog, HintsDispatchExecutor dispatchExecutor)
+    HintsCleanupTrigger(HintsCatalog catalog, HintsWriteExecutor writeExecutor, HintsDispatchExecutor dispatchExecutor)
     {
         this.hintsCatalog = catalog;
+        this.writeExecutor = writeExecutor;
         this.dispatchExecutor = dispatchExecutor;
     }
 
@@ -60,7 +62,7 @@ final class HintsCleanupTrigger implements Runnable
 
         // The host ID has been replaced and the store is still writing hint for the old host
         if (hintsStore.isWriting())
-            hintsStore.closeWriter();
+            writeExecutor.closeWriter(hintsStore);
 
         // Interrupt the dispatch if any. At this step, it is certain that the hintsStore is orphaned.
         dispatchExecutor.interruptDispatch(hintsStore.hostId);
