@@ -497,7 +497,7 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
             writeAtOne(cluster, 0);
             coordinator.runOnInstance(() -> {
                 UUID target = UUID.fromString(replicaHostId);
-                HintsService.instance.flushAndFsyncBlockingly(List.of(target));
+                HintsService.instance.flushAndFsyncBlockingly(List.of(target), HintsService.instance.failedDiskWrites());
             });
             assertHintsFilesOfVersion1(hints, replicaHostId);
 

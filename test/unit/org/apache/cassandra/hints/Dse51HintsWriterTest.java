@@ -428,7 +428,7 @@ public class Dse51HintsWriterTest extends CQLTester
                 assertThat(service.tryWrite(List.of(host), hint)).isTrue();
                 expected.add(serializedAt(hint, V11));
                 if (k == 19) // two flushes: at least two compressed blocks
-                    service.flushAndFsyncBlockingly(List.of(host));
+                    service.flushAndFsyncBlockingly(List.of(host), service.failedDiskWrites());
             }
             service.shutdownBlocking();
             Path file = hintsFileOf(host);

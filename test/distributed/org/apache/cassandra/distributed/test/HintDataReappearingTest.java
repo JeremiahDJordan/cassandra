@@ -149,7 +149,7 @@ public class HintDataReappearingTest extends AbstractHintWindowTest
             await().atMost(1, MINUTES).until(() -> getTotalHintsCount(node1) > 0);
             cluster.filters().reset();
             UUID node3HostId = node3.callsOnInstance(SystemKeyspace::getLocalHostId).call();
-            node1.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(node3HostId)));
+            node1.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(node3HostId), HintsService.instance.failedDiskWrites()));
             waitUntilNoHints(node1, node3HostId);
 
             assertRows(node3.executeInternal(withKeyspace("SELECT * FROM %s.cf WHERE k = 1")));

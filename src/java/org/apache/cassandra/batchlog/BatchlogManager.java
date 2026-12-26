@@ -552,6 +552,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         int positionInPage = 0;
         Map<TimeUUID, Set<InetAddressAndPort>> keptBefore = keptForHints;
         keptForHints = new HashMap<>();
+        long failedDiskWrites = HintsService.instance.failedDiskWrites();
         ArrayList<ReplayingBatch> unfinishedBatches = new ArrayList<>(pageSize);
 
         Set<UUID> hintedNodes = new HashSet<>();
@@ -639,8 +640,23 @@ public class BatchlogManager implements BatchlogManagerMBean
         if (caughtException != null)
             logger.warn(String.format("Encountered %d unexpected exceptions while sending out batches", skipped), caughtException);
 
+        // the batches kept for a refused hint after the one that failed to decode are not reached: they stay kept
+        if (decodeFailure != null)
+            keptBefore.forEach(keptForHints::putIfAbsent);
+
         // to preserve batch guarantees, we must ensure that hints (if any) have made it to disk, before deleting the batches
-        HintsService.instance.flushAndFsyncBlockingly(hintedNodes);
+        try
+        {
+            HintsService.instance.flushAndFsyncBlockingly(hintedNodes, failedDiskWrites);
+        }
+        catch (Throwable t)
+        {
+            // the hints of these batches can be lost, so the next cycle has to replay them, and not only their callbacks
+            Set<TimeUUID> hintedBefore = new HashSet<>();
+            awaitingInterceptorRetry.forEach(entry -> hintedBefore.add(entry.getKey()));
+            batchesAwaitingInterceptor.keySet().retainAll(hintedBefore);
+            throw t;
+        }
 
         // Once all generated hints are fsynced, actually delete the batches. A batch awaiting its
         // interceptor is forgotten right when its row is deleted (and only counts as replayed now):
@@ -656,11 +672,7 @@ public class BatchlogManager implements BatchlogManagerMBean
 
         // the scan bound does not advance: the next cycle starts again before the batch that failed to decode
         if (decodeFailure != null)
-        {
-            // the batches kept for a refused hint after it are not reached: they stay kept
-            keptBefore.forEach(keptForHints::putIfAbsent);
             throw decodeFailure;
-        }
         if (keptForHints.isEmpty())
             return retainedFrom;
         TimeUUID beforeFirstKept = TimeUUID.maxAtUnixMillis(Collections.min(keptForHints.keySet()).unix(MILLISECONDS) - 1);

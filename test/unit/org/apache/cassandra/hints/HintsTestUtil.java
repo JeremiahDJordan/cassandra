@@ -82,7 +82,7 @@ final class HintsTestUtil
     static HintsStore writeAndFlushHints(TableMetadata metadata, UUID hostId, int noOfHints)
     {
         writeHints(metadata, hostId, noOfHints);
-        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId), HintsService.instance.failedDiskWrites());
 
         // close the write so hints are available for dispatching
         HintsStore store = HintsService.instance.getCatalog().get(hostId);

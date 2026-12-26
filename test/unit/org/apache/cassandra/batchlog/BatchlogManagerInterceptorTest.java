@@ -20,8 +20,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -42,12 +44,15 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
@@ -56,6 +61,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.TimeUUID.Generator.atUnixMillis;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
@@ -157,11 +163,14 @@ public class BatchlogManagerInterceptorTest
         return batchId;
     }
 
-    /** Registers a second, never-gossiped (hence seen as down) node owning part of the ring. */
+    /** Registers a second node owning part of the ring, which is down. */
     private static void registerDownRemoteNode() throws Exception
     {
         InetAddressAndPort remote = InetAddressAndPort.getByName("127.0.0.2");
         ClusterMetadataTestHelper.addEndpoint(remote, Util.token("B"));
+        // the listener applying the join creates the node's gossip state, alive
+        ClusterMetadataTestHelper.awaitLegacyStateListener();
+        Gossiper.instance.getEndpointStateForEndpoint(remote).markDead();
     }
 
     @Test
@@ -393,6 +402,43 @@ public class BatchlogManagerInterceptorTest
         UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(%d)", KEYSPACE2, CF_STANDARD1, 5678));
         assertNotNull(result);
         assertEquals(3, result.size());
+    }
+
+    /**
+     * If the hints of a batch can't be written to disk, the batch is replayed again with its mutations, although its
+     * interceptor has failed too.
+     */
+    @Test
+    public void testFailingInterceptorAndFailingFlushOfHints() throws Exception
+    {
+        registerDownRemoteNode();
+        TableMetadata cfm = Keyspace.open(KEYSPACE2).getColumnFamilyStore(CF_STANDARD1).metadata();
+        storeReplayableBatch(cfm, 3456);
+
+        // hints could still be written to a file that is open already
+        InetAddressAndPort remote = InetAddressAndPort.getByName("127.0.0.2");
+        HintsService.instance.excise(ClusterMetadata.current().directory.peerId(remote).toUUID());
+        long initialHints = StorageMetrics.totalHints.getCount();
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        TestInterceptor.failCallbacks = true;
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            assertThatThrownBy(() -> BatchlogManager.instance.startBatchlogReplay().get()).isInstanceOf(ExecutionException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertEquals(3, StorageMetrics.totalHints.getCount() - initialHints);
+        assertEquals(1, BatchlogManager.instance.countAllBatches());
+        assertEquals(0, BatchlogManager.instance.countBatchesAwaitingInterceptor());
+
+        TestInterceptor.failCallbacks = false;
+        BatchlogManager.instance.startBatchlogReplay().get();
+        assertEquals(6, StorageMetrics.totalHints.getCount() - initialHints);
+        assertEquals(0, BatchlogManager.instance.countAllBatches());
     }
 
     /**

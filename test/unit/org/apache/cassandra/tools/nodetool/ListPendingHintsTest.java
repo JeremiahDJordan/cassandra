@@ -97,7 +97,7 @@ public class ListPendingHintsTest extends CQLTester
             DatabaseDescriptor.getRawConfig().max_hints_file_size = new DataStorageSpec.IntMebibytesBound(0);
             Mutation mutation = new RowUpdateBuilder(currentTableMetadata(), 0, 0).add("v", 0).build();
             HintsService.instance.write(hostId, Hint.create(mutation, Clock.Global.currentTimeMillis()));
-            HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
+            HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId), HintsService.instance.failedDiskWrites());
 
             ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("listpendinghints");
             tool.assertOnCleanExit();
