@@ -25,6 +25,7 @@ import org.junit.Test;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
+import org.apache.cassandra.transport.ProtocolVersion;
 
 import static org.junit.Assert.assertEquals;
 
@@ -117,6 +118,37 @@ public class IndexQueryPagingTest extends CQLTester
             assertRowsNet(executeNetWithPaging("select * from %s where s = 100;", pageSize),
                           row(100, null, 100, null));
         }
+    }
+
+    @Test
+    public void testPagingOnePartitionWithPerPartitionLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s(v)");
+        for (int k = 0; k < 4; k++)
+            for (int c = 0; c < 3; c++)
+                execute("INSERT INTO %s (k, c, v) VALUES (?, ?, 0)", k, c);
+
+        for (int pageSize = 1; pageSize < 4; pageSize++)
+        {
+            assertRowsNet(executeNetWithPaging("SELECT * FROM %s WHERE k = 0 AND v = 0 PER PARTITION LIMIT 1 LIMIT 10", pageSize),
+                          row(0, 0, 0));
+            assertRowsNet(executeNetWithPaging("SELECT * FROM %s WHERE k = 0 AND v = 0 PER PARTITION LIMIT 2 LIMIT 10", pageSize),
+                          row(0, 0, 0), row(0, 1, 0));
+        }
+    }
+
+    @Test
+    public void testPagingOnePartitionWithoutClusteringColumnsOnProtocolV3() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s(v)");
+        for (int k = 0; k < 4; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, 0)", k);
+
+        assertRowsNet(ProtocolVersion.V3,
+                      executeNetWithPaging(ProtocolVersion.V3, "SELECT * FROM %s WHERE k = 0 AND v = 0 LIMIT 10", 1),
+                      row(0, 0));
     }
 
     @Test
