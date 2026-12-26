@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_READ_ITERATION_DELAY_MS;
@@ -78,6 +79,23 @@ public class TimeoutAbortTest extends TestBaseImpl
             }
             List<String> errors = cluster.get(1).logs().grepForErrors().getResult();
             assertionConsumer.accept(errors);
+        }
+    }
+
+    @Test
+    public void localRangeReadTimeoutTest() throws IOException
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 20);
+             Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("read_request_timeout", "500ms").set("range_request_timeout", "60s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, primary key (id, ck))"));
+            for (int i = 0; i < 100; i++)
+                cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck) values (1, ?)"), ConsistencyLevel.ALL, i);
+
+            // takes at least 2 seconds
+            assertEquals(100, cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl"), ConsistencyLevel.ALL).length);
         }
     }
 }
