@@ -326,7 +326,7 @@ New features
       chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that
       compression would make less than 12.5% smaller, such as those of most vectors, are not compressed, whatever
       uncompressed_tables_enabled is. A flush measures the first 64 KiB it writes, in token order.
-      The offsets of the chunks are kept off-heap: chunks of 4 KiB take 2 GiB per TiB of uncompressed data, chunks of
+      The offsets of the chunks are kept off-heap. Chunks of 4 KiB take 2 GiB per TiB of uncompressed data, chunks of
       16 KiB 0.5 GiB. The checksums of SSTables that are not compressed are checked as described for crc_check_chance
       below. The setting does not apply to tables with compression disabled, with NoopCompressor or with a compressor that
       encrypts, nor to the SSTables written by streaming or by CQLSSTableWriter. Existing SSTables change when they are
@@ -432,15 +432,15 @@ New features
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived
-      from `tombstone_warn_threshold`), replicas switch from `EXACT` to `SUMMARIZED` deletion summaries so skipped
-      tombstones are neither scanned nor shipped. In `SUMMARIZED` mode, `read_repair = BLOCKING` still catches and
-      repairs tombstones shadowing live data on another contacted replica via the Step 2 deletion check, but
-      dead-key-only tombstones where no contacted replica holds live data are not propagated until anti-entropy repair
-      (or until a stale replica holding older live data is contacted). Because skipped tombstones are not materialized
-      during reads, `tombstone_warn_threshold`, `tombstone_failure_threshold`, and read tombstone metrics count only
-      tombstones actually visited by the read. Tables that cache rows (`rows_per_partition` in `caching`
-      set to `ALL` or a positive number) are read by the existing path, which uses the row cache of the nodes that have
-      one (`row_cache_size`).
+      from `tombstone_warn_threshold`), or its deletions take more than a 64th of `max_mutation_size` (but at least 4
+      KiB and at most 256 KiB), replicas switch from `EXACT` to `SUMMARIZED` deletion summaries so skipped tombstones
+      are neither scanned nor shipped. In `SUMMARIZED` mode, `read_repair = BLOCKING` still catches and repairs
+      tombstones shadowing live data on another contacted replica via the Step 2 deletion check, but dead-key-only
+      tombstones where no contacted replica holds live data are not propagated until anti-entropy repair (or until a
+      stale replica holding older live data is contacted). Because skipped tombstones are not materialized during reads,
+      `tombstone_warn_threshold`, `tombstone_failure_threshold`, and read tombstone metrics count only tombstones
+      actually visited by the read. Tables that cache rows (`rows_per_partition` in `caching` set to `ALL` or a positive
+      number) are read by the existing path, which uses the row cache of the nodes that have one (`row_cache_size`).
       Internode trie read digests use logical XXH3-128 hashes over canonical live entries, the deletion summary mode,
       and (in `EXACT` mode) the deletion summary contents at these messaging versions when `trie_read_path_enabled:
       true`. Legacy read digests, repair Merkle trees, and SSTable checksums are unchanged.
@@ -453,6 +453,10 @@ New features
       `tombstone_warn_threshold` and `tombstone_failure_threshold`. Pages limited in bytes do not skip anything, and
       neither do reads of several or of remote replicas with `read_thresholds_enabled: true`, so that all counts towards
       `local_read_size_warn_threshold` and `local_read_size_fail_threshold`.
+      SAI queries on tables using trie memtables or `trie` SSTables also run on the trie read path: vector `ANN`, `BM25`
+      and `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a single replica (for example at
+      `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, and filtering queries read
+      from several replicas, keep using the existing path.
     - An opt-in trie native protocol extension (`trie_native_protocol_enabled`, default `false`) is available on native
       protocol V5+ connections when clients negotiate `TRIE_FORMAT=1` in `STARTUP` (when enabled, other `TRIE_FORMAT`
       versions are rejected with a `ProtocolException`). When enabled alongside `trie_read_path_enabled: true`, eligible
@@ -467,13 +471,9 @@ New features
       partition updates in the trie encoding. This applies to standard `QUERY`, `EXECUTE` and `BATCH` requests from any
       client. Conditional and counter updates, list operations that read before writing, and `DELETE` statements, and
       batches holding any of them, keep the existing path.
-      With `trie_read_path_enabled: true`, SAI queries on tables using trie memtables or `TrieTable` SSTables also run
-      on the trie read path: vector `ANN`, `BM25` and `ORDER BY column` queries with a `LIMIT`, and filtering queries
-      read from a single replica (for example at `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions
-      selected with `IN`, and filtering queries read from several replicas, keep using the legacy path. Clients that
-      negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged and has a
-      single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving the row
-      order.
+      Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
+      and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
+      the row order.
 
 Upgrading
 ---------

@@ -338,6 +338,40 @@ public class TrieSaiReadTest extends SAITester
     }
 
     @Test
+    public void testNegationWithOnlyStaticRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s set<int> static, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, s) VALUES (1, {1})");
+        execute("INSERT INTO %s (pk, s) VALUES (2, {2})");
+        execute("INSERT INTO %s (pk, s, ck, l) VALUES (3, {1}, 1, [1])");
+        execute("INSERT INTO %s (pk, s, ck, l) VALUES (4, {1}, 1, [2])");
+
+        for (int i = 0; i < 2; i++)
+        {
+            for (String query : Arrays.asList("SELECT pk FROM %s WHERE s NOT CONTAINS 1 OR l NOT CONTAINS 1",
+                                              "SELECT pk FROM %s WHERE pk = 1 AND (s NOT CONTAINS 1 OR l NOT CONTAINS 1)",
+                                              "SELECT pk FROM %s WHERE pk = 2 AND (s NOT CONTAINS 1 OR l NOT CONTAINS 1)"))
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(false);
+                List<Integer> expected = partitionKeys(query);
+                DatabaseDescriptor.setTrieReadPathEnabled(true);
+                assertEquals(query, expected, partitionKeys(query));
+            }
+            flush();
+        }
+    }
+
+    private List<Integer> partitionKeys(String query) throws Throwable
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNet(query))
+            keys.add(row.getInt("pk"));
+        return keys;
+    }
+
+    @Test
     public void testScoreSidecarSerialization() throws IOException
     {
         float[] scores = { 0.5f, Float.NaN, -0.0f };

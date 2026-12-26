@@ -21,6 +21,7 @@ package org.apache.cassandra.transport.messages;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -50,6 +51,7 @@ import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.messages.ResultMessage.Rows;
 import org.apache.cassandra.transport.messages.ResultMessage.SchemaChange;
 import org.apache.cassandra.transport.messages.ResultMessage.SetKeyspace;
+import org.apache.cassandra.transport.messages.ResultMessage.TrieRows;
 import org.apache.cassandra.utils.MD5Digest;
 
 import static java.util.Arrays.asList;
@@ -150,6 +152,26 @@ public class ResultMessageTest
         //Also Test no change path
         List<AbstractType<?>> newTypes = allTypes.stream().map(t -> t.overrideKeyspace(s -> s)).collect(Collectors.toList());
         assertThat(allTypes).isEqualTo(newTypes);
+    }
+
+    @Test
+    public void testTrieRows()
+    {
+        ColumnSpecification cs = new ColumnSpecification("ks1", "cf1", new ColumnIdentifier("a", true), Int32Type.instance);
+        TrieLayoutDescriptor layout = new TrieLayoutDescriptor(TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+                                                               asList(Int32Type.instance),
+                                                               Collections.emptyList(),
+                                                               asList(new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_PK_COMP, 0, TrieLayoutDescriptor.COMPLEX_NONE, null)));
+        ResultSet.ResultMetadata metadata = new ResultSet.ResultMetadata(asList(cs));
+        TrieRows r1 = new TrieRows(metadata.copyWithResultMetadataId(layout.computeResultMetadataId(metadata.getResultMetadataId())),
+                                   layout,
+                                   Collections.emptyList());
+        TrieRows r2 = (TrieRows) overrideKeyspace(r1);
+        assertThat(r2.metadata.names.get(0).ksName).isEqualTo("ks1_123");
+
+        // The id that a client gets if the statement is prepared in the other keyspace.
+        ResultSet.ResultMetadata prepared = new ResultSet.ResultMetadata(r2.metadata.names);
+        assertThat(r2.metadata.getResultMetadataId()).isEqualTo(layout.computeResultMetadataId(prepared.getResultMetadataId()));
     }
 
     private <T extends ResultMessage<T>> T overrideKeyspace(ResultMessage<T> rm)

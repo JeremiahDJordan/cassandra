@@ -217,6 +217,31 @@ public class TrieReadMessagesTest
     }
 
     @Test
+    public void testLastClusteringPathRoundTrip() throws Exception
+    {
+        for (byte[] path : new byte[][]{ null, {}, { 0x40 }, new byte[200] })
+        {
+            TrieReadResponse.TrieDataResponse decoded = (TrieReadResponse.TrieDataResponse) roundTrip(
+                TrieReadResponse.TrieDataResponse.builder()
+                                                 .tableSchemaVersion(UUID.randomUUID())
+                                                 .rowCount(1)
+                                                 .lastRow(ByteBufferUtil.bytes("pk"), path)
+                                                 .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+                                                 .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()))
+                                                 .build(),
+                MessagingService.VERSION_DS_23);
+            try
+            {
+                assertArrayEquals(path, decoded.lastClusteringPath);
+            }
+            finally
+            {
+                decoded.release();
+            }
+        }
+    }
+
+    @Test
     public void testDeletionCheckRequestAndResponseRoundTrip() throws IOException
     {
         int ver = MessagingService.VERSION_DS_23;

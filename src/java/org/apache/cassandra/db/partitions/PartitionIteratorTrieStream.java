@@ -270,7 +270,7 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
             currentMarker = null;
             rowDeletion = activeRowLevelDeletion;
         }
-        var liveness = row.primaryKeyLivenessInfo();
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
         if (rowDeletion != null && rowDeletion.deletes(liveness))
             liveness = LivenessInfo.EMPTY;
         if (!liveness.isEmpty() || columns.hasNext())

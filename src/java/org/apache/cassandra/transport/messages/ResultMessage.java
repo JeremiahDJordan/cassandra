@@ -848,6 +848,8 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             ResultSet.ResultMetadata newMeta = metadata.withOverriddenKeyspace(keyspaceMapper);
             if (newMeta == metadata)
                 return this;
+            if (layout != null)
+                newMeta = newMeta.copyWithResultMetadataId(layout.computeResultMetadataId(newMeta.getResultMetadataId()));
             TrieRows r = new TrieRows(newMeta, layout, segments);
             r.setWarnings(getWarnings());
             r.setCustomPayload(getCustomPayload());

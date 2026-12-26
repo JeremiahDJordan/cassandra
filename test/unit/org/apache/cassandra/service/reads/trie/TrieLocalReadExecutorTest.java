@@ -2034,6 +2034,29 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
+    @Test
+    public void testUnrepairedDeletionsAreNotPurged() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND gc_grace_seconds = 0 " +
+                    "AND compaction = {'class': 'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones': 'true'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck = 2");
+
+        ReadCommand command = SinglePartitionReadCommand.fullPartitionRead(meta, FBUtilities.nowInSeconds() + 10,
+                                                                           meta.partitioner.decorateKey(Int32Type.instance.decompose(1)));
+        for (int i = 0; i < 2; i++)
+        {
+            try (ReadExecutionController controller = command.executionController(false))
+            {
+                assertEquals(1, TrieLocalReadExecutor.executeData(command, cfs, controller).deletionSummary.exactDeletions.size());
+            }
+            flush();
+        }
+    }
+
     private void writeAtRandom(Random random, long timestamp) throws Throwable
     {
         int pk = 1 + random.nextInt(6);

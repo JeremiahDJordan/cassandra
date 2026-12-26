@@ -1076,7 +1076,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             {
                 if (!data.isSinglePartition())
                     ByteBufferUtil.writeWithVIntLength(data.lastPartitionKey, out);
-                writeByteArray(data.lastClusteringPath, out);
+                writeNullableByteArray(data.lastClusteringPath, out);
             }
 
             out.writeUnsignedVInt32(data.truncatedPartitions.size());
@@ -1158,7 +1158,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             {
                 if (!singlePart)
                     lastPk = ByteBufferUtil.readWithVIntLength(in);
-                lastCk = readByteArray(in);
+                lastCk = readNullableByteArray(in);
             }
 
             int truncCount = in.readUnsignedVInt32();
@@ -1279,7 +1279,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             {
                 if (!data.isSinglePartition())
                     size += ByteBufferUtil.serializedSizeWithVIntLength(data.lastPartitionKey);
-                size += byteArraySize(data.lastClusteringPath);
+                size += nullableByteArraySize(data.lastClusteringPath);
             }
 
             size += VIntCoding.computeUnsignedVIntSize(data.truncatedPartitions.size());
@@ -1363,6 +1363,30 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         {
             int len = arr == null ? 0 : arr.length;
             return VIntCoding.computeUnsignedVIntSize(len) + len;
+        }
+
+        /// Writes the length plus one, or 0 for null.
+        private static void writeNullableByteArray(@Nullable byte[] arr, DataOutputPlus out) throws IOException
+        {
+            out.writeUnsignedVInt32(arr == null ? 0 : arr.length + 1);
+            if (arr != null)
+                out.write(arr);
+        }
+
+        @Nullable
+        private static byte[] readNullableByteArray(DataInputPlus in) throws IOException
+        {
+            int len = in.readUnsignedVInt32() - 1;
+            if (len <= 0)
+                return len < 0 ? null : EMPTY_BYTES;
+            byte[] arr = new byte[len];
+            in.readFully(arr);
+            return arr;
+        }
+
+        private static long nullableByteArraySize(@Nullable byte[] arr)
+        {
+            return arr == null ? 1 : VIntCoding.computeUnsignedVIntSize(arr.length + 1) + arr.length;
         }
     }
 }

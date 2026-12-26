@@ -28,6 +28,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -102,7 +103,6 @@ public final class TrieDeletionCheckExecutor
             request.regularColumnNames, request.regularColumnIndexes, currentMeta.regularAndStaticColumns().regulars);
 
         List<TrieDeletionCheckResponse.Result> results = new ArrayList<>();
-        long gcBefore = cfs.gcBefore(request.nowInSec);
         boolean includeRepair = request.includeRepairData();
 
         try (OpOrder.Group ignored = cfs.readOrdering.start())
@@ -117,7 +117,7 @@ public final class TrieDeletionCheckExecutor
                     group.add(new PartitionCandidate(i, c.keyPath, c.entryKind, c.minTimestampOfInterest));
                 }
                 TrieDeletionCheckResponse.Status status = checkPartitionGroup(
-                    cfs, currentMeta, dk, true, request.expectedViewGeneration, group, request.nowInSec, gcBefore, includeRepair, staticMap, regularMap, results);
+                    cfs, currentMeta, dk, true, request.expectedViewGeneration, group, request.nowInSec, includeRepair, staticMap, regularMap, results);
                 if (status != TrieDeletionCheckResponse.Status.OK)
                     return TrieDeletionCheckResponse.retry(status);
             }
@@ -132,7 +132,7 @@ public final class TrieDeletionCheckExecutor
                     if (activeKey != null && !activeKey.equals(split.key))
                     {
                         TrieDeletionCheckResponse.Status status = checkPartitionGroup(
-                            cfs, currentMeta, activeKey, false, request.expectedViewGeneration, group, request.nowInSec, gcBefore, includeRepair, staticMap, regularMap, results);
+                            cfs, currentMeta, activeKey, false, request.expectedViewGeneration, group, request.nowInSec, includeRepair, staticMap, regularMap, results);
                         if (status != TrieDeletionCheckResponse.Status.OK)
                             return TrieDeletionCheckResponse.retry(status);
                         group.clear();
@@ -143,7 +143,7 @@ public final class TrieDeletionCheckExecutor
                 if (activeKey != null && !group.isEmpty())
                 {
                     TrieDeletionCheckResponse.Status status = checkPartitionGroup(
-                        cfs, currentMeta, activeKey, false, request.expectedViewGeneration, group, request.nowInSec, gcBefore, includeRepair, staticMap, regularMap, results);
+                        cfs, currentMeta, activeKey, false, request.expectedViewGeneration, group, request.nowInSec, includeRepair, staticMap, regularMap, results);
                     if (status != TrieDeletionCheckResponse.Status.OK)
                         return TrieDeletionCheckResponse.retry(status);
                 }
@@ -169,7 +169,6 @@ public final class TrieDeletionCheckExecutor
                                                                         long expectedViewToken,
                                                                         List<PartitionCandidate> candidates,
                                                                         long nowInSec,
-                                                                        long gcBefore,
                                                                         boolean includeRepair,
                                                                         @Nullable Int2IntHashMap staticMap,
                                                                         @Nullable Int2IntHashMap regularMap,
@@ -180,7 +179,7 @@ public final class TrieDeletionCheckExecutor
             try
             {
                 return checkPartitionGroup(cfs, view, currentMeta, dk, isSinglePartition, expectedViewToken, candidates,
-                                           nowInSec, gcBefore, includeRepair, staticMap, regularMap, results);
+                                           nowInSec, includeRepair, staticMap, regularMap, results);
             }
             catch (Throwable t)
             {
@@ -198,7 +197,6 @@ public final class TrieDeletionCheckExecutor
                                                                         long expectedViewToken,
                                                                         List<PartitionCandidate> candidates,
                                                                         long nowInSec,
-                                                                        long gcBefore,
                                                                         boolean includeRepair,
                                                                         @Nullable Int2IntHashMap staticMap,
                                                                         @Nullable Int2IntHashMap regularMap,
@@ -209,7 +207,7 @@ public final class TrieDeletionCheckExecutor
         if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != expectedViewToken)
             return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
 
-        long purgeBefore = computePurgeBefore(cfs, gcBefore, view);
+        long purgeBefore = ReadExecutionController.purgeBefore(cfs, view, nowInSec);
         List<DeletionAwareTrie<Object, TrieTombstoneMarker>> sources = collectSources(dk, view, currentMeta, candidates);
         if (sources.isEmpty())
         {
@@ -469,21 +467,6 @@ public final class TrieDeletionCheckExecutor
         if (endBound == null)
             return new byte[][]{ null, null };
         return new byte[][]{ startBound, endBound };
-    }
-
-    private static long computePurgeBefore(ColumnFamilyStore cfs, long gcBefore, ColumnFamilyStore.ViewFragment view)
-    {
-        if (!cfs.onlyPurgeRepairedTombstones())
-            return gcBefore;
-        long oldest = Long.MAX_VALUE;
-        for (Memtable m : view.memtables)
-            oldest = Math.min(oldest, m.getMinLocalDeletionTime());
-        for (SSTableReader s : view.sstables)
-        {
-            if (!s.isRepaired())
-                oldest = Math.min(oldest, s.getMinLocalDeletionTime());
-        }
-        return Math.min(gcBefore, oldest);
     }
 
     private static List<DeletionAwareTrie<Object, TrieTombstoneMarker>> collectSources(DecoratedKey dk,

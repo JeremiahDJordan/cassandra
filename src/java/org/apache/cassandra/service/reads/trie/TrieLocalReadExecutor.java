@@ -78,7 +78,6 @@ import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
@@ -517,9 +516,7 @@ public final class TrieLocalReadExecutor
             this.singlePartitionKey = singlePartitionKey;
             this.requestedRows = requestedRows;
             this.nowInSec = command.nowInSec();
-            long gcBefore = cfs.gcBefore(nowInSec);
-            long oldestUnrepaired = computeOldestUnrepaired(cfs, view);
-            this.purgeBefore = cfs.onlyPurgeRepairedTombstones() ? Math.min(gcBefore, oldestUnrepaired) : gcBefore;
+            this.purgeBefore = ReadExecutionController.purgeBefore(cfs, view, nowInSec);
             this.digestOnly = digestOnly;
 
             this.columnFilter = command.columnFilter();
@@ -648,19 +645,6 @@ public final class TrieLocalReadExecutor
                 rows += sstable.getTotalRows();
             }
             return rows > 0 ? length / rows : 0;
-        }
-
-        private static long computeOldestUnrepaired(ColumnFamilyStore cfs, ColumnFamilyStore.ViewFragment view)
-        {
-            if (!cfs.onlyPurgeRepairedTombstones())
-                return Long.MAX_VALUE;
-            long oldest = Long.MAX_VALUE;
-            for (SSTableReader sstable : view.sstables)
-            {
-                if (!sstable.isRepaired() && sstable.getMinLocalDeletionTime() != ActiveRepairService.UNREPAIRED_SSTABLE)
-                    oldest = Math.min(oldest, sstable.getMinLocalDeletionTime());
-            }
-            return oldest;
         }
 
         void processPartition(DecoratedKey dk,

@@ -169,13 +169,29 @@ public class ReadExecutionController implements AutoCloseable
      */
     void updateMinOldestUnrepairedTombstone(ColumnFamilyStore.ViewFragment view)
     {
+        updateMinOldestUnrepairedTombstone(oldestUnrepairedTombstone(view));
+    }
+
+    private static long oldestUnrepairedTombstone(ColumnFamilyStore.ViewFragment view)
+    {
+        long oldest = Long.MAX_VALUE;
         for (Memtable memtable : view.memtables)
-            updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+            oldest = Math.min(oldest, memtable.getMinLocalDeletionTime());
         for (SSTableReader sstable : view.sstables)
         {
             if (!sstable.isRepaired())
-                updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
+                oldest = Math.min(oldest, sstable.getMinLocalDeletionTime());
         }
+        return oldest;
+    }
+
+    /**
+     * The local deletion time before which a read of the view can purge tombstones.
+     */
+    public static long purgeBefore(ColumnFamilyStore cfs, ColumnFamilyStore.ViewFragment view, long nowInSec)
+    {
+        long gcBefore = cfs.gcBefore(nowInSec);
+        return cfs.onlyPurgeRepairedTombstones() ? Math.min(gcBefore, oldestUnrepairedTombstone(view)) : gcBefore;
     }
 
     boolean validForReadOn(ColumnFamilyStore cfs)

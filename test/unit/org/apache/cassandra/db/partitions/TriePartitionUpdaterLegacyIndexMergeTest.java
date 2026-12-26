@@ -72,7 +72,7 @@ import static org.junit.Assert.assertTrue;
 /// the index transaction valid calls for every combination of existing and incoming data and deletions.
 public class TriePartitionUpdaterLegacyIndexMergeTest extends CQLTester
 {
-    private static final String[] INDEXES = { "CREATE INDEX ON %s(v)",
+    private static final String[] INDEXES = { "CREATE INDEX ON %s(v) USING 'legacy_local_table'",
                                               "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'" };
 
     private void createIndexedTable(String index)
@@ -667,7 +667,7 @@ public class TriePartitionUpdaterLegacyIndexMergeTest extends CQLTester
     private void testRandomUpdates(PartitionUpdate.Factory factory)
     {
         createTable("CREATE TABLE %s (" + RandomPartitionUpdates.TABLE_COLUMNS + ")");
-        createIndex("CREATE INDEX ON %s(r2)");
+        createIndex("CREATE INDEX ON %s(r2) USING 'legacy_local_table'");
         createIndex("CREATE CUSTOM INDEX ON %s(r1) USING 'StorageAttachedIndex'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TableMetadata metadata = cfs.metadata();
