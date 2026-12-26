@@ -378,6 +378,10 @@ public abstract class ColumnCondition
 
             if (collectionElement == null)
                 throw invalidRequest("Invalid null value for %s element access", isMap ? "map" : "list");
+            if (collectionElement == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                throw invalidRequest("Invalid unset value for %s element access", isMap ? "map" : "list");
+            if (!isMap && !collectionElement.hasRemaining())
+                throw invalidRequest("Invalid empty value for list element access");
 
             if (isMap)
             {
