@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import javax.annotation.Nullable;
 import javax.management.openmbean.OpenDataException;
 import javax.management.openmbean.TabularData;
 
@@ -88,6 +89,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.metrics.RestorableMeter;
@@ -912,7 +914,20 @@ public final class SystemKeyspace
 
     public static void saveTruncationRecord(TableId tableId, long truncatedAt, CommitLogPosition position)
     {
-        Nodes.local().update(info -> info.addTruncationRecord(tableId.asUUID(), new TruncationRecord(position, truncatedAt)), true);
+        saveTruncationRecord(tableId, truncatedAt, position, null);
+    }
+
+    /**
+     * @param accordPosition the end of the Accord journal before the table was truncated, or null if it isn't known or if the
+     * table has no Accord transactions. The one of an earlier truncation is kept then.
+     */
+    public static void saveTruncationRecord(TableId tableId, long truncatedAt, CommitLogPosition position, @Nullable RecordPointer accordPosition)
+    {
+        Nodes.local().update(info -> {
+            TruncationRecord earlier = info.getTruncationRecords().get(tableId.asUUID());
+            RecordPointer keep = accordPosition == null && earlier != null ? earlier.accordPosition : accordPosition;
+            return info.addTruncationRecord(tableId.asUUID(), new TruncationRecord(position, truncatedAt, keep));
+        }, true);
         Dse6TruncationRecords.tryMirror();
     }
 
@@ -934,6 +949,25 @@ public final class SystemKeyspace
     {
         TruncationRecord record = Nodes.local().get().getTruncationRecords().get(id.asUUID());
         return record != null ? record.truncatedAt : Long.MIN_VALUE;
+    }
+
+    /**
+     * The end of the Accord journal before the table was last truncated, or null if that isn't known
+     */
+    @Nullable
+    public static RecordPointer getTruncatedAccordPosition(TableId id)
+    {
+        TruncationRecord record = Nodes.local().get().getTruncationRecords().get(id.asUUID());
+        return record != null ? record.accordPosition : null;
+    }
+
+    public static long getMaxTruncatedAccordSegment()
+    {
+        long max = 0;
+        for (TruncationRecord record : Nodes.local().get().getTruncationRecords().values())
+            if (record.accordPosition != null)
+                max = Math.max(max, record.accordPosition.segment);
+        return max;
     }
 
     /**

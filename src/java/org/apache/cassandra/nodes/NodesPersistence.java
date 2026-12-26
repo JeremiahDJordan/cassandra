@@ -61,6 +61,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -417,7 +418,9 @@ public class NodesPersistence implements INodesPersistence
     {
         try (RebufferingInputStream in = new DataInputBuffer(bytes, true))
         {
-            return new TruncationRecord(CommitLogPosition.serializer.deserialize(in), in.available() > 0 ? in.readLong() : Long.MIN_VALUE);
+            return new TruncationRecord(CommitLogPosition.serializer.deserialize(in),
+                                        in.available() > 0 ? in.readLong() : Long.MIN_VALUE,
+                                        in.available() > 0 ? new RecordPointer(in.readLong(), in.readInt()) : null);
         }
         catch (IOException e)
         {
@@ -471,6 +474,12 @@ public class NodesPersistence implements INodesPersistence
         {
             CommitLogPosition.serializer.serialize(truncationRecord.position, out);
             out.writeLong(truncationRecord.truncatedAt);
+            // older versions don't read past truncatedAt
+            if (truncationRecord.accordPosition != null)
+            {
+                out.writeLong(truncationRecord.accordPosition.segment);
+                out.writeInt(truncationRecord.accordPosition.position);
+            }
             return out.asNewBuffer();
         }
         catch (IOException e)

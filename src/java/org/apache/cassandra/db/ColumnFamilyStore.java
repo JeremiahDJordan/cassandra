@@ -152,6 +152,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.metrics.KeyspaceMetrics;
 import org.apache.cassandra.metrics.Sampler;
@@ -180,6 +181,7 @@ import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.TablePaxosRepairHistory;
@@ -3403,6 +3405,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         final long truncatedAt;
         final CommitLogPosition replayAfter;
+        // before the memtable is flushed or dropped, as only writes that are in it by then are truncated;
+        // the store of an index has the id of its base table, which isn't truncated
+        final RecordPointer accordPosition = isIndex() ? null : AccordService.syncJournalForTruncate(metadata());
 
         // This is a no-op on local storage, but on remote storage where compaction runs offline, this
         // ensures that any live sstables created by the compaction process before it was interrupted,
@@ -3438,7 +3443,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             // run with sstable reloading disabled so that remote storage does not reload sstables we are discarding
             Boolean[] result = new Boolean[1];
             storageHandler.runWithReloadingDisabled(() -> {
-                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
+                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter, accordPosition), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
             });
             Boolean succeeded = result[0];
             // null means compactions couldn't be disabled, not failure of the truncate work itself
@@ -3474,7 +3479,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             return logger::info;
     }
 
-    private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter)
+    private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter, @Nullable RecordPointer accordPosition)
     {
         truncateLogger().log("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
         // since truncation can happen at different times on different nodes, we need to make sure
@@ -3491,7 +3496,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             indexManager.truncateAllIndexesBlocking(truncatedAt);
             viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-            SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
+            SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter, accordPosition);
         }
         finally
         {

@@ -1989,6 +1989,12 @@ Upgrading
       well below the request timeouts. It is commitlog_sync_group_window by default. If that isn't set, a node with GROUP
       and Accord enabled only starts with accord.journal.flush_period. This setting and periodic_flush_lag_block couldn't
       be read from cassandra.yaml before. The default mode, PERIODIC, doesn't change.
+    - Rows of a table that is truncated after the upgrade no longer come back when Accord replays its journal, for
+      example after a crash. Some rows from right before the TRUNCATE still can, because Accord writes another record
+      about a transaction shortly after it has been applied, and once the journal has merged them it no longer knows
+      that the write is older than the TRUNCATE. It merges them within accord.journal.compaction_period (one minute by
+      default) after a segment is full. Writes that were under way during the TRUNCATE can come back too, and all rows
+      if the journal couldn't be synced, which is logged. If rows have come back, truncate the table again.
     - A repair that streams data to a table with Accord transactions waits until the node that gets the data has
       applied the earlier transactions of its ranges. The repair fails if that takes longer than
       accord.range_syncpoint_timeout, 3 minutes by default. Before, the data was visible at once.

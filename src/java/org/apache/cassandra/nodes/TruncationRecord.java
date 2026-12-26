@@ -20,19 +20,31 @@ package org.apache.cassandra.nodes;
 
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import org.apache.commons.lang3.builder.ToStringBuilder;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.journal.RecordPointer;
 
 public final class TruncationRecord
 {
     public final CommitLogPosition position;
     public final long truncatedAt;
+    /** The end of the Accord journal before the table was last truncated, or null if that isn't known */
+    @Nullable
+    public final RecordPointer accordPosition;
 
     public TruncationRecord(CommitLogPosition position, long truncatedAt)
     {
+        this(position, truncatedAt, null);
+    }
+
+    public TruncationRecord(CommitLogPosition position, long truncatedAt, @Nullable RecordPointer accordPosition)
+    {
         this.position = position;
         this.truncatedAt = truncatedAt;
+        this.accordPosition = accordPosition;
     }
 
     @Override
@@ -42,13 +54,14 @@ public final class TruncationRecord
         if (o == null || getClass() != o.getClass()) return false;
         TruncationRecord that = (TruncationRecord) o;
         return truncatedAt == that.truncatedAt &&
-               Objects.equals(position, that.position);
+               Objects.equals(position, that.position) &&
+               Objects.equals(accordPosition, that.accordPosition);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(position, truncatedAt);
+        return Objects.hash(position, truncatedAt, accordPosition);
     }
 
 
@@ -58,6 +71,7 @@ public final class TruncationRecord
         return new ToStringBuilder(this)
         .append("position", position)
         .append("truncatedAt", truncatedAt)
+        .append("accordPosition", accordPosition)
         .toString();
     }
 }
