@@ -2757,14 +2757,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!noSnapshot && DatabaseDescriptor.isAutoSnapshot())
             snapshot(Keyspace.getTimestampedSnapshotNameWithPrefix(name, SNAPSHOT_TRUNCATE_PREFIX), DatabaseDescriptor.getAutoSnapshotTtl());
 
-        discardSSTables(truncatedAt);
+        try
+        {
+            discardSSTables(truncatedAt);
 
-        indexManager.truncateAllIndexesBlocking(truncatedAt);
-        viewManager.truncateBlocking(replayAfter, truncatedAt);
+            indexManager.truncateAllIndexesBlocking(truncatedAt);
+            viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
-        logger.trace("cleaning out row cache");
-        invalidateCaches();
+            SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
+        }
+        finally
+        {
+            // also if the truncate fails, because the sstables can be discarded by then
+            logger.trace("cleaning out row cache");
+            invalidateCaches();
+        }
         return true;
     }
 
