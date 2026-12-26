@@ -36,7 +36,6 @@ import accord.primitives.Keys;
 import accord.primitives.Txn;
 
 import org.apache.cassandra.concurrent.Stage;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Mutation;
@@ -175,7 +174,7 @@ public class BlockingReadRepair<E extends Endpoints<E>, P extends ReplicaPlan.Fo
             return;
         for (PendingPartitionRepair repair : repairs)
         {
-            long deadline = requestTime.computeDeadline(DatabaseDescriptor.getReadRpcTimeout(NANOSECONDS));
+            long deadline = requestTime.computeDeadline(command.getTimeout(NANOSECONDS));
 
             if (!repair.awaitRepairsUntil(deadline, NANOSECONDS))
             {

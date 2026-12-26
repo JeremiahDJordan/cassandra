@@ -25,12 +25,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -197,6 +199,31 @@ public class ReadRepairTest extends TestBaseImpl
                 assertRows(cluster.get(3).executeInternal("SELECT * FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1"),
                         row(1, 1, 1)); // the partition happened when the repaired node sending back ack. The mutation should be in fact applied.
             }
+        }
+    }
+
+    /**
+     * A range read waits for its read repair until the range request timeout.
+     */
+    @Test
+    public void rangeReadRepairTimeoutTest() throws Throwable
+    {
+        try (Cluster cluster = init(builder().withNodes(2)
+                                             .withConfig(config -> config.set("read_request_timeout", "1s")
+                                                                         .set("write_request_timeout", "10s")
+                                                                         .set("range_request_timeout", "60s"))
+                                             .start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH read_repair='blocking'");
+            cluster.get(1).executeInternal("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 1, 1)");
+            // the repair waits half of the write timeout for the ack before the read timeout applies, and the callback
+            // expires after the write timeout
+            cluster.filters().inbound().verbs(READ_REPAIR_RSP.id).to(1).messagesMatching((from, to, message) -> {
+                Uninterruptibles.sleepUninterruptibly(6, TimeUnit.SECONDS);
+                return false;
+            }).drop();
+
+            assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl", ALL), row(1, 1, 1));
         }
     }
 
