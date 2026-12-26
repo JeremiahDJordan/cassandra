@@ -33,7 +33,7 @@ public class AccordMigrationRangeReadTest extends TestBaseImpl
     @Test
     public void testScanAfterMigrationFromAccordStarted() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(1).withConfig(c -> c.with(NETWORK, GOSSIP)).start()))
+        try (Cluster cluster = init(Cluster.build(1).withConfig(c -> c.with(NETWORK, GOSSIP).set("paxos_variant", "v2")).start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
             for (int k = 0; k < 10; k++)

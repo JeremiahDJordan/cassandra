@@ -258,6 +258,7 @@ public class AccordDebugKeyspaceTest extends CQLTester
         ProtocolModifiers.Configure.setPermitLocalDelivery(false);
         Config.setOverrideLoadConfig(() -> {
             Config config = new YamlConfigurationLoader().loadConfig();
+            config.paxos_variant = Config.PaxosVariant.v2;
             config.accord.queue_shard_count = new OptionaldPositiveInt(1);
             config.accord.queue_thread_count = new OptionaldPositiveInt(1);
             config.accord.command_store_shard_count = new OptionaldPositiveInt(1);

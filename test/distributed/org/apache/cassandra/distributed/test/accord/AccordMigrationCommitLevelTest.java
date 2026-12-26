@@ -46,7 +46,7 @@ public class AccordMigrationCommitLevelTest extends TestBaseImpl
     @Test
     public void testAcknowledgedWritesAreRead() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "5s")).start()))
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(NETWORK, GOSSIP).set("paxos_variant", "v2").set("write_request_timeout", "5s")).start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH speculative_retry='ALWAYS'"));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH transactional_mode='full'"));
