@@ -304,10 +304,10 @@ class HintsWriter implements AutoCloseable
             maybeFsync();
             maybeSkipCache();
             long hintsCnt = totalHintsWritten.addAndGet(hintsWritten);
-            descriptor.setDataSize(channel.position());
             descriptor.setStatistics(new HintsDescriptor.Statistics(hintsCnt));
-            descriptor.writeStatsComponent(file.toPath().getParent());
             HintsServiceMetrics.hintsOnDisk.inc(hintsWritten);
+            descriptor.setDataSize(channel.position());
+            descriptor.writeStatsComponent(file.toPath().getParent());
         }
 
         private void write(ByteBuffer bb) throws IOException
