@@ -183,6 +183,7 @@ import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutati
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitMutations;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingDecision;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingTarget;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.SplitReads;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.paxos.Ballot;
@@ -3044,8 +3045,10 @@ public class StorageProxy implements StorageProxyMBean
         do
         {
             ClusterMetadata cm = ClusterMetadata.current();
-            SinglePartitionReadCommand command = group.queries.get(0);
-            ConsensusRoutingDecision decision = consensusRouting(cm, group.metadata(), command.partitionKey(), consistencyLevel, requestTime, false);
+            // Accord rejects the read as long as one of the partitions isn't on Accord, and Paxos doesn't support several
+            ConsensusRoutingDecision decision = null;
+            for (int i = 0; i < group.queries.size() && (decision == null || decision.target == ConsensusRoutingTarget.accord); i++)
+                decision = consensusRouting(cm, group.metadata(), group.queries.get(i).partitionKey(), consistencyLevel, requestTime, false);
             switch (decision.target)
             {
                 case paxosV2:
