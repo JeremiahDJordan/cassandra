@@ -288,6 +288,17 @@ public class AccordCommandStoreTest
     @Test
     public void doesNotSaveStateWithoutRegistration()
     {
+        doesNotSaveStateWithoutRegistration(true);
+    }
+
+    @Test
+    public void doesNotSaveStateWithoutRegistrationAndFlush()
+    {
+        doesNotSaveStateWithoutRegistration(false);
+    }
+
+    private static void doesNotSaveStateWithoutRegistration(boolean isFlushed)
+    {
         AtomicLong clock = new AtomicLong(0);
         AccordCommandStore commandStore = createAccordCommandStore(clock::incrementAndGet, "ks", "tbl");
 
@@ -301,7 +312,7 @@ public class AccordCommandStoreTest
 
         File earlierSavePoint = new File(ReplayMarkers.saveDirectory(), String.format("%s_%d/1", commandStore.tableId().toShortString(""), commandStore.id()));
         assertTrue(earlierSavePoint.tryCreateDirectories());
-        assertFalse(getBlocking(commandStore.saveState(Descriptor.fromFile(new File(DatabaseDescriptor.getAccordJournalDirectory(), "log-2-1-1-1.data")))));
+        assertFalse(getBlocking(commandStore.saveState(Descriptor.fromFile(new File(DatabaseDescriptor.getAccordJournalDirectory(), "log-2-1-1-1.data")), isFlushed)));
         assertFalse(earlierSavePoint.exists());
     }
 

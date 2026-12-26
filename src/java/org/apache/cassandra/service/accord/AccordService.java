@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.google.common.primitives.Ints;
 
 import org.agrona.collections.Long2LongHashMap;
@@ -47,6 +48,7 @@ import org.slf4j.LoggerFactory;
 
 import accord.api.Key;
 import accord.api.ProtocolModifiers;
+import accord.api.RoutingKey;
 import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
@@ -69,6 +71,7 @@ import accord.local.TimeService;
 import accord.local.UniqueTimeService;
 import accord.local.UniqueTimeService.AtomicUniqueTime;
 import accord.local.UniqueTimeService.AtomicUniqueTimeWithStaleReservation;
+import accord.local.cfk.CommandsForKey;
 import accord.local.durability.DurabilityService.SyncLocal;
 import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
@@ -113,6 +116,8 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.SystemKeyspace.BootstrapState;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.journal.Descriptor;
@@ -143,6 +148,7 @@ import org.apache.cassandra.service.accord.api.AccordTopologySorter;
 import org.apache.cassandra.service.accord.api.AccordViolationHandler;
 import org.apache.cassandra.service.accord.api.CompositeTopologySorter;
 import org.apache.cassandra.service.accord.api.TokenKey.KeyspaceSplitter;
+import org.apache.cassandra.service.accord.execution.AccordCacheEntry;
 import org.apache.cassandra.service.accord.execution.AccordExecutor;
 import org.apache.cassandra.service.accord.execution.SafeTask;
 import org.apache.cassandra.service.accord.execution.TaskRunner;
@@ -1538,7 +1544,7 @@ public class AccordService implements IAccordService, Shutdownable
 
         if (safeShutdown && lastSegment != null)
         {
-            Future<Boolean> save = toFuture(commandStores.saveState(lastSegment));
+            Future<Boolean> save = toFuture(commandStores.saveState(lastSegment, isFlushed(commandStores, deadlineNanos)));
             if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
                 logger.error("Timeout waiting to write safe replay markers");
             else if (save.cause() != null)
@@ -1547,6 +1553,64 @@ public class AccordService implements IAccordService, Shutdownable
                 logger.warn("Did not write all safe replay markers, the next start replays more of the journal");
             else
                 logger.info("Written safe replay markers");
+        }
+    }
+
+    /**
+     * What is written after the last flush of the stores is neither in the commit log, nor replayed from the journal if we save our state
+     */
+    private static boolean isFlushed(AccordCommandStores commandStores, long deadlineNanos)
+    {
+        try
+        {
+            Set<ColumnFamilyStore> tables = new HashSet<>();
+            tables.add(AccordColumnFamilyStores.commandsForKey);
+            for (CommandStore commandStore : commandStores.all())
+            {
+                try (AccordCommandStore.ExclusiveCaches caches = ((AccordCommandStore) commandStore).lockCaches())
+                {
+                    for (AccordCacheEntry<RoutingKey, CommandsForKey, ?> entry : caches.commandsForKeys())
+                    {
+                        if (entry.isModified() || entry.isInconsistent())
+                        {
+                            logger.warn("Not writing safe replay markers as the commands for key {} were not saved, the next start replays more of the journal", entry.key());
+                            return false;
+                        }
+                    }
+                }
+                ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(((AccordCommandStore) commandStore).tableId());
+                if (cfs != null)
+                    Iterables.addAll(tables, cfs.concatWithIndexes());
+            }
+
+            // the stores have ended once their tables are flushed, but the tables of indexes are flushed after that
+            if (!AccordColumnFamilyStores.commandsForKey.waitForPriorFlushes().awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
+            {
+                logger.warn("Not writing safe replay markers as not all tables were flushed promptly, the next start replays more of the journal");
+                return false;
+            }
+
+            for (ColumnFamilyStore cfs : tables)
+            {
+                View view = cfs.getTracker().getView();
+                if (!view.flushingMemtables.isEmpty())
+                {
+                    logger.warn("Not writing safe replay markers as {}.{} was not flushed, the next start replays more of the journal", cfs.getKeyspaceName(), cfs.getTableName());
+                    return false;
+                }
+                if (!Iterables.all(view.liveMemtables, Memtable::isClean))
+                {
+                    logger.info("Not writing safe replay markers as {}.{} was written to after its last flush, the next start replays more of the journal", cfs.getKeyspaceName(), cfs.getTableName());
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn("Not writing safe replay markers, the next start replays more of the journal", t);
+            return false;
         }
     }
 
