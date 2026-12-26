@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.index.Index;
@@ -261,7 +262,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             List<ColumnMetadata> queriedMaskedColumns = table.columns()
                                                              .stream()
                                                              .filter(ColumnMetadata::isMasked)
-                                                             .filter(restrictions::isRestricted)
+                                                             .filter(c -> restrictions.isRestricted(c) || isGroupedByFunctionOf(c))
                                                              .collect(Collectors.toList());
 
             if (!queriedMaskedColumns.isEmpty())
@@ -269,6 +270,17 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                        "cannot query masked columns %s",
                                                        state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
         }
+    }
+
+    /**
+     * The start time of a function such as floor can be used to find the values of the column, as a restriction can.
+     * If masking is disabled, all users see the values anyway.
+     */
+    private boolean isGroupedByFunctionOf(ColumnMetadata column)
+    {
+        return DatabaseDescriptor.getDynamicDataMaskingEnabled()
+               && aggregationSpecFactory != null
+               && aggregationSpecFactory.usesFunctionOf(column);
     }
 
     public void validate(ClientState state) throws InvalidRequestException
