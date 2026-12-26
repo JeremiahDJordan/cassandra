@@ -57,7 +57,7 @@ public class AccordElementSelectionTest extends CQLTester
         {
             for (String list : new String[]{ "l", "fl" })
                 assertInvalidIndexOrKey(String.format(condition, list), "null", "unset", "empty");
-            for (String map : new String[]{ "m", "fm" })
+            for (String map : new String[]{ "m", "fm", "t" })
                 assertInvalidIndexOrKey(String.format(condition, map), "null", "unset");
         }
         assertInvalidIndexOrKey(String.format(isNull, "s"), "null", "unset");
@@ -74,8 +74,9 @@ public class AccordElementSelectionTest extends CQLTester
         assertInvalid(negative, new SimpleStatement(formatQuery(transaction("LET x = (SELECT * FROM %1$s WHERE k = 0); SELECT x.l[-1];"))));
         assertInvalid(negative, sessionNet().prepare(formatQuery(String.format(isNull, "fl"))).bind(-1));
 
-        // an unset key of a type with an empty value
+        // an empty key of a type with an empty value
         BoundStatement bound = sessionNet().prepare(formatQuery("UPDATE %s SET v = 1 WHERE k = 0 IF t[?] = 1")).bind();
+        bound.setBytesUnsafe(0, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         assertRowsNet(exec(bound), row(false, map(1, 1)));
 
         // no transaction was executed, or blocks the key

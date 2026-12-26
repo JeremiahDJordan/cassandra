@@ -337,6 +337,8 @@ public final class Sets
             Term.Terminal elt = t.bind(builder);
             if (elt == null)
                 throw new InvalidRequestException("Invalid null set element");
+            if (elt == Constants.UNSET_VALUE)
+                throw new InvalidRequestException("Invalid unset set element");
 
             builder.addTombstone(column, CellPath.create(elt.get()));
         }

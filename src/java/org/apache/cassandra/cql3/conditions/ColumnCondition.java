@@ -53,6 +53,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -143,9 +144,10 @@ public final class ColumnCondition
         {
             boolean isMap = column.type instanceof MapType;
             checkNotNull(keyOrIndex, "Invalid null value for %s element access", isMap ? "map" : "list");
-            // an unset key is looked up as an empty one, if its type has an empty value
+            checkBindValueSet(keyOrIndex, "Invalid unset value for %s element access", isMap ? "map" : "list");
+            // an empty key is looked up, if its type has an empty value
             checkTrue(keyOrIndex.hasRemaining() || (isMap && ((MapType<?, ?>) column.type).getKeysType().allowsEmpty()),
-                      "Invalid %s value for %s element access", keyOrIndex == ByteBufferUtil.UNSET_BYTE_BUFFER ? "unset" : "empty", isMap ? "map" : "list");
+                      "Invalid empty value for %s element access", isMap ? "map" : "list");
         }
         return new ElementOrFieldAccessBound(column, table, keyOrIndex, operator, toValue(columnsExpression.type(), bindAndGetTerms(context)));
     }
