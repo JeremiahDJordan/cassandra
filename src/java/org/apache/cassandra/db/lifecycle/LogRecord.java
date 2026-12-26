@@ -34,7 +34,6 @@ import java.util.TreeSet;
 import java.util.function.BiPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -51,6 +50,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.io.sstable.Descriptor.TMP_EXT;
 
@@ -128,7 +128,7 @@ final class LogRecord
     public final Type type;
     // for sstable records, the absolute path of the table desc
     public final Optional<String> absolutePath;
-    // for sstable records, the last update time of all files (may not be available for NEW records)
+    // for sstable records, the last update time of the files that never change (may not be available for NEW records)
     public final long updateTime;
     // for sstable records, the total number of files (may not be accurate for NEW records)
     public final int numFiles;
@@ -231,60 +231,81 @@ final class LogRecord
     }
 
     /**
-     * We create a LogRecord based on the files on disk; there's some subtlety around how we handle stats files as the
-     * timestamp can be mutated by the async completion of compaction if things race with node shutdown. To work around this,
-     * we don't take the stats file timestamp into account when calculating nor using the timestamps for all the components
-     * as we build the LogRecord (except for the remove records written in a DSE mode, see
-     * {@link #makeForSSTable}).
+     * We create a LogRecord based on the files on disk; there's some subtlety around how we handle files that can change
+     * as long as the sstable exists. The stats file can be mutated by the async completion of compaction if things race
+     * with node shutdown, and an index build writes and deletes index files, and rewrites the TOC, also after a
+     * compaction has obsoleted the sstable. To work around this, the timestamp is that of the files that never change.
+     * In a compatibility mode from which the node can go back to an earlier major version, it is that of all files but
+     * the stats file, as that version refuses to start with another one. In a DSE mode it is that of all files in remove
+     * records (see {@link #makeForSSTable}).
      */
     public static LogRecord make(Type type, List<File> files, int minFiles, String absolutePath)
     {
-        return make(type, files, minFiles, absolutePath, INCLUDE_STATS_FOR_TESTS);
+        if (INCLUDE_STATS_FOR_TESTS || StorageCompatibilityMode.onDisk().isBefore(6))
+            return make(type, files, minFiles, absolutePath, INCLUDE_STATS_FOR_TESTS);
+        return make(type, files, minFiles, absolutePath, TimeOf.UNCHANGING_FILES);
     }
 
     /**
-     * In most cases we skip including the stats file timestamp entirely as it can be mutated during anticompaction
-     * and thus "invalidate" the LogRecord. There is an edge case where we have a LogRecord that was written w/the wrong
-     * timestamp (i.e. included a mutated stats file) and we need the node to come up, so we need to expose the selective
-     * ability to either include the stats file timestamp or not. In a DSE mode the remove records are
-     * written with it (see {@link #makeForSSTable}).
+     * There are LogRecords that were written w/ a timestamp that includes other files than those that never change:
+     * earlier releases include the index files and the TOC, some of them a mutated stats file too. We need the node to
+     * come up, so we need to expose the selective ability to include the stats file timestamp or not. In a DSE mode the
+     * remove records are written with it (see {@link #makeForSSTable}).
      *
      * See {@link LogFile#verifyRecord}
      */
     static LogRecord make(Type type, List<File> files, int minFiles, String absolutePath, boolean includeStatsFile)
     {
-        List<File> toVerify;
-        File statsFile = null;
-        if (!includeStatsFile && !files.isEmpty())
-        {
-            toVerify = new ArrayList<>(files.size() - 1);
-            for (File f : files)
-            {
-                if (!f.name().endsWith(TMP_EXT))
-                {
-                    if (Descriptor.componentFromFile(f) == SSTableFormat.Components.STATS)
-                        statsFile = f;
-                    else
-                        toVerify.add(f);
-                }
-            }
-        }
-        else
-        {
-            toVerify = files;
-        }
-        // CASSANDRA-11889: File.lastModified() returns a positive value only if the file exists, therefore
-        // we filter by positive values to only consider the files that still exists right now, in case things
-        // changed on disk since getExistingFiles() was called
-        List<Long> positiveModifiedTimes = toVerify.stream().map(File::lastModified).filter(lm -> lm > 0).collect(Collectors.toList());
-        long lastModified = positiveModifiedTimes.stream().reduce(0L, Long::max);
+        return make(type, files, minFiles, absolutePath, includeStatsFile ? TimeOf.ALL_FILES : TimeOf.ALL_BUT_STATS);
+    }
 
-        // We need to preserve the file count for the number of existing files found on disk even though we ignored the
-        // stats file during our timestamp calculation. If the stats file still exists, we add in the count of it as
-        // a separate validation assumption that it's one of the files considered valid in this LogRecord.
-        boolean addStatTS = statsFile != null && statsFile.exists();
-        int positiveTSCount = addStatTS ? positiveModifiedTimes.size() + 1 : positiveModifiedTimes.size();
-        return new LogRecord(type, absolutePath, lastModified, Math.max(minFiles, positiveTSCount), files);
+    enum TimeOf
+    {
+        UNCHANGING_FILES, ALL_BUT_STATS, ALL_FILES;
+
+        private boolean includes(File file)
+        {
+            if (this == ALL_FILES)
+                return true;
+            Component component = Descriptor.componentFromFile(file);
+            if (component == SSTableFormat.Components.STATS)
+                return false;
+            return this == ALL_BUT_STATS || component != SSTableFormat.Components.TOC && !isIndexFile(component);
+        }
+
+        /**
+         * Any other name that isn't known, such as that of a copy somebody has put there, is that of a file that never
+         * changes.
+         */
+        private static boolean isIndexFile(Component component)
+        {
+            return component != null
+                   && component.type == SSTableFormat.Components.Types.CUSTOM
+                   && (component.name.startsWith("SAI+") || component.name.startsWith("SAI_"));
+        }
+    }
+
+    static LogRecord make(Type type, List<File> files, int minFiles, String absolutePath, TimeOf timeOf)
+    {
+        long lastModified = 0;
+        int count = 0;
+        for (File file : files)
+        {
+            if (timeOf != TimeOf.ALL_FILES && file.name().endsWith(TMP_EXT))
+                continue;
+            // CASSANDRA-11889: File.lastModified() returns a positive value only if the file exists, therefore
+            // we only consider the files that still exists right now, in case things changed on disk since
+            // getExistingFiles() was called
+            long time = file.lastModified();
+            if (time <= 0)
+                continue;
+            // The files whose timestamp is left out count too, as a separate validation assumption that they are
+            // considered valid in this LogRecord.
+            count++;
+            if (timeOf.includes(file))
+                lastModified = Math.max(lastModified, time);
+        }
+        return new LogRecord(type, absolutePath, lastModified, Math.max(minFiles, count), files);
     }
 
     private LogRecord(Type type, long updateTime)
