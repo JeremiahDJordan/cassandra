@@ -16,6 +16,7 @@
  * Allow nodetool garbagecollect to take a user defined list of SSTables (CASSANDRA-16767)
  * Add a guardrail for misprepared statements (CASSANDRA-21139)
 Merged from 6.0:
+ * Let the Accord journal be compacted after a table of a transaction has been dropped (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)

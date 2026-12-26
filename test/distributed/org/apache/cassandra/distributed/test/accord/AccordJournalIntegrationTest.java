@@ -35,10 +35,13 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.journal.AccordJournal;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class AccordJournalIntegrationTest extends TestBaseImpl
 {
@@ -147,6 +150,37 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
 
             restartNode.startup();
             insertData(cluster, TABLE);
+        }
+    }
+
+    /**
+     * The journal has to write the record of a transaction again, although one of its tables is gone
+     */
+    @Test
+    public void compactionAfterDropTable() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false"))
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".dropped (k int, c int, v int, primary key (k, c)) WITH transactional_mode='full'");
+            cluster.coordinator(1).execute("BEGIN TRANSACTION\n" +
+                                           "INSERT INTO " + TABLE + " (k, c, v) VALUES (1, 1, 1);\n" +
+                                           "INSERT INTO " + KEYSPACE + ".dropped (k, c, v) VALUES (1, 1, 1);\n" +
+                                           "COMMIT TRANSACTION", ConsistencyLevel.QUORUM);
+            cluster.schemaChange("DROP TABLE " + KEYSPACE + ".dropped");
+
+            cluster.get(1).runOnInstance(() -> {
+                AccordJournal journal = ((AccordService) AccordService.instance()).journal();
+                journal.closeCurrentSegmentForTestingIfNonEmpty();
+                journal.runCompactorForTesting();
+            });
+
+            ClusterUtils.stopUnchecked(cluster.get(1));
+            cluster.get(1).startup();
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + TABLE + " WHERE k = 1", ConsistencyLevel.SERIAL), row(1));
         }
     }
 
