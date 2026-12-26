@@ -67,7 +67,6 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.SinglePartitionReadCommand.Group;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
@@ -101,6 +100,7 @@ import org.apache.cassandra.service.consensus.migration.UnknownMigrationStateExc
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.Throwables;
 
 import static accord.api.ProtocolModifiers.sendMinimal;
 import static accord.coordinate.CoordinationAdapter.Factory.Kind.Standard;
@@ -266,7 +266,7 @@ public class AccordInteropExecution implements ReadCoordinator
         switch (txnId.domain())
         {
             case Key:
-                return keyReadChains((Txn.InMemory)txn, requestTime);
+                return Collections.singletonList(keyReadChain((Txn.InMemory)txn, requestTime));
             case Range:
                 return rangeReadChains((Txn.InMemory)txn, requestTime);
             default:
@@ -274,12 +274,18 @@ public class AccordInteropExecution implements ReadCoordinator
         }
     }
 
-    private List<AsyncChain<Data>> keyReadChains(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
+    /**
+     * The reads wait until the earlier transactions of their keys are applied. They share one thread, so that a transaction
+     * needs only one of the pool. If more transactions than threads wait, an earlier one can still be left without a thread.
+     */
+    private AsyncChain<Data> keyReadChain(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
     {
         TxnRead read = (TxnRead) txn.read();
         Keys keys = (Keys) read.keys();
         TableMetadatasAndKeys tablesAndKeys = (TableMetadatasAndKeys) txn.implementationDefined;
-        List<AsyncChain<Data>> results = new ArrayList<>();
+        TxnData result = new TxnData();
+        List<TxnNamedRead> fragments = new ArrayList<>();
+        List<SinglePartitionReadCommand> commands = new ArrayList<>();
         keys.forEach(key -> {
                          read.forEachWithKey(key, fragment -> {
                              SinglePartitionReadCommand command = (SinglePartitionReadCommand) fragment.command(tablesAndKeys.tables);
@@ -291,33 +297,49 @@ public class AccordInteropExecution implements ReadCoordinator
                              if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(state, command.partitionKey()))
                              {
                                  metrics.migrationSkippedReads.mark();
-                                 results.add(AsyncChains.success(TxnData.emptyPartition(fragment.txnDataName(), command)));
+                                 result.putAll(TxnData.emptyPartition(fragment.txnDataName(), command));
                                  return;
                              }
 
-                             Group group = Group.one(command);
-                             results.add(AsyncChains.chain(Stage.ACCORD_MIGRATION.executor(), () -> {
-                                 TxnData result = new TxnData();
-                                 // Enforcing limits is redundant since we only have a group of size 1, but checking anyways
-                                 // documents the requirement here
-                                 try (PartitionIterator iterator = StorageProxy.maybeEnforceLimits(StorageProxy.fetchRows(group.queries, consistencyLevel, this, requestTime), group))
-                                 {
-                                     if (iterator.hasNext())
-                                     {
-                                         try (RowIterator partition = iterator.next())
-                                         {
-                                             TxnDataKeyValue value = new TxnDataKeyValue(partition);
-                                             if (value.hasRows() || command.selectsFullPartition())
-                                                 result.put(fragment.txnDataName(), value);
-                                         }
-                                     }
-                                 }
-                                 return result;
-                             }));
+                             fragments.add(fragment);
+                             commands.add(command);
                          });
 
                      });
-        return results;
+        if (commands.isEmpty())
+            return AsyncChains.success(result);
+
+        if (readsCurrentlyUnderConstruction != null)
+            readsCurrentlyUnderConstruction.set(commands.size());
+
+        return AsyncChains.chain(Stage.ACCORD_MIGRATION.executor(), () -> {
+            List<PartitionIterator> partitions = StorageProxy.fetchRowsSeparately(commands, consistencyLevel, this, requestTime);
+            Throwable failure = null;
+            try
+            {
+                for (int i = 0; i < partitions.size(); i++)
+                {
+                    PartitionIterator iterator = partitions.get(i);
+                    if (!iterator.hasNext())
+                        continue;
+
+                    // closing the partition sends its read repair
+                    try (RowIterator partition = iterator.next())
+                    {
+                        TxnDataKeyValue value = new TxnDataKeyValue(partition);
+                        if (value.hasRows() || commands.get(i).selectsFullPartition())
+                            result.put(fragments.get(i).txnDataName(), value);
+                    }
+                }
+            }
+            catch (Throwable t)
+            {
+                failure = t;
+            }
+            // closing the iterators waits for the read repairs
+            Throwables.maybeFail(Throwables.close(failure, partitions));
+            return result;
+        });
     }
 
     private List<AsyncChain<Data>> rangeReadChains(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
