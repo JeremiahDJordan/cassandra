@@ -953,6 +953,21 @@ public class AccordCommandStore extends CommandStore
     AsyncChain<Boolean> saveState(Descriptor descriptor)
     {
         return chain((Unterminatable)() -> "Save State", safeStore -> {
+            // our listeners or progress log can lack what it would have registered, and only a replay registers it again
+            if (exclusiveExecutor.hasRejectedConsequence())
+            {
+                logger.info("{} not saving state, because it stopped before all of its work was done. The next start replays more " +
+                            "of the journal and takes longer.", this);
+                // a transaction that is older than the last save point can wait for a key that no longer knows about it
+                File[] savePoints = listSortedSaveDirs(storeSaveDir());
+                if (savePoints != null)
+                {
+                    for (File dir : savePoints)
+                        dir.tryDeleteRecursive();
+                }
+                return false;
+            }
+
             // the next start only applies it if it replays the journal from before the transaction
             TxnId stuck = findStuckApply();
             if (stuck != null)
