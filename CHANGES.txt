@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Tell the client if Accord rejects a request because of overload (CASSANDRA-XXXXX)
  * Log why an Accord request failed if the client gets no cause (CASSANDRA-XXXXX)
  * Update Accord to not treat a node as overloaded after a bootstrap (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
