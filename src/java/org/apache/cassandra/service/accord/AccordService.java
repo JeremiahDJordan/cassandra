@@ -840,7 +840,6 @@ public class AccordService implements IAccordService, Shutdownable
 
         if (rebootstrap != null)
         {
-            rebootstrapOnStart = null;
             logger.info("Rebootstrapping ({}) in epoch {}", rebootstrap, node.epoch());
             EpochReady ready = node.commandStores().rebootstrap(node, null, rebootstrap);
 
@@ -863,6 +862,7 @@ public class AccordService implements IAccordService, Shutdownable
             logger.info("Rebootstrap: Coordination state has been successfully fetched from peers; now participating in quorum decisions");
 
             getBlocking(ready.reads());
+            rebootstrapOnStart = null;
             logger.info("Rebootstrap ({}) complete in epoch {}", rebootstrap, node.epoch());
         }
         else
@@ -1477,7 +1477,9 @@ public class AccordService implements IAccordService, Shutdownable
         commandStores.waitForQuiescence();
         try
         {
-            journal.writeSafeStopMarker();
+            // without the marker the next start knows that our journal is incomplete, which only a finished rebootstrap changes
+            if (rebootstrapOnStart == null)
+                journal.writeSafeStopMarker();
         }
         catch (Throwable t)
         {
@@ -1544,7 +1546,9 @@ public class AccordService implements IAccordService, Shutdownable
 
         if (safeShutdown && lastSegment != null)
         {
-            Future<Boolean> save = toFuture(commandStores.saveState(lastSegment, isFlushed(commandStores, deadlineNanos)));
+            // stores that were still to be rebootstrapped have not replayed the journal
+            boolean canSave = rebootstrapOnStart == null && isFlushed(commandStores, deadlineNanos);
+            Future<Boolean> save = toFuture(commandStores.saveState(lastSegment, canSave));
             if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
                 logger.error("Timeout waiting to write safe replay markers");
             else if (save.cause() != null)
