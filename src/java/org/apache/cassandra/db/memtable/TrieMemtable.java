@@ -832,10 +832,11 @@ public class TrieMemtable extends AbstractShardedMemtable
                 }
                 finally
                 {
-                    indexer.commit();
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
+                    // last, because a failure in Indexer#finish would skip the updates above
+                    indexer.commit();
                 }
                 this.cellDataBufferManager.opOrderGroup = null;
             }
