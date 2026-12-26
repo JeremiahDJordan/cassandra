@@ -322,23 +322,6 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
                       isTrackingWarnings());
     }
 
-    public PartitionRangeReadCommand withTxnReadName(int txnReadName)
-    {
-        return create(serializedAtEpoch(),
-                      isDigestQuery(),
-                      digestVersion(),
-                      acceptsTransient(),
-                      potentialTxnConflicts(),
-                      metadata(),
-                      txnReadName,
-                      columnFilter(),
-                      rowFilter(),
-                      limits(),
-                      dataRange(),
-                      indexQueryPlan(),
-                      isTrackingWarnings());
-    }
-
     public PartitionRangeReadCommand copy()
     {
         return create(serializedAtEpoch(),
