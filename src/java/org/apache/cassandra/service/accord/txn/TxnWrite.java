@@ -580,7 +580,8 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
     @Override
     public AsyncChain<Void> apply(SafeCommandStore safeStore, Seekable key, TxnId txnId, Timestamp executeAt, PartialTxn txn)
     {
-        return applyDirect(safeStore.commandStore(), key, txnId, executeAt, txn);
+        AccordCommandStore commandStore = (AccordCommandStore) safeStore.commandStore();
+        return commandStore.recordFailedApply(txnId, applyDirect(commandStore, key, txnId, executeAt, txn));
     }
 
     @Override

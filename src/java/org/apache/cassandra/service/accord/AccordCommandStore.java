@@ -24,7 +24,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -121,6 +123,7 @@ import org.apache.cassandra.utils.concurrent.Condition;
 import static accord.api.Journal.CommandUpdate;
 import static accord.api.Journal.FieldUpdates;
 import static accord.impl.progresslog.DefaultProgressLog.ModeFlag.CATCH_UP;
+import static accord.local.ExecutionContext.ExecutionKind.APPLY;
 import static accord.local.RedundantStatus.Property.LOCALLY_APPLIED;
 import static accord.local.RedundantStatus.Property.LOCALLY_DURABLE_TO_COMMAND_STORE;
 import static accord.local.RedundantStatus.Property.LOCALLY_DURABLE_TO_DATA_STORE;
@@ -237,6 +240,8 @@ public class AccordCommandStore extends CommandStore
 
     volatile SafeRedundantBefore safeRedundantBefore;
     volatile Termination terminated;
+    // transactions that we failed to apply since the node started, and that haven't been applied since
+    private final Set<TxnId> failedApplies = ConcurrentHashMap.newKeySet();
 
     private SaferCommandStore current;
     public LogLinearDecayingHistograms.Buffer metricsBuffer;
@@ -410,7 +415,15 @@ public class AccordCommandStore extends CommandStore
     @Override
     public AsyncChain<Void> continuationChain(ExecutionContext context, Consumer<? super SafeCommandStore> consumer)
     {
-        return SafeTask.createContinuation(this, context, consumer).chain();
+        AsyncChain<Void> chain = SafeTask.createContinuation(this, context, consumer).chain();
+        if (context.executionKind() != APPLY)
+            return chain;
+
+        TxnId txnId = context.primaryTxnId();
+        return chain.invoke((success, failure) -> {
+            if (failure == null) failedApplies.remove(txnId);
+            else failedApplies.add(txnId);
+        });
     }
 
     @Override
@@ -808,7 +821,7 @@ public class AccordCommandStore extends CommandStore
             if (!maybeShouldReplay(txnId))
                 return AsyncChains.success(null);
 
-            return commandStore.chain(ExecutionContext.unsequenced(txnId, "Replay"), safeStore -> {
+            AsyncChain<Route> chain = commandStore.chain(ExecutionContext.unsequenced(txnId, "Replay"), safeStore -> {
                 Replay replay = shouldReplay(txnId, safeStore.unsafeGet(txnId).current().participants());
                 if (replay == Replay.NONE)
                     return null;
@@ -816,6 +829,7 @@ public class AccordCommandStore extends CommandStore
                 replay(safeStore, txnId, replay);
                 return safeStore.unsafeGet(txnId).current().route();
             });
+            return commandStore.recordFailedApply(txnId, chain);
         }
     }
 
@@ -853,9 +867,41 @@ public class AccordCommandStore extends CommandStore
             loadRangesForEpoch(rangesForEpoch);
     }
 
+    public <T> AsyncChain<T> recordFailedApply(TxnId txnId, AsyncChain<T> apply)
+    {
+        return apply.invoke((success, failure) -> {
+            if (failure != null)
+                failedApplies.add(txnId);
+        });
+    }
+
+    /**
+     * A transaction that is saved as applying, but that nothing tries to apply again while the node runs, or null
+     */
+    @VisibleForTesting
+    public TxnId findStuckApply()
+    {
+        for (TxnId txnId : failedApplies)
+        {
+            Command command = loadCommand(txnId);
+            if (command != null && command.saveStatus() == SaveStatus.Applying)
+                return txnId;
+        }
+        return null;
+    }
+
     AsyncChain<Boolean> saveState(Descriptor descriptor)
     {
         return chain((Unterminatable)() -> "Save State", safeStore -> {
+            // the next start only applies it if it replays the journal from before the transaction
+            TxnId stuck = findStuckApply();
+            if (stuck != null)
+            {
+                logger.warn("{} not saving state, because {} failed to apply. The next start replays the journal from the " +
+                            "last save point, or all of it if there is none, and takes longer.", this, stuck);
+                return true;
+            }
+
             File storeDir = storeSaveDir();
             {
                 File[] tmpDirs = listTmpSaveDirs(storeDir);
