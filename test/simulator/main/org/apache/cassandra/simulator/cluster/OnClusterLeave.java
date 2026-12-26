@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.service.accord.topology.AccordDecommission;
 import org.apache.cassandra.simulator.Action;
 import org.apache.cassandra.simulator.ActionList;
 import org.apache.cassandra.simulator.Actions;
@@ -112,6 +113,8 @@ class OnClusterLeave extends OnClusterChangeTopology
 
                 UnbootstrapAndLeave unbootstrapAndLeave = ((UnbootstrapAndLeave) sequence);
                 assert unbootstrapAndLeave.next.ordinal() == kind : String.format("Expected next step to be %s, but got %s", Transformation.Kind.values()[kind], unbootstrapAndLeave.next);
+                if (kind == Transformation.Kind.START_LEAVE.ordinal())
+                    AccordDecommission.prepareToMoveRanges(sequence);
                 boolean res = unbootstrapAndLeave.executeNext().isContinuable();
                 assert res;
             });
