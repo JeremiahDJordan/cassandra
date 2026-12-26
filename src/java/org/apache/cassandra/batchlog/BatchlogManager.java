@@ -57,6 +57,7 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -458,7 +459,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                         throw new RetryOnDifferentSystemException();
                 }
             }
-            catch (WriteTimeoutException | WriteFailureException | RetryOnDifferentSystemException e )
+            catch (WriteTimeoutException | WriteFailureException | OverloadedException | RetryOnDifferentSystemException e )
             {
                 logger.trace("Failed replaying a batched mutation on Accord, will write a hint");
                 logger.trace("Failure was : {}", e.getMessage());
