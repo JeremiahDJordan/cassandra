@@ -44,7 +44,9 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -89,38 +91,36 @@ public class SSTableImporter
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
         boolean apacheReadable = ApacheUpgradePath.isActive();
-        if (options.verifySSTables || options.verifyTokens || apacheReadable)
+        for (Pair<Directories.SSTableLister, String> listerPair : listers)
         {
-            for (Pair<Directories.SSTableLister, String> listerPair : listers)
+            Directories.SSTableLister lister = listerPair.left;
+            String dir = listerPair.right;
+            for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
             {
-                Directories.SSTableLister lister = listerPair.left;
-                String dir = listerPair.right;
-                for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
+                Descriptor descriptor = entry.getKey();
+                if (!currentDescriptors.contains(entry.getKey()))
                 {
-                    Descriptor descriptor = entry.getKey();
-                    if (!currentDescriptors.contains(entry.getKey()))
+                    try
                     {
-                        try
+                        validatePartitioner(descriptor);
+                        if (apacheReadable)
+                            checkApacheReadable(descriptor, entry.getValue());
+                        if (options.verifySSTables || options.verifyTokens)
+                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                    }
+                    catch (Throwable t)
+                    {
+                        if (dir != null)
                         {
-                            if (apacheReadable)
-                                checkApacheReadable(descriptor, entry.getValue());
-                            if (options.verifySSTables || options.verifyTokens)
-                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                            logger.error("Failed verifying sstable {} in directory {}", descriptor, dir, t);
+                            failedDirectories.add(dir);
                         }
-                        catch (Throwable t)
+                        else
                         {
-                            if (dir != null)
-                            {
-                                logger.error("Failed verifying sstable {} in directory {}", descriptor, dir, t);
-                                failedDirectories.add(dir);
-                            }
-                            else
-                            {
-                                logger.error("Failed verifying sstable {}", descriptor, t);
-                                throw new RuntimeException("Failed verifying sstable "+descriptor, t);
-                            }
-                            break;
+                            logger.error("Failed verifying sstable {}", descriptor, t);
+                            throw new RuntimeException("Failed verifying sstable "+descriptor, t);
                         }
+                        break;
                     }
                 }
             }
@@ -246,6 +246,18 @@ public class SSTableImporter
                 sstable.selfRef().release();
         }
         return targetDirectory == null ? cfs.getDirectories().getWriteableLocationToLoadFile(new File(descriptor.baseFileUri())) : targetDirectory;
+    }
+
+    /**
+     * Has to be called before an sstable is opened, because opening an sstable with another partitioner stops the node.
+     */
+    private void validatePartitioner(Descriptor descriptor) throws IOException
+    {
+        ValidationMetadata validation = (ValidationMetadata) descriptor.getMetadataSerializer().deserialize(descriptor, MetadataType.VALIDATION);
+        String partitioner = cfs.getPartitioner().getClass().getCanonicalName();
+        if (validation != null && !partitioner.equals(validation.partitioner))
+            throw new RuntimeException(String.format("Cannot import %s, because its partitioner %s is not the partitioner %s of the table",
+                                                     descriptor, validation.partitioner, partitioner));
     }
 
     /**
