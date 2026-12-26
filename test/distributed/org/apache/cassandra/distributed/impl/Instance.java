@@ -803,7 +803,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     @Override
     public Future<Void> shutdown(boolean graceful)
     {
-        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean())
+        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
             flush(SchemaKeyspace.metadata().name);
 
         if (!graceful)
@@ -828,11 +828,23 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
             }
 
+            ThrowingRunnable shutdownHints = () -> {
+                // this is to allow shutdown in the case hints were halted already
+                try
+                {
+                    HintsService.instance.shutdownBlocking();
+                }
+                catch (IllegalStateException e)
+                {
+                    if (!"HintsService has already been shut down".equals(e.getMessage()))
+                        throw e;
+                }
+            };
             error = parallelRun(error, executor,
                                 () -> Gossiper.instance.stopShutdownAndWait(1L, MINUTES),
                                 CompactionManager.instance::forceShutdown,
                                 () -> BatchlogManager.instance.shutdownAndWait(1L, MINUTES),
-                                HintsService.instance::shutdownBlocking,
+                                shutdownHints,
                                 StreamingInboundHandler::shutdown,
                                 () -> StreamReceiveTask.shutdownAndWait(1L, MINUTES),
                                 () -> StreamTransferTask.shutdownAndWait(1L, MINUTES),

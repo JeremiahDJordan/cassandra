@@ -186,6 +186,7 @@ public abstract class AbstractCommitLogService
                     // in this branch, we want to flush the commit log to disk
                     syncRequested = false;
                     commitLog.sync(true);
+                    syncError = false;
                     lastSyncedAt = pollStarted;
                     syncComplete.signalAll();
                     syncCount++;
@@ -195,8 +196,6 @@ public abstract class AbstractCommitLogService
                     // in this branch, just update the commit log sync headers
                     commitLog.sync(false);
                 }
-
-                syncError = false;
 
                 long now = clock.now();
                 if (flushToDisk)
@@ -211,9 +210,7 @@ public abstract class AbstractCommitLogService
             }
             catch (Throwable t)
             {
-                syncError = true;
-
-                if (!CommitLog.handleCommitError("Failed to persist commits to disk", t))
+                if (!handleSyncError(t))
                     return false;
 
                 // sleep for full poll-interval after an error, so we don't spam the log file
@@ -343,4 +340,15 @@ public abstract class AbstractCommitLogService
     }
 
     public boolean getSyncError() { return  syncError; }
+
+    /**
+     * @return whether the commit log goes on by the commit failure policy
+     */
+    boolean handleSyncError(Throwable t)
+    {
+        syncError = true;
+        // updating the headers alone doesn't end the error
+        syncRequested = true;
+        return CommitLog.handleCommitError("Failed to persist commits to disk", t);
+    }
 }
