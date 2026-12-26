@@ -34,8 +34,14 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.CacheService;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
@@ -309,5 +315,71 @@ public class RowCacheCQLTest extends CQLTester
         raiseCapacity.get(1, TimeUnit.MINUTES);
 
         assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    /**
+     * A write whose index fails after the memtable applied it removes the partition from the cache.
+     */
+    @Test
+    public void testIndexFailureAfterWriteIsApplied() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        for (String memtable : new String[]{ "SkipListMemtable", "TrieMemtable" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                        "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' } " +
+                        "AND memtable = { 'class': '" + memtable + "' }");
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+            FailingIndex.shouldFail = true;
+            try
+            {
+                assertThatThrownBy(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)"))
+                .hasMessageContaining("Index failure");
+            }
+            finally
+            {
+                FailingIndex.shouldFail = false;
+            }
+
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0), row(1));
+        }
+    }
+
+    public static class FailingIndex extends StubIndex
+    {
+        static volatile boolean shouldFail;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  int nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            return new Indexer()
+            {
+                public void finish()
+                {
+                    if (shouldFail)
+                        throw new RuntimeException("Index failure");
+                }
+
+                public void begin() {}
+                public void partitionDelete(DeletionTime deletionTime) {}
+                public void rangeTombstone(RangeTombstone tombstone) {}
+                public void insertRow(Row row) {}
+                public void updateRow(Row oldRowData, Row newRowData) {}
+                public void removeRow(Row row) {}
+            };
+        }
     }
 }
