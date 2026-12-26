@@ -26,6 +26,7 @@ import accord.local.durability.DurabilityService.SyncReadable;
 import accord.local.durability.DurabilityService.SyncRemote;
 import accord.primitives.Ranges;
 import accord.primitives.TxnId;
+import accord.topology.EpochReady;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
@@ -120,10 +121,21 @@ public abstract class AccordDecommissionTestBase extends TestBaseImpl
     // starts the decommission of node 2, which waits for the given node
     static CompletableFuture<NodeToolResult> decommissionWaitingFor(Cluster cluster, int node) throws Throwable
     {
+        return waitingFor(cluster, node, "decommission");
+    }
+
+    // runs the command on node 2, which waits for the given node
+    static CompletableFuture<NodeToolResult> waitingFor(Cluster cluster, int node, String... command) throws Throwable
+    {
         keepFromSyncing(cluster, node);
-        CompletableFuture<NodeToolResult> decommission = CompletableFuture.supplyAsync(() -> cluster.get(2).nodetoolResult("decommission"));
+        CompletableFuture<NodeToolResult> result = CompletableFuture.supplyAsync(() -> cluster.get(2).nodetoolResult(command));
         cluster.get(2).logs().watchFor(Duration.ofSeconds(WAIT_SECONDS), "still waiting");
-        return decommission;
+        return result;
+    }
+
+    static boolean isReady()
+    {
+        return AccordService.instance().epochReadyFor(ClusterMetadata.current(), EpochReady::reads).isDone();
     }
 
     static void assertRefused(Cluster cluster, int node, String error)

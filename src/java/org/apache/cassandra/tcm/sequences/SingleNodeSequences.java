@@ -142,7 +142,7 @@ public interface SingleNodeSequences
     {
         // this one would otherwise take the same steps once both have waited
         if (sequence.equals(AccordDecommission.waiting.getAndUpdate(waiting -> sequence.equals(waiting) ? waiting : sequence)))
-            throw new IllegalStateException("This node is still decommissioning and already waits for Accord");
+            throw new IllegalStateException("This node already waits for Accord");
 
         try
         {
@@ -151,8 +151,16 @@ public interface SingleNodeSequences
         catch (Throwable t)
         {
             checkNotCancelled(sequence, t);
-            StorageService.instance.markDecommissionFailed();
-            logger.error("Decommission failed while waiting for Accord. Resume with nodetool decommission or abort with nodetool abortdecommission", t);
+            if (sequence.kind() == MultiStepOperation.Kind.MOVE)
+            {
+                StorageService.instance.markMoveFailed();
+                logger.error("Move failed while waiting for Accord. Resume with nodetool move --resume or abort with nodetool abortmove", t);
+            }
+            else
+            {
+                StorageService.instance.markDecommissionFailed();
+                logger.error("Decommission failed while waiting for Accord. Resume with nodetool decommission or abort with nodetool abortdecommission", t);
+            }
             throw t;
         }
         finally
@@ -167,7 +175,7 @@ public interface SingleNodeSequences
         ClusterMetadata metadata = ClusterMetadata.current();
         // another sequence can have started meanwhile
         if (!sequence.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
-            throw new IllegalStateException("The decommission was cancelled while it waited for Accord", failure);
+            throw new IllegalStateException("The operation was cancelled while it waited for Accord", failure);
     }
 
     static void abortDecommission(String nodeId)
@@ -323,7 +331,10 @@ public interface SingleNodeSequences
 
     private static void finishMove(NodeId self, Collection<Token> newTokens)
     {
-        InProgressSequences.finishInProgressSequences(self);
+        InProgressSequences.finishInProgressSequences(self, false, sequence -> {
+            if (sequence.nextStep() == Transformation.Kind.START_MOVE)
+                waitForAccord(sequence, () -> AccordDecommission.prepareToMoveRanges(sequence));
+        });
         ClusterMetadata metadata = ClusterMetadata.current();
         if (!metadata.tokenMap.tokens(self).containsAll(newTokens))
         {
