@@ -691,6 +691,10 @@ Upgrading
       batches, and a decommission whose batchlog replay fails at such a batch reports the same error. As before, the
       mutations of a dropped table are left out of the replay of their batch, and a batch that fails with an I/O
       error, such as a truncated one, is skipped and deleted.
+    - If dynamic data masking is enabled, a SELECT that groups by a function of a masked column, such as
+      GROUP BY k, floor(time, 1h), requires the UNMASK or SELECT_MASKED permission, as a restriction of the column in
+      WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries
+      returned wrong groups. Until all nodes are upgraded, they can return wrong or incomplete results.
 
 5.0.9
 =====
