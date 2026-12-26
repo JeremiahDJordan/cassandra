@@ -257,6 +257,11 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - If dynamic data masking is enabled, a SELECT that groups by a function of a masked column, such as
+      GROUP BY k, floor(time, 1h), requires the UNMASK or SELECT_MASKED permission, as a restriction of the column in
+      WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries failed.
+      In 5.0 they returned wrong groups. Until all nodes are upgraded, they can fail or return wrong or incomplete
+      results. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
