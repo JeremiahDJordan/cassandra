@@ -108,13 +108,19 @@ public abstract class AccordDecommissionTestBase extends TestBaseImpl
                        row(k, expected));
     }
 
-    // starts the decommission of node 2, which waits for the given node
-    static CompletableFuture<NodeToolResult> decommissionWaitingFor(Cluster cluster, int node) throws Throwable
+    // no sync point completes, so no epoch is retired
+    static void keepFromSyncing(Cluster cluster, int node)
     {
         // from the node as well, as it responds to its own sync points
         int[] verbs = { Verb.ACCORD_APPLY_AND_WAIT_REQ.id, Verb.ACCORD_WAIT_UNTIL_APPLIED_REQ.id };
         cluster.filters().verbs(verbs).to(node).drop();
         cluster.filters().verbs(verbs).from(node).drop();
+    }
+
+    // starts the decommission of node 2, which waits for the given node
+    static CompletableFuture<NodeToolResult> decommissionWaitingFor(Cluster cluster, int node) throws Throwable
+    {
+        keepFromSyncing(cluster, node);
         CompletableFuture<NodeToolResult> decommission = CompletableFuture.supplyAsync(() -> cluster.get(2).nodetoolResult("decommission"));
         cluster.get(2).logs().watchFor(Duration.ofSeconds(WAIT_SECONDS), "still waiting");
         return decommission;
