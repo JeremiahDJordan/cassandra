@@ -566,9 +566,9 @@ public class AccordCommandStore extends CommandStore
 
     public boolean awaitTerminationUntil(long deadlineNanos)
     {
-        if (terminated == null)
-            throw new IllegalStateException("Not shutdown");
-        return terminated.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos);
+        // null for a store that was added while the others were shut down
+        Termination terminated = this.terminated;
+        return terminated != null && terminated.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos);
     }
 
     public boolean isTerminated()

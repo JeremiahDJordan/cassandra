@@ -43,6 +43,7 @@ import org.apache.cassandra.utils.concurrent.WaitQueue;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.NON_DAEMON;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Interrupts.SYNCHRONIZED;
@@ -242,7 +243,8 @@ final class Flusher<K, V>
 
                 notify(awaitingWork);
 
-                if (requireFsyncTo > fsyncFinishedFor)
+                // once the journal stops, the fsync thread can end before the last flush
+                if (requireFsyncTo > fsyncFinishedFor && journal.getState().compareTo(Journal.State.STOPPING) < 0)
                     awaitFsyncAt(requireFsyncTo, journal.metrics.waitingOnFlush.time());
                 callbacks.onFsync();
             }
@@ -548,7 +550,8 @@ final class Flusher<K, V>
             WaitQueue.Signal signal = fsyncComplete.register(context, Timer.Context::stop);
             if (fsyncFinishedFor < flushTime)
             {
-                signal.awaitThrowUncheckedOnInterrupt();
+                failIfTerminated(signal);
+                signal.awaitThrowUncheckedOnInterrupt(1, SECONDS);
 
                 Journal.State state = journal.getState();
                 Invariants.require(state.compareTo(Journal.State.STOPPED_READABLE) < 0,
@@ -574,7 +577,19 @@ final class Flusher<K, V>
                 signal.cancel();
                 break;
             }
-            signal.awaitThrowUncheckedOnInterrupt();
+            failIfTerminated(signal);
+            signal.awaitThrowUncheckedOnInterrupt(1, SECONDS);
+        }
+    }
+
+    private void failIfTerminated(WaitQueue.Signal signal)
+    {
+        // the flusher itself can get here before start() has set flushExecutor
+        Interruptible flushExecutor = this.flushExecutor;
+        if (flushExecutor != null && flushExecutor.isTerminated() || fsyncExecutor != null && fsyncExecutor.isTerminated())
+        {
+            signal.cancel();
+            throw new IllegalStateException("Journal " + journal.name + " can't be synced, as its flusher has terminated after an error");
         }
     }
 
