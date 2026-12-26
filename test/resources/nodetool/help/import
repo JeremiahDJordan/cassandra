@@ -15,7 +15,8 @@ SYNOPSIS
 
 OPTIONS
         -c, --no-invalidate-caches
-            Don't invalidate the row cache when importing
+            Don't invalidate the row cache when importing. The counter cache is
+            always invalidated
 
         -cd, --copy-data
             Copy data from source directories instead of moving them

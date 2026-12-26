@@ -73,7 +73,7 @@ public class Import extends AbstractCommand
 
     @Option(paramLabel = "no_invalidate_caches",
             names = { "-c", "--no-invalidate-caches" },
-            description = "Don't invalidate the row cache when importing")
+            description = "Don't invalidate the row cache when importing. The counter cache is always invalidated")
     private boolean noInvalidateCaches = false;
 
     @Option(paramLabel = "quick",

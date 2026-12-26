@@ -190,7 +190,7 @@ public interface ColumnFamilyStoreMBean
      * @param clearRepaired if repaired info should be wiped from the new sstables
      * @param verifySSTables if the new sstables should be verified that they are not corrupt
      * @param verifyTokens if the tokens in the new sstables should be verified that they are owned by the current node
-     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables
+     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables, the counter cache always is
      * @param extendedVerify if we should run an extended verify checking all values in the new sstables
      *
      * @return list of failed import directories
@@ -213,7 +213,7 @@ public interface ColumnFamilyStoreMBean
      * @param clearRepaired if repaired info should be wiped from the new sstables
      * @param verifySSTables if the new sstables should be verified that they are not corrupt
      * @param verifyTokens if the tokens in the new sstables should be verified that they are owned by the current node
-     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables
+     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables, the counter cache always is
      * @param extendedVerify if we should run an extended verify checking all values in the new sstables
      * @param copyData if we should copy data from source paths instead of moving them
      *
@@ -238,7 +238,7 @@ public interface ColumnFamilyStoreMBean
      * @param clearRepaired if repaired info should be wiped from the new sstables
      * @param verifySSTables if the new sstables should be verified that they are not corrupt
      * @param verifyTokens if the tokens in the new sstables should be verified that they are owned by the current node
-     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables
+     * @param invalidateCaches if row cache should be invalidated for the keys in the new sstables, the counter cache always is
      * @param extendedVerify if we should run an extended verify checking all values in the new sstables
      * @param copyData if we should copy data from source paths instead of moving them
      * @param validateIndexChecksum if we should also validate checksum for SAI indexes
