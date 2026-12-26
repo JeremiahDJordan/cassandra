@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Replay the commit log before messaging listens (CASSANDRA-XXXXX)
  * Keep searching for the CMS members when a node starts with a new address (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
