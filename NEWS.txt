@@ -455,6 +455,11 @@ Upgrading
       accord.journal.replay: REBOOTSTRAP_INCOMPLETE fetches the data from the other replicas instead. If the write can't
       be read from the journal, the error only names the transaction, and later starts don't try it again. Repair the
       tables that use Accord in that case.
+    - A SELECT in a transaction that doesn't restrict the whole partition key is refused when the transaction is prepared.
+      It failed at the execution before. While a table migrates to Accord, a transaction at ONE, LOCAL_ONE or NODE_LOCAL
+      filters as at SERIAL, because it reads from several replicas. If it filters on several columns with a
+      storage-attached index, and with an operator that the index doesn't support, such as a = 1 AND b != 2, it is refused
+      then. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

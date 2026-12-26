@@ -457,14 +457,17 @@ public class TransactionStatementTest
     @Test
     public void shouldRejectNormalSelectWithIncompletePartitionKey()
     {
-        String select = "SELECT k, v FROM ks.tbl5 LIMIT 1";
-        String query = "BEGIN TRANSACTION\n" +
-                       select + ";\n" +
-                       "COMMIT TRANSACTION;\n";
+        for (String restriction : new String[]{ "", "WHERE token(k) > token(123)", "WHERE k > 1" })
+        {
+            String select = "SELECT k, v FROM ks.tbl5 " + restriction + " LIMIT 1 ALLOW FILTERING";
+            String query = "BEGIN TRANSACTION\n" +
+                           select + ";\n" +
+                           "COMMIT TRANSACTION;\n";
 
-        Assertions.assertThatThrownBy(() -> prepare(query))
-                  .isInstanceOf(InvalidRequestException.class)
-                  .hasMessageContaining(String.format(INCOMPLETE_PARTITION_KEY_SELECT_MESSAGE, "returning select", "at [2:1]"));
+            Assertions.assertThatThrownBy(() -> prepare(query))
+                      .isInstanceOf(InvalidRequestException.class)
+                      .hasMessageContaining(String.format(INCOMPLETE_PARTITION_KEY_SELECT_MESSAGE, "returning select", "at [2:1]"));
+        }
     }
 
     @Test
