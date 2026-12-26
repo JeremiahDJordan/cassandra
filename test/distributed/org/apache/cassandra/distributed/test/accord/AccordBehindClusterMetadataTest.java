@@ -38,6 +38,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
@@ -65,6 +66,7 @@ import static org.junit.Assert.assertTrue;
 public class AccordBehindClusterMetadataTest extends TestBaseImpl
 {
     private static final String REFUSED = "Until Accord has caught up, a change of the topology or of the Accord tables could leave replicas without data";
+    private static final String FETCH_TIMEOUT = "timeout when sending TCM_FETCH_CMS_LOG_REQ";
 
     /**
      * After a start with a dump of the cluster metadata, Accord doesn't get the epochs up to that of the dump
@@ -149,6 +151,41 @@ public class AccordBehindClusterMetadataTest extends TestBaseImpl
     /**
      * A node that catches up from a snapshot of the cluster metadata skips epochs, which Accord has to fetch from the other nodes
      */
+    /**
+     * A member of the CMS that is down and asked first must not get a change refused, also if it isn't known to be down yet
+     */
+    @Test
+    public void testChangesWithUnavailableCMSMember() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(3)
+                                        .withoutVNodes()
+                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(4))
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(4, "dc0", "rack0"))
+                                        .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                          .set("accord.enabled", true)
+                                                          .set("accord.expire_epoch_wait", "5s")
+                                                          .set("cms_commit_member_preference_policy", "deterministic"))
+                                        .start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}");
+            cluster.schemaChange("CREATE TABLE ks.accord (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'");
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().success();
+            IInvokableInstance node4 = bootstrapAndJoinNode(cluster);
+
+            IMessageFilters.Filter filter = cluster.filters().verbs(Verb.TCM_FETCH_CMS_LOG_REQ.id).from(4).to(1).drop();
+            long mark = node4.logs().mark();
+            node4.coordinator().execute("CREATE TABLE ks.accord2 (k int PRIMARY KEY) WITH transactional_mode = 'full'", ConsistencyLevel.ONE);
+            assertThat(node4.logs().grep(mark, FETCH_TIMEOUT).getResult()).isNotEmpty();
+            filter.off();
+
+            cluster.get(1).shutdown().get();
+            ClusterUtils.awaitRingStatus(node4, cluster.get(1), "Down");
+            mark = node4.logs().mark();
+            node4.coordinator().execute("CREATE TABLE ks.accord3 (k int PRIMARY KEY) WITH transactional_mode = 'full'", ConsistencyLevel.ONE);
+            assertThat(node4.logs().grep(mark, FETCH_TIMEOUT).getResult()).isEmpty();
+        }
+    }
+
     @Test
     public void testDecommissionAfterCatchUpFromSnapshot() throws Exception
     {

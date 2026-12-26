@@ -480,7 +480,8 @@ Upgrading
       replacing node wait until Accord on this node has caught up with the cluster metadata, and are refused if it
       doesn't within accord.expire_epoch_wait (10 seconds). The same goes for schema changes that create an Accord
       table, change the transactional mode of a table, or change the replication of a keyspace with Accord tables.
-      nodetool assassinate isn't refused, but says in the log if Accord is behind.
+      All of these are also refused if no member of the CMS answers within cms_await_timeout. nodetool assassinate isn't
+      refused, but says in the log if Accord is behind.
     - nodetool cms reconfigure is refused if one of its steps would leave the CMS without a majority of live members, or
       if it has none already. Before, it could hang, and no other metadata change was possible either.
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord

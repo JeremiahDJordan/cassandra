@@ -54,6 +54,7 @@ import accord.utils.SortedArrays.SortedArrayList;
 import accord.utils.TinyEnumSet;
 
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -561,10 +562,11 @@ public class AccordTopology
             return "Accord isn't running on this node.";
 
         IAccordService service = AccordService.instance();
-        long deadlineNanos = nanoTime() + service.agent().expireEpochWait(NANOSECONDS);
         logger.debug("Waiting for Accord to catch up with the cluster metadata");
 
         // this node can be behind the CMS, which commits the change at its own epoch
+        // a member that is down, but not known to be, takes a whole request timeout before the next one is asked
+        long deadlineNanos = nanoTime() + DatabaseDescriptor.getCmsAwaitTimeout().to(NANOSECONDS);
         long epoch;
         try
         {
@@ -586,6 +588,7 @@ public class AccordTopology
         if (current >= epoch)
             return null;
 
+        deadlineNanos = nanoTime() + service.agent().expireEpochWait(NANOSECONDS);
         try
         {
             fetchSkippedEpochs(service, current + 1, epoch, deadlineNanos);
