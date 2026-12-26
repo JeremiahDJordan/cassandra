@@ -78,6 +78,7 @@ import accord.primitives.Route;
 import accord.primitives.SaveStatus;
 import accord.primitives.Status;
 import accord.primitives.Timestamp;
+import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.utils.Invariants;
 import accord.utils.ReducingRangeMap;
@@ -92,8 +93,10 @@ import org.apache.cassandra.config.AccordConfig;
 import org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.journal.Descriptor;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.metrics.LogLinearDecayingHistograms;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
@@ -795,11 +798,24 @@ public class AccordCommandStore extends CommandStore
     public static class AccordCommandStoreReplayer extends AbstractReplayer
     {
         private final AccordCommandStore commandStore;
+        // the end of the journal before the table was truncated
+        @Nullable
+        private final RecordPointer truncatedAt;
 
         private AccordCommandStoreReplayer(AccordCommandStore commandStore, Mode mode)
         {
             super(commandStore, mode, null);
             this.commandStore = commandStore;
+            this.truncatedAt = SystemKeyspace.getTruncatedAccordPosition(commandStore.tableId);
+        }
+
+        /**
+         * Whether the table was truncated after the writes of the transaction had been applied to it
+         */
+        private boolean isTruncated(TxnId txnId)
+        {
+            return truncatedAt != null && commandStore.journal instanceof AccordJournal
+                   && ((AccordJournal) commandStore.journal).isAppliedBefore(commandStore.id(), txnId, truncatedAt);
         }
 
         @Override
@@ -809,7 +825,10 @@ public class AccordCommandStore extends CommandStore
                 return AsyncChains.success(null);
 
             return commandStore.chain(ExecutionContext.unsequenced(txnId, "Replay"), safeStore -> {
-                Replay replay = shouldReplay(txnId, safeStore.unsafeGet(txnId).current().participants());
+                Command command = safeStore.unsafeGet(txnId).current();
+                Replay replay = shouldReplay(txnId, command.participants());
+                if (txnId.is(Txn.Kind.Write) && replay.includes(Replay.TO_DATA_STORE) && command.hasBeen(Status.Applied) && isTruncated(txnId))
+                    replay = replay.atMost(Replay.TO_COMMAND_STORE);
                 if (replay == Replay.NONE)
                     return null;
 
