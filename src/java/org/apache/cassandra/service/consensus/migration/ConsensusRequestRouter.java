@@ -240,7 +240,8 @@ public class ConsensusRequestRouter
      */
     private static ConsensusRoutingDecision pickBasedOnKeyMigrationStatus(ClusterMetadata cm, TableMetadata tmd, TableMigrationState tms, DecoratedKey key, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, long timeoutNanos, boolean isForWrite)
     {
-        checkState(pickPaxos() != ConsensusRoutingDecision.PAXOSV1, "Can't migrate from PaxosV1 to anything");
+        if (pickPaxos() == ConsensusRoutingDecision.PAXOSV1)
+            throw new InvalidRequestException(String.format("Paxos v1 doesn't support the migration of %s.%s to or from Accord. Set paxos_variant to v2 on all nodes.", tmd.keyspace, tmd.name));
 
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tmd.id);
         if (cfs == null)
