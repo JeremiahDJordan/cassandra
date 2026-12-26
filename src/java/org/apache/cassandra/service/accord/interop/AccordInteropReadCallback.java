@@ -24,6 +24,7 @@ import accord.messages.Callback;
 import accord.messages.ReadData;
 import accord.messages.ReadData.ReadOk;
 import accord.messages.ReadData.ReadReply;
+import accord.primitives.Ranges;
 import accord.utils.Invariants;
 
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -53,6 +54,16 @@ public abstract class AccordInteropReadCallback<T> implements Callback<ReadReply
 
     abstract T convertResponse(ReadOk ok);
 
+    /**
+     * Whether the replica could not do what the message asks for. The ranges can also be of other reads of the transaction.
+     */
+    abstract boolean isUnavailable(Ranges unavailable);
+
+    void onUnavailable(RequestCallback<T> wrapped, InetAddressAndPort endpoint)
+    {
+        wrapped.onFailure(endpoint, RequestFailure.UNKNOWN);
+    }
+
     @Override
     public void onSuccess(Node.Id from, ReadReply reply)
     {
@@ -61,7 +72,11 @@ public abstract class AccordInteropReadCallback<T> implements Callback<ReadReply
         {
             ReadOk readOk = (ReadOk)reply;
             interopExecution.maybeUpdateUniqueHlc(readOk.uniqueHlc);
-            wrapped.onResponse(message.responseWith(convertResponse(readOk)).withFrom(endpoint));
+            // Cassandra's coordination can't combine the parts that several replicas can answer for
+            if (readOk.unavailable != null && isUnavailable(readOk.unavailable))
+                onUnavailable(wrapped, endpoint);
+            else
+                wrapped.onResponse(message.responseWith(convertResponse(readOk)).withFrom(endpoint));
         }
         else if (reply == InsufficientAndWaiting)
         {
