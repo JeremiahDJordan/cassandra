@@ -343,6 +343,10 @@ Upgrading
       unknown datacenter or rack of the replaced node isn't compared and only leads to a warning.
     - CompactionManagerMBean#forceUserDefinedCleanup skips the SSTables of a keyspace while the node has pending ranges
       for it, and logs a warning. Wait for the other nodes to finish joining, leaving or moving and call it again.
+    - An IN restriction on a partition key column with a storage-attached index, in a query that doesn't restrict the
+      whole partition key (e.g. WHERE pk1 IN (0, 2) ALLOW FILTERING for PRIMARY KEY ((pk1, pk2))), is accepted and
+      served by the index instead of being refused with "Select on indexed columns and with IN clause for the
+      PRIMARY KEY are not supported".
 
 4.0.20
 ======
