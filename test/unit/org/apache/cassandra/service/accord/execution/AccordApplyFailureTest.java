@@ -289,6 +289,42 @@ public class AccordApplyFailureTest extends AccordCommandFailureTestBase
         }
     }
 
+    /**
+     * The state of a store that has a transaction left at Applying must not be saved at shutdown, as the next start would
+     * then not replay the transaction. A transaction that was rolled back to an earlier state doesn't prevent it.
+     */
+    @Test
+    public void findStuckApplyTest()
+    {
+        try (Harness harness = new Harness("ks", "tbl"))
+        {
+            Fixture applied = newTxn(harness, nextKey++);
+            runPhasesBefore(harness, applied, Phase.APPLY);
+            computeWrites(harness, applied);
+            assertNull(apply(harness, applied));
+            drain(harness);
+            assertNull(harness.store.findStuckApply());
+
+            Fixture rolledBack = failApply(harness, nextKey++, Point.TASK_BODY);
+            assertEquals(ReadyToExecute, status(harness, rolledBack.txnId));
+            assertNull(harness.store.findStuckApply());
+
+            // writes that bypass the safe store are done before anything is saved, and can be cancelled before they run
+            Fixture cancelled = newTxn(harness, nextKey++);
+            runPhasesBefore(harness, cancelled, Phase.APPLY);
+            computeWrites(harness, cancelled);
+            runTask(harness, cancelled.context(), safeStore -> {
+                cancelled.writes.applyDirect(harness.store, cancelled.partialRoute, cancelled.partialTxn).begin(harness.store.agent());
+                throw new InjectedFault("cancel the write");
+            });
+            assertNull(harness.store.findStuckApply());
+
+            Fixture stuck = failApply(harness, nextKey++, Point.ON_APPLIED);
+            assertEquals(Applying, status(harness, stuck.txnId));
+            assertEquals(stuck.txnId, harness.store.findStuckApply());
+        }
+    }
+
     /** the transaction reaches Applying, applies its writes, and PostApply finishes it, when nothing fails */
     @Test
     public void appliesWhenNothingFailsTest()
