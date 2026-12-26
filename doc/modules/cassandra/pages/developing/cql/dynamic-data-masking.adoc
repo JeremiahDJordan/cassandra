@@ -130,7 +130,8 @@ include::example$CQL/dynamic-data-masking.cql[tag=users-revoke-ddm]
 Please note that, when authentication is disabled, the anonymous default user has all the permissions, including the `UNMASK` permission, and can see the unmasked data.
 In other words, attaching data masking functions to columns only makes sense if authentication is enabled.
 
-Only users with the `UNMASK` permission are allowed to use masked columns in the `WHERE` clause of a `SELECT` query.
+Only users with the `UNMASK` permission are allowed to use masked columns in the `WHERE` clause of a `SELECT` query,
+or in a function in its `GROUP BY` clause.
 Users without the `UNMASK` permission cannot use this feature.
 This feature prevents malicious users seeing clear data by running exhaustive, brute force queries. 
 The user without the `UNMASK` permission will see the following:
@@ -143,7 +144,8 @@ include::example$CQL/dynamic-data-masking.cql[tag=select-without-select-masked]
 There are some use cases where a trusted database user needs to produce masked data that untrusted external users will query.
 For instance, a trusted app can connect to the database and with a query extract masked data that will be displayed to its end users.
 In that case, the trusted user (the app) can be given the `SELECT_MASKED` permission.
-This permission lets the user query masked columns in the `WHERE` clause of a `SELECT` query,
+This permission lets the user query masked columns in the `WHERE` clause of a `SELECT` query
+or in a function in its `GROUP BY` clause,
 while still only seeing the masked data in the query results:
 
 [source,cql]
