@@ -839,6 +839,9 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
             execute("INSERT INTO %s (k, m) VALUES (0, {'foo' : 'bar'})");
             assertInvalidMessage("Invalid null value for map element access",
                                  "DELETE FROM %s WHERE k=0 IF m[?] = ?", null, "foo");
+            assertInvalidMessage("Invalid unset value for map element access",
+                                 "DELETE FROM %s WHERE k=0 IF m[?] = ?", unset(), "foo");
+            assertRows(execute("DELETE FROM %s WHERE k=0 IF m[?] = ?", "", "foo"), row(false, map("foo", "bar")));
             assertInvalidSyntax("DELETE FROM %s WHERE k=0 IF m[?] CONTAINS ?", "foo", "bar");
             assertInvalidSyntax("DELETE FROM %s WHERE k=0 IF m[?] CONTAINS KEY ?", "foo", "bar");
             assertRows(execute("DELETE FROM %s WHERE k=0 IF m[?] = ?", "foo", "foo"), row(false, map("foo", "bar")));

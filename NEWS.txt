@@ -1969,6 +1969,9 @@ Upgrading
       wrong value.
     - An unset value in a comparison of a transaction, such as IF x.v = ?, is refused when the transaction is executed,
       as in a conditional update. Before, it was compared as an empty value.
+    - An unset map key in a condition, such as IF m[?] = 1, and the deletion of an unset element of a set are refused, as
+      a null key or element is. Before, an unset key was looked up as an empty one if the type of the keys has an empty
+      value, and the empty element was deleted.
     - In the conditions of a transaction, an empty string or blob in a list or map is a value and no longer null, as in
       a conditional update. An empty value of a type such as int in a field of a UDT is null, as it is in a column.
     - A repair advances the migration of a table to Accord only if all replicas have the data after it. Previews,
