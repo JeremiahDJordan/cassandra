@@ -275,13 +275,16 @@ final class HintsDispatchExecutor
         {
             logger.trace("Dispatching hints file {}", descriptor.hintsFileName);
 
-            InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
-            if (address != null || hostId == RETRY_ON_DIFFERENT_SYSTEM_UUID)
-                return deliver(descriptor, address);
+            // without an address the dispatcher finds a new home for each hint entry
+            return deliver(descriptor, HintsStore.targetAddress(hostId));
+        }
 
-            // address == null means the target no longer exist; find new home for each hint entry.
-            convert(descriptor);
-            return true;
+        private boolean canDeliver(@Nullable InetAddressAndPort address)
+        {
+            if (address != null)
+                return isAlive.test(address);
+
+            return hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) || HintsStore.canWriteForNewTargets();
         }
 
         private boolean deliver(HintsDescriptor descriptor, @Nullable InetAddressAndPort address)
@@ -289,7 +292,7 @@ final class HintsDispatchExecutor
             File file = descriptor.file(hintsDirectory);
             InputPosition offset = store.getDispatchOffset(descriptor);
 
-            BooleanSupplier shouldAbort = () -> (!hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) && (address == null || !isAlive.test(address)) || isPaused.get());
+            BooleanSupplier shouldAbort = () -> isPaused.get() || !canDeliver(address);
             try (HintsDispatcher dispatcher = HintsDispatcher.create(file, rateLimiter, address, descriptor.hostId, shouldAbort))
             {
                 if (offset != null)
@@ -326,20 +329,6 @@ final class HintsDispatchExecutor
             store.markDispatchOffset(descriptor, dispatcher.dispatchPosition());
             store.offerFirst(descriptor);
             logger.info("Finished hinted handoff of file {} to destination {}: {}, partially", descriptor.fileName(), dispatcher.destination(), hostId);
-        }
-
-        // for each hint in the hints file for a node that isn't part of the ring anymore, write RF hints for each replica
-        private void convert(HintsDescriptor descriptor)
-        {
-            File file = descriptor.file(hintsDirectory);
-
-            try (HintsReader reader = HintsReader.open(file, rateLimiter))
-            {
-                reader.forEach(page -> page.hintsIterator().forEachRemaining(HintsService.instance::writeForAllReplicas));
-                store.delete(descriptor);
-                store.cleanUp(descriptor);
-                logger.info("Finished converting hints file {}", descriptor.fileName());
-            }
         }
     }
 
