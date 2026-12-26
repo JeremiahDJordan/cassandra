@@ -40,7 +40,6 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.sstable.SSTableTxnWriter;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -52,11 +51,8 @@ import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.service.accord.JournalKey;
 import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.utils.BulkIterator;
-import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.btree.UpdateFunction;
-
-import static java.util.concurrent.TimeUnit.MINUTES;
 
 /**
  * Segment compactor: takes static segments and compacts them into a single SSTable.
@@ -64,7 +60,6 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 public abstract class AbstractSegmentCompactor<V> implements SegmentCompactor<JournalKey, V>
 {
     protected static final Logger logger = LoggerFactory.getLogger(AbstractSegmentCompactor.class);
-    private static final NoSpamLogger.NoSpamLogStatement unknownTable = NoSpamLogger.getStatement(logger, "Unknown (probably dropped) TableId {} reading {}; skipping record", 1L, MINUTES);
 
     static final Object[] rowTemplate = BTree.build(BulkIterator.of(new Object[2]), 2, UpdateFunction.noOp);
 
@@ -198,10 +193,6 @@ public abstract class AbstractSegmentCompactor<V> implements SegmentCompactor<Jo
         catch (Stopped s)
         {
             throw closeOnFailure(reader, readers, s);
-        }
-        catch (UnknownTableException e)
-        {
-            unknownTable.info(e.id, key);
         }
         catch (Throwable t)
         {
