@@ -204,8 +204,13 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
      */
     public boolean hasLostSegments()
     {
+        return maxTableDescriptor() > 0 && hasNoSegments();
+    }
+
+    public boolean hasNoSegments()
+    {
         File directory = new File(getAccordJournalDirectory());
-        return maxTableDescriptor() > 0 && (!directory.exists() || Descriptor.list(directory).isEmpty());
+        return !directory.exists() || Descriptor.list(directory).isEmpty();
     }
 
     public long maxDescriptor()
