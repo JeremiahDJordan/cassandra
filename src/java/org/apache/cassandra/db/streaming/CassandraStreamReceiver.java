@@ -41,6 +41,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.StreamingLifecycleTransaction;
@@ -252,10 +253,13 @@ public class CassandraStreamReceiver implements StreamReceiver
                     //
                     // If the CFS has CDC, however, these updates need to be written to the CommitLog
                     // so they get archived into the cdc_raw folder
+                    //
+                    // The rows don't go through Accord, like streamed sstables that are added directly, so the check for tables
+                    // that use it is skipped
                     UnfilteredRowIterator partition = throttledPartitions.next();
                     if (hasExpiringData)
                         partition = withExpiringDataStats(partition);
-                    Mutation mutation = new Mutation(PartitionUpdate.fromIterator(partition, filter));
+                    Mutation mutation = new Mutation(PartitionUpdate.fromIterator(partition, filter), PotentialTxnConflicts.ALLOW);
                     if (!cfs.runUnlessTruncated(session.createdAtNanos(), () -> ks.apply(mutation, writeCDCCommitLog, true, false)))
                         return false;
                 }
