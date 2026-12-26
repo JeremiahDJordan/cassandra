@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -28,20 +29,26 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import accord.local.BootstrapReason;
 import accord.messages.PreAccept.PreAcceptOk;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessageFilters.Filter;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.net.Verb.ACCORD_BEGIN_RECOVER_RSP;
+import static org.apache.cassandra.net.Verb.ACCORD_GET_MAX_CONFLICT_REQ;
 import static org.apache.cassandra.net.Verb.ACCORD_PRE_ACCEPT_RSP;
+import static org.apache.cassandra.service.accord.AccordService.getBlocking;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -77,15 +84,33 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         {
             createTable(cluster);
             write(cluster, 1);
-            if (replicas > 1)
-                writeWithoutDecision(cluster, 2);
+            List<Filter> undecided = replicas > 1 ? writeWithoutDecision(cluster, 2) : Collections.emptyList();
 
-            restart(cluster, restarted);
+            restart(cluster, undecided, restarted);
             assertSameValues(cluster);
 
             write(cluster, 3);
             for (int i = 1; i <= replicas; i++)
                 assertEquals(Collections.nCopies(KEYS, 3), read(cluster, i));
+        }
+    }
+
+    @Test
+    public void testRestartWhileOtherReplicaHasLostLog() throws Throwable
+    {
+        try (Cluster cluster = startCluster(3))
+        {
+            createTable(cluster);
+            write(cluster, 1);
+            List<Filter> undecided = writeWithoutDecision(cluster, 2);
+
+            // node 3 refuses all requests until it knows the max conflict
+            cluster.filters().verbs(ACCORD_GET_MAX_CONFLICT_REQ.id).from(3).drop();
+            cluster.get(3).asyncRunsOnInstance(() -> getBlocking(((AccordService) AccordService.instance()).rebootstrap(BootstrapReason.LOG_INCOMPLETE, true))).call();
+            Util.spinUntilTrue(() -> AccordFailureReplyTest.ask(cluster).equals("failure"), 60);
+
+            restart(cluster, undecided, 1, 2);
+            assertEquals("failure", AccordFailureReplyTest.ask(cluster));
         }
     }
 
@@ -99,11 +124,11 @@ public class AccordRestartCatchupTest extends TestBaseImpl
                            .start());
     }
 
-    private static void restart(Cluster cluster, int... nodes) throws Exception
+    private static void restart(Cluster cluster, List<Filter> undecided, int... nodes) throws Exception
     {
         for (int i : nodes)
             ClusterUtils.stopUnchecked(cluster.get(i));
-        cluster.filters().reset();
+        undecided.forEach(Filter::off);
 
         List<Future<?>> starts = new ArrayList<>();
         for (int i : nodes)
@@ -115,18 +140,19 @@ public class AccordRestartCatchupTest extends TestBaseImpl
             assertFalse("Node " + i, cluster.get(i).logs().grep("Finished catchup with all quorums").getResult().isEmpty());
     }
 
-    private static void writeWithoutDecision(Cluster cluster, int v) throws InterruptedException
+    private static List<Filter> writeWithoutDecision(Cluster cluster, int v) throws InterruptedException
     {
         CountDownLatch witnessed = new CountDownLatch(cluster.size() - 1);
-        cluster.filters().verbs(ACCORD_PRE_ACCEPT_RSP.id).to(1).messagesMatching((from, to, message) -> {
+        Filter preAccepts = cluster.filters().verbs(ACCORD_PRE_ACCEPT_RSP.id).to(1).messagesMatching((from, to, message) -> {
             if (!cluster.get(to).callOnInstance(() -> ((PreAcceptOk) Instance.deserializeMessage(message).payload).txnId.isWrite()))
                 return false;
             witnessed.countDown();
             return true;
         }).drop();
-        cluster.filters().verbs(ACCORD_BEGIN_RECOVER_RSP.id).drop();
+        Filter recoveries = cluster.filters().verbs(ACCORD_BEGIN_RECOVER_RSP.id).drop();
         cluster.coordinator(1).asyncExecuteWithResult(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (0, ?)"), ConsistencyLevel.QUORUM, v);
         assertTrue(witnessed.await(1, TimeUnit.MINUTES));
+        return Arrays.asList(preAccepts, recoveries);
     }
 
     /**
