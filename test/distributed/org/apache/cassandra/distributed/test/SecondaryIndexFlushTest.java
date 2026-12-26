@@ -110,14 +110,15 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     }
 
     /**
-     * The stop policy fails on a node that isn't in the normal state, as it can't stop gossip.
+     * The stop policy can't stop gossip on a node that isn't in the normal state, but has to stop the commit log.
      */
     @Test
-    public void testFlushWithFailedCommitLogSyncIfPolicyFails() throws Throwable
+    public void testFlushWithFailedCommitLogSyncIfGossipCantBeStopped() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(1)
                                            .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
                                                              .set("commit_failure_policy", "stop")
+                                                             .set("commitlog_sync_period_in_ms", 600000)
                                                              .set("disk_failure_policy", "stop"))
                                            .withInstanceInitializer(CommitLogSyncFailure::install)
                                            .start()))
@@ -128,7 +129,7 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
 
             cluster.get(1).runOnInstance(() -> {
                 StorageService.instance.markDecommissionFailed();
-                CommitLogSyncFailure.enabled = true;
+                CommitLogSyncFailure.isLogThreadFailing = CommitLogSyncFailure.enabled = true;
             });
             cluster.get(1).nodetoolResult("flush", KEYSPACE, "tbl").asserts().success();
             Awaitility.await().atMost(1, TimeUnit.MINUTES)
@@ -137,13 +138,14 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     }
 
     /**
-     * Fails the syncs of memtable flushes, but not those of the commit log's own thread.
+     * Fails the syncs of memtable flushes, and those of the commit log's own thread if it is told to.
      */
     public static class CommitLogSyncFailure
     {
         static volatile boolean enabled;
         static volatile boolean failed;
         static volatile Thread logThread;
+        static volatile boolean isLogThreadFailing;
 
         static void install(ClassLoader cl, int node)
         {
@@ -159,7 +161,7 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
         {
             if (Thread.currentThread().getName().contains("COMMIT-LOG"))
                 logThread = Thread.currentThread();
-            if (enabled && Thread.currentThread().getName().contains("MemtableFlushWriter"))
+            if (enabled && flush && (isLogThreadFailing || Thread.currentThread().getName().contains("MemtableFlushWriter")))
             {
                 failed = true;
                 throw new FSWriteError(new IOException("Failing the sync of the commit log"));
