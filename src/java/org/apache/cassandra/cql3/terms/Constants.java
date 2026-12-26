@@ -528,7 +528,7 @@ public abstract class Constants
             {
                 @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
                 ByteBuffer increment = type.sanitize(t.bindAndGet(builder));
-                if (increment == null)
+                if (increment == null || increment == ByteBufferUtil.UNSET_BYTE_BUFFER)
                     return;
                 ByteBuffer current = type.sanitize(getCurrentCellBuffer(column, partitionKey, builder));
                 if (current == null)
@@ -539,7 +539,7 @@ public abstract class Constants
             else if (column.type instanceof StringType)
             {
                 ByteBuffer append = t.bindAndGet(builder);
-                if (append == null)
+                if (append == null || append == ByteBufferUtil.UNSET_BYTE_BUFFER)
                     return;
                 ByteBuffer current = getCurrentCellBuffer(column, partitionKey, builder);
                 if (current == null)
@@ -585,7 +585,7 @@ public abstract class Constants
             {
                 @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
                 ByteBuffer increment = type.sanitize(t.bindAndGet(builder));
-                if (increment == null)
+                if (increment == null || increment == ByteBufferUtil.UNSET_BYTE_BUFFER)
                     return;
                 ByteBuffer current = type.sanitize(getCurrentCellBuffer(column, partitionKey, builder));
                 if (current == null)

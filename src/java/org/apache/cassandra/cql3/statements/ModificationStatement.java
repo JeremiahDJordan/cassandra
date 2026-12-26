@@ -1018,7 +1018,11 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
         List<TxnReferenceOperation> result = new ArrayList<>(operations.size());
         for (ReferenceOperation operation : operations)
-            result.add(operation.bindAndGet(options));
+        {
+            TxnReferenceOperation bound = operation.bindAndGet(options);
+            if (bound != null)
+                result.add(bound);
+        }
         return result;
     }
 
