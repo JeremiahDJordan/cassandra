@@ -34,9 +34,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Ordering;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import accord.local.Cleanup;
 import accord.local.DurableBefore;
 import accord.local.RedundantBefore;
@@ -75,7 +72,6 @@ import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.DuplicateRowChecker;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.index.transactions.CompactionTransaction;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -111,8 +107,6 @@ import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosRows;
 import org.apache.cassandra.utils.BulkIterator;
-import org.apache.cassandra.utils.NoSpamLogger;
-import org.apache.cassandra.utils.NoSpamLogger.NoSpamLogStatement;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.btree.BTree;
@@ -123,7 +117,6 @@ import static accord.local.Cleanup.Input.PARTIAL;
 import static accord.local.Cleanup.NO;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
-import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.config.Config.PaxosStatePurging.legacy;
 import static org.apache.cassandra.config.DatabaseDescriptor.paxosStatePurging;
 import static org.apache.cassandra.service.accord.AccordKeyspace.CFKAccessor;
@@ -150,8 +143,6 @@ import static org.apache.cassandra.service.accord.journal.TopologyRecord.Kind.Re
  */
 public class CompactionIterator implements UnfilteredPartitionIterator
 {
-    private static final Logger logger = LoggerFactory.getLogger(CompactionIterator.class);
-    private static final NoSpamLogStatement unknownTable = NoSpamLogger.getStatement(logger, "Unknown (probably dropped) TableId {} reading {}; skipping record", 1L, MINUTES);
     private static final long UNFILTERED_TO_UPDATE_PROGRESS = 128;
 
     private final OperationType type;
@@ -1051,11 +1042,6 @@ public class CompactionIterator implements UnfilteredPartitionIterator
                     collect((Row)partition.next());
 
                 return compactor.result(key, partition.partitionKey());
-            }
-            catch (UnknownTableException e)
-            {
-                unknownTable.info(e.id, key);
-                return null;
             }
             catch (IOException e)
             {
