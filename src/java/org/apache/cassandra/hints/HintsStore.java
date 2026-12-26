@@ -422,13 +422,13 @@ final class HintsStore
             try
             {
                 hintsWriter.close();
+                SyncUtil.trySyncDir(hintsDirectory);
             }
             finally
             {
                 // a writer that fails to close can't be used again
                 offerLast(hintsWriter.descriptor());
                 hintsWriter = null;
-                SyncUtil.trySyncDir(hintsDirectory);
             }
         }
     }
