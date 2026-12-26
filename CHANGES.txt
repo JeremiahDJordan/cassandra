@@ -1,4 +1,5 @@
 4.0.22
+ * Refuse to import from the data directory of a table (CASSANDRA-XXXXX)
  * Report an import of an SSTable with another partitioner as failed instead of stopping the node (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
