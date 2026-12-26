@@ -73,13 +73,25 @@ public class V10HighwayKernelsTest extends SaiRandomizedTest
     @Test
     public void testFallbackWhenDisabledOrMissingPath()
     {
-        V10BlockKernels disabled = V10KernelProvider.tryLoadNative(false, "/nonexistent/libcassandra_sai_ja_hwy.so");
-        assertSame(ScalarV10BlockKernels.INSTANCE, disabled);
-        assertFalse(disabled.isNative());
+        for (String provider : new String[]{ V10KernelProvider.PROVIDER_AUTO,
+                                             V10KernelProvider.PROVIDER_FFM,
+                                             V10KernelProvider.PROVIDER_JNI,
+                                             V10KernelProvider.PROVIDER_SCALAR })
+        {
+            V10BlockKernels disabled = V10KernelProvider.tryLoadNative(false, "/nonexistent/libcassandra_sai_ja_hwy.so", provider);
+            assertSame(ScalarV10BlockKernels.INSTANCE, disabled);
+            assertFalse(disabled.isNative());
 
-        V10BlockKernels missing = V10KernelProvider.tryLoadNative(true, "/nonexistent/path/libcassandra_sai_ja_hwy.so");
-        assertSame(ScalarV10BlockKernels.INSTANCE, missing);
-        assertFalse(missing.isNative());
+            V10BlockKernels missing = V10KernelProvider.tryLoadNative(true, "/nonexistent/path/libcassandra_sai_ja_hwy.so", provider);
+            assertSame(ScalarV10BlockKernels.INSTANCE, missing);
+            assertFalse(missing.isNative());
+        }
+
+        V10BlockKernels forcedScalar = V10KernelProvider.tryLoadNative(true, CassandraRelevantProperties.SAI_JA_NATIVE_SIMD_PATH.getString(), V10KernelProvider.PROVIDER_SCALAR);
+        assertSame(ScalarV10BlockKernels.INSTANCE, forcedScalar);
+
+        V10BlockKernels unknown = V10KernelProvider.tryLoadNative(true, "", "unknown-provider");
+        assertSame(ScalarV10BlockKernels.INSTANCE, unknown);
 
         V10BlockKernels active = V10KernelProvider.kernels();
         assertNotNull(active);
@@ -90,11 +102,30 @@ public class V10HighwayKernelsTest extends SaiRandomizedTest
     public void testNativeHighwayJniParityAllKernels() throws IOException
     {
         V10BlockKernels jni = V10KernelProvider.tryLoadNative(true,
-                                                              CassandraRelevantProperties.SAI_JA_NATIVE_SIMD_PATH.getString());
+                                                              CassandraRelevantProperties.SAI_JA_NATIVE_SIMD_PATH.getString(),
+                                                              V10KernelProvider.PROVIDER_JNI);
         Assume.assumeTrue("Native Highway JNI shared library not available in this test environment", jni.isNative());
         assertTrue(jni.name().startsWith("highway-jni-"));
         assertKernelParityAgainstScalar(jni);
         assertEndToEndConstantDeltaPostings(jni);
+    }
+
+    @Test
+    public void testNativeHighwayFfmParityAllKernels() throws IOException
+    {
+        V10BlockKernels ffm = V10KernelProvider.tryLoadNative(true,
+                                                              CassandraRelevantProperties.SAI_JA_NATIVE_SIMD_PATH.getString(),
+                                                              V10KernelProvider.PROVIDER_FFM);
+        Assume.assumeTrue("Native Highway FFM provider not available in this test environment", ffm.isNative());
+        assertTrue(ffm.name().startsWith("highway-ffm-"));
+        assertKernelParityAgainstScalar(ffm);
+        assertEndToEndConstantDeltaPostings(ffm);
+
+        // On JDK 22+ with native access granted, auto mode prefers FFM over JNI.
+        V10BlockKernels auto = V10KernelProvider.tryLoadNative(true,
+                                                               CassandraRelevantProperties.SAI_JA_NATIVE_SIMD_PATH.getString(),
+                                                               V10KernelProvider.PROVIDER_AUTO);
+        assertTrue("Expected auto mode on JDK 22+ to select FFM, got " + auto.name(), auto.name().startsWith("highway-ffm-"));
     }
 
     private void assertEndToEndConstantDeltaPostings(V10BlockKernels hwy) throws IOException

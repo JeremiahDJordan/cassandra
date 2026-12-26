@@ -909,6 +909,7 @@ public enum CassandraRelevantProperties
     /** Optional explicit path to the native Google Highway shared library for SAI format JA. */
     SAI_JA_NATIVE_SIMD_PATH("cassandra.sai.ja.native_simd.path", ""),
     /** Native SIMD provider selection for SAI format JA (auto, ffm, jni, or scalar). */
+    SAI_JA_NATIVE_SIMD_PROVIDER("cassandra.sai.ja.native_simd.provider", "auto"),
 
     SAI_JVECTOR_VERSION("cassandra.sai.jvector_version", "2"),
 

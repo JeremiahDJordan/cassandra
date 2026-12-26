@@ -50,6 +50,7 @@ endif()
 add_library(cassandra_sai_ja_hwy SHARED
     src/sai_ja_hwy_kernels.cc
     src/sai_ja_hwy_jni.cc
+    src/sai_ja_hwy_capi.cc
 )
 
 target_include_directories(cassandra_sai_ja_hwy PRIVATE
