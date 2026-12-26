@@ -628,7 +628,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         PartitionUpdate update = updates.size() == 1 ? updates.get(0) : PartitionUpdate.merge(updates);
 
         AccordExecutor executor = ((AccordCommandStore) commandStore).executor();
-        return executor.continuationChain(() -> new Mutation(update, PotentialTxnConflicts.ALLOW).apply(false, false));
+        return executor.continuationChain(() -> new Mutation(update, PotentialTxnConflicts.ALLOW).applyFromAccord());
     }
 
     /**

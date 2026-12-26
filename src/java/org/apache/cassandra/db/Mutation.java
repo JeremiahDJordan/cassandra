@@ -297,14 +297,14 @@ public class Mutation implements IMutation, Supplier<Mutation>
         keyspace.apply(this, durableWrites, true, isDroppable);
     }
 
-    public void apply(boolean durableWrites, boolean isDroppable)
+    public void applyFromAccord()
     {
-        apply(Keyspace.open(keyspaceName), durableWrites, isDroppable);
+        Keyspace.open(keyspaceName).applyFromAccord(this);
     }
 
     public void apply(boolean durableWrites)
     {
-        apply(durableWrites, true);
+        apply(Keyspace.open(keyspaceName), durableWrites, true);
     }
 
     /*
