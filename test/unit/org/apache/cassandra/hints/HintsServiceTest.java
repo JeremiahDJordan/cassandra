@@ -374,7 +374,7 @@ public class HintsServiceTest
         DatabaseDescriptor.setAutoHintsCleanupEnabled(true);
         try
         {
-            new HintsCleanupTrigger(HintsService.instance.getCatalog(), mock(HintsDispatchExecutor.class)).run();
+            new HintsCleanupTrigger(HintsService.instance.getCatalog(), mock(HintsWriteExecutor.class), mock(HintsDispatchExecutor.class)).run();
             ScheduledExecutors.optionalTasks.submit(() -> {}).get(); // the cleanup runs there
         }
         finally
