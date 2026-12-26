@@ -857,9 +857,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
         if (entry.is(Status.FAILED_TO_LOAD))
         {
-            RuntimeException fail = new RuntimeException("Failed to load " + entry.key(), entry.loadFailure());
-            if (!isContinuation() || !isOptional(entry)) throw fail;
-            onFailedToLoadExclusive(entry, fail);
+            if (!isContinuation() || !isOptional(entry))
+                throw failedToLoad(entry);
+            onFailedToLoadExclusive(entry, failedToLoad(entry));
             return;
         }
 
@@ -910,7 +910,10 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 default:
                     throw new UnhandledEnum(entryStatus);
                 case FAILED_TO_LOAD:
-                    throw new RuntimeException("Failed to load " + safeRef.global().key(), entry.loadFailure());
+                    if (!isContinuation() || !isOptional(entry))
+                        throw failedToLoad(entry);
+                    isLoaded = false;
+                    break;
                 case WAITING_TO_LOAD:
                     submitLoad = true;
                 case LOADING:
@@ -946,12 +949,18 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 keys++;
 
             if (isLoaded) completeSetupOfLoaded(entry);
+            else if (entry.is(Status.FAILED_TO_LOAD)) onFailedToLoadExclusive(entry, failedToLoad(entry));
             else
             {
                 if (submitLoad) executor().cacheUnsafe().load(executor(), this, is(ExclusiveGroup.RANGE), entry);
                 completeSetupOfLoading(entry, !submitLoad);
             }
         }
+    }
+
+    private static RuntimeException failedToLoad(AccordCacheEntry<?, ?, ?> entry)
+    {
+        return new RuntimeException("Failed to load " + entry.key(), entry.loadFailure());
     }
 
     private void completeSetupOfLoaded(AccordCacheEntry<?, ?, ?> entry)
@@ -1549,6 +1558,8 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     fifoAt = executor().uniqueCreatedAt.incrementAndGet();
                     setCacheQueuedFifoExclusive();
                     refs.forEach((key, safeState) -> {
+                        if (safeState.isAbandoned())
+                            return;
                         AccordCacheEntry<?, ?, ?> entry = global(safeState);
                         RunnableStatus status = entry.moveToFifo(this);
                         if (entry.isLoaded() && entry.isCommandsForKey())
