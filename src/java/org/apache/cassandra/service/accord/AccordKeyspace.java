@@ -564,12 +564,19 @@ public class AccordKeyspace
 
     public static void truncateCommandsForKey()
     {
-        Keyspace ks = Keyspace.open(ACCORD_KEYSPACE_NAME);
-        for (String table : new String[]{ CommandsForKeys.name })
-        {
-            if (!ks.getColumnFamilyStore(table).isEmpty())
-                ks.getColumnFamilyStore(table).truncateBlocking();
-        }
+        truncate(CommandsForKeys);
+    }
+
+    public static void truncateJournal()
+    {
+        truncate(Journal);
+    }
+
+    private static void truncate(TableMetadata table)
+    {
+        ColumnFamilyStore cfs = Keyspace.open(ACCORD_KEYSPACE_NAME).getColumnFamilyStore(table.name);
+        if (!cfs.isEmpty())
+            cfs.truncateBlocking();
     }
 
     private static <T> ByteBuffer cellValue(Cell<T> cell)

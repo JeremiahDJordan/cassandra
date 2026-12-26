@@ -645,6 +645,9 @@ public class AccordService implements IAccordService, Shutdownable
         if (state != State.INIT)
             return;
 
+        // a rebootstrap must also be possible if the marker can't be read
+        boolean isMissing = !ReplayMarkers.startMarker().exists() && (AccordKeyspace.hasStarted() || journal.hasLostSegments());
+
         BootstrapReason rebootstrap = null;
         if (getAccord().journal.replay == REBOOTSTRAP_RESET)
         {
@@ -659,7 +662,7 @@ public class AccordService implements IAccordService, Shutdownable
             long startMarker = ReplayMarkers.readStartMarker();
             long stopMarker = ReplayMarkers.readStopMarker();
             String incomplete = null;
-            if (startMarker < 0 && (AccordKeyspace.hasStarted() || journal.hasLostSegments()))
+            if (isMissing)
                 incomplete = "Accord has run on this node before, but its journal or the journal's start marker is missing from " + getAccordJournalDirectory() + " (is it mounted?)";
             else if (stopMarker < startMarker)
                 incomplete = "Stop marker is older than start marker (" + stopMarker + '<' + startMarker + ')';
@@ -687,8 +690,22 @@ public class AccordService implements IAccordService, Shutdownable
         }
 
         // our journal gets new segments before its start marker, so another start couldn't tell from it that it was lost
-        if (rebootstrap != null)
+        if (isMissing || rebootstrap != null)
             AccordKeyspace.setStarted();
+
+        // New command stores mustn't load what earlier ones have saved for a key, as they don't have the bounds that go with it.
+        // Without a rebootstrap we need the compacted part of the journal, and then also what goes with it.
+        if (isMissing && journal.hasNoSegments())
+        {
+            if (rebootstrap != null)
+            {
+                AccordKeyspace.truncateJournal();
+                if (ReplayMarkers.saveDirectory().exists())
+                    ReplayMarkers.saveDirectory().deleteRecursive();
+            }
+            if (journal.maxTableDescriptor() == 0)
+                AccordKeyspace.truncateCommandsForKey();
+        }
 
         logger.info("Starting background compaction of system_accord");
         // We control this ourselves to ensure it starts when we need it, as especially commands_for_key
