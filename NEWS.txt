@@ -253,6 +253,10 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - If dynamic data masking is enabled, a SELECT that groups by a function of a masked column, such as
+      GROUP BY k, floor(time, 1h), requires the UNMASK or SELECT_MASKED permission, as a restriction of the column in
+      WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries
+      returned wrong groups. Until all nodes are upgraded, they can return wrong or incomplete results.
 
 5.0.7
 ======

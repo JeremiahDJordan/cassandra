@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3.functions.masking;
 
+import java.util.Date;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -344,6 +346,53 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE v = 7 ALLOW FILTERING", CLEAR_ROW);
         });
+    }
+
+    @Test
+    public void testGroupByFunctionOfClusteringColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c timestamp MASKED WITH DEFAULT, s int static, v int, PRIMARY KEY (k, c))");
+        for (int minute = 60; minute < 90; minute++)
+            executeNet("INSERT INTO %s (k, c) VALUES (0, " + minute * 60000 + ')');
+
+        // test queries with default permissions (no UNMASK nor SELECT_MASKED)
+        assertWithUser(() -> {
+            assertUnauthorizedQuery("SELECT k, c, count(*) FROM %s GROUP BY k, floor(c, 10m)", "[c]");
+            assertAuthorizedQuery("SELECT k, floor(c, 10m), count(*) FROM %s GROUP BY k", row(0, new Date(0), 30L));
+            assertAuthorizedQuery("SELECT k, count(*) FROM %s GROUP BY k, c LIMIT 2", row(0, 1L), row(0, 1L));
+        });
+
+        // test queries with only SELECT_MASKED permission
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> assertGroupsOfTenMinutes(new Date(0), new Date(0), new Date(0)));
+
+        // test queries with only UNMASK permission
+        executeNet(format("REVOKE SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+        executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(this::assertClearGroupsOfTenMinutes);
+
+        // test queries without permissions if masking is disabled
+        executeNet(format("REVOKE UNMASK ON ALL KEYSPACES FROM %s", USER));
+        DatabaseDescriptor.setDynamicDataMaskingEnabled(false);
+        try
+        {
+            assertWithUser(this::assertClearGroupsOfTenMinutes);
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+        }
+    }
+
+    private void assertClearGroupsOfTenMinutes() throws Throwable
+    {
+        assertGroupsOfTenMinutes(new Date(3600000), new Date(4200000), new Date(4800000));
+    }
+
+    private void assertGroupsOfTenMinutes(Date first, Date second, Date third) throws Throwable
+    {
+        assertAuthorizedQuery("SELECT k, c, count(*) FROM %s GROUP BY k, floor(c, 10m)", row(0, first, 10L), row(0, second, 10L), row(0, third, 10L));
+        assertAuthorizedQuery("SELECT k, count(*) FROM %s GROUP BY k, floor(c, 10m) LIMIT 2", row(0, 10L), row(0, 10L));
     }
 
     private void assertAuthorizedQuery(String query, Object[]... rows) throws Throwable
