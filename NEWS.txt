@@ -63,6 +63,9 @@ Upgrading
     - nodetool import loads the SSTables of a source directory into the given table also if the directory isn't named
       after that keyspace and table. Such SSTables were skipped without an error before. They must have been written
       with the schema of the given table. (CASSANDRA-19401)
+    - nodetool import refuses a source directory that is the data directory of a table or an index of the node, because it
+      would take the live SSTables of that table. Import from a copy of a snapshot or a backup instead. To load new
+      SSTables from the data directory of the table itself, use nodetool refresh.
 
 Deprecation
 ---------

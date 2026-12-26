@@ -691,6 +691,40 @@ public class ImportTest extends CQLTester
     }
 
     /**
+     * The data directories of tables and indexes can't be imported, but snapshots can.
+     */
+    @Test
+    public void testImportFromDataDirectory() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d)");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore source = getCurrentColumnFamilyStore();
+        SSTableReader sstable = source.getLiveSSTables().iterator().next();
+        SSTableReader indexSSTable = source.indexManager.getAllIndexColumnFamilyStores().iterator().next().getLiveSSTables().iterator().next();
+        source.snapshot("import");
+        Path link = Files.createTempDirectory("importtest").resolve("link");
+        Files.createSymbolicLink(link, sstable.descriptor.directory.toPath());
+
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        SSTableImporter importer = new SSTableImporter(getCurrentColumnFamilyStore());
+        String ownDirectory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables().toString();
+        for (String directory : new String[]{ sstable.descriptor.directory.toString(), link.toString(), indexSSTable.descriptor.directory.toString(), ownDirectory })
+        {
+            SSTableImporter.Options options = SSTableImporter.Options.options(directory).build();
+            assertThatThrownBy(() -> importer.importNewSSTables(options)).hasMessageContaining("it is the data directory of");
+        }
+        assertTrue(new File(sstable.getFilename()).exists());
+        assertTrue(new File(indexSSTable.getFilename()).exists());
+        assertEmpty(execute("SELECT * FROM %s"));
+
+        File snapshot = Directories.getSnapshotDirectory(sstable.descriptor, "import");
+        importer.importNewSSTables(SSTableImporter.Options.options(snapshot.toString()).copyData(true).build());
+        assertRows(execute("SELECT * FROM %s"), row(0, 0));
+    }
+
+    /**
      * If a user gives a bad directory we don't import any directories - we should let the user correct the directories
      */
     @Test
