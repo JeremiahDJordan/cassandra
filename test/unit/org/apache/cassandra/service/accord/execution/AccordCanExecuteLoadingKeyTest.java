@@ -21,6 +21,7 @@ package org.apache.cassandra.service.accord.execution;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -65,6 +66,7 @@ import accord.primitives.Writes;
 import accord.topology.TopologyManager;
 import accord.utils.DefaultRandom;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
@@ -74,6 +76,7 @@ import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.utils.concurrent.Condition;
 
+import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.FAILED_TO_LOAD;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.Mode.RUN_WITHOUT_LOCK;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
@@ -101,6 +104,7 @@ public class AccordCanExecuteLoadingKeyTest
     private final RoutingKey ready = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
     private final RoutingKey slow = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(1)));
     private final Condition releaseLoad = Condition.newOneTimeCondition();
+    private volatile boolean failLoad;
     private AccordExecutor executor;
     private AccordCommandStore store;
 
@@ -110,7 +114,11 @@ public class AccordCanExecuteLoadingKeyTest
         executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, new TestAgent());
         executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, key) -> {
             if (slow.equals(key))
+            {
                 releaseLoad.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                if (failLoad)
+                    throw new RuntimeException("can't load the key");
+            }
             return null;
         }));
         store = commandStore(tableId, partitioner, executor);
@@ -195,6 +203,35 @@ public class AccordCanExecuteLoadingKeyTest
         assertNull("a later task can't use the key", laterFailure.get());
         assertNull(updateFailure.get());
         assertEquals(Set.of(ready, slow), updated);
+    }
+
+    @Test
+    public void testUpdateAfterFailedLoad() throws InterruptedException
+    {
+        failLoad = true;
+        RoutingKey other = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(2)));
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+        Set<RoutingKey> updated = ConcurrentHashMap.newKeySet();
+        AtomicReference<Throwable> updateFailure = new AtomicReference<>();
+        Condition updateDone = Condition.newOneTimeCondition();
+        store.execute(ExecutionContext.contextFor(txnId, null, RoutingKeys.of(ready, slow), LoadKeys.ASYNC, FindKeys.CONFLICTS, "parent"), (Consumer<? super SafeCommandStore>) parentStore -> {
+            parentStore.commandStore().executeContinuation(update(txnId, RoutingKeys.of(slow, other)), (Consumer<? super SafeCommandStore>) safeStore ->
+                safeStore.context().keys().forEach(key -> updated.add((RoutingKey) key)), (success, fail) -> {
+                    updateFailure.set(fail);
+                    updateDone.signal();
+                });
+            // the load fails before the update is submitted, which happens at the end of this task
+            releaseLoad.signal();
+            Util.spinAssertEquals(true, () -> {
+                AtomicBoolean failed = new AtomicBoolean();
+                executor.executeDirectlyWithLock(() -> failed.set(store.cachesUnsafe().commandsForKeys().getUnsafe(slow).is(FAILED_TO_LOAD)));
+                return failed.get();
+            }, TIMEOUT_SECONDS);
+        }, (success, fail) -> {});
+        assertTrue(updateDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        // the failure is reported before the other key is updated
+        Util.spinAssertEquals(Set.of(other), () -> updated, TIMEOUT_SECONDS);
+        assertTrue(String.valueOf(updateFailure.get()), updateFailure.get().getMessage().startsWith("Failed to load"));
     }
 
     private static ExecutionContext update(RoutingKeys keys)
