@@ -72,7 +72,8 @@ public abstract class AccordInteropReadCallback<T> implements Callback<ReadReply
         }
         else if (reply != ReadData.CommitOrReadNack.Waiting)
         {
-            wrapped.onFailure(endpoint, RequestFailure.UNKNOWN);
+            // a recovery has already applied the transaction, so its outcome isn't a failure but unknown
+            wrapped.onFailure(endpoint, reply == ReadData.CommitOrReadNack.Redundant ? RequestFailure.TIMEOUT : RequestFailure.UNKNOWN);
         }
     }
 
