@@ -29,9 +29,12 @@ import org.apache.cassandra.cql3.conditions.ColumnCondition;
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.filter.*;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.CASRequest;
 import org.apache.cassandra.utils.Pair;
@@ -162,7 +165,7 @@ public class CQL3CasRequest implements CASRequest
         }
     }
 
-    private RegularAndStaticColumns columnsToRead()
+    private RegularAndStaticColumns columnsForConditions()
     {
         RegularAndStaticColumns allColumns = metadata.regularAndStaticColumns();
 
@@ -176,6 +179,20 @@ public class CQL3CasRequest implements CASRequest
         return new RegularAndStaticColumns(statics, regulars);
     }
 
+    /**
+     * The columns for the conditions, and those that an update without a condition needs the current values of.
+     */
+    private RegularAndStaticColumns columnsToRead()
+    {
+        RegularAndStaticColumns columns = columnsForConditions();
+        for (RowUpdate update : updates)
+        {
+            if (update.stmt.requiresRead())
+                columns = columns.mergeTo(update.stmt.columnsRequiringRead());
+        }
+        return columns;
+    }
+
     public SinglePartitionReadQuery readCommand(int nowInSec)
     {
         assert staticConditions != null || !conditions.isEmpty();
@@ -185,7 +202,8 @@ public class CQL3CasRequest implements CASRequest
 
         // With only a static condition, we still want to make the distinction between a non-existing partition and one
         // that exists (has some live data) but has not static content. So we query the first live row of the partition.
-        if (conditions.isEmpty())
+        NavigableSet<Clustering<?>> rows = rowsToRead();
+        if (rows.isEmpty())
             return SinglePartitionReadQuery.create(metadata,
                                                    nowInSec,
                                                    columnFilter,
@@ -194,8 +212,51 @@ public class CQL3CasRequest implements CASRequest
                                                    key,
                                                    new ClusteringIndexSliceFilter(Slices.ALL, false));
 
-        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(conditions.navigableKeySet(), false);
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(rows, false);
         return SinglePartitionReadQuery.create(metadata, nowInSec, key, columnFilter, filter);
+    }
+
+    /**
+     * The rows with conditions, and those with an update that needs their current values, such as the removal of list elements.
+     */
+    private NavigableSet<Clustering<?>> rowsToRead()
+    {
+        NavigableSet<Clustering<?>> rows = new TreeSet<>(metadata.comparator);
+        rows.addAll(conditions.keySet());
+        for (RowUpdate update : updates)
+        {
+            if (!update.stmt.columnsRequiringRead().regulars.isEmpty())
+                rows.add(update.clustering);
+        }
+        return rows;
+    }
+
+    /**
+     * Leaves the rows and static columns that were only read for the updates out of the result of a request whose
+     * conditions aren't met.
+     */
+    public RowIterator withoutDataReadForUpdates(RowIterator partition)
+    {
+        ColumnFilter columns = ColumnFilter.selection(columnsForConditions());
+        return Transformation.apply(partition, new Transformation<RowIterator>()
+        {
+            private boolean hasRow;
+
+            @Override
+            protected Row applyToStatic(Row row)
+            {
+                Row filtered = row.filter(columns, metadata);
+                return filtered == null ? Rows.EMPTY_STATIC_ROW : filtered;
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                boolean isResult = conditions.isEmpty() ? !hasRow : conditions.containsKey(row.clustering());
+                hasRow = true;
+                return isResult ? row : null;
+            }
+        });
     }
 
     /**
