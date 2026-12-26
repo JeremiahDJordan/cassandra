@@ -30,8 +30,8 @@ import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.spi.LoggingEvent;
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.LocalPartitioner;
@@ -80,7 +80,8 @@ public final class LogMessagesTable extends AbstractMutableVirtualTable
         super(TableMetadata.builder(keyspace, TABLE_NAME)
                            .comment(TABLE_COMMENT)
                            .kind(TableMetadata.Kind.VIRTUAL)
-                           .partitioner(new LocalPartitioner(TimestampType.instance))
+                           // the latest messages first
+                           .partitioner(new LocalPartitioner(ReversedType.getInstance(TimestampType.instance)))
                            .addPartitionKeyColumn(TIMESTAMP_COLUMN_NAME, TimestampType.instance)
                            .addClusteringColumn(ORDER_IN_MILLISECOND_COLUMN_NAME, Int32Type.instance)
                            .addRegularColumn(LOGGER_COLUMN_NAME, UTF8Type.instance)
@@ -94,7 +95,7 @@ public final class LogMessagesTable extends AbstractMutableVirtualTable
     @Override
     public DataSet data()
     {
-        SimpleDataSet result = new SimpleDataSet(metadata(), DecoratedKey.comparator.reversed());
+        SimpleDataSet result = new SimpleDataSet(metadata());
 
         synchronized (buffer)
         {
