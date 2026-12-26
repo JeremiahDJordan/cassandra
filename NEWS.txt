@@ -218,6 +218,11 @@ Upgrading
     - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
       CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
       and none. Views that have a mode in the schema work as with off.
+    - If a materialized view can't be updated for a write to a table that uses Accord, the write is applied to the table
+      without the view. Rows of the view can then be missing or outdated on one of its replicas, which can be another
+      node. The node logs this as an error with the names of the table and its views. If other replicas have the right
+      rows, run nodetool repair --full for the views on all nodes, within their gc_grace_seconds, otherwise drop them and
+      create them again. A repair of the table doesn't help. Tables that don't use Accord still refuse the write.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
