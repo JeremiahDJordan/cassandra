@@ -113,7 +113,7 @@ public class AccordInteropRead extends ReadData
 
     private static class LocalReadData implements Data
     {
-        private static final Comparator<Pair<TokenKey, ReadResponse>> RESPONSE_COMPARATOR = Comparator.comparing(Pair::left);
+        private static final Comparator<Pair<Range, ReadResponse>> RESPONSE_COMPARATOR = Comparator.comparing(pair -> pair.left.start());
 
         static final IVersionedSerializer<LocalReadData> serializer = new IVersionedSerializer<>()
         {
@@ -139,22 +139,22 @@ public class AccordInteropRead extends ReadData
         };
 
         // Will be null at coordinator
-        List<Pair<TokenKey, ReadResponse>> localResponses;
+        List<Pair<Range, ReadResponse>> localResponses;
         // Will be null at coordinator
         final ReadCommand readCommand;
         // Will be not null at coordinator, but null at the node creating the response until it serialized
         ReadResponse remoteResponse;
 
-        public LocalReadData(@Nullable TokenKey start, @Nonnull ReadResponse response, @Nonnull ReadCommand readCommand)
+        public LocalReadData(@Nonnull Range range, @Nonnull ReadResponse response, @Nonnull ReadCommand readCommand)
         {
             checkNotNull(response, "response is null");
             checkNotNull(readCommand, "readCommand is null");
-            localResponses = ImmutableList.of(Pair.create(start, response));
+            localResponses = ImmutableList.of(Pair.create(range, response));
             this.readCommand = readCommand;
             this.remoteResponse = null;
         }
 
-        private LocalReadData(@Nonnull List<Pair<TokenKey, ReadResponse>> responses, @Nonnull ReadCommand readCommand)
+        private LocalReadData(@Nonnull List<Pair<Range, ReadResponse>> responses, @Nonnull ReadCommand readCommand)
         {
             checkNotNull(readCommand, "readCommand is null");
             this.localResponses = responses;
@@ -193,7 +193,7 @@ public class AccordInteropRead extends ReadData
             checkState(readCommand == other.readCommand, "Should share the same ReadCommand");
             if (localResponses.size() == 1)
             {
-                List<Pair<TokenKey, ReadResponse>> merged = new ArrayList<>();
+                List<Pair<Range, ReadResponse>> merged = new ArrayList<>();
                 merged.add(localResponses.get(0));
                 localResponses = merged;
             }
@@ -205,15 +205,15 @@ public class AccordInteropRead extends ReadData
         @Override
         public Data without(Ranges ranges)
         {
-            List<Pair<TokenKey, ReadResponse>> copy = new ArrayList<>(localResponses.size());
-            for (Pair<TokenKey, ReadResponse> r : localResponses)
+            List<Pair<Range, ReadResponse>> copy = new ArrayList<>(localResponses.size());
+            for (Pair<Range, ReadResponse> r : localResponses)
             {
-                if (!ranges.contains(r.left))
+                if (!ranges.intersects(r.left))
                     copy.add(r);
             }
             if (copy.size() == localResponses.size())
                 return this;
-            return new LocalReadData(localResponses, readCommand);
+            return copy.isEmpty() ? null : new LocalReadData(copy, readCommand);
         }
 
         private void ensureRemoteResponse()
@@ -221,7 +221,7 @@ public class AccordInteropRead extends ReadData
             if (remoteResponse != null)
                 return;
             // Range reads will be spread across command stores and need to be merged in token order
-            List<Pair<TokenKey, ReadResponse>> responses = localResponses;
+            List<Pair<Range, ReadResponse>> responses = localResponses;
             if (responses.size() == 1)
             {
                 remoteResponse = responses.get(0).right;
@@ -237,9 +237,12 @@ public class AccordInteropRead extends ReadData
 
     static class ReadCallback extends AccordInteropReadCallback<ReadResponse>
     {
-        public ReadCallback(Node.Id id, InetAddressAndPort endpoint, Message<?> message, RequestCallback<ReadResponse> wrapped, AccordInteropExecution interopExecution)
+        private final ReadCommand command;
+
+        public ReadCallback(Node.Id id, InetAddressAndPort endpoint, Message<ReadCommand> message, RequestCallback<ReadResponse> wrapped, AccordInteropExecution interopExecution)
         {
             super(id, endpoint, message, wrapped, interopExecution);
+            this.command = message.payload;
         }
 
         @Override
@@ -248,6 +251,14 @@ public class AccordInteropRead extends ReadData
             LocalReadData data = (LocalReadData) ok.data;
             data.ensureRemoteResponse();
             return ((LocalReadData)ok.data).remoteResponse;
+        }
+
+        @Override
+        boolean isUnavailable(Ranges unavailable)
+        {
+            if (command.isRangeRequest())
+                return unavailable.intersects(TxnNamedRead.boundsAsAccordRange(command.dataRange().keyRange(), command.metadata().id));
+            return unavailable.contains(new TokenKey(command.metadata().id, ((SinglePartitionReadCommand) command).partitionKey().getToken()));
         }
     }
 
@@ -286,7 +297,7 @@ public class AccordInteropRead extends ReadData
                 return AsyncChains.success(new LocalReadData(new ArrayList<>(), readCommand));
 
             ReadCommand submit = readCommand.withTransactionalSettings(TxnNamedRead.readsWithoutReconciliation(txnRead.cassandraConsistencyLevel()), nowInSeconds);
-            return AsyncChains.chain(Stage.READ.executor(), () -> new LocalReadData(key, ReadCommandVerbHandler.instance.doRead(submit, false), command));
+            return AsyncChains.chain(Stage.READ.executor(), () -> new LocalReadData(key.asRange(), ReadCommandVerbHandler.instance.doRead(submit, false), command));
         }
 
         // This path can have a subrange we have never seen before provided by short read protection or read repair so we need to
@@ -300,8 +311,7 @@ public class AccordInteropRead extends ReadData
             if (intersection == null)
                 continue;
             ReadCommand submit = TxnNamedRead.commandForSubrange((PartitionRangeReadCommand) command, intersection, txnRead.cassandraConsistencyLevel(), nowInSeconds);
-            TokenKey routingKey = ((TokenRange)r).start();
-            chains.add(AsyncChains.chain(Stage.READ.executor(), () -> new LocalReadData(routingKey, ReadCommandVerbHandler.instance.doRead(submit, false), command)));
+            chains.add(AsyncChains.chain(Stage.READ.executor(), () -> new LocalReadData(intersection, ReadCommandVerbHandler.instance.doRead(submit, false), command)));
         }
 
         if (chains.isEmpty())
@@ -319,7 +329,11 @@ public class AccordInteropRead extends ReadData
     @Override
     protected void reply(Ranges unavailable, Data data, long uniqueHlc)
     {
-        reply(new InteropReadOk(unavailable, data, uniqueHlc), null);
+        // we may only have other ranges of the transaction, and none of the command
+        if (data == null || ((LocalReadData) data).localResponses.isEmpty())
+            reply(CommitOrReadNack.Redundant, null);
+        else
+            reply(new InteropReadOk(unavailable, data, uniqueHlc), null);
     }
 
     @Override

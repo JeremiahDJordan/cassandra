@@ -182,33 +182,21 @@ public class TxnData extends Int2ObjectHashMap<TxnDataValue> implements Data
     @Override
     public Data without(Ranges ranges)
     {
-        TxnData result = null;
+        if (ranges.isEmpty())
+            return this;
+
+        TxnData result = newWithExpectedSize(size());
+        boolean changed = false;
         for (Map.Entry<Integer, TxnDataValue> e : entrySet())
         {
             TxnDataValue oldValue = e.getValue();
             TxnDataValue newValue = oldValue.without(ranges);
-            if (oldValue == newValue)
-            {
-                if (result != null)
-                    result.put(e.getKey(), oldValue);
-            }
-            else
-            {
-                if (result == null)
-                {
-                    result = new TxnData();
-                    for (Map.Entry<Integer, TxnDataValue> e2 : entrySet())
-                    {
-                        if (e2.getKey() == e.getKey()) break;
-                        result.put(e2.getKey(), e2.getValue());
-                    }
-                }
-                if (newValue != null)
-                    result.put(e.getKey(), newValue);
-            }
+            if (newValue != null)
+                result.put(e.getKey(), newValue);
+            changed |= oldValue != newValue;
         }
 
-        return result != null ? result : this;
+        return changed ? result : this;
     }
 
     public static Data merge(Data left, Data right)
