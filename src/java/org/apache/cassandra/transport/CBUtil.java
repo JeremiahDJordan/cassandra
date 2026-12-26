@@ -44,6 +44,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.UUIDGen;
 import org.apache.cassandra.utils.memory.MemoryUtil;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_NETTY_USE_HEAP_ALLOCATOR;
 
@@ -674,5 +675,56 @@ public abstract class CBUtil
     private static ByteBuffer getLocalDirectBuffer()
     {
         return localDirectBuffer.get();
+    }
+
+    /** Writes a number in the format of {@link VIntCoding}. */
+    public static void writeUnsignedVInt(long value, ByteBuf dest)
+    {
+        int size = VIntCoding.computeUnsignedVIntSize(value);
+        if (size == 1)
+        {
+            dest.writeByte((int) value);
+            return;
+        }
+        int extraBytes = size - 1;
+        if (size == 9)
+        {
+            dest.writeByte(0xFF);
+            dest.writeLong(value);
+            return;
+        }
+        int firstByteMask = (~0) << (8 - extraBytes);
+        dest.writeByte(firstByteMask | (int) (value >>> (extraBytes * 8)));
+        for (int shift = (extraBytes - 1) * 8; shift >= 0; shift -= 8)
+            dest.writeByte((int) (value >>> shift));
+    }
+
+    public static void writeUnsignedVInt32(int value, ByteBuf dest)
+    {
+        writeUnsignedVInt(Integer.toUnsignedLong(value), dest);
+    }
+
+    public static long readUnsignedVInt(ByteBuf body)
+    {
+        if (!body.isReadable())
+            throw new ProtocolException("Unexpected end of frame while reading unsigned vint");
+        int firstByte = body.readByte();
+        if (firstByte >= 0)
+            return firstByte;
+        int extraBytes = Integer.numberOfLeadingZeros(~(firstByte << 24));
+        if (body.readableBytes() < extraBytes)
+            throw new ProtocolException("Truncated unsigned vint in frame");
+        long retval = firstByte & (0xFF >>> extraBytes);
+        for (int i = 0; i < extraBytes; i++)
+            retval = (retval << 8) | (body.readByte() & 0xFFL);
+        return retval;
+    }
+
+    public static int readUnsignedVInt32(ByteBuf body)
+    {
+        long v = readUnsignedVInt(body);
+        if (v < 0 || v > Integer.MAX_VALUE)
+            throw new ProtocolException("Unsigned vint32 out of range: " + v);
+        return (int) v;
     }
 }

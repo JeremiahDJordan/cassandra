@@ -60,36 +60,42 @@ public class DataOutputBuffer extends BufferedDataOutputStreamPlus
      * Scratch buffers used mostly for serializing in memory. It's important to call #close() when finished
      * to keep the memory overhead from being too large in the system.
      */
-    public static final FastThreadLocal<DataOutputBuffer> scratchBuffer = new FastThreadLocal<DataOutputBuffer>()
-    {
-        @Override
-        protected DataOutputBuffer initialValue()
-        {
-            return new DataOutputBuffer()
-            {
-                @Override
-                public void close()
-                {
-                    if (buffer != null && buffer.capacity() <= MAX_RECYCLE_BUFFER_SIZE)
-                    {
-                        buffer.clear();
-                    }
-                    else
-                    {
-                        setBuffer(allocate(DEFAULT_INITIAL_BUFFER_SIZE));
-                    }
-                }
+    public static final FastThreadLocal<DataOutputBuffer> scratchBuffer = newScratchBuffer();
 
-                @Override
-                protected ByteBuffer allocate(int size)
+    /** Like {@link #scratchBuffer}, for a use that can be nested in one of that. */
+    public static FastThreadLocal<DataOutputBuffer> newScratchBuffer()
+    {
+        return new FastThreadLocal<DataOutputBuffer>()
+        {
+            @Override
+            protected DataOutputBuffer initialValue()
+            {
+                return new DataOutputBuffer()
                 {
-                    return ALLOCATION_TYPE == AllocationType.DIRECT ?
-                           ByteBuffer.allocateDirect(size) :
-                           ByteBuffer.allocate(size);
-                }
-            };
-        }
-    };
+                    @Override
+                    public void close()
+                    {
+                        if (buffer != null && buffer.capacity() <= MAX_RECYCLE_BUFFER_SIZE)
+                        {
+                            buffer.clear();
+                        }
+                        else
+                        {
+                            setBuffer(allocate(DEFAULT_INITIAL_BUFFER_SIZE));
+                        }
+                    }
+
+                    @Override
+                    protected ByteBuffer allocate(int size)
+                    {
+                        return ALLOCATION_TYPE == AllocationType.DIRECT ?
+                               ByteBuffer.allocateDirect(size) :
+                               ByteBuffer.allocate(size);
+                    }
+                };
+            }
+        };
+    }
 
     public DataOutputBuffer()
     {

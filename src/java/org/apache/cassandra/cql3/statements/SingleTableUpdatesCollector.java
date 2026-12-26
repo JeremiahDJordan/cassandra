@@ -60,9 +60,19 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
     private final HashMultiset<ByteBuffer> perPartitionKeyCounts;
 
     /**
-     * the partition update builders per key
+     * the partition update builder of the first key, which most often is the only one
      */
-    private final Map<ByteBuffer, PartitionUpdate.Builder> puBuilders;
+    private PartitionUpdate.Builder firstBuilder;
+
+    /**
+     * the partition update builders of the other keys, or null if there are none
+     */
+    private Map<ByteBuffer, PartitionUpdate.Builder> otherBuilders;
+
+    /**
+     * the number of keys that are expected
+     */
+    private final int keyCount;
 
     /**
      * if it is a counter table, we will set this
@@ -74,7 +84,7 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
         this.metadata = metadata;
         this.updatedColumns = updatedColumns;
         this.perPartitionKeyCounts = perPartitionKeyCounts;
-        this.puBuilders = Maps.newHashMapWithExpectedSize(perPartitionKeyCounts.size());
+        this.keyCount = perPartitionKeyCounts.size();
     }
 
     /// A collector whose update builders are [TrieWriteEncoder.UpdateBuilder]s, for the given number of keys.
@@ -83,7 +93,7 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
         this.metadata = metadata;
         this.updatedColumns = updatedColumns;
         this.perPartitionKeyCounts = null;
-        this.puBuilders = Maps.newHashMapWithExpectedSize(keyCount);
+        this.keyCount = keyCount;
     }
 
     @Override
@@ -96,15 +106,26 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
     {
         if (metadata.isCounter())
             counterConsistencyLevel = consistency;
-        PartitionUpdate.Builder builder = puBuilders.get(dk.getKey());
+        if (firstBuilder == null)
+            return firstBuilder = newBuilder(metadata, dk);
+        if (firstBuilder.partitionKey().getKey().equals(dk.getKey()))
+            return firstBuilder;
+        if (otherBuilders == null)
+            otherBuilders = Maps.newHashMapWithExpectedSize(keyCount);
+        PartitionUpdate.Builder builder = otherBuilders.get(dk.getKey());
         if (builder == null)
         {
-            builder = perPartitionKeyCounts == null
-                      ? new TrieWriteEncoder.UpdateBuilder(metadata, dk, updatedColumns)
-                      : PartitionUpdate.builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
-            puBuilders.put(dk.getKey(), builder);
+            builder = newBuilder(metadata, dk);
+            otherBuilders.put(dk.getKey(), builder);
         }
         return builder;
+    }
+
+    private PartitionUpdate.Builder newBuilder(TableMetadata metadata, DecoratedKey dk)
+    {
+        return perPartitionKeyCounts == null
+               ? new TrieWriteEncoder.UpdateBuilder(metadata, dk, updatedColumns)
+               : PartitionUpdate.builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
     }
 
     /**
@@ -114,24 +135,31 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
     @Override
     public List<IMutation> toMutations(ClientState state)
     {
-        List<IMutation> ms = new ArrayList<>(puBuilders.size());
-        for (PartitionUpdate.Builder builder : puBuilders.values())
+        List<IMutation> ms = new ArrayList<>(otherBuilders == null ? 1 : 1 + otherBuilders.size());
+        if (firstBuilder != null)
+            ms.add(toMutation(firstBuilder, state));
+        if (otherBuilders != null)
         {
-            IMutation mutation;
-
-            if (metadata.isVirtual())
-                mutation = new VirtualMutation(builder.build());
-            else if (metadata.isCounter())
-                mutation = new CounterMutation(new Mutation(builder.build()), counterConsistencyLevel);
-            else
-                mutation = new Mutation(builder.build());
-
-            mutation.validateIndexedColumns(state);
-            mutation.validateSize(StorageCompatibilityMode.current().commitLogMessagingVersion(),
-                                  CommitLogSegment.ENTRY_OVERHEAD_SIZE);
-            ms.add(mutation);
+            for (PartitionUpdate.Builder builder : otherBuilders.values())
+                ms.add(toMutation(builder, state));
         }
-
         return ms;
+    }
+
+    private IMutation toMutation(PartitionUpdate.Builder builder, ClientState state)
+    {
+        IMutation mutation;
+
+        if (metadata.isVirtual())
+            mutation = new VirtualMutation(builder.build());
+        else if (metadata.isCounter())
+            mutation = new CounterMutation(new Mutation(builder.build()), counterConsistencyLevel);
+        else
+            mutation = new Mutation(builder.build());
+
+        mutation.validateIndexedColumns(state);
+        mutation.validateSize(StorageCompatibilityMode.current().commitLogMessagingVersion(),
+                              CommitLogSegment.ENTRY_OVERHEAD_SIZE);
+        return mutation;
     }
 }

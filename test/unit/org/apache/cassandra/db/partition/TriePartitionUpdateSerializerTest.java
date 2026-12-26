@@ -667,7 +667,10 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         byte[] bytes = assertSizeMatchesBytesWritten(shape, update);
         try (DataInputBuffer in = new DataInputBuffer(bytes))
         {
-            assertEquals(shape, update, PartitionUpdate.serializer.deserialize(in, VERSION, DeserializationHelper.Flag.LOCAL));
+            PartitionUpdate read = PartitionUpdate.serializer.deserialize(in, VERSION, DeserializationHelper.Flag.LOCAL);
+            assertEquals(shape, update, read);
+            // It is sent on as it was received.
+            assertArrayEquals(shape, bytes, assertSizeMatchesBytesWritten(shape, (TriePartitionUpdate) read));
         }
     }
 

@@ -382,12 +382,8 @@ public final class TrieTableSerDe
             if (content instanceof PackedCells)
             {
                 PackedCells cells = (PackedCells) content;
-                ByteBuffer payload = cells.payloadFor(rowTimes);
-                if (payload != null)
-                {
-                    out.write(payload);
+                if (cells.writePayloadFor(rowTimes, out))
                     return;
-                }
                 if (reencodedCells == null)
                     reencodedCells = new PackedCellsBuilder();
                 reencodedCells.clear();
@@ -524,7 +520,7 @@ public final class TrieTableSerDe
                 case TrieCellCodec.TYPE_CELL:
                     return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices, currentCell, OnDiskCursor.isCrcVerified(in));
                 case TrieCellCodec.TYPE_PACKED_CELLS:
-                    return TrieCellCodec.deserializePackedCells(first, in, end, header.stats(), rowTimes, desHelper);
+                    return TrieCellCodec.deserializePackedCells(first, in, end, header.stats(), rowTimes, desHelper, zeroCopyValueSlices);
                 case TrieCellCodec.TYPE_LIVENESS:
                 case TrieCellCodec.TYPE_EMPTY_LIVENESS:
                     LivenessInfo times = TrieCellCodec.deserializeRowTimes(first, in, header.stats(), desHelper, OnDiskCursor.isCrcVerified(in));

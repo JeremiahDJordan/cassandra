@@ -220,20 +220,19 @@ public final class TrieCellCodec
         cells.writeTo(out, rowTimes, header.stats());
     }
 
-    /// Reads the rest of a payload of [#TYPE_PACKED_CELLS], for what the parameters are see [#deserializeCell].
+    /// Reads the rest of a payload of [#TYPE_PACKED_CELLS], for what the parameters are see [#deserializeCell]. The cells are in a
+    /// slice of the data if `zeroCopy` is set and it is in one buffer.
     public static PackedCells deserializePackedCells(int header,
                                                      DataInputPlus in,
                                                      long end,
                                                      EncodingStats stats,
                                                      @Nullable LivenessInfo rowTimes,
-                                                     @Nullable DeserializationHelper desHelper) throws IOException
+                                                     @Nullable DeserializationHelper desHelper,
+                                                     boolean zeroCopy) throws IOException
     {
-        // The first byte is not read again, as that could move the input to another buffer.
         int length = valueLength(in, end);
-        byte[] payload = new byte[length + 1];
-        payload[0] = (byte) header;
-        in.readFully(payload, 1, length);
-        return new PackedCells(ByteBuffer.wrap(payload), stats, rowTimes, desHelper);
+        ByteBuffer cells = zeroCopy ? OnDiskCursor.readSliceOrCopy(in, length) : ByteBufferUtil.read(in, length);
+        return new PackedCells(header, cells, stats, rowTimes, desHelper);
     }
 
     /// Writes the liveness of a row. If it is empty, `cellTimes` are the times that cells of the row were written with, or
@@ -505,7 +504,7 @@ public final class TrieCellCodec
                     valueSlice = OnDiskCursor.readSliceOrCopy(in, valueLength(in, start + length));
                     break;
                 case TYPE_PACKED_CELLS:
-                    packedCells = deserializePackedCells(header, in, start + length, stats, rowTimes(), null);
+                    packedCells = deserializePackedCells(header, in, start + length, stats, rowTimes(), null, true);
                     break;
                 default:
                     throw new IOException("Unexpected live trie content type tag: " + type);

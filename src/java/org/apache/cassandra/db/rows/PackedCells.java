@@ -34,6 +34,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.apache.cassandra.utils.memory.HeapCloner;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPARABLE_VERSION;
@@ -70,6 +71,9 @@ public final class PackedCells
     /// The lengths by their code. Those with the code 0 are written with each path or value.
     private static final int[] LENGTHS = { -1, 0, 1, 2, 4, 8, 16 };
 
+    /// The first byte of the payload.
+    private final int header;
+    /// The rest of the payload.
     private final ByteBuffer data;
     private final EncodingStats stats;
     @Nullable
@@ -83,23 +87,28 @@ public final class PackedCells
     private final boolean hasEncodedDeletion;
     private final DeletionTime deletion;
 
-    /// @param data     the payload, which must not change while this is used
+    /// @param payload  must not change while this is used
     /// @param stats    what the cells are encoded against
     /// @param rowTimes the times of the row the cells are from, or null if it has none
-    public PackedCells(ByteBuffer data, EncodingStats stats, @Nullable LivenessInfo rowTimes, @Nullable DeserializationHelper helper) throws IOException
+    public PackedCells(ByteBuffer payload, EncodingStats stats, @Nullable LivenessInfo rowTimes, @Nullable DeserializationHelper helper) throws IOException
     {
+        this(firstByte(payload), afterFirstByte(payload), stats, rowTimes, helper);
+    }
+
+    /// Like the other constructor, with the first byte of the payload and the rest of it.
+    PackedCells(int header, ByteBuffer data, EncodingStats stats, @Nullable LivenessInfo rowTimes, @Nullable DeserializationHelper helper) throws IOException
+    {
+        this.header = header;
         this.data = data;
         this.stats = stats;
         this.rowTimes = rowTimes;
         this.helper = helper;
         this.deletedUpTo = Long.MIN_VALUE;
-        if (!data.hasRemaining())
-            throw new IOException("Packed cells without a header");
         if (hasOnlyRowTimes() && rowTimes == null)
             throw new IOException("Cells with the times of their row in a row without any");
         if (code(PATH_LENGTH_SHIFT) >= LENGTHS.length || code(0) >= LENGTHS.length)
-            throw new IOException("Invalid header of packed cells: " + header());
-        int position = data.position() + 1;
+            throw new IOException("Invalid header of packed cells: " + header);
+        int position = data.position();
         int size = vIntSize(data, position);
         long number = VIntCoding.getUnsignedVInt(data, position);
         if (number <= 0 || number >>> 1 > data.remaining())
@@ -125,6 +134,20 @@ public final class PackedCells
             throw new IOException("Packed cells with " + (data.limit() - start) + " bytes after the deletion");
     }
 
+    private static int firstByte(ByteBuffer payload) throws IOException
+    {
+        if (!payload.hasRemaining())
+            throw new IOException("Packed cells without a header");
+        return payload.get(payload.position()) & 0xFF;
+    }
+
+    private static ByteBuffer afterFirstByte(ByteBuffer payload)
+    {
+        ByteBuffer rest = payload.duplicate();
+        rest.position(payload.position() + 1);
+        return rest;
+    }
+
     /// The size of the number at `position`, which must be in `data` as a whole.
     private static int vIntSize(ByteBuffer data, int position) throws IOException
     {
@@ -147,10 +170,26 @@ public final class PackedCells
         out.writeVInt(deletion.localDeletionTime() - base / TICKS_PER_SECOND);
     }
 
+    private PackedCells(PackedCells other, ByteBuffer data)
+    {
+        assert data.position() == 0;
+        this.header = other.header;
+        this.data = data;
+        this.stats = other.stats;
+        this.rowTimes = other.rowTimes;
+        this.helper = other.helper;
+        this.deletedUpTo = other.deletedUpTo;
+        this.count = other.count;
+        this.start = other.start - other.data.position();
+        this.hasEncodedDeletion = other.hasEncodedDeletion;
+        this.deletion = other.deletion;
+    }
+
     private PackedCells(PackedCells other, long deletedUpTo, DeletionTime deletion)
     {
         this.deletion = deletion;
         this.hasEncodedDeletion = other.hasEncodedDeletion;
+        this.header = other.header;
         this.data = other.data;
         this.stats = other.stats;
         this.rowTimes = other.rowTimes;
@@ -160,14 +199,9 @@ public final class PackedCells
         this.deletedUpTo = deletedUpTo;
     }
 
-    private int header()
-    {
-        return data.get(data.position()) & 0xFF;
-    }
-
     private int code(int shift)
     {
-        return header() >> shift & LENGTH_MASK;
+        return header >> shift & LENGTH_MASK;
     }
 
     static int lengthCode(int length)
@@ -182,7 +216,7 @@ public final class PackedCells
 
     private boolean hasOnlyRowTimes()
     {
-        return (header() & HAS_ONLY_ROW_TIMES) != 0;
+        return (header & HAS_ONLY_ROW_TIMES) != 0;
     }
 
     /// The cells with newer timestamps than the given one, and the deletion of the column if that is newer.
@@ -252,12 +286,21 @@ public final class PackedCells
         return count;
     }
 
-    /// The payload if it is the same in any partition and row that has the times `targetRowTimes`, otherwise null.
-    @Nullable
-    public ByteBuffer payloadFor(@Nullable LivenessInfo targetRowTimes)
+    /// Writes the payload if it is the same in any partition and row that has the times `targetRowTimes`, otherwise returns false.
+    public boolean writePayloadFor(@Nullable LivenessInfo targetRowTimes, DataOutputPlus out) throws IOException
     {
         LivenessInfo times = deletion.isLive() == hasEncodedDeletion ? null : onlyRowTimes();
-        return times != null && times.equals(targetRowTimes) ? data.duplicate() : null;
+        if (times == null || !times.equals(targetRowTimes))
+            return false;
+        out.writeByte(header);
+        out.write(data.duplicate());
+        return true;
+    }
+
+    /// The same cells in a buffer of their own, unless they are on the heap.
+    public PackedCells onHeap()
+    {
+        return data.isDirect() ? new PackedCells(this, HeapCloner.instance.clone(data)) : this;
     }
 
     public Reader reader()
@@ -304,7 +347,13 @@ public final class PackedCells
             return;
         }
         for (Reader cell = reader(); cell.next(); )
-            stats.update(cell.cell());
+        {
+            stats.updateTimestamp(cell.timestamp);
+            if (cell.localDeletionTime != CellData.NO_DELETION_TIME)
+                stats.updateLocalDeletionTime(cell.localDeletionTime);
+            if (cell.ttl != CellData.NO_TTL)
+                stats.updateTTL(cell.ttl);
+        }
     }
 
     /// The type of the paths of the cells of `column`, by which they are sorted.

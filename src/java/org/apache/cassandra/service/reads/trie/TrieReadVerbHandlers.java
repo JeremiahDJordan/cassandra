@@ -65,11 +65,8 @@ public final class TrieReadVerbHandlers
     private static final Logger logger = LoggerFactory.getLogger(TrieReadVerbHandlers.class);
     private static final String OUT_OF_RANGE_LOG = "Receiving trie read(s) for token(s) neither owned nor pending. Example: from {} for token {} in {}.{}";
 
-    public static volatile IVerbHandler<TrieReadCommand> readHandler = TrieReadVerbHandlers::handleRead;
-    public static volatile IVerbHandler<TrieDeletionCheckRequest> deletionCheckHandler = TrieReadVerbHandlers::handleDeletionCheck;
-
-    public static final IVerbHandler<TrieReadCommand> READ_DISPATCHER = msg -> readHandler.doVerb(msg);
-    public static final IVerbHandler<TrieDeletionCheckRequest> DELETION_CHECK_DISPATCHER = msg -> deletionCheckHandler.doVerb(msg);
+    public static final IVerbHandler<TrieReadCommand> READ_HANDLER = TrieReadVerbHandlers::handleRead;
+    public static final IVerbHandler<TrieDeletionCheckRequest> DELETION_CHECK_HANDLER = TrieReadVerbHandlers::handleDeletionCheck;
 
     private TrieReadVerbHandlers()
     {

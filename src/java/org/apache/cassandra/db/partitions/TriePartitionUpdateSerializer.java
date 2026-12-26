@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
+import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -105,6 +106,10 @@ public class TriePartitionUpdateSerializer
     /// Whether the tries this node writes are checked as those it receives are. This is not an assertion, as assertions are
     /// enabled in production, where it would lay out and walk every update another time.
     static final boolean CHECKS_SERIALIZED_TRIES = CassandraRelevantProperties.TEST_STRICT_RUNTIME_CHECKS.getBoolean();
+
+    /// For laying out tries before they are written with their length. This is not [DataOutputBuffer#scratchBuffer], which can be
+    /// what they are written to.
+    private static final FastThreadLocal<DataOutputBuffer> LAYOUT_BUFFER = DataOutputBuffer.newScratchBuffer();
 
     private TriePartitionUpdateSerializer()
     {
@@ -229,7 +234,13 @@ public class TriePartitionUpdateSerializer
                                   SerializationHeader header,
                                   DataOutputPlus out) throws IOException
     {
-        try (DataOutputBuffer trieBytes = new DataOutputBuffer())
+        ByteBuffer serialized = trieUpdate.serializedTrie();
+        if (serialized != null)
+        {
+            ByteBufferUtil.writeWithVIntLength(serialized, out);
+            return;
+        }
+        try (DataOutputBuffer trieBytes = LAYOUT_BUFFER.get())
         {
             layOut(trieUpdate,
                    header,
@@ -325,7 +336,8 @@ public class TriePartitionUpdateSerializer
         if (metadata.isCounter())
             trie = TriePartitionUpdate.copyToMemory(trie);
 
-        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
+        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie,
+                                       metadata.isCounter() ? null : trieBytes);
     }
 
     /// Fails if a node would not accept the given update from this one. The update is laid out an additional time.
@@ -422,6 +434,8 @@ public class TriePartitionUpdateSerializer
     /// off the structure. It is written to an output that only counts the bytes.
     private static long serializedTrieSize(TriePartitionUpdate trieUpdate, SerializationHeader header)
     {
+        if (trieUpdate.serializedTrie() != null)
+            return ByteBufferUtil.serializedSizeWithVIntLength(trieUpdate.serializedTrie());
         try
         {
             CountingDataOutputPlus trieBytes = new CountingDataOutputPlus();

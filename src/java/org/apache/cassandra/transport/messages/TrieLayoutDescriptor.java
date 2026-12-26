@@ -43,6 +43,7 @@ import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.CBCodec;
+import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.DataType;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -387,12 +388,12 @@ public final class TrieLayoutDescriptor
             if (partId < PARTITIONER_MURMUR3 || partId > PARTITIONER_RANDOM)
                 throw new ProtocolException("Unsupported partitioner id in TRIE_ROWS layout: " + partId);
 
-            int pkCount = TrieWireUtil.readUnsignedVInt32(body);
+            int pkCount = CBUtil.readUnsignedVInt32(body);
             List<AbstractType<?>> pkTypes = new ArrayList<>(Math.min(pkCount, body.readableBytes()));
             for (int i = 0; i < pkCount; i++)
                 pkTypes.add(DataType.toType(DataType.codec.decodeOne(body, version)));
 
-            int ckCount = TrieWireUtil.readUnsignedVInt32(body);
+            int ckCount = CBUtil.readUnsignedVInt32(body);
             List<ClusteringComponent> ckComps = new ArrayList<>(Math.min(ckCount, body.readableBytes()));
             for (int i = 0; i < ckCount; i++)
             {
@@ -401,7 +402,7 @@ public final class TrieLayoutDescriptor
                 ckComps.add(new ClusteringComponent(baseType, reversed));
             }
 
-            int slotCount = TrieWireUtil.readUnsignedVInt32(body);
+            int slotCount = CBUtil.readUnsignedVInt32(body);
             List<ProjectionSlot> slots = new ArrayList<>(Math.min(slotCount, body.readableBytes()));
             for (int i = 0; i < slotCount; i++)
             {
@@ -411,7 +412,7 @@ public final class TrieLayoutDescriptor
                 AbstractType<?> cellPathType = null;
                 if (sourceKind == SOURCE_PK_COMP || sourceKind == SOURCE_CK_COMP)
                 {
-                    idx = TrieWireUtil.readUnsignedVInt32(body);
+                    idx = CBUtil.readUnsignedVInt32(body);
                 }
                 else if (sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX)
                 {
@@ -444,11 +445,11 @@ public final class TrieLayoutDescriptor
         {
             dest.writeByte(desc.partitionerId);
 
-            TrieWireUtil.writeUnsignedVInt32(desc.partitionKeyTypes.size(), dest);
+            CBUtil.writeUnsignedVInt32(desc.partitionKeyTypes.size(), dest);
             for (int i = 0; i < desc.partitionKeyTypes.size(); i++)
                 DataType.codec.writeOne(DataType.fromType(desc.partitionKeyTypes.get(i), version), dest, version);
 
-            TrieWireUtil.writeUnsignedVInt32(desc.clusteringComponents.size(), dest);
+            CBUtil.writeUnsignedVInt32(desc.clusteringComponents.size(), dest);
             for (int i = 0; i < desc.clusteringComponents.size(); i++)
             {
                 ClusteringComponent cc = desc.clusteringComponents.get(i);
@@ -456,13 +457,13 @@ public final class TrieLayoutDescriptor
                 dest.writeByte(cc.reversed ? 1 : 0);
             }
 
-            TrieWireUtil.writeUnsignedVInt32(desc.projectionSlots.size(), dest);
+            CBUtil.writeUnsignedVInt32(desc.projectionSlots.size(), dest);
             for (int i = 0; i < desc.projectionSlots.size(); i++)
             {
                 ProjectionSlot slot = desc.projectionSlots.get(i);
                 dest.writeByte(slot.sourceKind);
                 if (slot.isKeyComponent())
-                    TrieWireUtil.writeUnsignedVInt32(slot.index, dest);
+                    CBUtil.writeUnsignedVInt32(slot.index, dest);
                 if (slot.isComplex())
                 {
                     dest.writeByte(slot.complexKind);

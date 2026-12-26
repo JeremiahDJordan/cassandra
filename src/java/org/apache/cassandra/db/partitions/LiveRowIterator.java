@@ -34,6 +34,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowBuildingFilter;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
@@ -81,9 +82,14 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
         isStarted = true;
         while (next != null)
         {
-            if (!(next instanceof LivenessInfo) || TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+            if (!(next instanceof LivenessInfo))
             {
                 next = cursor.advanceToContent(path);
+                continue;
+            }
+            if (TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+            {
+                next = skipBranch();
                 continue;
             }
 
@@ -105,40 +111,67 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
         builder.addPrimaryKeyLivenessInfo((LivenessInfo) next);
         if (buildingFilter != null)
             buildingFilter.startRow((LivenessInfo) next);
-        while ((next = cursor.advanceToContent(path)) != null && !(next instanceof LivenessInfo))
+        next = cursor.advanceToContent(path);
+        while (next != null && !(next instanceof LivenessInfo))
         {
             boolean isPacked = next instanceof PackedCells;
-            // Complex columns have markers too.
-            if (!isPacked && !(next instanceof CellData))
-                continue;
-            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowEnd, path.keyPos, columnEnd);
-            ColumnMetadata column = regularColumns.getSimple(index);
-            if (buildingFilter != null && !buildingFilter.includes(index, column))
-                continue;
-            if (isPacked)
+            boolean isMarker = next == TrieBackedRow.COMPLEX_COLUMN_MARKER;
+            if (isPacked || isMarker || next instanceof CellData)
             {
-                DeletionTime deletion = ((PackedCells) next).deletion();
-                if (!deletion.isLive() && (buildingFilter == null || buildingFilter.includesDeletion(deletion)))
-                    builder.addComplexDeletion(column, deletion);
-                for (PackedCells.Reader cell = ((PackedCells) next).reader(); cell.next(); )
+                int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowEnd, path.keyPos, columnEnd);
+                ColumnMetadata column = regularColumns.getSimple(index);
+                if (buildingFilter != null && !buildingFilter.includes(index, column))
                 {
-                    CellPath cellPath = CellPath.create(cell.pathSlice());
-                    if (buildingFilter == null || buildingFilter.includesCell(cell.timestamp, cellPath))
-                        builder.addCell(cell.toCell(column, cellPath, buildingFilter != null && buildingFilter.skipsValue()));
+                    next = isPacked || isMarker ? skipBranch() : cursor.advanceToContent(path);
+                    continue;
                 }
-                continue;
+                if (!isMarker)
+                    addCells(column);
             }
-            CellPath cellPath = column.isComplex()
-                                ? TrieBackedRow.cellPath(column, ByteSource.preencoded(path.keyBytes, columnEnd[0], path.keyPos - columnEnd[0]))
-                                : null;
-            CellData<?, ?> cell = (CellData<?, ?>) next;
-            if (buildingFilter != null && !buildingFilter.includesCell(cell.timestamp(), cellPath))
-                continue;
-            builder.addCell(buildingFilter != null && buildingFilter.skipsValue()
-                            ? new BufferCell(column, cell.timestamp(), cell.ttl(), cell.localDeletionTimeAsUnsignedInt(), ByteBufferUtil.EMPTY_BYTE_BUFFER, cellPath)
-                            : cell.toCell(column, cellPath));
+            next = cursor.advanceToContent(path);
         }
         return builder.build();
+    }
+
+    /// Goes to the next content that is not below the current one. In reverse order, that is only done step by step.
+    private Object skipBranch()
+    {
+        if (isReverseOrder)
+            return cursor.advanceToContent(path);
+        long position = cursor.skipTo(Cursor.positionForSkippingBranch(cursor.encodedPosition()));
+        if (Cursor.isExhausted(position))
+            return null;
+        path.resetPathLength(Cursor.depth(position) - 1);
+        path.addPathByte(Cursor.incomingTransition(position));
+        Object content = BasicCursor.content(cursor, position);
+        return content != null ? content : cursor.advanceToContent(path);
+    }
+
+    /// Adds the cell or packed cells that the cursor is at.
+    private void addCells(ColumnMetadata column)
+    {
+        if (next instanceof PackedCells)
+        {
+            DeletionTime deletion = ((PackedCells) next).deletion();
+            if (!deletion.isLive() && (buildingFilter == null || buildingFilter.includesDeletion(deletion)))
+                builder.addComplexDeletion(column, deletion);
+            for (PackedCells.Reader cell = ((PackedCells) next).reader(); cell.next(); )
+            {
+                CellPath cellPath = CellPath.create(cell.pathSlice());
+                if (buildingFilter == null || buildingFilter.includesCell(cell.timestamp, cellPath))
+                    builder.addCell(cell.toCell(column, cellPath, buildingFilter != null && buildingFilter.skipsValue()));
+            }
+            return;
+        }
+        CellPath cellPath = column.isComplex()
+                            ? TrieBackedRow.cellPath(column, ByteSource.preencoded(path.keyBytes, columnEnd[0], path.keyPos - columnEnd[0]))
+                            : null;
+        CellData<?, ?> cell = (CellData<?, ?>) next;
+        if (buildingFilter != null && !buildingFilter.includesCell(cell.timestamp(), cellPath))
+            return;
+        builder.addCell(buildingFilter != null && buildingFilter.skipsValue()
+                        ? new BufferCell(column, cell.timestamp(), cell.ttl(), cell.localDeletionTimeAsUnsignedInt(), ByteBufferUtil.EMPTY_BYTE_BUFFER, cellPath)
+                        : cell.toCell(column, cellPath));
     }
 
     @Override

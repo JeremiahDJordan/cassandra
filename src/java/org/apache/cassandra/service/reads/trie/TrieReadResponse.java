@@ -180,11 +180,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             this.maxDeletionOrExpiringTs = maxDeletionOrExpiringTs;
             this.spanFlags = spanFlags;
         }
-
-        public boolean hasCellOrExpiring()
-        {
-            return (spanFlags & SPAN_FLAG_HAS_CELL_OR_EXPIRING) != 0;
-        }
     }
 
     public static final class OmittedLiveEntry

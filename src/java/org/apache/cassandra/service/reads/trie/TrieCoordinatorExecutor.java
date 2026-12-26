@@ -430,7 +430,6 @@ public final class TrieCoordinatorExecutor
                                                   Verb.TRIE_READ_REQ,
                                                   plan.consistencyLevel,
                                                   blockFor,
-                                                  true,
                                                   blockFor == 1 ? singleUse : useOfSeveral(plan.command),
                                                   plan.cfs,
                                                   plan.replicaPlan,

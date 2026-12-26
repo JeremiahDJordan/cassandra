@@ -2706,7 +2706,7 @@ public class StorageProxy implements StorageProxyMBean
                 PartitionIterator trieResult = TrieCoordinatorExecutor.executeSinglePartitionGroup(triePlan, requestTime, readTracker);
                 if (trieResult != null)
                 {
-                    if (!triePlan.isTopK && group.queries.size() > 1)
+                    if (group.queries.size() > 1)
                     {
                         boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
                         trieResult = group.limits().filter(trieResult, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);

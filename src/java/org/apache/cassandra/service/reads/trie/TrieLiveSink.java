@@ -347,6 +347,8 @@ abstract class TrieLiveSink implements AutoCloseable
             {
                 if (value instanceof CellData && ((CellData<?, ?>) value).buffer().isDirect())
                     value = ((CellData<?, ?>) value).clone(HeapCloner.instance);
+                else if (value instanceof PackedCells)
+                    value = ((PackedCells) value).onHeap();
                 fallback.put(prefix, keyBytes, keyLen, value, isLeaf);
                 return;
             }
@@ -355,6 +357,8 @@ abstract class TrieLiveSink implements AutoCloseable
                 spillToSortedBatch();
                 if (value instanceof CellData)
                     value = ((CellData<?, ?>) value).clone(HeapCloner.instance);
+                else if (value instanceof PackedCells)
+                    value = ((PackedCells) value).onHeap();
                 fallback.put(prefix, keyBytes, keyLen, value, isLeaf);
                 return;
             }

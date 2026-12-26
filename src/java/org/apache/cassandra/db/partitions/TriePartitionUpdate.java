@@ -92,6 +92,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts,
     /// whose end this update's trie is read from, or null.
     private final byte[] serializedAsMutation;
+    /// The bytes that the trie is read from if they are its serialization with the stats of this update, or null.
+    private final ByteBuffer serializedTrie;
     /// The number of columns in the trie that [#affectedColumnCount] counts, or -1 until it is counted.
     private int columnCount;
     /// The number of columns of the rows other than the static row, or -1 if it was not counted when the update was
@@ -111,9 +113,24 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         int dataSize,
                         DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
     {
+        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, null);
+    }
+
+    /// Used by [TriePartitionUpdateSerializer], which gives the bytes that the trie was read from.
+    TriePartitionUpdate(TableMetadata metadata,
+                        DecoratedKey key,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        int dataSize,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        ByteBuffer serializedTrie)
+    {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
         this.serializedAsMutation = null;
+        this.serializedTrie = serializedTrie;
         this.columnCount = -1;
         this.rowsColumnCount = -1;
     }
@@ -137,6 +154,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, partitionLevelDeletion, hasStaticRow, trie, metadata);
         this.dataSize = dataSize;
         this.serializedAsMutation = serializedAsMutation;
+        this.serializedTrie = null;
         this.columnCount = columnCount;
         this.rowsColumnCount = rowsColumnCount;
     }
@@ -146,6 +164,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     public byte[] serializedAsMutation()
     {
         return serializedAsMutation;
+    }
+
+    /// The serialization of the trie, or null if it has to be laid out. It must not be modified.
+    ByteBuffer serializedTrie()
+    {
+        return serializedTrie;
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -838,22 +862,13 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             hasAnyMutation = true;
             // Apply row marker, optional complex marker, and cell leaf in a single trie so empty ancestor markers are
             // not pruned before their child cell is attached.
-            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> cellTrie = TrieBackedRow.newTrie();
+            int[] lengths = complexColPath != null ? new int[]{ clusteringPath.length, complexColPath.length, fullCellPath.length }
+                                                   : new int[]{ clusteringPath.length, fullCellPath.length };
+            Object[] contents = complexColPath != null ? new Object[]{ LivenessInfo.EMPTY, TrieBackedRow.COMPLEX_COLUMN_MARKER, cell }
+                                                       : new Object[]{ LivenessInfo.EMPTY, cell };
             try
             {
-                cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath),
-                                      LivenessInfo.EMPTY,
-                                      noConflictInData());
-                if (complexColPath != null)
-                {
-                    cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, complexColPath),
-                                          TrieBackedRow.COMPLEX_COLUMN_MARKER,
-                                          noConflictInData());
-                }
-                cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, fullCellPath),
-                                      cell,
-                                      noConflictInData());
-                mutator.apply(cellTrie);
+                mutator.apply(DeletionAwareTrie.path(fullCellPath, BYTE_COMPARABLE_VERSION, lengths, contents));
             }
             catch (TrieSpaceExhaustedException e)
             {

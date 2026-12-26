@@ -120,15 +120,6 @@ final class TrieReadRequest
             this.replicas = replicas;
             this.responses = responses;
         }
-
-        void releaseAll()
-        {
-            for (int i = 0; i < responses.length; i++)
-            {
-                if (responses[i] != null)
-                    responses[i].release();
-            }
-        }
     }
 
     private final List<Replica> replicas;
@@ -138,7 +129,6 @@ final class TrieReadRequest
     private final ConsistencyLevel cl;
     private final int blockFor;
     private final int required;
-    private final boolean requireData;
     private final ResponseUse responseUse;
     @Nullable
     private final ColumnFamilyStore cfs;
@@ -173,7 +163,6 @@ final class TrieReadRequest
                     Verb verb,
                     ConsistencyLevel cl,
                     int blockFor,
-                    boolean requireData,
                     ResponseUse responseUse,
                     @Nullable ColumnFamilyStore cfs,
                     @Nullable ReplicaPlan.ForTokenRead tokenPlan,
@@ -193,7 +182,6 @@ final class TrieReadRequest
         this.blockFor = blockFor;
         this.required = Math.min(maxSlots, Math.max(1, blockFor));
         this.executionTimes = new ExecutionTimeSensorAccumulator(required);
-        this.requireData = requireData;
         this.responseUse = responseUse;
         this.cfs = cfs;
         this.tokenPlan = tokenPlan;
@@ -215,7 +203,7 @@ final class TrieReadRequest
                                   Dispatcher.RequestTime requestTime,
                                   long deadlineNanos)
     {
-        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true, responseUse,
+        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, responseUse,
                                    null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
     }
 
@@ -345,7 +333,7 @@ final class TrieReadRequest
                 CoordinatorWarnings.update(baseCommand, warningsSnapshot);
         }
 
-        boolean satisfied = finalReceived >= required && (!requireData || hasData);
+        boolean satisfied = finalReceived >= required && hasData;
         if (!satisfied)
         {
             releaseArray(snapshot);
@@ -432,7 +420,7 @@ final class TrieReadRequest
 
     private boolean isSatisfiedLocked()
     {
-        return received >= required && (!requireData || dataReceived > 0);
+        return received >= required && dataReceived > 0;
     }
 
     private void awaitUntil(long targetDeadlineNanos, boolean allowPendingSpeculation)

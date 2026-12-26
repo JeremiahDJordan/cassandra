@@ -137,13 +137,11 @@ public final class TrieReadPlan
     {
         public final List<SinglePartitionPlan> plans;
         public final ConsistencyLevel consistencyLevel;
-        public final boolean isTopK;
 
-        SinglePartitionGroupPlan(List<SinglePartitionPlan> plans, ConsistencyLevel consistencyLevel, boolean isTopK)
+        SinglePartitionGroupPlan(List<SinglePartitionPlan> plans, ConsistencyLevel consistencyLevel)
         {
             this.plans = plans;
             this.consistencyLevel = consistencyLevel;
-            this.isTopK = isTopK;
         }
     }
 
@@ -213,7 +211,6 @@ public final class TrieReadPlan
         public final int userLimit;
         public final int remainingGlobal;
         public final int userPerPartitionLimit;
-        public final DataLimits baseLimits;
         public final DataLimits effectiveLimits;
 
         @Nullable
@@ -244,7 +241,6 @@ public final class TrieReadPlan
                    int userLimit,
                    int remainingGlobal,
                    int userPerPartitionLimit,
-                   DataLimits baseLimits,
                    DataLimits effectiveLimits,
                    @Nullable SinglePartitionPlan topKSinglePlan,
                    @Nullable TopKRangePlan topKRangePlan,
@@ -269,7 +265,6 @@ public final class TrieReadPlan
             this.userLimit = userLimit;
             this.remainingGlobal = remainingGlobal;
             this.userPerPartitionLimit = userPerPartitionLimit;
-            this.baseLimits = baseLimits;
             this.effectiveLimits = effectiveLimits;
             this.topKSinglePlan = topKSinglePlan;
             this.topKRangePlan = topKRangePlan;
@@ -328,7 +323,7 @@ public final class TrieReadPlan
                 return null;
             plans.add(plan);
         }
-        return new SinglePartitionGroupPlan(plans, consistencyLevel, commands.get(0).isTopK());
+        return new SinglePartitionGroupPlan(plans, consistencyLevel);
     }
 
     @Nullable
@@ -465,7 +460,7 @@ public final class TrieReadPlan
         {
             return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                   isSingle, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                  baseLimits, baseLimits, null, null, null, null, null);
+                                  baseLimits, null, null, null, null, null);
         }
 
         DataLimits effectiveLimits = baseLimits;
@@ -498,7 +493,7 @@ public final class TrieReadPlan
                         return null;
                     return new NativePlan(NativeMode.TOP_K_SINGLE, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                           true, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                          baseLimits, effectiveLimits, sp, null, null, null, null);
+                                          effectiveLimits, sp, null, null, null, null);
                 }
                 PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn((PartitionRangeReadCommand) query, projection.columns);
                 TopKRangePlan tp = planTopKRange(trimmed, cl);
@@ -506,7 +501,7 @@ public final class TrieReadPlan
                     return null;
                 return new NativePlan(NativeMode.TOP_K_RANGE, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                       false, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                      baseLimits, effectiveLimits, null, tp, null, null, null);
+                                      effectiveLimits, null, tp, null, null, null);
             }
 
             if (isSingle)
@@ -524,7 +519,7 @@ public final class TrieReadPlan
                 }
                 return new NativePlan(NativeMode.SINGLE_PARTITION_GROUP, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                       true, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                      baseLimits, effectiveLimits, null, null, singlePlans, null, null);
+                                      effectiveLimits, null, null, singlePlans, null, null);
             }
 
             PartitionRangeReadCommand effectiveRange = buildEffectiveRangeCommand((PartitionRangeReadCommand) query, table, effectiveLimits, incomingPaging);
@@ -532,7 +527,7 @@ public final class TrieReadPlan
             {
                 return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                       false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                      baseLimits, effectiveLimits, null, null, null, null, null);
+                                      effectiveLimits, null, null, null, null, null);
             }
 
             Iterator<ReplicaPlan.ForRangeRead> planIter = RangeCommands.rangePlans(effectiveRange, cl);
@@ -560,7 +555,7 @@ public final class TrieReadPlan
                                                                   effectiveRange.isTrackingWarnings());
             return new NativePlan(NativeMode.RANGE, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                   false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
-                                  baseLimits, effectiveLimits, null, null, null, effectiveRange, rangePlans);
+                                  effectiveLimits, null, null, null, effectiveRange, rangePlans);
         }
         catch (UnavailableException e)
         {
@@ -603,7 +598,7 @@ public final class TrieReadPlan
                 return null;
             return new NativePlan(NativeMode.COUNT, table, selection, restrictions, query, state, options, cl, null, false,
                                   true, true, pageSize, null, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT,
-                                  query.limits(), limits, null, null, List.of(plans.get(0).countingRows()), null, null);
+                                  limits, null, null, List.of(plans.get(0).countingRows()), null, null);
         }
         catch (UnavailableException e)
         {

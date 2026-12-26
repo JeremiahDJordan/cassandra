@@ -105,11 +105,6 @@ public final class TrieDeletionCheckResponse
             this.rangeStartBound = rangeStartBound;
             this.rangeEndBound = rangeEndBound;
         }
-
-        public boolean isBranchDeletion()
-        {
-            return resultKind >= KIND_PARTITION_DELETION && resultKind <= KIND_COMPLEX_COLUMN_DELETION;
-        }
     }
 
     public final Status status;

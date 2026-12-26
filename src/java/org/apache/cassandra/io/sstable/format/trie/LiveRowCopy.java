@@ -210,7 +210,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
                 return length == 1 ? TrieBackedRow.COMPLEX_COLUMN_MARKER : OTHER_CELL;
             case TrieCellCodec.TYPE_PACKED_CELLS:
                 start = Math.min(start, position);
-                packedCells = TrieCellCodec.deserializePackedCells(first, in, position + length, EncodingStats.NO_STATS, liveness, null);
+                packedCells = TrieCellCodec.deserializePackedCells(first, in, position + length, EncodingStats.NO_STATS, liveness, null, false);
                 return packedCells.onlyRowTimes() != null ? PACKED_CELLS : OTHER_CELL;
             default:
                 // the position after the row

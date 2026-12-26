@@ -181,8 +181,6 @@ public class TrieBackedPartition implements Partition
         this.tombstoneCount = tombstoneCount;
         // A static row may have no live content, only deletions (e.g. a whole complex column deletion).
         this.partitionLevelDeletion = TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(trie);
-        // There must always be a partition marker.
-        assert trie.get(ByteComparable.EMPTY) != null;
         assert stats != null;
     }
 

@@ -712,7 +712,10 @@ public class TrieBackedRow extends AbstractRow
 
     public static ByteSource columnKeyAsByteSource(Object2IntHashMap<ColumnIdentifier> columnIds, ColumnMetadata column)
     {
-        return ByteSource.variableLengthUnsignedInteger(columnIds.get(column.name));
+        int id = columnIds.getValue(column.name);
+        if (id == columnIds.missingValue())
+            throw new IllegalStateException("Column " + column.name + " is not a column of the trie");
+        return ByteSource.variableLengthUnsignedInteger(id);
     }
 
     public static ByteSource cellPathKey(ColumnMetadata column, CellPath path, ByteComparable.Version version)
@@ -1451,7 +1454,9 @@ public class TrieBackedRow extends AbstractRow
     private static class BTreeRowCopier extends TrieEntriesWalker.DeletionAware<Object, TrieTombstoneMarker, BTreeRow>
     {
         private final Columns columns;
-        private final BTreeRow.Builder builder;
+        private final Clustering<?> clustering;
+        /// Null until the deletions were read, which tell whether all cells come from the live content.
+        private BTreeRow.Builder builder;
         private final HeapCloner cloner;
         @Nullable
         private final RowBuildingFilter filter;
@@ -1474,10 +1479,9 @@ public class TrieBackedRow extends AbstractRow
         BTreeRowCopier(Columns columns, Clustering<?> clustering, HeapCloner cloner, @Nullable RowBuildingFilter filter)
         {
             this.columns = columns;
-            this.builder = BTreeRow.sortedBuilder();
+            this.clustering = clustering;
             this.cloner = cloner;
             this.filter = filter;
-            builder.newRow(clustering);
         }
 
         @Override
@@ -1596,11 +1600,11 @@ public class TrieBackedRow extends AbstractRow
                 builder.addComplexDeletion(column, cells.deletion());
             for (PackedCells.Reader reader = cells.reader(); reader.next(); )
             {
-                CellPath cellPath = CellPath.create(reader.pathSlice());
+                CellPath cellPath = CellPath.create(cloner != null ? cloner.clone(reader.path()) : reader.pathSlice());
                 if (filter != null && !filter.includesCell(reader.timestamp, cellPath))
                     continue;
-                Cell<?> cell = reader.toCell(column, cellPath, filter != null && filter.skipsValue());
-                builder.addCell(cloner != null ? cell.clone(cloner) : cell);
+                ByteBuffer value = filter != null && filter.skipsValue() ? ByteBufferUtil.EMPTY_BYTE_BUFFER : reader.valueSlice();
+                builder.addCell(new BufferCell(column, reader.timestamp, reader.ttl, reader.localDeletionTime, cloner != null ? cloner.clone(value) : value, cellPath));
             }
         }
 
@@ -1614,6 +1618,8 @@ public class TrieBackedRow extends AbstractRow
             if (rowStarted)
                 return;
             rowStarted = true;
+            builder = cellTombstones == null ? BTreeRow.trieOrderedBuilder() : BTreeRow.sortedBuilder();
+            builder.newRow(clustering);
             if (filter != null)
                 filter.startRow(livenessInfo);
             builder.addPrimaryKeyLivenessInfo(livenessInfo);

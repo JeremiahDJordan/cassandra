@@ -247,11 +247,11 @@ public class Verb
     // CUSTOM VERBS
     public static Verb UNUSED_CUSTOM_VERB       = new Verb("UNUSED_CUSTOM_VERB",       CUSTOM, 0,   P1, rpcTimeout,   INTERNAL_RESPONSE, () -> null,                                  () -> null                                                 );
     public static Verb TRIE_READ_RSP            = new Verb("TRIE_READ_RSP",            CUSTOM, 502, P2, readTimeout,  REQUEST_RESPONSE,  () -> TrieReadResponse.serializer,           () -> ResponseVerbHandler.instance                         );
-    public static Verb TRIE_READ_REQ            = new Verb("TRIE_READ_REQ",            CUSTOM, 501, P3, readTimeout,  READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_READ_RSP);
+    public static Verb TRIE_READ_REQ            = new Verb("TRIE_READ_REQ",            CUSTOM, 501, P3, readTimeout,  READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_HANDLER,             TRIE_READ_RSP);
     public static Verb TRIE_RANGE_RSP           = new Verb("TRIE_RANGE_RSP",           CUSTOM, 504, P2, rangeTimeout, REQUEST_RESPONSE,  () -> TrieReadResponse.serializer,           () -> ResponseVerbHandler.instance                         );
-    public static Verb TRIE_RANGE_REQ           = new Verb("TRIE_RANGE_REQ",           CUSTOM, 503, P3, rangeTimeout, READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_RANGE_RSP);
+    public static Verb TRIE_RANGE_REQ           = new Verb("TRIE_RANGE_REQ",           CUSTOM, 503, P3, rangeTimeout, READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_HANDLER,             TRIE_RANGE_RSP);
     public static Verb TRIE_DELETION_CHECK_RSP  = new Verb("TRIE_DELETION_CHECK_RSP",  CUSTOM, 506, P2, readTimeout,  REQUEST_RESPONSE,  () -> TrieDeletionCheckResponse.serializer,  () -> ResponseVerbHandler.instance                         );
-    public static Verb TRIE_DELETION_CHECK_REQ  = new Verb("TRIE_DELETION_CHECK_REQ",  CUSTOM, 505, P3, readTimeout,  READ,              () -> TrieDeletionCheckRequest.serializer,   () -> TrieReadVerbHandlers.DELETION_CHECK_DISPATCHER, TRIE_DELETION_CHECK_RSP);
+    public static Verb TRIE_DELETION_CHECK_REQ  = new Verb("TRIE_DELETION_CHECK_REQ",  CUSTOM, 505, P3, readTimeout,  READ,              () -> TrieDeletionCheckRequest.serializer,   () -> TrieReadVerbHandlers.DELETION_CHECK_HANDLER,    TRIE_DELETION_CHECK_RSP);
 
     public enum Priority
     {
