@@ -335,12 +335,15 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isRangeManagedByAccordForReadAndWrite(ClusterMetadata cm, TableId tableId, TokenRange range)
+    public boolean isRangeManagedByAccordForReadAndWrite(TableMigrationHistory.State state, TokenRange range)
     {
-        TableMetadata metadata = getTableMetadata(cm, tableId);
+        if (!state.isOnAccord())
+            return false;
+
+        TableMetadata metadata = state.metadata;
         TransactionalMode transactionalMode = metadata.params.transactionalMode;
         TransactionalMigrationFromMode transactionalMigrationFromMode = metadata.params.transactionalMigrationFrom;
-        TableMigrationState tms = cm.consensusMigrationState.tableStates.get(tableId);
+        TableMigrationState tms = state.migrationState;
         if (tms == null)
         {
             checkState(transactionalMigrationFromMode == TransactionalMigrationFromMode.none, "TableMigrationState shouldn't be null during migration");
@@ -377,9 +380,7 @@ public class ConsensusRequestRouter
         }
         else
         {
-            return isRangeManagedByAccordForReadAndWrite(metadata,
-                                                         cm.consensusMigrationState.tableStates.get(tableId),
-                                                         range.toKeyspaceRange());
+            return isRangeManagedByAccordForReadAndWrite(metadata, tms, range.toKeyspaceRange());
         }
     }
 
@@ -418,11 +419,9 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isKeyManagedByAccordForReadAndWrite(ClusterMetadata cm, TableId tableId, DecoratedKey key)
+    public boolean isKeyManagedByAccordForReadAndWrite(TableMigrationHistory.State state, DecoratedKey key)
     {
-        return isTokenManagedByAccordForReadAndWrite(getTableMetadata(cm, tableId),
-                                                   cm.consensusMigrationState.tableStates.get(tableId),
-                                                   key.getToken());
+        return state.isOnAccord() && isTokenManagedByAccordForReadAndWrite(state.metadata, state.migrationState, key.getToken());
     }
 
     /*
@@ -459,11 +458,9 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isKeyManagedByAccordForWrite(ClusterMetadata cm, TableId tableId, DecoratedKey key)
+    public boolean isKeyManagedByAccordForWrite(TableMigrationHistory.State state, DecoratedKey key)
     {
-        return isKeyManagedByAccordForWrite(getTableMetadata(cm, tableId),
-                                            cm.consensusMigrationState.tableStates.get(tableId),
-                                            key);
+        return state.isOnAccord() && isKeyManagedByAccordForWrite(state.metadata, state.migrationState, key);
     }
 
     /*
