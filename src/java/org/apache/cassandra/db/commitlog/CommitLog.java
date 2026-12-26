@@ -296,18 +296,7 @@ public class CommitLog implements CommitLogMBean
         }
         catch (Throwable t)
         {
-            boolean goesOn = false;
-            try
-            {
-                goesOn = handleCommitError("Failed to persist commits to disk", t);
-            }
-            catch (IllegalStateException e)
-            {
-                // the stop policy can't stop gossip if the node isn't in the normal state, as when it leaves or moves
-                logger.error("Failed to apply the commit failure policy", e);
-            }
-
-            if (goesOn)
+            if (handleCommitError("Failed to persist commits to disk", t))
                 executor.requestExtraSync();
             else
                 executor.shutdown();
