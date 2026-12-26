@@ -99,6 +99,7 @@ public class AllowIPChangeWithReplaceTest extends TestBaseImpl
                 cluster.get(i).shutdown().get();
                 IInstanceConfig nodeConfig = cluster.newInstanceConfig();
                 nodeConfig.set("data_file_directories", cluster.get(i).config().get("data_file_directories"));
+                nodeConfig.set("accord.journal_directory", cluster.get(i).config().get("accord.journal_directory"));
                 cluster.bootstrap(nodeConfig, AbstractCluster.CURRENT_VERSION).startup();
             }
 
@@ -110,6 +111,7 @@ public class AllowIPChangeWithReplaceTest extends TestBaseImpl
             replacementConfig.set("seed_provider", new ParameterizedClass("org.apache.cassandra.locator.SimpleSeedProvider", parameters));
             replacementConfig.set("auto_bootstrap", "true");
             replacementConfig.set("data_file_directories", cluster.get(6).config().get("data_file_directories"));
+            replacementConfig.set("accord.journal_directory", cluster.get(6).config().get("accord.journal_directory"));
             replacement = cluster.bootstrap(replacementConfig, AbstractCluster.CURRENT_VERSION);
             replacement.startup();
             IPChangeWithMSOBase.assertRecalculatedPlacements(cluster.get(7));
