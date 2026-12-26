@@ -56,6 +56,12 @@ using the provided 'sstableupgrade' tool.
 
 Upgrading
 ---------
+    - SERIAL and LOCAL_SERIAL reads of a partition that use an index go through Paxos, as other serial reads of a
+      partition do. They could return an old value before. Each page is read inside a Paxos round of its own, so these
+      reads are slower than before. Serial index reads of the same partition and conditional updates of it make each
+      other start again, so many of them at the same time can time out. Indexes without replica filtering protection,
+      such as SASI, can still return an old value of the indexed column, as in a read at QUORUM. These reads are
+      unavailable while the partition has more than one pending replica. (CASSANDRA-XXXXX)
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)

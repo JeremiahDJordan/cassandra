@@ -38,7 +38,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
+
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheLoader;
@@ -1726,18 +1729,38 @@ public class StorageProxy implements StorageProxyMBean
              : readRegular(group, consistencyLevel, queryStartNanoTime);
     }
 
-    @SuppressWarnings("resource") // the iterators are closed by the caller or by readFully
     private static PartitionIterator readWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState state, long queryStartNanoTime)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        assert state != null;
         if (group.queries.size() > 1)
             throw new InvalidRequestException("SERIAL/LOCAL_SERIAL consistency may only be requested for one partition at a time");
 
-        long start = System.nanoTime();
         SinglePartitionReadCommand command = group.queries.get(0);
+        return readWithPaxos(command,
+                             command.partitionKey(),
+                             consistencyLevel,
+                             state,
+                             consistency -> fetchRows(group.queries, consistency, queryStartNanoTime, !disableSerialReadLinearizability),
+                             consistency -> fetchRows(group.queries, consistency, queryStartNanoTime));
+    }
+
+    /**
+     * @param readAfterRound read that runs after a round and returns null if it needs more requests, or null for none
+     * @param readInRound read that runs between the prepare and the proposal of a round, and again if another update gets in
+     * between, so it can ask replicas for more data
+     */
+    @SuppressWarnings("resource") // the iterators are closed by the caller or by readFully
+    private static PartitionIterator readWithPaxos(ReadCommand command,
+                                                   DecoratedKey key,
+                                                   ConsistencyLevel consistencyLevel,
+                                                   ClientState state,
+                                                   @Nullable Function<ConsistencyLevel, PartitionIterator> readAfterRound,
+                                                   Function<ConsistencyLevel, PartitionIterator> readInRound)
+    throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        assert state != null;
+        long start = System.nanoTime();
         TableMetadata metadata = command.metadata();
-        DecoratedKey key = command.partitionKey();
         // calculate the blockFor before repair any paxos round to avoid RS being altered in between.
         int blockForRead = consistencyLevel.blockFor(Keyspace.open(metadata.keyspace).getReplicationStrategy());
 
@@ -1750,31 +1773,35 @@ public class StorageProxy implements StorageProxyMBean
 
             try
             {
-                // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
-                // that no other in-progress can get resurrected.
-                Supplier<Pair<PartitionUpdate, RowIterator>> updateProposer =
-                    disableSerialReadLinearizability
-                    ? () -> null
-                    : () -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
-                // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
-                // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
-                // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
-                // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
-                doPaxos(metadata,
-                        key,
-                        consistencyLevel,
-                        consistencyForReplayCommitsOrFetch,
-                        ConsistencyLevel.ANY,
-                        state,
-                        start,
-                        casReadMetrics,
-                        updateProposer);
+                if (readAfterRound != null)
+                {
+                    // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
+                    // that no other in-progress can get resurrected.
+                    Supplier<Pair<PartitionUpdate, RowIterator>> updateProposer =
+                        disableSerialReadLinearizability
+                        ? () -> null
+                        : () -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                    // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
+                    // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
+                    // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
+                    // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            state,
+                            start,
+                            casReadMetrics,
+                            updateProposer);
 
-                result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, queryStartNanoTime, !disableSerialReadLinearizability);
+                    result = readAfterRound.apply(consistencyForReplayCommitsOrFetch);
+                }
 
-                // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
-                // result is consumed (for short read protection or replica filtering protection). Another update could be
-                // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                // Index reads always come here, and other reads do if the replicas disagree. We have to ask the replicas
+                // for the full data, and maybe for more of it while the result is consumed (for short read protection or
+                // replica filtering protection). Another update could be committed in between. So we do that inside a round,
+                // which starts again if another update gets in between.
                 if (result == null)
                 {
                     AtomicReference<PartitionIterator> read = new AtomicReference<>();
@@ -1787,9 +1814,9 @@ public class StorageProxy implements StorageProxyMBean
                             System.nanoTime(),
                             casReadMetrics,
                             () -> {
-                                PartitionIterator rows = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, queryStartNanoTime);
+                                PartitionIterator rows = readInRound.apply(consistencyForReplayCommitsOrFetch);
                                 read.set(PartitionIterators.readFully(rows, command.nowInSec()));
-                                return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                                return !disableSerialReadLinearizability ? Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null) : null;
                             });
                     result = read.get();
                 }
@@ -2062,8 +2089,20 @@ public class StorageProxy implements StorageProxyMBean
 
     public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
                                                   ConsistencyLevel consistencyLevel,
+                                                  ClientState state,
                                                   long queryStartNanoTime)
     {
+        // a query of one partition that uses an index
+        if (consistencyLevel.isSerialConsistency() && command.isLimitedToOnePartition())
+        {
+            return readWithPaxos(command,
+                                 (DecoratedKey) command.dataRange().startKey(),
+                                 consistencyLevel,
+                                 state,
+                                 null,
+                                 consistency -> RangeCommands.partitions(command, consistency, queryStartNanoTime));
+        }
+
         return RangeCommands.partitions(command, consistencyLevel, queryStartNanoTime);
     }
 
