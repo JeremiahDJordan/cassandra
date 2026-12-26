@@ -571,6 +571,31 @@ public class ImportTest extends CQLTester
         }
     }
 
+    /**
+     * The next update of a counter adds to the imported value of this node.
+     */
+    @Test
+    public void testImportCounterCacheInvalidation() throws Throwable
+    {
+        String table = createTable("create table %s (id int primary key, c counter)");
+        execute("update %s set c = c + 1 where id = 0");
+
+        createTable("create table %s (id int primary key, c counter)");
+        execute("update %s set c = c + 10 where id = 0");
+        flush();
+        ColumnFamilyStore source = getCurrentColumnFamilyStore();
+        Set<SSTableReader> sstables = source.getLiveSSTables();
+        source.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).build());
+        assertRows(execute(String.format("select c from %s.%s where id = 0", KEYSPACE, table)), row(10L));
+
+        execute(String.format("update %s.%s set c = c + 1 where id = 0", KEYSPACE, table));
+        assertRows(execute(String.format("select c from %s.%s where id = 0", KEYSPACE, table)), row(11L));
+    }
+
     @Test
     public void testImportCacheInvalidationIfIndexFails() throws Throwable
     {

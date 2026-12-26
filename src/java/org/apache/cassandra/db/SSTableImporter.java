@@ -34,6 +34,8 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.compaction.Verifier;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyIterator;
@@ -184,7 +186,10 @@ public class SSTableImporter
             }
             finally
             {
-                // also if the build of an index fails, because the sstables are live then
+                // also if the build of an index fails, because the sstables are live then. The counter cache is
+                // invalidated whatever the options say, because the next update of a counter adds to its cached count
+                if (cfs.metadata().isCounter())
+                    invalidateCounterCache(newSSTables);
                 for (SSTableReader reader : newSSTables)
                 {
                     if (options.invalidateCaches && cfs.isRowCacheEnabled())
@@ -327,6 +332,14 @@ public class SSTableImporter
                 cfs.invalidateCachedPartition(decoratedKey);
             }
         }
+    }
+
+    private void invalidateCounterCache(Set<SSTableReader> sstables)
+    {
+        List<Bounds<Token>> bounds = new ArrayList<>(sstables.size());
+        for (SSTableReader sstable : sstables)
+            bounds.add(new Bounds<>(sstable.first.getToken(), sstable.last.getToken()));
+        cfs.invalidateCounterCache(bounds);
     }
 
     /**
