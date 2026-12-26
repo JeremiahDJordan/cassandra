@@ -56,6 +56,12 @@ using the provided 'sstableupgrade' tool.
 
 Upgrading
 ---------
+    - SERIAL and LOCAL_SERIAL reads of a partition that use an index go through Paxos, as other serial reads of a
+      partition do. They could return an old value before. Each page is read inside a Paxos round of its own, so these
+      reads are slower than before. Serial index reads of the same partition and conditional updates of it make each
+      other start again, so many of them at the same time can time out. Indexes without replica filtering protection,
+      such as SASI, can still return an old value of the indexed column, as in a read at QUORUM. With Paxos v1 these
+      reads are unavailable while the partition has more than one pending replica. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)
