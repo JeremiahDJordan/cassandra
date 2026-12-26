@@ -1969,7 +1969,7 @@ public class StorageProxy implements StorageProxyMBean
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, boolean trackRepairedStatus)
         {
-            super(Verb.READ_REQ);
+            super(command.verb());
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
