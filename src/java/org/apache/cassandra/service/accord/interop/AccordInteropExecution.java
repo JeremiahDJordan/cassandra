@@ -20,6 +20,7 @@ package org.apache.cassandra.service.accord.interop;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -27,15 +28,23 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.function.BiConsumer;
 
+import javax.annotation.Nullable;
+
 import accord.api.Data;
 import accord.api.ExclusiveAsyncExecutor;
+import accord.api.Key;
 import accord.api.Result;
 import accord.coordinate.CoordinationAdapter;
 import accord.coordinate.ExecuteFlag.CoordinationFlags;
+import accord.coordinate.Exhausted;
 import accord.local.Node;
 import accord.local.Node.Id;
+import accord.messages.Callback;
 import accord.messages.Commit;
 import accord.messages.Commit.Kind;
+import accord.messages.ReadData.ReadOk;
+import accord.messages.ReadData.ReadReply;
+import accord.messages.StableThenRead;
 import accord.primitives.AbstractRanges;
 import accord.primitives.Ballot;
 import accord.primitives.Deps;
@@ -56,6 +65,8 @@ import accord.utils.Invariants;
 import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncChain;
 import accord.utils.async.AsyncChains;
+import accord.utils.async.AsyncResult;
+import accord.utils.async.AsyncResults;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -100,6 +111,7 @@ import org.apache.cassandra.utils.Throwables;
 
 import static accord.api.ProtocolModifiers.sendMinimal;
 import static accord.coordinate.CoordinationAdapter.Factory.Kind.Standard;
+import static accord.messages.ReadData.CommitOrReadNack.InsufficientAndWaiting;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.topology.SelectShards.LIVE;
 import static accord.utils.Invariants.illegalState;
@@ -365,7 +377,9 @@ public class AccordInteropExecution implements ReadCoordinator
         // TODO (expected): use normal query nano time
         Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
 
-        List<AsyncChain<Data>> results = readChains(requestTime);
+        List<AsyncChain<Data>> results = new ArrayList<>(readChains(requestTime));
+        if (txnId.is(Write))
+            askShardsOfWrittenKeys(results);
         if (results.isEmpty())
             return AsyncChains.success(new TxnData());
 
@@ -373,6 +387,93 @@ public class AccordInteropExecution implements ReadCoordinator
             return results.get(0);
 
         return AsyncChains.reduce(results, Data::merge);
+    }
+
+    /**
+     * Accord needs to hear from a replica of each key that is written which timestamp the write has to be newer than. The
+     * replicas of the keys that are read say so with their answer.
+     */
+    private void askShardsOfWrittenKeys(List<AsyncChain<Data>> results)
+    {
+        Keys read = (Keys) txn.read().keys();
+        Set<Shard> asked = new HashSet<>();
+        for (Key key : (Keys) txn.keys())
+        {
+            Shard shard = executeTopology.forKey(key.toUnseekable());
+            if (!read.contains(key) && asked.add(shard))
+                results.add(new ShardCallback(shard).ask());
+        }
+    }
+
+    /**
+     * Waits for the answer of one replica
+     */
+    private class ShardCallback implements Callback<ReadReply>
+    {
+        private final Shard shard;
+        private final AtomicInteger pending;
+        private final AsyncResult.Settable<Data> result = AsyncResults.settable();
+
+        ShardCallback(Shard shard)
+        {
+            this.shard = shard;
+            this.pending = new AtomicInteger(shard.nodes.size());
+        }
+
+        AsyncChain<Data> ask()
+        {
+            for (Node.Id to : shard.nodes)
+            {
+                InetAddressAndPort endpoint = endpointMapper.mappedEndpointOrNull(to);
+                if (endpoint == null)
+                {
+                    onFailure(to, null);
+                    continue;
+                }
+                if (contacted != null)
+                    contacted.add(endpoint);
+                node.send(to, new StableThenRead(commitKind(), to, allTopologies, txnId, txn, route, executeAt, deps), executor, this, null);
+            }
+            return result.chain();
+        }
+
+        @Override
+        public void onSuccess(Node.Id from, ReadReply reply)
+        {
+            if (reply.isOk() && isAvailable((ReadOk) reply))
+            {
+                maybeUpdateUniqueHlc(((ReadOk) reply).uniqueHlc);
+                result.trySuccess(new TxnData());
+            }
+            else if (reply == InsufficientAndWaiting)
+            {
+                sendMaximalCommit(from);
+            }
+            else if (reply.isFinal())
+            {
+                onFailure(from, null);
+            }
+        }
+
+        // the answer is for all keys that the replica has
+        private boolean isAvailable(ReadOk ok)
+        {
+            return ok.unavailable == null || !ok.unavailable.intersects(shard.range);
+        }
+
+        @Override
+        public void onFailure(Node.Id from, @Nullable Throwable failure)
+        {
+            if (pending.decrementAndGet() == 0)
+                result.tryFailure(Exhausted.exhausted(node.agent(), txnId, route.homeKey(), null));
+        }
+
+        @Override
+        public boolean onCallbackFailure(Node.Id from, Throwable failure)
+        {
+            result.tryFailure(failure);
+            return true;
+        }
     }
 
     /*
