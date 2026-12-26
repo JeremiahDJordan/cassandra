@@ -190,6 +190,10 @@ Once a range is marked migrating all operations in the migrating range
 will stop executing on Accord. Before each operation occurs they will
 have to run an Accord key repair similar to the Paxos key repair to
 ensure Accord transactions for that key have committed at `QUORUM`.
+Until the migration is finished, a read below `QUORUM`, even of a write at
+`ALL`, and a read at `LOCAL_QUORUM` with several datacenters can miss
+writes that were acknowledged before the range was marked migrating. Use
+`QUORUM` or `SERIAL` until then.
 
 An Accord repair needs to be run on the migrating range, triggered
 manually or via `nodetool finish-migration`, and once that completes
