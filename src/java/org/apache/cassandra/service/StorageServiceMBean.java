@@ -844,6 +844,9 @@ public interface StorageServiceMBean extends NotificationEmitter
     int getConcurrentIndexBuilders();
     void setConcurrentIndexBuilders(int value);
 
+    double getIndexBuildThroughputMebibytesPerSecAsDouble();
+    void setIndexBuildThroughputMebibytesPerSec(int value);
+
     public int getConcurrentValidators();
     public void setConcurrentValidators(int value);
 

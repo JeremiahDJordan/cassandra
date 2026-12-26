@@ -29,6 +29,7 @@ import java.util.SortedMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -38,8 +39,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
@@ -53,6 +56,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -169,6 +173,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             indexWriter.begin();
 
             long previousBytesRead = 0;
+            long throttledPosition = dataFile.getFilePointer();
+            double compressionRatio = sstable.getCompressionRatio();
+            if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
+                compressionRatio = 1.0;
 
             // The key reader already knows the data position of each partition. Looking it up with
             // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
@@ -198,13 +206,21 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                             indexWriter.nextUnfilteredCluster(partition.staticRow());
 
                         while (partition.hasNext())
+                        {
                             indexWriter.nextUnfilteredCluster(partition.next());
+                            throttledPosition = maybeThrottle(dataFile.getFilePointer(), throttledPosition, compressionRatio, indexes);
+                        }
                     }
+                    // for partitions without rows
+                    throttledPosition = maybeThrottle(dataFile.getFilePointer(), throttledPosition, compressionRatio, indexes);
+
                     bytesProcessed += position - previousBytesRead;
                     previousBytesRead = position;
 
                     keys.advance();
                 }
+
+                throttle((long) ((dataFile.getFilePointer() - throttledPosition) * compressionRatio), indexes);
 
                 completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
             }
@@ -261,6 +277,26 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 perSSTableFileLock.decrement();
             }
         }
+    }
+
+    /**
+     * @return the position up to which the read data has been throttled
+     */
+    private long maybeThrottle(long position, long throttledPosition, double compressionRatio, Set<StorageAttachedIndex> indexes)
+    {
+        long bytesRead = (long) ((position - throttledPosition) * compressionRatio);
+        if (bytesRead < CompactionManager.INDEX_BUILD_ACQUIRE_GRANULARITY)
+            return throttledPosition;
+
+        throttle(bytesRead, indexes);
+        return position;
+    }
+
+    private void throttle(long bytesRead, Set<StorageAttachedIndex> indexes)
+    {
+        if (DatabaseDescriptor.getIndexBuildThroughputBytesPerSec() > 0)
+            CompactionManager.instance.throttleIndexBuild(bytesRead, () -> isStopRequested() || Iterables.all(indexes, index -> index.isDropped().getAsBoolean()));
+        throwIfStopRequested();
     }
 
     @Override

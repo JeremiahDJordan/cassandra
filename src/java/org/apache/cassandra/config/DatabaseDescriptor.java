@@ -216,6 +216,7 @@ public class DatabaseDescriptor
 
     private static volatile long nativeTransportMaxMessageSizeInBytes;
     private static volatile boolean nativeTransportMaxMessageSizeConfiguredExplicitly;
+    private static volatile boolean concurrentIndexBuildersConfiguredExplicitly;
 
     private static String localDC;
     private static Comparator<Replica> localComparator;
@@ -860,6 +861,8 @@ public class DatabaseDescriptor
         if (conf.concurrent_compactors <= 0)
             throw new ConfigurationException("concurrent_compactors should be strictly greater than 0, but was " + conf.concurrent_compactors, false);
 
+        concurrentIndexBuildersConfiguredExplicitly = conf.concurrent_index_builders != null;
+        applyConcurrentIndexBuilders(conf);
         applyConcurrentValidations(conf);
         applyRepairCommandPoolSize(conf);
         applyReadThresholdsValidations(conf);
@@ -1150,6 +1153,11 @@ public class DatabaseDescriptor
         {
             throw new ConfigurationException("Invalid value of compaction_throughput: " + conf.compaction_throughput.toString(), false);
         }
+
+        if (conf.index_build_throughput.toMebibytesPerSecond() >= Integer.MAX_VALUE)
+        {
+            throw new ConfigurationException("Invalid value of index_build_throughput: " + conf.index_build_throughput.toString(), false);
+        }
     }
 
     @VisibleForTesting
@@ -1180,6 +1188,16 @@ public class DatabaseDescriptor
             logger.info("Global memtable off-heap threshold is 0; memtable_allocation_type {} does not allocate off-heap",
                         conf.memtable_allocation_type);
         }
+    }
+
+    @VisibleForTesting
+    static void applyConcurrentIndexBuilders(Config config)
+    {
+        if (config.concurrent_index_builders == null)
+            config.concurrent_index_builders = Math.max(2, Math.max(config.concurrent_compactors, FBUtilities.getAvailableProcessors() / 4));
+
+        if (config.concurrent_index_builders <= 0)
+            throw new ConfigurationException("concurrent_index_builders should be strictly greater than 0, but was " + config.concurrent_index_builders, false);
     }
 
     @VisibleForTesting
@@ -2718,12 +2736,42 @@ public class DatabaseDescriptor
 
     public static int getConcurrentIndexBuilders()
     {
-        return conf.concurrent_index_builders;
+        // the default is not applied in client mode
+        return conf.concurrent_index_builders == null ? 2 : conf.concurrent_index_builders;
     }
 
     public static void setConcurrentIndexBuilders(int value)
     {
         conf.concurrent_index_builders = value;
+        concurrentIndexBuildersConfiguredExplicitly = true;
+    }
+
+    /**
+     * @return true if concurrent_index_builders is set in the yaml file or was changed at runtime
+     */
+    public static boolean isConcurrentIndexBuildersConfiguredExplicitly()
+    {
+        return concurrentIndexBuildersConfiguredExplicitly;
+    }
+
+    public static double getIndexBuildThroughputBytesPerSec()
+    {
+        return conf.index_build_throughput.toBytesPerSecond();
+    }
+
+    public static double getIndexBuildThroughputMebibytesPerSec()
+    {
+        return conf.index_build_throughput.toMebibytesPerSecond();
+    }
+
+    public static void setIndexBuildThroughputMebibytesPerSec(int value)
+    {
+        if (value == Integer.MAX_VALUE)
+            throw new IllegalArgumentException("index_build_throughput: " + value +
+                                               " is too large; it should be less than " +
+                                               Integer.MAX_VALUE + " in MiB/s");
+
+        conf.index_build_throughput = new DataRateSpec.LongBytesPerSecondBound(value, MEBIBYTES_PER_SECOND);
     }
 
     public static void setConcurrentValidations(int value)
