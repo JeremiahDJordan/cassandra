@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import javax.annotation.Nullable;
 import javax.management.openmbean.OpenDataException;
 import javax.management.openmbean.TabularData;
 
@@ -88,6 +89,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.metrics.RestorableMeter;
@@ -638,7 +640,7 @@ public final class SystemKeyspace
                          ConsensusMigrationState);
     }
 
-    private static volatile Map<TableId, Pair<CommitLogPosition, Long>> truncationRecords;
+    private static volatile Map<TableId, TruncationRecord> truncationRecords;
 
     private static final Object truncationRecordLock = new Object();
 
@@ -839,10 +841,21 @@ public final class SystemKeyspace
 
     public static void saveTruncationRecord(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position)
     {
+        saveTruncationRecord(cfs, truncatedAt, position, null);
+    }
+
+    /**
+     * @param accordPosition the end of the Accord journal before the table was truncated, or null if it isn't known or if the
+     * table has no Accord transactions. The one of an earlier truncation is kept then.
+     */
+    public static void saveTruncationRecord(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position, @Nullable RecordPointer accordPosition)
+    {
         synchronized (truncationRecordLock)
         {
+            if (accordPosition == null)
+                accordPosition = getTruncatedAccordPosition(cfs.metadata.id);
             String req = "UPDATE system.%s SET truncated_at = truncated_at + ? WHERE key = '%s'";
-            executeInternal(format(req, LOCAL, LOCAL), truncationAsMapEntry(cfs, truncatedAt, position));
+            executeInternal(format(req, LOCAL, LOCAL), truncationAsMapEntry(cfs, truncatedAt, position, accordPosition));
             truncationRecords = null;
             forceBlockingFlush(LOCAL);
         }
@@ -855,7 +868,7 @@ public final class SystemKeyspace
     {
         synchronized (truncationRecordLock)
         {
-            Pair<CommitLogPosition, Long> truncationRecord = getTruncationRecord(id);
+            TruncationRecord truncationRecord = getTruncationRecord(id);
             if (truncationRecord == null)
                 return;
 
@@ -866,12 +879,18 @@ public final class SystemKeyspace
         }
     }
 
-    private static Map<UUID, ByteBuffer> truncationAsMapEntry(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position)
+    private static Map<UUID, ByteBuffer> truncationAsMapEntry(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position, @Nullable RecordPointer accordPosition)
     {
         try (DataOutputBuffer out = DataOutputBuffer.scratchBuffer.get())
         {
             CommitLogPosition.serializer.serialize(position, out);
             out.writeLong(truncatedAt);
+            // older versions don't read past truncatedAt
+            if (accordPosition != null)
+            {
+                out.writeLong(accordPosition.segment);
+                out.writeInt(accordPosition.position);
+            }
             return singletonMap(cfs.metadata.id.asUUID(), out.asNewBuffer());
         }
         catch (IOException e)
@@ -882,17 +901,41 @@ public final class SystemKeyspace
 
     public static CommitLogPosition getTruncatedPosition(TableId id)
     {
-        Pair<CommitLogPosition, Long> record = getTruncationRecord(id);
-        return record == null ? null : record.left;
+        TruncationRecord record = getTruncationRecord(id);
+        return record == null ? null : record.position;
     }
 
     public static long getTruncatedAt(TableId id)
     {
-        Pair<CommitLogPosition, Long> record = getTruncationRecord(id);
-        return record == null ? Long.MIN_VALUE : record.right;
+        TruncationRecord record = getTruncationRecord(id);
+        return record == null ? Long.MIN_VALUE : record.truncatedAt;
     }
 
-    private static Pair<CommitLogPosition, Long> getTruncationRecord(TableId id)
+    /**
+     * The end of the Accord journal before the table was last truncated, or null if that isn't known
+     */
+    @Nullable
+    public static RecordPointer getTruncatedAccordPosition(TableId id)
+    {
+        TruncationRecord record = getTruncationRecord(id);
+        return record == null ? null : record.accordPosition;
+    }
+
+    public static long getMaxTruncatedAccordSegment()
+    {
+        long max = 0;
+        synchronized (truncationRecordLock)
+        {
+            if (truncationRecords == null)
+                truncationRecords = readTruncationRecords();
+            for (TruncationRecord record : truncationRecords.values())
+                if (record.accordPosition != null)
+                    max = Math.max(max, record.accordPosition.segment);
+        }
+        return max;
+    }
+
+    private static TruncationRecord getTruncationRecord(TableId id)
     {
         synchronized (truncationRecordLock)
         {
@@ -902,11 +945,11 @@ public final class SystemKeyspace
         }
     }
 
-    private static Map<TableId, Pair<CommitLogPosition, Long>> readTruncationRecords()
+    private static Map<TableId, TruncationRecord> readTruncationRecords()
     {
         UntypedResultSet rows = executeInternal(format("SELECT truncated_at FROM system.%s WHERE key = '%s'", LOCAL, LOCAL));
 
-        Map<TableId, Pair<CommitLogPosition, Long>> records = new HashMap<>();
+        Map<TableId, TruncationRecord> records = new HashMap<>();
 
         if (!rows.isEmpty() && rows.one().has("truncated_at"))
         {
@@ -918,11 +961,28 @@ public final class SystemKeyspace
         return records;
     }
 
-    private static Pair<CommitLogPosition, Long> truncationRecordFromBlob(ByteBuffer bytes)
+    private static class TruncationRecord
+    {
+        final CommitLogPosition position;
+        final long truncatedAt;
+        @Nullable
+        final RecordPointer accordPosition;
+
+        TruncationRecord(CommitLogPosition position, long truncatedAt, @Nullable RecordPointer accordPosition)
+        {
+            this.position = position;
+            this.truncatedAt = truncatedAt;
+            this.accordPosition = accordPosition;
+        }
+    }
+
+    private static TruncationRecord truncationRecordFromBlob(ByteBuffer bytes)
     {
         try (RebufferingInputStream in = new DataInputBuffer(bytes, true))
         {
-            return Pair.create(CommitLogPosition.serializer.deserialize(in), in.available() > 0 ? in.readLong() : Long.MIN_VALUE);
+            return new TruncationRecord(CommitLogPosition.serializer.deserialize(in),
+                                        in.available() > 0 ? in.readLong() : Long.MIN_VALUE,
+                                        in.available() > 0 ? new RecordPointer(in.readLong(), in.readInt()) : null);
         }
         catch (IOException e)
         {

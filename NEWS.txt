@@ -408,6 +408,12 @@ Upgrading
       WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries failed.
       In 5.0 they returned wrong groups. Until all nodes are upgraded, they can fail or return wrong or incomplete
       results. (CASSANDRA-XXXXX)
+    - Rows of a table that is truncated after the upgrade no longer come back when Accord replays its journal, for
+      example after a crash. Some rows from right before the TRUNCATE still can, because Accord writes another record
+      about a transaction shortly after it has been applied, and once the journal has merged them it no longer knows
+      that the write is older than the TRUNCATE. It merges them within accord.journal.compaction_period (one minute by
+      default) after a segment is full. Writes that were under way during the TRUNCATE can come back too, and all rows
+      if the journal couldn't be synced, which is logged. If rows have come back, truncate the table again.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

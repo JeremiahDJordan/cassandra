@@ -47,6 +47,7 @@ import accord.local.Node;
 import accord.local.RedundantBefore;
 import accord.primitives.EpochSupplier;
 import accord.primitives.Ranges;
+import accord.primitives.SaveStatus;
 import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 import accord.utils.Invariants;
@@ -56,6 +57,7 @@ import org.apache.cassandra.config.AccordConfig.JournalConfig;
 import org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
@@ -130,8 +132,11 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
         if (rangeSearch != null)
             rangeSearch.start();
 
-        long maxTableDescriptor = maxTableDescriptor();
-        segments.start(maxTableDescriptor);
+        long maxDescriptor = maxTableDescriptor();
+        // the positions that were saved by truncations must be older than all new records, also if the clock has gone back
+        if (node != null)
+            maxDescriptor = Math.max(maxDescriptor, SystemKeyspace.getMaxTruncatedAccordSegment());
+        segments.start(maxDescriptor);
     }
 
     public Descriptor stop()
@@ -215,6 +220,33 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
         CommandChanges builder = load(commandStoreId, txnId);
         builder.maybeCleanup(true, FULL_UNSAFE, redundantBefore, durableBefore);
         return builder.construct(redundantBefore);
+    }
+
+    /**
+     * Whether the transaction had been applied when the journal ended at the position. This can be false if the journal
+     * has been compacted since, as a compacted record has the position of the last one it was made of.
+     */
+    public boolean isAppliedBefore(int commandStoreId, TxnId txnId, RecordPointer end)
+    {
+        CommandChanges builder = new CommandChanges(txnId);
+        RecordConsumerAdapter<JournalKey> consumer = new RecordConsumerAdapter<>(builder::deserializeNext);
+        readAll(new JournalKey(txnId, COMMAND_DIFF, commandStoreId), (long segment, int position, JournalKey key, ByteBuffer buffer, int userVersion) -> {
+            // the newest record that has a status is read first
+            if (builder.saveStatus() == null && new RecordPointer(segment, position).compareTo(end) < 0)
+                consumer.accept(segment, position, key, buffer, userVersion);
+        });
+        SaveStatus status = builder.saveStatus();
+        return status != null && status.compareTo(SaveStatus.Applied) >= 0 && status.compareTo(SaveStatus.TruncatedApply) <= 0;
+    }
+
+    /**
+     * Sync the journal and return where it ended before
+     */
+    public RecordPointer syncToCurrentPosition(long timeoutNanos)
+    {
+        RecordPointer position = segments.currentPosition();
+        segments.fsync(timeoutNanos);
+        return position;
     }
 
     @Override
