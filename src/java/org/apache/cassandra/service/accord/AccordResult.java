@@ -34,6 +34,7 @@ import org.slf4j.LoggerFactory;
 import accord.coordinate.CoordinationFailed;
 import accord.coordinate.Exhausted;
 import accord.coordinate.Preempted;
+import accord.coordinate.Rejected;
 import accord.coordinate.Timeout;
 import accord.primitives.Seekable;
 import accord.primitives.Seekables;
@@ -174,10 +175,11 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             }
             else
             {
-                // the client isn't told the cause
+                // the client isn't told the cause, or only that Accord is overloaded
                 NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, coordinationFailed.getClass().getName(), 1, TimeUnit.MINUTES,
                                  "Accord request {} failed", txnId, fail);
-                report = bookkeeping.newFailed(txnId, keysOrRanges);
+                boolean isOverloaded = coordinationFailed instanceof Rejected && ((Rejected) coordinationFailed).isOverloaded();
+                report = isOverloaded ? bookkeeping.newOverloaded(txnId, keysOrRanges) : bookkeeping.newFailed(txnId, keysOrRanges);
             }
             // this case happens when a non-timeout exception is seen, and we are unable to move forward
             if (txnId != null && txnId.isSyncPoint())

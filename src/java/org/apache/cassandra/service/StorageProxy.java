@@ -1662,6 +1662,20 @@ public class StorageProxy implements StorageProxyMBean
                         cleanup.ackMutation();
                     }
                 }
+                catch (OverloadedException e)
+                {
+                    // the batch log applies the batch later
+                    if (wroteToBatchLog)
+                    {
+                        WriteTimeoutException timeout = new WriteTimeoutException(WriteType.BATCH, consistencyLevel, 0, 0, e.getMessage());
+                        timeout.addSuppressed(e);
+                        failure = Throwables.merge(failure, timeout);
+                    }
+                    else
+                    {
+                        failure = Throwables.merge(failure, e);
+                    }
+                }
                 catch (Exception e)
                 {
                     failure = Throwables.merge(failure, e);

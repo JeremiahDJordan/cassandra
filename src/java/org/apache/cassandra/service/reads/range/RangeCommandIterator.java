@@ -42,6 +42,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -159,7 +160,7 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
             rangeMetrics.markAbort(e);
             throw e;
         }
-        catch (ReadFailureException e)
+        catch (ReadFailureException | OverloadedException e)
         {
             rangeMetrics.failures.mark();
             throw e;
