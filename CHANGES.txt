@@ -16,6 +16,7 @@
  * Allow nodetool garbagecollect to take a user defined list of SSTables (CASSANDRA-16767)
  * Add a guardrail for misprepared statements (CASSANDRA-21139)
 Merged from 6.0:
+ * Give the writes of a transaction whose reads Cassandra executes a unique timestamp for all of its keys (CASSANDRA-XXXXX)
  * Repair the Paxos state of the keys that a transaction reads while their table migrates to Accord (CASSANDRA-XXXXX)
  * Read from a quorum in transactions that write while a table migrates to Accord (CASSANDRA-XXXXX)
  * Use one thread for all reads of a transaction whose reads Cassandra executes (CASSANDRA-XXXXX)
