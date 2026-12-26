@@ -295,6 +295,7 @@ public class AccordInteropExecution implements ReadCoordinator
      */
     private AsyncChain<Data> keyReadChain(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
     {
+        long nowInSeconds = TxnNamedRead.nowInSeconds(executeAt);
         TxnRead read = (TxnRead) txn.read();
         Keys keys = (Keys) read.keys();
         TableMetadatasAndKeys tablesAndKeys = (TableMetadatasAndKeys) txn.implementationDefined;
@@ -303,7 +304,7 @@ public class AccordInteropExecution implements ReadCoordinator
         List<SinglePartitionReadCommand> commands = new ArrayList<>();
         keys.forEach(key -> {
                          read.forEachWithKey(key, fragment -> {
-                             SinglePartitionReadCommand command = (SinglePartitionReadCommand) fragment.command(tablesAndKeys.tables);
+                             SinglePartitionReadCommand command = ((SinglePartitionReadCommand) fragment.command(tablesAndKeys.tables)).withTransactionalSettings(false, nowInSeconds);
 
                              // This should only rarely occur when coordinators start a transaction in a migrating range
                              // because they haven't yet updated their cluster metadata. `TxnQuery` rejects the transaction then.
@@ -381,13 +382,15 @@ public class AccordInteropExecution implements ReadCoordinator
 
     private List<AsyncChain<Data>> rangeReadChains(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
     {
+        long nowInSeconds = TxnNamedRead.nowInSeconds(executeAt);
         TxnRead read = (TxnRead) txn.read();
         AbstractRanges ranges = (AbstractRanges) read.keys();
         TableMetadatasAndKeys tablesAndKeys = (TableMetadatasAndKeys) txn.implementationDefined;
         List<AsyncChain<Data>> results = new ArrayList<>();
         ranges.forEach(range -> {
             read.forEachWithKey(range, fragment -> {
-                PartitionRangeReadCommand command = ((PartitionRangeReadCommand) fragment.command(tablesAndKeys.tables)).withTxnReadName(fragment.txnDataName());
+                PartitionRangeReadCommand untimed = (PartitionRangeReadCommand) fragment.command(tablesAndKeys.tables);
+                PartitionRangeReadCommand command = untimed.withTransactionalSettings(nowInSeconds, untimed.dataRange().keyRange(), true, false);
 
                 // TODO (required): To make migration work we need to validate that the range is all on Accord
 
