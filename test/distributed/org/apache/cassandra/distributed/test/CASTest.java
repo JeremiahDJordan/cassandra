@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -56,6 +57,7 @@ import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
 import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -797,5 +799,138 @@ public class CASTest extends CASCommonTestCases
         THREE_NODES.filters().verbs(PAXOS2_PREPARE_REQ.id).to(3).drop();
         assertRows(THREE_NODES.coordinator(1).execute("SELECT ck FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1 LIMIT 1", SERIAL), row(2));
         assertRows(THREE_NODES.coordinator(1).execute("UPDATE " + KEYSPACE + "." + tableName + " SET s = 2 WHERE pk = 1 IF s = 1", QUORUM), row(true));
+    }
+
+    /**
+     * A serial read that asks a replica for more rows returns rows from before or from after an update of the partition,
+     * but not from both sides.
+     */
+    @Test
+    public void testShortReadProtectionWithConcurrentUpdate()
+    {
+        String tableName = tableName("tbl");
+        String table = KEYSPACE + "." + tableName;
+        THREE_NODES.schemaChange("CREATE TABLE " + table + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        for (int ck = 1; ck <= 3; ck++)
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, v) VALUES (1, ?, 0)", ALL, ck);
+        THREE_NODES.get(1).executeInternal("DELETE FROM " + table + " WHERE pk = 1 AND ck = 1");
+
+        // node 2 only returns the rows 1 and 2 at first, and is asked for row 3 after an update of the rows 2 and 3
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PREPARE_REQ.id).from(1).to(3).drop();
+        AtomicInteger updates = new AtomicInteger();
+        THREE_NODES.filters().outbound().verbs(READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+            int v = updates.get();
+            if (v < 2)
+            {
+                updates.incrementAndGet();
+                assertRows(THREE_NODES.coordinator(3).execute("BEGIN BATCH " +
+                                                              "UPDATE " + table + " SET v = ? WHERE pk = 1 AND ck = 2 IF v = ?; " +
+                                                              "UPDATE " + table + " SET v = ? WHERE pk = 1 AND ck = 3 IF v = ?; " +
+                                                              "APPLY BATCH", ALL, v + 1, v, v + 1, v),
+                           row(true));
+            }
+            return false;
+        }).drop();
+
+        assertRows(THREE_NODES.coordinator(1).execute("SELECT ck, v FROM " + table + " WHERE pk = 1 LIMIT 2", SERIAL), row(2, 2), row(3, 2));
+        assertRows(THREE_NODES.coordinator(1).execute("SELECT ck, v FROM " + table + " WHERE pk = 1 ORDER BY ck DESC LIMIT 2", SERIAL), row(3, 2), row(2, 2));
+    }
+
+    /**
+     * The same for a serial read that asks a replica for a row that the replica filtered out.
+     */
+    @Test
+    public void testReplicaFilteringProtectionWithConcurrentUpdate()
+    {
+        String table = KEYSPACE + "." + tableName("tbl");
+        THREE_NODES.schemaChange("CREATE TABLE " + table + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, v) VALUES (1, 2, 1)", ALL);
+        for (int node : new int[]{ 1, 3 })
+            THREE_NODES.get(node).executeInternal("INSERT INTO " + table + " (pk, ck, v) VALUES (1, 1, 1)");
+
+        // node 2 doesn't return row 1, and is asked for it after an update of both rows
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PREPARE_REQ.id).from(1).to(3).drop();
+        AtomicInteger updates = new AtomicInteger();
+        THREE_NODES.filters().outbound().verbs(READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+            if (updates.getAndIncrement() == 0)
+                assertRows(THREE_NODES.coordinator(3).execute("BEGIN BATCH " +
+                                                              "UPDATE " + table + " SET v = 2 WHERE pk = 1 AND ck = 1 IF v = 1; " +
+                                                              "UPDATE " + table + " SET v = 2 WHERE pk = 1 AND ck = 2 IF v = 1; " +
+                                                              "APPLY BATCH", ALL),
+                           row(true));
+            return false;
+        }).drop();
+
+        assertRows(THREE_NODES.coordinator(1).execute("SELECT ck, v FROM " + table + " WHERE pk = 1 AND v = 1 ALLOW FILTERING", SERIAL));
+        assertTrue(updates.get() > 0);
+    }
+
+    /**
+     * The same for a read with a limit. Replica filtering protection reads as many rows as the limit at a time, and one of the
+     * first ones doesn't match.
+     */
+    @Test
+    public void testReplicaFilteringProtectionWithLimit()
+    {
+        String table = KEYSPACE + "." + tableName("tbl");
+        THREE_NODES.schemaChange("CREATE TABLE " + table + " (pk int, ck int, v int, w int, PRIMARY KEY (pk, ck))");
+        for (int ck = 1; ck <= 4; ck++)
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, v, w) VALUES (1, ?, 1, 0)", ALL, ck);
+        for (int ck : new int[]{ 1, 4 })
+            THREE_NODES.get(2).executeInternal("UPDATE " + table + " SET v = 2 WHERE pk = 1 AND ck = ?", ck);
+
+        // node 2 is asked for row 1 after an update of the rows 2 and 3
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PREPARE_REQ.id).from(1).to(3).drop();
+        AtomicInteger updates = new AtomicInteger();
+        THREE_NODES.filters().outbound().verbs(READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+            if (updates.getAndIncrement() == 0)
+                assertRows(THREE_NODES.coordinator(3).execute("BEGIN BATCH " +
+                                                              "UPDATE " + table + " SET w = 1 WHERE pk = 1 AND ck = 2 IF w = 0; " +
+                                                              "UPDATE " + table + " SET w = 1 WHERE pk = 1 AND ck = 3 IF w = 0; " +
+                                                              "APPLY BATCH", ALL),
+                           row(true));
+            return false;
+        }).drop();
+
+        String query = "SELECT ck, w FROM " + table + " WHERE pk = 1 AND v = 1";
+        assertRows(THREE_NODES.coordinator(1).execute(query + " LIMIT 2 ALLOW FILTERING", SERIAL), row(2, 1), row(3, 1));
+        assertRows(THREE_NODES.coordinator(1).execute(query + " ORDER BY ck DESC LIMIT 2 ALLOW FILTERING", SERIAL), row(3, 1), row(2, 1));
+        assertRows(THREE_NODES.coordinator(1).executeWithPaging(query + " ALLOW FILTERING", SERIAL, 2), row(2, 1), row(3, 1));
+    }
+
+    /**
+     * Only one node accepts an empty proposal, because a newer ballot gets in between. A read, or an update whose condition
+     * is not met, starts again.
+     */
+    @Test
+    public void testPartlyAcceptedEmptyProposal()
+    {
+        String tableName = tableName("tbl");
+        String table = KEYSPACE + "." + tableName;
+        THREE_NODES.schemaChange("CREATE TABLE " + table + " (pk int, ck int, s int static, PRIMARY KEY (pk, ck))");
+        // an empty update is only proposed if a replica is asked again
+        THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, s) VALUES (1, 1, 1)", ALL);
+        THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck) VALUES (1, 2)", ALL);
+        THREE_NODES.get(1).executeInternal("DELETE FROM " + table + " WHERE pk = 1 AND ck = 1");
+
+        AtomicInteger ballots = new AtomicInteger();
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PREPARE_REQ.id).from(1).to(3).drop();
+        supersedeNextProposal(tableName, ballots);
+        assertRows(THREE_NODES.coordinator(1).execute("SELECT ck FROM " + table + " WHERE pk = 1 LIMIT 1", SERIAL), row(2));
+        assertEquals(1, ballots.get());
+
+        ballots.set(0);
+        assertRows(THREE_NODES.coordinator(1).execute("UPDATE " + table + " SET s = 3 WHERE pk = 1 IF s = 2", QUORUM), row(false, 1));
+        assertEquals(1, ballots.get());
+    }
+
+    private static void supersedeNextProposal(String tableName, AtomicInteger ballots)
+    {
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PROPOSE_REQ.id).from(1).messagesMatching((from, to, message) -> {
+            if (ballots.compareAndSet(0, 1))
+                for (int node = 2; node <= 3; node++)
+                    promiseNewerBallot(THREE_NODES.get(node), tableName, 1);
+            return false;
+        }).drop();
     }
 }
