@@ -18,6 +18,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -34,6 +35,8 @@ import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.mockito.Mockito;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.Mockito.when;
@@ -134,5 +137,32 @@ public class UnifiedCompactionStrategyTransactionClosingTest extends BaseCompact
         }
 
         assertTrue("The expected count of transaction close operations cannot be zero", txClosures.get() > 0);
+    }
+
+    @Test
+    @BMRule(name = "Fail to make the third task",
+    targetClass = "org.apache.cassandra.db.compaction.CompactionTask",
+    targetMethod = "getOperationTotals",
+    condition = "incrementCounter(\"tasks\") == 3",
+    action = "throw new java.lang.IllegalStateException(\"The third task\")")
+    public void testFailureToMakeParallelTasks()
+    {
+        Set<SSTableReader> allSSTables = new HashSet<>(mockNonOverlappingSSTables(12, 0, 100 << 20));
+        allSSTables.addAll(mockNonOverlappingSSTables(1, 1, 100 << 20));
+        dataTracker.addInitialSSTables(allSSTables);
+
+        Controller controller = mockController();
+        when(controller.getNumShards(anyDouble())).thenReturn(4);
+        when(controller.parallelizeOutputShards()).thenReturn(true);
+        when(controller.maxConcurrentCompactions()).thenReturn(1000);
+
+        UnifiedCompactionStrategy strategy = new UnifiedCompactionStrategy(strategyFactory, controller);
+        CompactionAggregate.UnifiedAggregate aggregate = strategy.getMaximalAggregates().iterator().next();
+        aggregate.setPermittedParallelism(4);
+
+        assertThatThrownBy(() -> strategy.createAndAddTasks(0, aggregate, new ArrayList<>(), null)).hasMessage("The third task");
+        assertEquals(0, strategy.getCompactionInProgress());
+        assertEquals(Collections.emptyList(), CompactionManager.instance.active.getScheduledTasks());
+        assertEquals(Collections.emptySet(), dataTracker.getCompacting());
     }
 }
