@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.validation.entities;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 
 import org.junit.Test;
@@ -411,6 +412,9 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT s FROM %s WHERE k = 10"),
                    row(s)
         );
+
+        // remove an element
+        assertInvalidMessage("Invalid unset set element", "DELETE s[?] FROM %s WHERE k = 10", unset());
     }
 
     /**
@@ -960,6 +964,9 @@ public class CollectionsTest extends CQLTester
     public void testInvalidInputForList() throws Throwable
     {
         createTable("CREATE TABLE %s(pk int PRIMARY KEY, l list<text>)");
+
+        assertInvalidMessage("Invalid empty value for list index", "UPDATE %s SET l[?] = 'foo' WHERE pk = 1", ByteBuffer.allocate(0));
+        assertInvalidMessage("Invalid empty value for list index", "DELETE l[?] FROM %s WHERE pk = 1", ByteBuffer.allocate(0));
         assertInvalidMessage("Not enough bytes to read a list",
                              "INSERT INTO %s (pk, l) VALUES (?, ?)", 1, "test");
         assertInvalidMessage("Not enough bytes to read a list",
