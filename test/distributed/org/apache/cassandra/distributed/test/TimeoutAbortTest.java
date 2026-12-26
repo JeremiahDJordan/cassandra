@@ -25,6 +25,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -66,6 +67,28 @@ public class TimeoutAbortTest extends TestBaseImpl
             Thread.sleep(2L * ITERATION_DELAY_MS);
             List<String> errors = cluster.get(1).logs().grepForErrors(logPosition).getResult();
             assertTrue(errors.toString(), errors.isEmpty());
+        }
+        finally
+        {
+            System.clearProperty("cassandra.test.read_iteration_delay_ms");
+        }
+    }
+
+    @Test
+    public void localRangeReadTimeoutTest() throws Throwable
+    {
+        System.setProperty("cassandra.test.read_iteration_delay_ms", "20");
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("read_request_timeout_in_ms", 500L)
+                                                             .set("range_request_timeout_in_ms", 60000L))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, primary key (id, ck))"));
+            for (int i = 0; i < 100; i++)
+                cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck) values (1, ?)"), ConsistencyLevel.ALL, i);
+
+            // takes at least 2 seconds
+            assertEquals(100, cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl"), ConsistencyLevel.ALL).length);
         }
         finally
         {
