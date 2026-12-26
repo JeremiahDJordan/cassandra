@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Don't let nodes that start together wait for each other's Accord topologies (CASSANDRA-XXXXX)
  * Don't let a replica read data of later transactions after a rebootstrap (CASSANDRA-XXXXX)
  * Let system_accord_debug.max_conflicts and journal be queried (CASSANDRA-XXXXX)
  * Don't lose the pending timer of an Accord transaction if it is far in the future (CASSANDRA-XXXXX)
