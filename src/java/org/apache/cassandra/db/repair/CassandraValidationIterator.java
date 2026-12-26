@@ -55,6 +55,7 @@ import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.ValidationPartitionIterator;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Refs;
 
@@ -184,62 +185,70 @@ public class CassandraValidationIterator extends ValidationPartitionIterator
             snapshotName = sessionID.toString();
         isSnapshotValidation = cfs.snapshotExists(snapshotName);
 
-        if (isSnapshotValidation)
+        try
         {
-            // If there is a snapshot created for the session then read from there.
-            // note that we populate the parent repair session when creating the snapshot, meaning the sstables in the snapshot are the ones we
-            // are supposed to validate.
-            sstables = cfs.getSnapshotSSTableReaders(snapshotName);
-        }
-        else
-        {
-            if (!isIncremental && DatabaseDescriptor.enableMemtableAndCommitLog())
+            if (isSnapshotValidation)
             {
-                // flush first so everyone is validating data that is as similar as possible
-                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.VALIDATION);
-                // Note: we also flush for incremental repair during the anti-compaction process.
+                // If there is a snapshot created for the session then read from there.
+                // note that we populate the parent repair session when creating the snapshot, meaning the sstables in the snapshot are the ones we
+                // are supposed to validate.
+                sstables = cfs.getSnapshotSSTableReaders(snapshotName);
             }
-            sstables = getSSTablesToValidate(cfs, ctx, ranges, parentId, isIncremental);
-        }
+            else
+            {
+                if (!isIncremental && DatabaseDescriptor.enableMemtableAndCommitLog())
+                {
+                    // flush first so everyone is validating data that is as similar as possible
+                    cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.VALIDATION);
+                    // Note: we also flush for incremental repair during the anti-compaction process.
+                }
+                sstables = getSSTablesToValidate(cfs, ctx, ranges, parentId, isIncremental);
+            }
 
-        // Persistent memtables will not flush or snapshot to sstables, make an sstable with their data.
-        cfs.writeAndAddMemtableRanges(parentId,
-                                      () -> Collections2.transform(Range.normalize(ranges), Range::makeRowRange),
-                                      sstables);
+            // Persistent memtables will not flush or snapshot to sstables, make an sstable with their data.
+            cfs.writeAndAddMemtableRanges(parentId,
+                                          () -> Collections2.transform(Range.normalize(ranges), Range::makeRowRange),
+                                          sstables);
 
-        Preconditions.checkArgument(sstables != null);
+            Preconditions.checkArgument(sstables != null);
 
-        ActiveRepairService.ParentRepairSession prs = ctx.repair().getParentRepairSession(parentId);
-        logger.info("{}, parentSessionId={}: Performing validation compaction on {} sstables in {}.{}",
-                    prs.previewKind.logPrefix(sessionID),
-                    parentId,
-                    sstables.size(),
-                    cfs.getKeyspaceName(),
-                    cfs.getTableName());
+            ActiveRepairService.ParentRepairSession prs = ctx.repair().getParentRepairSession(parentId);
+            logger.info("{}, parentSessionId={}: Performing validation compaction on {} sstables in {}.{}",
+                        prs.previewKind.logPrefix(sessionID),
+                        parentId,
+                        sstables.size(),
+                        cfs.getKeyspaceName(),
+                        cfs.getTableName());
 
-        controller = new ValidationCompactionController(cfs, getDefaultGcBefore(cfs, nowInSec));
-        scanners = cfs.getCompactionStrategyContainer().getScanners(sstables, ranges);
-        ci = new ValidationCompactionIterator(scanners.scanners, controller, nowInSec, topPartitionCollector);
+            controller = new ValidationCompactionController(cfs, getDefaultGcBefore(cfs, nowInSec));
+            scanners = cfs.getCompactionStrategyContainer().getScanners(sstables, ranges);
+            ci = new ValidationCompactionIterator(scanners.scanners, controller, nowInSec, topPartitionCollector);
 
-        long allPartitions = 0;
-        rangePartitionCounts = Maps.newHashMapWithExpectedSize(ranges.size());
-        for (Range<Token> range : ranges)
-        {
-            long numPartitions = 0;
+            long allPartitions = 0;
+            rangePartitionCounts = Maps.newHashMapWithExpectedSize(ranges.size());
+            for (Range<Token> range : ranges)
+            {
+                long numPartitions = 0;
+                for (SSTableReader sstable : sstables)
+                    numPartitions += sstable.estimatedKeysForRanges(Collections.singleton(range));
+                rangePartitionCounts.put(range, numPartitions);
+                allPartitions += numPartitions;
+            }
+            estimatedPartitions = allPartitions;
+
+            long estimatedTotalBytes = 0;
             for (SSTableReader sstable : sstables)
-                numPartitions += sstable.estimatedKeysForRanges(Collections.singleton(range));
-            rangePartitionCounts.put(range, numPartitions);
-            allPartitions += numPartitions;
+            {
+                for (SSTableReader.PartitionPositionBounds positionsForRanges : sstable.getPositionsForRanges(ranges))
+                    estimatedTotalBytes += positionsForRanges.upperPosition - positionsForRanges.lowerPosition;
+            }
+            estimatedBytes = estimatedTotalBytes;
         }
-        estimatedPartitions = allPartitions;
-
-        long estimatedTotalBytes = 0;
-        for (SSTableReader sstable : sstables)
+        catch (Throwable t)
         {
-            for (SSTableReader.PartitionPositionBounds positionsForRanges : sstable.getPositionsForRanges(ranges))
-                estimatedTotalBytes += positionsForRanges.upperPosition - positionsForRanges.lowerPosition;
+            Throwables.closeAndAddSuppressed(t, this);
+            throw t;
         }
-        estimatedBytes = estimatedTotalBytes;
     }
 
     @Override
@@ -251,27 +260,18 @@ public class CassandraValidationIterator extends ValidationPartitionIterator
     @Override
     public void close()
     {
-        // TODO: can any of this fail and leave stuff unreleased?
         super.close();
 
-        if (ci != null)
-            ci.close();
-
-        if (scanners != null)
-            scanners.close();
-
-        if (controller != null)
-            controller.close();
+        Throwable fail = Throwables.close(null, ci, scanners, controller);
 
         if (isSnapshotValidation && !isGlobalSnapshotValidation)
         {
             // we can only clear the snapshot if we are not doing a global snapshot validation (we then clear it once anticompaction
             // is done).
-            cfs.clearSnapshot(snapshotName);
+            fail = Throwables.perform(fail, () -> cfs.clearSnapshot(snapshotName));
         }
 
-        if (sstables != null)
-            sstables.release();
+        Throwables.maybeFail(Throwables.close(fail, sstables));
     }
 
     @Override
