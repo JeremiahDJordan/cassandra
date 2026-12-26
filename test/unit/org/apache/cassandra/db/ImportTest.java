@@ -317,6 +317,31 @@ public class ImportTest extends CQLTester
     }
 
 
+    /**
+     * A legacy index gets the imported rows of a partition that was in the row cache.
+     */
+    @Test
+    public void importIndexesCachedPartitionTest() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        cfs.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(true).build());
+
+        assertRows(execute("SELECT ck FROM %s WHERE v = 1"), row(1));
+        CacheService.instance.invalidateRowCache();
+    }
+
     @Test
     public void importClearRepairedTest() throws Throwable
     {
