@@ -34,6 +34,8 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 /**
@@ -60,19 +62,29 @@ public final class HintMessage implements SerializableHintMessage
     @Nullable // will usually be null, unless a hint deserialization fails due to an unknown table id
     final TableId unknownTableID;
 
+    @Nullable // the epoch of this node before it decoded the hint, null if the message wasn't decoded
+    final Epoch decodedAt;
+
     HintMessage(UUID hostId, Hint hint)
+    {
+        this(hostId, hint, null);
+    }
+
+    HintMessage(UUID hostId, Hint hint, @Nullable Epoch decodedAt)
     {
         assert hint != null;
         this.hostId = hostId;
         this.hint = hint;
         this.unknownTableID = null;
+        this.decodedAt = decodedAt;
     }
 
-    HintMessage(UUID hostId, TableId unknownTableID)
+    HintMessage(UUID hostId, TableId unknownTableID, @Nullable Epoch decodedAt)
     {
         this.hostId = hostId;
         this.hint = null;
         this.unknownTableID = unknownTableID;
+        this.decodedAt = decodedAt;
     }
 
     public static class Serializer implements IVersionedAsymmetricSerializer<SerializableHintMessage, HintMessage>
@@ -156,14 +168,15 @@ public final class HintMessage implements SerializableHintMessage
 
             long hintSize = in.readUnsignedVInt();
             TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
+            Epoch decodedAt = ClusterMetadata.current().epoch;
             try
             {
-                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version));
+                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version), decodedAt);
             }
             catch (UnknownTableException e)
             {
                 in.skipBytes(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, e.id);
+                return new HintMessage(hostId, e.id, decodedAt);
             }
         }
     }

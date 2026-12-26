@@ -60,10 +60,24 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         Hint hint = message.payload.hint;
         InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
 
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId localId = metadata.myNodeId();
+        boolean isDestination = hostId.equals(localId.toUUID()) || hostId.equals(metadata.directory.hostId(localId));
+
+        // A sender that is ahead may know a table or a change of the replicas that this node didn't know when it decoded the
+        // hint. It keeps a hint that is refused and sends it again. A node before 6.0 sends no epoch.
+        Epoch decodedAt = message.payload.decodedAt == null ? metadata.epoch : message.payload.decodedAt;
+        boolean isBehind = message.epoch().isAfter(Epoch.FIRST) && message.epoch().isAfter(decodedAt);
+        if (isBehind && (hint == null || isDestination))
+        {
+            refuse(message);
+            return;
+        }
+
         // If we see an unknown table id, it means the table, or one of the tables in the mutation, had been dropped.
         // In that case there is nothing we can really do, or should do, other than log it go on.
-        // This will *not* happen due to a not-yet-seen table, because we don't transfer hints unless there
-        // is schema agreement between the sender and the receiver.
+        // This will *not* happen due to a not-yet-seen table, unless the hint is from a node before 6.0, because a hint that
+        // was decoded while this node was behind its sender is refused above.
         if (hint == null)
         {
             if (logger.isTraceEnabled())
@@ -82,14 +96,18 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         }
         catch (MarshalException e)
         {
+            if (isBehind)
+            {
+                refuse(message);
+                return;
+            }
+
             logger.warn("Failed to validate a hint for {}: {} - skipped", address, hostId);
             respond(message);
             return;
         }
 
-        ClusterMetadata metadata = ClusterMetadata.current();
-        NodeId localId = metadata.myNodeId();
-        if (!hostId.equals(localId.toUUID()) && !hostId.equals(metadata.directory.hostId(localId)))
+        if (!isDestination)
         {
             // the hint may have been written prior to upgrading, in which case it would be addressing the old
             // host id for its target node. If the id in the hint matches neither the pre-upgrade host id nor the
@@ -100,15 +118,6 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         }
         else if (!StorageProxy.instance.appliesLocally(hint.mutation))
         {
-            // the sender may know a change that made this node a replica, so it has to keep the hint and send it again.
-            // A node before 6.0 sends no epoch
-            if (message.epoch().isAfter(Epoch.FIRST) && message.epoch().isAfter(metadata.epoch))
-            {
-                ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
-                MessagingService.instance().respondWithFailure(INVALID_ROUTING, message);
-                return;
-            }
-
             // the topology has changed, and we are no longer a replica of the mutation - since we don't know which node(s)
             // it has been handed over to, re-address the hint to all replicas; see CASSANDRA-5902.
             HintsService.instance.writeForAllReplicas(hint);
@@ -134,6 +143,12 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 MessagingService.instance().respondWithFailure(RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM, message);
             }
         }
+    }
+
+    private static void refuse(Message<HintMessage> message)
+    {
+        ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
+        MessagingService.instance().respondWithFailure(INVALID_ROUTING, message);
     }
 
     private static void respond(Message<HintMessage> respondTo)
