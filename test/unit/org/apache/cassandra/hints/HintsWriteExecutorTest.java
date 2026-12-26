@@ -44,6 +44,7 @@ import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.metrics.HintsServiceMetrics;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
@@ -258,6 +259,26 @@ public class HintsWriteExecutorTest
         half.limit(half.position() + half.remaining() / 2);
         channel.write(half);
         buffer.position(half.position());
+    }
+
+    @Test
+    public void testHintsOnDiskAfterFailedStatisticsWrite() throws Exception
+    {
+        File directory = new File(temporaryFolder.newFolder().toPath());
+        HintsCatalog catalog = HintsCatalog.load(directory, ImmutableMap.of());
+        HintsWriteExecutor executor = new HintsWriteExecutor(catalog);
+        HintsBufferPool pool = new HintsBufferPool(1024, executor::flushBuffer);
+        HintsStore store = catalog.get(UUID.randomUUID());
+        long hintsOnDisk = HintsServiceMetrics.hintsOnDisk.getCount();
+        // the statistics can't be written to a directory
+        assertTrue(new File(directory, store.getOrOpenWriter().descriptor().statisticsFileName()).tryCreateDirectory());
+
+        assertThatThrownBy(() -> writeAndFlush(executor, pool, store, 0)).hasCauseInstanceOf(FSWriteError.class);
+        executor.shutdownBlocking();
+
+        assertEquals(hintsOnDisk + 1, HintsServiceMetrics.hintsOnDisk.getCount());
+        store.delete(store.poll());
+        assertEquals(hintsOnDisk, HintsServiceMetrics.hintsOnDisk.getCount());
     }
 
     private static void writeAndFlush(HintsWriteExecutor executor, HintsBufferPool pool, HintsStore store, int idx) throws Exception
