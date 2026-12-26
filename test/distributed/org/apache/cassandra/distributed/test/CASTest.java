@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 
@@ -30,7 +31,9 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
@@ -38,10 +41,15 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInstance;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.utils.UUIDGen;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -51,6 +59,7 @@ import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
 import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -661,6 +670,129 @@ public class CASTest extends TestBaseImpl
             assertRows(cluster.coordinator(3).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v2) VALUES (?, 1, 2) IF NOT EXISTS", ConsistencyLevel.ONE, pk),
                     row(false, 5, 1, null, 2));
         }
+    }
+
+    @Test
+    public void testShortReadProtectionWithConcurrentUpdate() throws Throwable
+    {
+        testFollowUpReadWithConcurrentUpdate("LIMIT 2", "BLOCKING");
+    }
+
+    @Test
+    public void testReplicaFilteringProtectionWithConcurrentUpdate() throws Throwable
+    {
+        testFollowUpReadWithConcurrentUpdate("AND f = 1 ALLOW FILTERING", "NONE");
+    }
+
+    /**
+     * A serial read that asks a replica for more data returns rows from before or from after an update of the partition,
+     * but not from both sides.
+     */
+    private void testFollowUpReadWithConcurrentUpdate(String restriction, String readRepair) throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3, config -> config.set("cas_contention_timeout_in_ms", 10000L)
+                                                                            .set("write_request_timeout_in_ms", 10000L))))
+        {
+            String table = KEYSPACE + ".tbl";
+            cluster.schemaChange("CREATE TABLE " + table + " (pk int, ck int, f int, v int, PRIMARY KEY (pk, ck)) WITH read_repair = '" + readRepair + "'");
+            for (int ck = 1; ck <= 3; ck++)
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, f, v) VALUES (1, ?, ?, 0)", ConsistencyLevel.ALL, ck, ck == 2 ? 1 : 0);
+            // only node 1 has these updates, so the other nodes don't return row 3 at first, and are asked for it
+            cluster.get(1).executeInternal("DELETE FROM " + table + " WHERE pk = 1 AND ck = 1");
+            cluster.get(1).executeInternal("UPDATE " + table + " SET f = 1 WHERE pk = 1 AND ck = 3");
+
+            // node 2 accepts the empty proposal of the read, and the other nodes refuse it
+            cluster.filters().outbound().verbs(PAXOS_PREPARE_REQ.id).from(3).to(2).drop();
+            AtomicInteger updates = new AtomicInteger();
+            cluster.filters().outbound().verbs(READ_REQ.id).from(1).messagesMatching((from, to, message) -> {
+                int v = updates.get();
+                if (v < 2 && isFollowUpRead(cluster.get(1), message))
+                {
+                    updates.incrementAndGet();
+                    assertRows(cluster.coordinator(3).execute("BEGIN BATCH " +
+                                                              "UPDATE " + table + " SET v = ? WHERE pk = 1 AND ck = 2 IF v = ?; " +
+                                                              "UPDATE " + table + " SET v = ? WHERE pk = 1 AND ck = 3 IF v = ?; " +
+                                                              "APPLY BATCH", ConsistencyLevel.ALL, v + 1, v, v + 1, v),
+                               row(true));
+                }
+                return false;
+            }).drop();
+
+            assertRows(cluster.coordinator(1).execute("SELECT ck, v FROM " + table + " WHERE pk = 1 " + restriction, ConsistencyLevel.SERIAL),
+                       row(2, updates.get()), row(3, updates.get()));
+            assertTrue(updates.get() > 0);
+            assertRows(cluster.coordinator(1).execute("SELECT ck FROM " + table + " WHERE pk = 1 ORDER BY ck DESC", ConsistencyLevel.SERIAL), row(3), row(2));
+        }
+    }
+
+    /**
+     * Replica filtering protection reads as many rows as the limit at a time, and one of the first ones doesn't match.
+     */
+    @Test
+    public void testReplicaFilteringProtectionWithLimit() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3)))
+        {
+            String table = KEYSPACE + ".tbl";
+            cluster.schemaChange("CREATE TABLE " + table + " (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'");
+            for (int ck = 1; ck <= 4; ck++)
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, v) VALUES (1, ?, 1)", ConsistencyLevel.ALL, ck);
+            for (int node : new int[]{ 2, 3 })
+                for (int ck : new int[]{ 1, 4 })
+                    cluster.get(node).executeInternal("UPDATE " + table + " SET v = 2 WHERE pk = 1 AND ck = ?", ck);
+
+            String query = "SELECT ck FROM " + table + " WHERE pk = 1 AND v = 1";
+            assertRows(cluster.coordinator(1).execute(query + " LIMIT 2 ALLOW FILTERING", ConsistencyLevel.SERIAL), row(2), row(3));
+            assertRows(cluster.coordinator(1).execute(query + " ORDER BY ck DESC LIMIT 2 ALLOW FILTERING", ConsistencyLevel.SERIAL), row(3), row(2));
+            assertRows(cluster.coordinator(1).executeWithPaging(query + " ALLOW FILTERING", ConsistencyLevel.SERIAL, 2), row(2), row(3));
+        }
+    }
+
+    /**
+     * Only one node accepts an empty proposal, because a newer ballot gets in between. A read, or an update whose condition is not met,
+     * starts again.
+     */
+    @Test
+    public void testPartlyAcceptedEmptyProposal() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3)))
+        {
+            String table = KEYSPACE + ".tbl";
+            cluster.schemaChange("CREATE TABLE " + table + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, v) VALUES (1, 1, 1)", ConsistencyLevel.ALL);
+
+            AtomicInteger ballots = new AtomicInteger();
+            cluster.filters().outbound().verbs(PAXOS_PROPOSE_REQ.id).from(1).messagesMatching((from, to, message) -> {
+                if (ballots.compareAndSet(0, 1))
+                    for (int node = 2; node <= 3; node++)
+                        promiseNewerBallot(cluster.get(node), "tbl", 1);
+                return false;
+            }).drop();
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + table + " WHERE pk = 1", ConsistencyLevel.SERIAL), row(1));
+            assertEquals(1, ballots.get());
+
+            ballots.set(0);
+            assertRows(cluster.coordinator(1).execute("UPDATE " + table + " SET v = 3 WHERE pk = 1 AND ck = 1 IF v = 2", ConsistencyLevel.QUORUM), row(false, 1));
+            assertEquals(1, ballots.get());
+        }
+    }
+
+    private static void promiseNewerBallot(IInvokableInstance instance, String tableName, int pk)
+    {
+        instance.runOnInstance(() -> {
+            TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata();
+            DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+            UUID ballot = UUIDGen.getRandomTimeUUIDFromMicros((System.currentTimeMillis() + 10) * 1000);
+            PaxosState.prepare(Commit.newPrepare(key, metadata, ballot));
+        });
+    }
+
+    private static boolean isFollowUpRead(IInvokableInstance instance, IMessage message)
+    {
+        return instance.callOnInstance(() -> {
+            SinglePartitionReadCommand command = (SinglePartitionReadCommand) Instance.deserializeMessage(message).payload;
+            return !command.clusteringIndexFilter().selectsAllPartition();
+        });
     }
 
     private static int pk(Cluster cluster, int lb, int ub)
