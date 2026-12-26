@@ -5,6 +5,7 @@
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Sync the commit log before the table of a legacy secondary index is flushed alone (CASSANDRA-XXXXX)
  * Apply the stop policy also when gossip can't be stopped (CASSANDRA-XXXXX)
  * Flush the tables of legacy secondary indexes before the table they index (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
