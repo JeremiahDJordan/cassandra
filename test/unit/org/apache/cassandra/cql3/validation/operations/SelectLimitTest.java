@@ -20,6 +20,12 @@
  */
 package org.apache.cassandra.cql3.validation.operations;
 
+import java.util.Arrays;
+import java.util.Collections;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.Statement;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -27,8 +33,21 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 public class SelectLimitTest extends CQLTester
 {
@@ -622,5 +641,53 @@ public class SelectLimitTest extends CQLTester
                           row(1, 1, 9, 1),
                           row(4, 1, 9, 1));
         }
+    }
+
+    /**
+     * A page after a smaller one goes on where that ended, also if it is larger than the limit or has no size.
+     */
+    @Test
+    public void testPageSizeAboveTheLimitWithPagingState() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c int, PRIMARY KEY (pk, c))");
+        for (int c = 0; c < 20; c++)
+            execute("INSERT INTO %s (pk, c) VALUES (?, ?)", c / 7, c);
+
+        Object[][] rows = new Object[10][];
+        for (int c = 0; c < rows.length; c++)
+            rows[c] = row(c / 7, c);
+
+        for (String query : new String[]{ "SELECT * FROM %s LIMIT 10", "SELECT * FROM %s WHERE pk IN (0, 1) LIMIT 10", "SELECT * FROM %s WHERE pk = 0 LIMIT 10" })
+        {
+            // a partition has seven rows
+            Object[][] rest = Arrays.copyOfRange(rows, 5, query.contains("pk = 0") ? 7 : 10);
+            // the driver doesn't send a page size of Integer.MAX_VALUE
+            for (int pageSize : new int[]{ 11, 100, Integer.MAX_VALUE })
+            {
+                ResultSet first = sessionNet().execute(new SimpleStatement(formatQuery(query)).setFetchSize(5));
+                assertEquals(5, first.getAvailableWithoutFetching());
+                Statement next = new SimpleStatement(formatQuery(query)).setFetchSize(pageSize)
+                                                                        .setPagingState(first.getExecutionInfo().getPagingState());
+                ResultSet last = sessionNet().execute(next);
+                assertNull(last.getExecutionInfo().getPagingState());
+                assertRowsNet(last, rest);
+            }
+
+            for (PageSize pageSize : new PageSize[]{ PageSize.inRows(11), PageSize.inRows(100), PageSize.NONE })
+            {
+                ResultMessage.Rows first = executeLocally(query, PageSize.inRows(5), null);
+                assertEquals(5, first.result.size());
+                ResultMessage.Rows last = executeLocally(query, pageSize, first.result.metadata.getPagingState());
+                assertNull(last.result.metadata.getPagingState());
+                assertRows(UntypedResultSet.create(last.result), rest);
+            }
+        }
+    }
+
+    private ResultMessage.Rows executeLocally(String query, PageSize pageSize, PagingState pagingState)
+    {
+        ClientState state = ClientState.forInternalCalls();
+        QueryOptions options = QueryOptions.create(ConsistencyLevel.ONE, Collections.emptyList(), false, pageSize, pagingState, null, ProtocolVersion.CURRENT, KEYSPACE);
+        return (ResultMessage.Rows) QueryProcessor.getStatement(formatQuery(query), state).executeLocally(new QueryState(state), options);
     }
 }
