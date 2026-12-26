@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -201,6 +202,25 @@ public class BatchlogManagerTest extends CassandraTestBase
         UntypedResultSet result = executeInternal(String.format("SELECT count(*) FROM \"%s\".\"%s\"", KEYSPACE1, CF_STANDARD1));
         assertNotNull(result);
         assertEquals(500, result.one().getLong("count"));
+    }
+
+    @Test
+    public void testReplayOfBatchFromCoordinatorWithClockBehind() throws Exception
+    {
+        TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD5).metadata();
+        BatchlogManager.instance.startBatchlogReplay().get();
+        long initialReplayedBatches = BatchlogManager.instance.getTotalBatchesReplayed();
+
+        long timestamp = currentTimeMillis() - 2 * BatchlogManager.getBatchlogTimeout();
+        Mutation mutation = new RowUpdateBuilder(cfm, timestamp * 1000, ByteBufferUtil.bytes(1))
+                            .clustering("name")
+                            .add("val", "val")
+                            .build();
+        BatchlogManager.store(Batch.createLocal(atUnixMillis(timestamp), timestamp * 1000, Collections.singletonList(mutation)));
+        BatchlogManager.instance.startBatchlogReplay().get();
+
+        assertEquals(1, BatchlogManager.instance.getTotalBatchesReplayed() - initialReplayedBatches);
+        assertEquals(1, executeInternal(String.format("SELECT * FROM \"%s\".\"%s\" WHERE key = int_as_blob(1)", KEYSPACE1, CF_STANDARD5)).size());
     }
 
     @Test
