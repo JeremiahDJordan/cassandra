@@ -42,6 +42,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_USE_SELF_EXECUTION;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ANY;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.LOCAL_QUORUM;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL;
@@ -781,4 +782,20 @@ public class CASTest extends CASCommonTestCases
 
     }
 
+    /**
+     * Serial reads and conditions ask a replica for more rows if the ones that it returned are deleted on another replica.
+     */
+    @Test
+    public void testShortReadProtection()
+    {
+        String tableName = tableName("tbl");
+        THREE_NODES.schemaChange("CREATE TABLE " + KEYSPACE + "." + tableName + " (pk int, ck int, s int static, PRIMARY KEY (pk, ck))");
+        THREE_NODES.coordinator(1).execute("INSERT INTO " + KEYSPACE + "." + tableName + " (pk, ck, s) VALUES (1, 1, 1)", ALL);
+        THREE_NODES.coordinator(1).execute("INSERT INTO " + KEYSPACE + "." + tableName + " (pk, ck) VALUES (1, 2)", ALL);
+        THREE_NODES.get(1).executeInternal("DELETE FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1 AND ck = 1");
+
+        THREE_NODES.filters().verbs(PAXOS2_PREPARE_REQ.id).to(3).drop();
+        assertRows(THREE_NODES.coordinator(1).execute("SELECT ck FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1 LIMIT 1", SERIAL), row(2));
+        assertRows(THREE_NODES.coordinator(1).execute("UPDATE " + KEYSPACE + "." + tableName + " SET s = 2 WHERE pk = 1 IF s = 1", QUORUM), row(true));
+    }
 }
