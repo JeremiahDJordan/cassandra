@@ -73,6 +73,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -128,10 +129,43 @@ public final class TrieDataResolver
         }
     }
 
+    /// Sends reads of more rows to single replicas.
     @FunctionalInterface
     public interface FollowUpFetcher
     {
-        TrieReadResponse.TrieDataResponse fetch(Replica replica, ReadCommand followUpCommand, long remainingNanos);
+        FollowUpRead start(Replica replica, ReadCommand followUpCommand, long remainingNanos);
+    }
+
+    @FunctionalInterface
+    public interface FollowUpRead
+    {
+        TrieReadResponse.TrieDataResponse await();
+
+        /// To be used instead of [#await] if the response is not needed.
+        default void cancel()
+        {
+        }
+    }
+
+    /// A follow-up read of a replica, for the rows of one partition after the given clustering if `partition` is not null.
+    private static final class FollowUp
+    {
+        final ReplicaState state;
+        final ReadCommand command;
+        @Nullable
+        final DecoratedKey partition;
+        @Nullable
+        final byte[] after;
+        @Nullable
+        FollowUpRead read;
+
+        FollowUp(ReplicaState state, ReadCommand command, @Nullable DecoratedKey partition, @Nullable byte[] after)
+        {
+            this.state = state;
+            this.command = command;
+            this.partition = partition;
+            this.after = after;
+        }
     }
 
     public static final class ResolvedRead
@@ -999,7 +1033,7 @@ public final class TrieDataResolver
                         walk(pass);
                         if (pass.limitSatisfied)
                             return pass.finish(pass.hasMoreAfterWindow || window.global != null || !window.perPartition.isEmpty());
-                        if (tryExtendTruncatedPartition(pass, window) || tryExtendGlobalFrontier(window.global))
+                        if (tryExtendTruncatedPartitions(pass, window) || tryExtendGlobalFrontier(window.global))
                         {
                             pass.discard();
                             continue;
@@ -1444,90 +1478,60 @@ public final class TrieDataResolver
             for (int i = 0; i < dispatches.size(); i++)
             {
                 Step2BatchDispatch dispatch = dispatches.get(i);
-                TrieReadResponse.TrieDataResponse rsp = dispatch.chunk.response;
-                long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - Clock.Global.nanoTime()));
-                List<TrieDeletionCheckRequest.Candidate> cands = new ArrayList<>(dispatch.targets.size());
-                for (int j = 0; j < dispatch.targets.size(); j++)
-                {
-                    Step2Target t = dispatch.targets.get(j);
-                    cands.add(new TrieDeletionCheckRequest.Candidate(t.fullKey, t.entryKind, t.minTs));
-                }
-
-                int reqFlags = 0;
-                if (rsp.isSinglePartition())
-                    reqFlags |= TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION;
-                if (readRepairEnabled)
-                    reqFlags |= TrieDeletionCheckRequest.FLAG_INCLUDE_REPAIR_DATA;
-                boolean describesColumns = !rsp.hasSchemaOf(metadata);
-                if (!describesColumns)
-                    reqFlags |= TrieDeletionCheckRequest.FLAG_SCHEMA_MATCHED;
-
-                TrieDeletionCheckRequest req = new TrieDeletionCheckRequest(
-                    metadata.id,
-                    rsp.tableSchemaVersion(),
-                    rsp.viewGeneration,
-                    rsp.truncateGeneration,
-                    command.nowInSec(),
-                    (int) Math.min(Integer.MAX_VALUE, remMs),
-                    reqFlags,
-                    rsp.singlePartitionKey(),
-                    describesColumns ? columns.names(true) : NO_NAMES,
-                    describesColumns ? columns.indexes(true) : NO_INDEXES,
-                    describesColumns ? columns.names(false) : NO_NAMES,
-                    describesColumns ? columns.indexes(false) : NO_INDEXES,
-                    cands);
-
                 Replica replica = dispatch.chunk.owner.replica;
                 if (replica.isSelf())
+                    continue;
+                Message<TrieDeletionCheckRequest> msg = Message.outWithFlag(Verb.TRIE_DELETION_CHECK_REQ, createDeletionCheck(dispatch), MessageFlag.CALL_BACK_ON_FAILURE);
+                MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new RequestCallback<TrieDeletionCheckResponse>()
                 {
-                    try
+                    @Override
+                    public void onResponse(Message<TrieDeletionCheckResponse> response)
                     {
-                        dispatch.response = TrieDeletionCheckExecutor.execute(req);
+                        dispatch.response = response.payload;
                         if (dispatch.response.status != TrieDeletionCheckResponse.Status.OK)
                             retryStatus.compareAndSet(null, dispatch.response.status);
                         else
                             succeeded.incrementAndGet();
-                    }
-                    catch (Throwable t)
-                    {
-                        failure.compareAndSet(null, t);
-                    }
-                    finally
-                    {
                         latch.decrement();
                     }
-                }
-                else
-                {
-                    Message<TrieDeletionCheckRequest> msg = Message.outWithFlag(Verb.TRIE_DELETION_CHECK_REQ, req, MessageFlag.CALL_BACK_ON_FAILURE);
-                    MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new RequestCallback<TrieDeletionCheckResponse>()
+
+                    @Override
+                    public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
                     {
-                        @Override
-                        public void onResponse(Message<TrieDeletionCheckResponse> response)
-                        {
-                            dispatch.response = response.payload;
-                            if (dispatch.response.status != TrieDeletionCheckResponse.Status.OK)
-                                retryStatus.compareAndSet(null, dispatch.response.status);
-                            else
-                                succeeded.incrementAndGet();
-                            latch.decrement();
-                        }
+                        failure.compareAndSet(null, new ReadFailureException(
+                            consistencyLevel, succeeded.get(), dispatches.size(), false,
+                            Collections.singletonMap(from, failureReason)));
+                        latch.decrement();
+                    }
 
-                        @Override
-                        public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
-                        {
-                            failure.compareAndSet(null, new ReadFailureException(
-                                consistencyLevel, succeeded.get(), dispatches.size(), false,
-                                Collections.singletonMap(from, failureReason)));
-                            latch.decrement();
-                        }
-
-                        @Override
-                        public boolean invokeOnFailure()
-                        {
-                            return true;
-                        }
-                    });
+                    @Override
+                    public boolean invokeOnFailure()
+                    {
+                        return true;
+                    }
+                });
+            }
+            // This runs on the current thread, while the other replicas do theirs.
+            for (int i = 0; i < dispatches.size(); i++)
+            {
+                Step2BatchDispatch dispatch = dispatches.get(i);
+                if (!dispatch.chunk.owner.replica.isSelf())
+                    continue;
+                try
+                {
+                    dispatch.response = TrieDeletionCheckExecutor.execute(createDeletionCheck(dispatch));
+                    if (dispatch.response.status != TrieDeletionCheckResponse.Status.OK)
+                        retryStatus.compareAndSet(null, dispatch.response.status);
+                    else
+                        succeeded.incrementAndGet();
+                }
+                catch (Throwable t)
+                {
+                    failure.compareAndSet(null, t);
+                }
+                finally
+                {
+                    latch.decrement();
                 }
             }
 
@@ -1574,6 +1578,41 @@ public final class TrieDataResolver
                         checked.put(key, del);
                 }
             }
+        }
+
+        private TrieDeletionCheckRequest createDeletionCheck(Step2BatchDispatch dispatch)
+        {
+            TrieReadResponse.TrieDataResponse rsp = dispatch.chunk.response;
+            long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - Clock.Global.nanoTime()));
+            List<TrieDeletionCheckRequest.Candidate> cands = new ArrayList<>(dispatch.targets.size());
+            for (int j = 0; j < dispatch.targets.size(); j++)
+            {
+                Step2Target t = dispatch.targets.get(j);
+                cands.add(new TrieDeletionCheckRequest.Candidate(t.fullKey, t.entryKind, t.minTs));
+            }
+
+            int reqFlags = 0;
+            if (rsp.isSinglePartition())
+                reqFlags |= TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION;
+            if (readRepairEnabled)
+                reqFlags |= TrieDeletionCheckRequest.FLAG_INCLUDE_REPAIR_DATA;
+            boolean describesColumns = !rsp.hasSchemaOf(metadata);
+            if (!describesColumns)
+                reqFlags |= TrieDeletionCheckRequest.FLAG_SCHEMA_MATCHED;
+
+            return new TrieDeletionCheckRequest(metadata.id,
+                                                rsp.tableSchemaVersion(),
+                                                rsp.viewGeneration,
+                                                rsp.truncateGeneration,
+                                                command.nowInSec(),
+                                                (int) Math.min(Integer.MAX_VALUE, remMs),
+                                                reqFlags,
+                                                rsp.singlePartitionKey(),
+                                                describesColumns ? columns.names(true) : NO_NAMES,
+                                                describesColumns ? columns.indexes(true) : NO_INDEXES,
+                                                describesColumns ? columns.names(false) : NO_NAMES,
+                                                describesColumns ? columns.indexes(false) : NO_INDEXES,
+                                                cands);
         }
 
         private void collectStep2ForRow(DecoratedKey dk, byte[] pkOss50, RowMerge rm, Map<ReplicaChunk, List<Step2Target>> pendingByChunk)
@@ -1648,12 +1687,19 @@ public final class TrieDataResolver
             return false;
         }
 
-        private boolean tryExtendTruncatedPartition(MergePass pass, SafeWindow window)
+        /// Reads more rows of the partitions that a replica truncated and that are short of their allowance, of as many of them
+        /// as it may take to reach the limit of the read.
+        private boolean tryExtendTruncatedPartitions(MergePass pass, SafeWindow window)
         {
             List<DecoratedKey> orderedKeys = new ArrayList<>(window.perPartition.keySet());
             Collections.sort(orderedKeys);
 
-            for (int k = 0; k < orderedKeys.size(); k++)
+            List<FollowUp> followUps = new ArrayList<>();
+            int maxPartitions = RangeCommands.maxConcurrencyFactor(orderedKeys.size());
+            int extended = 0;
+            // The rows that the read has if all the partitions so far have as many as they are allowed to.
+            long expectedRows = pass.totalRows;
+            for (int k = 0; k < orderedKeys.size() && extended < maxPartitions && (extended == 0 || expectedRows < rowLimit); k++)
             {
                 DecoratedKey dk = orderedKeys.get(k);
                 byte[] safePartCk = window.perPartition.get(dk);
@@ -1669,7 +1715,6 @@ public final class TrieDataResolver
                 ClusteringIndexFilter baseFilter = command instanceof SinglePartitionReadCommand
                                                    ? ((SinglePartitionReadCommand) command).clusteringIndexFilter()
                                                    : ((PartitionRangeReadCommand) command).dataRange().clusteringIndexFilter(dk);
-                ClusteringIndexFilter nextFilter = baseFilter.forPaging(metadata.comparator, lastCk, false);
                 ReadCommand followUp = SinglePartitionReadCommand.create(
                     metadata,
                     command.nowInSec(),
@@ -1677,34 +1722,95 @@ public final class TrieDataResolver
                     command.rowFilter(),
                     command.limits().forShortReadRetry(toFetch),
                     dk,
-                    nextFilter);
+                    baseFilter.forPaging(metadata.comparator, lastCk, false));
                 if (command.isTrackingWarnings())
                     followUp.trackWarnings();
 
-                boolean extendedAny = false;
+                int before = followUps.size();
                 for (int i = 0; i < replicaStates.size(); i++)
                 {
                     ReplicaState rs = replicaStates.get(i);
-                    byte[] rCk = rs.truncatedPartitions.get(dk);
-                    if (rCk != null && Arrays.equals(rCk, safePartCk))
+                    if (Arrays.equals(rs.truncatedPartitions.get(dk), safePartCk))
+                        followUps.add(new FollowUp(rs, followUp, dk, safePartCk));
+                }
+                if (followUps.size() == before)
+                    continue;
+                ++extended;
+                expectedRows += toFetch;
+            }
+            fetch(followUps);
+            return !followUps.isEmpty();
+        }
+
+        /// Sends the given reads and waits for all of them, to add their responses to those of their replicas.
+        private void fetch(List<FollowUp> followUps)
+        {
+            int ingested = 0;
+            try
+            {
+                // The one of this node can run on the current thread, so it starts after the others.
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int i = 0; i < followUps.size(); i++)
                     {
-                        if (!TrieReadEligibility.isReplicaEligible(rs.replica))
+                        FollowUp followUp = followUps.get(i);
+                        Replica replica = followUp.state.replica;
+                        if (replica.isSelf() != (pass == 1))
+                            continue;
+                        if (!TrieReadEligibility.isReplicaEligible(replica))
                             throw new TrieReadRetryException(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY);
-                        long remNanos = deadlineNanos - Clock.Global.nanoTime();
-                        if (remNanos <= 0)
-                            throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
-                        TrieReadResponse.TrieDataResponse rsp = followUpFetcher.fetch(rs.replica, followUp, remNanos);
-                        ingestResponse(rs, rsp, true, false, dk);
-                        byte[] newCk = rs.truncatedPartitions.get(dk);
-                        if (newCk != null && compareClusteringInQueryOrder(newCk, safePartCk) <= 0)
-                            rs.truncatedPartitions.remove(dk);
-                        extendedAny = true;
+                        followUp.read = followUpFetcher.start(replica, followUp.command, remainingNanos());
                     }
                 }
-                if (extendedAny)
-                    return true;
+                while (ingested < followUps.size())
+                {
+                    FollowUp followUp = followUps.get(ingested);
+                    remainingNanos();
+                    TrieReadResponse.TrieDataResponse rsp = followUp.read.await();
+                    ++ingested;
+                    if (followUp.partition == null)
+                        addGlobalFollowUp(followUp.state, rsp);
+                    else
+                        addPartitionFollowUp(followUp, rsp);
+                }
             }
-            return false;
+            catch (Throwable t)
+            {
+                for (int i = ingested; i < followUps.size(); i++)
+                {
+                    if (followUps.get(i).read != null)
+                        followUps.get(i).read.cancel();
+                }
+                throw t;
+            }
+        }
+
+        private long remainingNanos()
+        {
+            long remaining = deadlineNanos - Clock.Global.nanoTime();
+            if (remaining <= 0)
+                throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
+            return remaining;
+        }
+
+        private void addPartitionFollowUp(FollowUp followUp, TrieReadResponse.TrieDataResponse rsp)
+        {
+            ReplicaState rs = followUp.state;
+            ingestResponse(rs, rsp, true, false, followUp.partition);
+            byte[] newCk = rs.truncatedPartitions.get(followUp.partition);
+            if (newCk != null && compareClusteringInQueryOrder(newCk, followUp.after) <= 0)
+                rs.truncatedPartitions.remove(followUp.partition);
+        }
+
+        private void addGlobalFollowUp(ReplicaState rs, TrieReadResponse.TrieDataResponse rsp)
+        {
+            Frontier prevEnd = rs.globalEffectiveEnd;
+            ingestResponse(rs, rsp, true, true, null);
+            if (rs.globalHasMoreData && rs.globalEffectiveEnd != null && rs.globalEffectiveEnd.compareTo(prevEnd) <= 0)
+            {
+                rs.globalHasMoreData = false;
+                rs.globalEffectiveEnd = null;
+            }
         }
 
         private boolean tryExtendGlobalFrontier(@Nullable Frontier globalSafeFrontier)
@@ -1713,6 +1819,7 @@ public final class TrieDataResolver
                 return false;
 
             boolean extendedAny = false;
+            List<FollowUp> followUps = new ArrayList<>(replicaStates.size());
             Clustering<?> lastCk = TrieBackedPartition.isStaticClusteringPath(globalSafeFrontier.clustering, 0, globalSafeFrontier.clustering.length)
                                    ? null
                                    : decodeClustering(metadata, globalSafeFrontier.clustering);
@@ -1771,24 +1878,10 @@ public final class TrieDataResolver
                 }
                 if (command.isTrackingWarnings())
                     followUp.trackWarnings();
-
-                if (!TrieReadEligibility.isReplicaEligible(rs.replica))
-                    throw new TrieReadRetryException(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY);
-                long remNanos = deadlineNanos - Clock.Global.nanoTime();
-                if (remNanos <= 0)
-                    throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
-
-                Frontier prevEnd = rs.globalEffectiveEnd;
-                TrieReadResponse.TrieDataResponse rsp = followUpFetcher.fetch(rs.replica, followUp, remNanos);
-                ingestResponse(rs, rsp, true, true, null);
-                if (rs.globalHasMoreData && rs.globalEffectiveEnd != null && rs.globalEffectiveEnd.compareTo(prevEnd) <= 0)
-                {
-                    rs.globalHasMoreData = false;
-                    rs.globalEffectiveEnd = null;
-                }
-                extendedAny = true;
+                followUps.add(new FollowUp(rs, followUp, null, null));
             }
-            return extendedAny;
+            fetch(followUps);
+            return extendedAny || !followUps.isEmpty();
         }
 
         @Nullable
@@ -1916,12 +2009,9 @@ public final class TrieDataResolver
                 headerWritten = false;
                 partitionDone = false;
                 keptReversed.clear();
-                if (!windowClosed)
-                {
-                    perPartitionLimit = command.limits().perPartitionRemainingFor(dk);
-                    isContinuation = command.limits().isContinuationPartition(dk);
-                }
-                return !windowClosed || repair != null;
+                perPartitionLimit = command.limits().perPartitionRemainingFor(dk);
+                isContinuation = command.limits().isContinuationPartition(dk);
+                return !limitSatisfied || repair != null;
             }
 
             @Override
@@ -1932,7 +2022,12 @@ public final class TrieDataResolver
                 if (repair != null)
                     repair.collectRowRepairs(partitionKey, row);
                 if (windowClosed)
+                {
+                    // It tells whether this partition has to be extended too.
+                    if (!row.isStatic && kept < perPartitionLimit && row.isRowLive())
+                        ++kept;
                     return true;
+                }
                 if (row.isStatic)
                 {
                     if (row.isRowLive())
@@ -1986,7 +2081,10 @@ public final class TrieDataResolver
             public void endPartition()
             {
                 if (windowClosed)
+                {
+                    perPartitionCounts.put(partitionKey, kept);
                     return;
+                }
                 if (atLimit() || (singlePartition && kept >= perPartitionLimit))
                 {
                     writeKeptReversed();

@@ -65,7 +65,7 @@ final class TrieReplicaCursor implements AutoCloseable
     /// Rows of the current partition, rooted at the partition.
     @Nullable
     private Cursor<Object> rows;
-    private TriePathReconstructor rowPath;
+    private final TriePathReconstructor rowPath = new TriePathReconstructor();
     private long rowPos;
     @Nullable
     private Object rowContent;
@@ -86,7 +86,6 @@ final class TrieReplicaCursor implements AutoCloseable
     /// Coordinator column index and cell path of each cell, relative to the row.
     byte[][] cellPaths = new byte[8][];
     int[] cellColumns = new int[8];
-    int[] cellColumnLengths = new int[8];
     CellData<?, ?>[] cells = new CellData<?, ?>[8];
 
     TrieReplicaCursor(TrieDataResolver.ReplicaChunk chunk,
@@ -150,7 +149,7 @@ final class TrieReplicaCursor implements AutoCloseable
     private void openRows(Cursor<Object> cursor)
     {
         rows = cursor;
-        rowPath = new TriePathReconstructor();
+        rowPath.resetPathLength(0);
         rowPos = cursor.getPositionAndAssertFresh();
         rowContent = BasicCursor.content(cursor, rowPos);
         rowKey = null;
@@ -268,11 +267,9 @@ final class TrieReplicaCursor implements AutoCloseable
             throw new IllegalStateException("Packed cells in a trie read response in reverse order");
         for (PackedCells.Reader cell = cells.reader(); cell.next(); )
         {
-            byte[] suffix = PackedCells.triePath(byIdx[dstColIdx], cell.pathSlice());
             rowPath.resetPathLength(length);
-            for (byte b : suffix)
-                rowPath.addPathByte(b & 0xFF);
-            addCell(length + suffix.length, rowLength, cell.cell());
+            PackedCells.addTriePath(byIdx[dstColIdx], cell.path(), rowPath);
+            addCell(rowPath.keyPos, rowLength, cell.cell());
         }
         rowPath.resetPathLength(length);
     }
@@ -292,21 +289,22 @@ final class TrieReplicaCursor implements AutoCloseable
 
         byte[] columnBytes = (isStatic ? columns.staticColumnBytes : columns.regularColumnBytes)[dstColIdx];
         int tailLength = length - columnEnd[0];
-        byte[] path = new byte[columnBytes.length + tailLength];
-        System.arraycopy(columnBytes, 0, path, 0, columnBytes.length);
-        System.arraycopy(key, columnEnd[0], path, columnBytes.length, tailLength);
+        byte[] path = columnBytes;
+        if (tailLength > 0)
+        {
+            path = Arrays.copyOf(columnBytes, columnBytes.length + tailLength);
+            System.arraycopy(key, columnEnd[0], path, columnBytes.length, tailLength);
+        }
 
         if (cellCount == cells.length)
         {
             int size = cellCount * 2;
             cellPaths = Arrays.copyOf(cellPaths, size);
             cellColumns = Arrays.copyOf(cellColumns, size);
-            cellColumnLengths = Arrays.copyOf(cellColumnLengths, size);
             cells = Arrays.copyOf(cells, size);
         }
         cellPaths[cellCount] = path;
         cellColumns[cellCount] = dstColIdx;
-        cellColumnLengths[cellCount] = columnBytes.length;
         cells[cellCount] = cell;
         ++cellCount;
     }

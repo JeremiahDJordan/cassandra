@@ -38,7 +38,6 @@ import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
-import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.Trie;
@@ -46,8 +45,6 @@ import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
-import org.apache.cassandra.io.util.DataInputPlus;
-import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -277,7 +274,7 @@ public final class TrieTopKResolver
             --end;
         Comparator<ResultRow> comparator = rankComparator();
         int sortIdx = scored ? -1 : rsp.columnIndex(sortColumn);
-        try (RowWalk walk = new RowWalk(rsp))
+        try (TrieRowWalk walk = new TrieRowWalk(rsp))
         {
             int index = -1;
             while (index < end - 1 && walk.next())
@@ -444,7 +441,7 @@ public final class TrieTopKResolver
             int size = (int) Math.min(rsp.liveTrieLength(), 256 + 2L * rsp.liveTrieLength() * paths.length / rsp.rowCount);
             try (PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(Math.max(256, size));
                  ForwardOnDiskTrieWriter<ByteBuffer> writer = new ForwardOnDiskTrieWriter<>(buffer, OnDiskTrieWriter.DataSerializer.compact((out, v) -> out.write(v)));
-                 RowWalk walk = new RowWalk(rsp))
+                 TrieRowWalk walk = new TrieRowWalk(rsp))
             {
                 int next = 0;
                 int index = -1;
@@ -610,197 +607,6 @@ public final class TrieTopKResolver
                 rows.add(new ResultRow(rows.size(), staticPath(partitionPrefix)));
         }
         return rows;
-    }
-
-    /// Goes through the partitions and rows of a response in key order. As the content of the trie, this has the type and
-    /// place of the payload of the node that the cursor went to last.
-    private static final class RowWalk implements OnDiskCursor.DataDeserializer<RowWalk>, ForwardOnDiskTrieWriter.BranchWriter, AutoCloseable
-    {
-        private final OnDiskCursor<RowWalk> cursor;
-        private final int[] columnEnd = new int[1];
-        private long position;
-        private int payloadType;
-        private long payloadStart;
-        /// If the payload is a cell, where its value starts.
-        private long valueStart;
-        private long payloadEnd;
-
-        private boolean isStarted;
-        private boolean isPartition;
-        /// The position of the current partition or row, and whether to go on after its branch.
-        private long branchPosition;
-        private boolean skipsBranch;
-
-        /// The path to the current partition or row. After [#readValue] it goes on into the row.
-        final TriePathReconstructor path = new TriePathReconstructor();
-        int partitionLength;
-        private int rowLength;
-
-        RowWalk(TrieReadResponse.TrieDataResponse rsp)
-        {
-            cursor = (OnDiskCursor<RowWalk>) OnDiskTrie.open(rsp.liveTrieBuffer(), this, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, rsp.liveTrieRootPos)
-                                                       .cursor(Direction.FORWARD);
-        }
-
-        @Override
-        public boolean isCompact()
-        {
-            return true;
-        }
-
-        @Override
-        public RowWalk deserialize(DataInputPlus in, int length) throws IOException
-        {
-            payloadStart = OnDiskCursor.position(in);
-            payloadEnd = payloadStart + length;
-            return readHeader(in.readUnsignedByte(), in);
-        }
-
-        @Override
-        public RowWalk deserialize(int first, DataInputPlus in, int length) throws IOException
-        {
-            payloadEnd = OnDiskCursor.position(in) + length;
-            return readHeader(first, in);
-        }
-
-        private RowWalk readHeader(int header, DataInputPlus in) throws IOException
-        {
-            payloadType = TrieCellCodec.type(header);
-            if (payloadType == TrieCellCodec.TYPE_CELL)
-            {
-                TrieCellCodec.skipTimes(header, in);
-                valueStart = OnDiskCursor.position(in);
-            }
-            return this;
-        }
-
-        /// Goes to the next partition or row, or returns false if there are no more.
-        boolean next()
-        {
-            if (!isStarted)
-                position = cursor.getPositionAndAssertFresh();
-            else if (skipsBranch)
-                moveTo(cursor.skipTo(Cursor.positionForSkippingBranch(branchPosition)));
-            else if (isPartition)
-                moveTo(cursor.advanceMultiple(path));
-            isStarted = true;
-            for (; !Cursor.isExhausted(position); moveTo(cursor.advanceMultiple(path)))
-            {
-                if (BasicCursor.content(cursor, position) == null)
-                    continue;
-                boolean isRow = payloadType == TrieCellCodec.TYPE_LIVENESS || payloadType == TrieCellCodec.TYPE_EMPTY_LIVENESS;
-                isPartition = payloadType == TrieCellCodec.TYPE_PARTITION_MARKER || payloadType == TrieCellCodec.TYPE_PARTITION_DATA;
-                if (!isRow && !isPartition)
-                    continue;
-                branchPosition = position;
-                skipsBranch = isRow;
-                if (isRow)
-                    rowLength = path.keyPos;
-                else
-                    partitionLength = path.keyPos;
-                return true;
-            }
-            return false;
-        }
-
-        /// Makes [#next] go on after the current partition.
-        void skipPartition()
-        {
-            skipsBranch = true;
-        }
-
-        private void moveTo(long next)
-        {
-            if (!Cursor.isExhausted(next))
-                TrieReadMergeResolver.advancePath(path, position, next);
-            position = next;
-        }
-
-        boolean isPartition()
-        {
-            return isPartition;
-        }
-
-        /// Whether this is at a row that is not the static one.
-        boolean isRow()
-        {
-            return !isPartition && !TrieBackedPartition.isStaticClusteringPath(path.keyBytes, partitionLength, rowLength - partitionLength);
-        }
-
-        int comparePath(byte[] other)
-        {
-            return FastByteOperations.compareUnsigned(path.keyBytes, 0, path.keyPos, other, 0, other.length);
-        }
-
-        boolean isInPartitionOf(byte[] other)
-        {
-            return other.length >= partitionLength
-                   && FastByteOperations.compareUnsigned(path.keyBytes, 0, partitionLength, other, 0, partitionLength) == 0;
-        }
-
-        byte[] copyRowPath()
-        {
-            return Arrays.copyOf(path.keyBytes, rowLength);
-        }
-
-        /// The content of the current partition.
-        ByteBuffer partitionContent()
-        {
-            return cursor.dataAt(payloadStart, payloadEnd);
-        }
-
-        /// Reads the value of a simple column of the current row, or null if it has none.
-        @Nullable
-        ByteBuffer readValue(int columnIndex)
-        {
-            while (true)
-            {
-                moveTo(cursor.advanceMultiple(path));
-                if (Cursor.isExhausted(position) || Cursor.depth(position) <= Cursor.depth(branchPosition))
-                {
-                    skipsBranch = false;
-                    return null;
-                }
-                if (BasicCursor.content(cursor, position) == null || payloadType != TrieCellCodec.TYPE_CELL)
-                    continue;
-                int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, columnEnd);
-                if (index >= columnIndex)
-                    return index == columnIndex ? cursor.dataAt(valueStart, payloadEnd) : null;
-            }
-        }
-
-        /// Copies the current row to `writer`.
-        void copyRow(ForwardOnDiskTrieWriter<ByteBuffer> writer) throws IOException
-        {
-            if (cursor.isAtLeafWithPath())
-            {
-                // a row without cells
-                ByteBuffer content = cursor.dataAt(payloadStart, payloadEnd);
-                writer.addRaw(path.keyBytes, path.keyPos, content, content.position(), content.remaining());
-            }
-            else
-            {
-                writer.addBranch(path.keyBytes, path.keyPos, this);
-            }
-        }
-
-        @Override
-        public void writeTo(DataOutputPlus out) throws IOException
-        {
-            long end = cursor.currentNodePosition();
-            for (long start = cursor.currentBranchStart(); start < end; )
-            {
-                ByteBuffer data = cursor.dataAt(start, end);
-                start += data.remaining();
-                out.write(data);
-            }
-        }
-
-        @Override
-        public void close()
-        {
-            cursor.close();
-        }
     }
 
     private static byte[] staticPath(byte[] partitionPrefix)

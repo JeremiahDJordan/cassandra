@@ -679,7 +679,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                    : TrieReadMergeResolver.buildColumnIndexRemap(regularColumnNames, regularColumnIndexes, table.regularAndStaticColumns().regulars);
         }
 
-        private ColumnsByIndex columnsByIndex()
+        ColumnsByIndex columnsByIndex()
         {
             return isSchemaMatched()
                    ? ColumnsByIndex.of(metadata().regularAndStaticColumns())
@@ -968,7 +968,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
     /// Digests the live entries of a response in ascending key order using XXH3-128. A replica answering a digest query
     /// feeds them in as its read produces them; [TrieDataResponse#computeCanonicalDigest] decodes them from the
-    /// serialized live trie. Each entry contributes its key and kind and, for liveness and cells, the absolute
+    /// serialized live trie. Each entry contributes its key in its partition or row, its kind and, for liveness and cells, the absolute
     /// timestamp, TTL, expiration time (only when expiring) and value.
     public static final class LiveDigestAccumulator
     {
@@ -981,6 +981,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         private static final ByteAccess<ByteBuffer> BB_LE = ByteAccess.forByteBuffer(ByteOrder.LITTLE_ENDIAN);
 
         private final HashStream128 h;
+        /// The lengths of the keys of the current partition and row.
+        private int partitionLength;
+        private int rowLength;
+        /// The path of a packed cell in its row.
+        @Nullable
+        private TriePathReconstructor cellPath;
 
         public LiveDigestAccumulator()
         {
@@ -989,33 +995,34 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
         /// Adds the entry with key `prefix || body[0, bodyLength)` (`prefix` may be null) and the given content, which
         /// is one of the objects of a live trie: a partition marker, a complex column marker, a [LivenessInfo] or a
-        /// [CellData].
+        /// [CellData]. The key of a row goes into the digest without that of its partition, and that of what is in a row without
+        /// the key of the row.
         public void add(@Nullable byte[] prefix, byte[] body, int bodyLength, Object content)
         {
-            int prefixLength = prefix == null ? 0 : prefix.length;
-            h.putInt(prefixLength + bodyLength);
-            if (prefixLength > 0)
-                h.putBytes(prefix);
-            if (bodyLength > 0)
-                h.putBytes(body, 0, bodyLength);
-
+            int length = prefix == null ? bodyLength : prefix.length + bodyLength;
             if (content instanceof CellData)
             {
                 CellData<?, ?> cell = (CellData<?, ?>) content;
+                putKey(prefix, body, bodyLength, rowLength);
                 updateCellHeader(cell.isTombstone(), cell.timestamp(), cell.ttl(), cell.localDeletionTime());
                 putBufferWithLength(h, cell.buffer());
             }
             else if (content instanceof LivenessInfo)
             {
                 LivenessInfo info = (LivenessInfo) content;
+                putKey(prefix, body, bodyLength, partitionLength);
+                rowLength = length;
                 updateLiveness(info.isEmpty(), info.timestamp(), info.ttl(), info.localExpirationTime());
             }
             else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
             {
+                putKey(prefix, body, bodyLength, rowLength);
                 h.putByte(KIND_COMPLEX_MARKER);
             }
             else if (content == TrieBackedPartition.PARTITION_MARKER)
             {
+                putKey(prefix, body, bodyLength, 0);
+                partitionLength = length;
                 h.putByte(KIND_PARTITION_MARKER);
             }
             else
@@ -1024,13 +1031,24 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             }
         }
 
+        /// Adds what `prefix || body[0, bodyLength)` has after its first `skipped` bytes.
+        private void putKey(@Nullable byte[] prefix, byte[] body, int bodyLength, int skipped)
+        {
+            int prefixLength = prefix == null ? 0 : prefix.length;
+            h.putInt(prefixLength + bodyLength - skipped);
+            if (skipped < prefixLength)
+                h.putBytes(prefix, skipped, prefixLength - skipped);
+            int start = Math.max(0, skipped - prefixLength);
+            if (start < bodyLength)
+                h.putBytes(body, start, bodyLength - start);
+        }
+
         /// Adds the entries of the serialized live trie `trieBuffer`, whose content is encoded against `stats`.
         /// `columns` gives its columns if they are needed.
         void addAll(ByteBuffer trieBuffer, long rootPos, EncodingStats stats, Supplier<ColumnsByIndex> columns)
         {
             ColumnsByIndex columnsByIndex = null;
-            int partitionLength = 0;
-            int rowLength = 0;
+            int[] columnEnd = new int[1];
             TrieCellCodec.ReusableDecoder decoder = new TrieCellCodec.ReusableDecoder(stats);
             OnDiskTrie<TrieCellCodec.ReusableDecoder> trie = OnDiskTrie.open(trieBuffer,
                                                                              decoder,
@@ -1045,31 +1063,17 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 {
                     if (BasicCursor.content(cursor, pos) != null)
                     {
-                        switch (decoder.type)
-                        {
-                            case TrieCellCodec.TYPE_PARTITION_MARKER:
-                            case TrieCellCodec.TYPE_PARTITION_DATA:
-                                partitionLength = path.keyPos;
-                                break;
-                            case TrieCellCodec.TYPE_LIVENESS:
-                            case TrieCellCodec.TYPE_EMPTY_LIVENESS:
-                                rowLength = path.keyPos;
-                                break;
-                        }
                         if (decoder.type == TrieCellCodec.TYPE_PACKED_CELLS)
                         {
                             if (columnsByIndex == null)
                                 columnsByIndex = columns.get();
                             boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes, partitionLength, rowLength - partitionLength);
-                            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, new int[1]);
-                            addPackedCells(path.keyBytes, path.keyPos, decoder.packedCells, columnsByIndex.complex(isStatic, index));
+                            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, columnEnd);
+                            addPackedCells(null, path.keyBytes, path.keyPos, decoder.packedCells, columnsByIndex.complex(isStatic, index));
                         }
                         else
                         {
-                            h.putInt(path.keyPos);
-                            if (path.keyPos > 0)
-                                h.putBytes(path.keyBytes, 0, path.keyPos);
-                            updateDecoded(decoder);
+                            addDecoded(path, decoder);
                         }
                     }
                     long next = cursor.advanceMultiple(path);
@@ -1082,34 +1086,51 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         }
 
         /// Adds what a column with `cells` has as a branch.
-        private void addPackedCells(byte[] path, int length, PackedCells cells, @Nullable ColumnMetadata column)
+        void addPackedCells(@Nullable byte[] prefix, byte[] path, int length, PackedCells cells, @Nullable ColumnMetadata column)
         {
             if (column == null)
                 throw new IllegalStateException("Packed cells in an unknown column of a trie read response");
-            add(null, path, length, TrieBackedRow.COMPLEX_COLUMN_MARKER);
+            add(prefix, path, length, TrieBackedRow.COMPLEX_COLUMN_MARKER);
+            if (cellPath == null)
+                cellPath = new TriePathReconstructor();
+            cellPath.resetPathLength(0);
+            for (int i = rowLength - (prefix == null ? 0 : prefix.length); i < length; i++)
+                cellPath.addPathByte(path[i] & 0xFF);
+            int columnLength = cellPath.keyPos;
             for (PackedCells.Reader cell = cells.reader(); cell.next(); )
             {
-                byte[] cellPath = TrieReadMergeResolver.concat(path, length, PackedCells.triePath(column, cell.pathSlice()));
-                add(null, cellPath, cellPath.length, cell.cell());
+                cellPath.resetPathLength(columnLength);
+                PackedCells.addTriePath(column, cell.path(), cellPath);
+                putKey(null, cellPath.keyBytes, cellPath.keyPos, 0);
+                updateCellHeader(cell.isTombstone, cell.timestamp, cell.ttl, cell.localDeletionTime);
+                h.putInt(cell.valueLength);
+                if (cell.valueLength > 0)
+                    putBytes(h, cell.data(), cell.valueStart, cell.valueLength);
             }
         }
 
-        private void updateDecoded(TrieCellCodec.ReusableDecoder decoder)
+        private void addDecoded(TriePathReconstructor path, TrieCellCodec.ReusableDecoder decoder)
         {
             switch (decoder.type)
             {
                 case TrieCellCodec.TYPE_PARTITION_MARKER:
                 case TrieCellCodec.TYPE_PARTITION_DATA:
+                    putKey(null, path.keyBytes, path.keyPos, 0);
+                    partitionLength = path.keyPos;
                     h.putByte(KIND_PARTITION_MARKER);
                     break;
                 case TrieCellCodec.TYPE_COMPLEX_MARKER:
+                    putKey(null, path.keyBytes, path.keyPos, rowLength);
                     h.putByte(KIND_COMPLEX_MARKER);
                     break;
                 case TrieCellCodec.TYPE_EMPTY_LIVENESS:
                 case TrieCellCodec.TYPE_LIVENESS:
+                    putKey(null, path.keyBytes, path.keyPos, partitionLength);
+                    rowLength = path.keyPos;
                     updateLiveness(decoder.isEmptyLiveness, decoder.timestamp, decoder.ttl, decoder.localDeletionTime);
                     break;
                 default:
+                    putKey(null, path.keyBytes, path.keyPos, rowLength);
                     updateCellHeader(decoder.isTombstone, decoder.timestamp, decoder.ttl, decoder.localDeletionTime);
                     putBufferWithLength(h, decoder.valueSlice);
             }
@@ -1158,7 +1179,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             int len = buf.remaining();
             h.putInt(len);
             if (len > 0)
-                h.putBytes(buf, buf.position(), len, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
+                putBytes(h, buf, buf.position(), len);
+        }
+
+        private static void putBytes(HashStream128 h, ByteBuffer buf, int start, int length)
+        {
+            h.putBytes(buf, start, length, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
         }
     }
 

@@ -113,7 +113,7 @@ final class TrieReadLimitTracker
         return rowCount >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && logicalLiveDataSize >= bytesLimit);
     }
 
-    boolean admitsRow(DecoratedKey dk, int rowsInPartition, int perPartitionAllowed, boolean hasRowInPartition)
+    boolean admitsRow(DecoratedKey dk, int rowsInPartition, int perPartitionAllowed)
     {
         if (isGlobalLimitReached())
         {
@@ -128,7 +128,7 @@ final class TrieReadLimitTracker
                 hasMoreData = true;
                 stopAll = true;
             }
-            else if (hasRowInPartition)
+            else if (rowsInPartition > 0)
             {
                 truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), Arrays.copyOf(lastCkBuf, lastCkLen)));
             }
@@ -159,6 +159,16 @@ final class TrieReadLimitTracker
             return true;
         }
         return false;
+    }
+
+    /// Counts a returned row by the size of its clustering and content, and by at least `minRowSize`.
+    void countRow(DecoratedKey dk, byte[] clustering, int clusteringLength, long contentSize, long minRowSize)
+    {
+        long size = clusteringDataSize(clustering, clusteringLength) + contentSize;
+        rowCount++;
+        logicalLiveDataSize += Math.max(minRowSize, size);
+        addLocalReadSize(size);
+        setLastClustering(dk, clustering, clusteringLength);
     }
 
     /// Whether a whole partition with `rows` rows can be returned without reaching a limit, not even with its last row.

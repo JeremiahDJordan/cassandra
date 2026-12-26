@@ -283,8 +283,20 @@ public final class TrieReadPlan
     public static SinglePartitionPlan planSinglePartition(SinglePartitionReadCommand command,
                                                           ConsistencyLevel consistencyLevel)
     {
-        if (!DatabaseDescriptor.isTrieReadPathEnabled())
-            return null;
+        return isEligible(command) ? planReplicas(command, consistencyLevel) : null;
+    }
+
+    private static boolean isEligible(ReadCommand command)
+    {
+        return DatabaseDescriptor.isTrieReadPathEnabled()
+               && TrieReadEligibility.isCommandEligible(command)
+               && TrieReadEligibility.isTableEligible(command.metadata());
+    }
+
+    /// Plans a read whose command and table are eligible.
+    @Nullable
+    private static SinglePartitionPlan planReplicas(SinglePartitionReadCommand command, ConsistencyLevel consistencyLevel)
+    {
         Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(command.metadata().id);
         SpeculativeRetryPolicy retryPolicy = cfs.metadata().params.speculativeRetry;
@@ -294,7 +306,7 @@ public final class TrieReadPlan
                                                                     consistencyLevel,
                                                                     retryPolicy);
         boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForPartitionReadsEnabled();
-        if (!TrieReadEligibility.isEligible(command, replicaPlan, trackRepaired))
+        if (!TrieReadEligibility.isReplicaPlanEligible(command, replicaPlan, trackRepaired))
             return null;
         return new SinglePartitionPlan(command, cfs, retryPolicy, replicaPlan, consistencyLevel);
     }
@@ -304,25 +316,17 @@ public final class TrieReadPlan
                                                                     ConsistencyLevel consistencyLevel)
     {
         int cmdCount = commands.size();
-        if (cmdCount == 0 || !DatabaseDescriptor.isTrieReadPathEnabled() || !TrieReadEligibility.isGroupEligible(commands))
+        // The commands of a group only have different keys.
+        if (cmdCount == 0 || !TrieReadEligibility.isGroupEligible(commands) || !isEligible(commands.get(0)))
             return null;
 
-        boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForPartitionReadsEnabled();
         List<SinglePartitionPlan> plans = new ArrayList<>(cmdCount);
         for (int i = 0; i < cmdCount; i++)
         {
-            SinglePartitionReadCommand cmd = commands.get(i);
-            Keyspace keyspace = Keyspace.open(cmd.metadata().keyspace);
-            ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(cmd.metadata().id);
-            SpeculativeRetryPolicy retryPolicy = cfs.metadata().params.speculativeRetry;
-            ReplicaPlan.ForTokenRead plan = ReplicaPlans.forRead(keyspace,
-                                                                 cmd.partitionKey().getToken(),
-                                                                 cmd.indexQueryPlan(),
-                                                                 consistencyLevel,
-                                                                 retryPolicy);
-            if (!TrieReadEligibility.isEligible(cmd, plan, trackRepaired))
+            SinglePartitionPlan plan = planReplicas(commands.get(i), consistencyLevel);
+            if (plan == null)
                 return null;
-            plans.add(new SinglePartitionPlan(cmd, cfs, retryPolicy, plan, consistencyLevel));
+            plans.add(plan);
         }
         return new SinglePartitionGroupPlan(plans, consistencyLevel, commands.get(0).isTopK());
     }
@@ -399,8 +403,7 @@ public final class TrieReadPlan
         boolean returnsTrieRows = DatabaseDescriptor.isTrieNativeProtocolEnabled()
                                   && state.getClientState().isTrieFormatEnabled()
                                   && options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5)
-                                  && projection.layout != null
-                                  && TrieReadEligibility.hasExactOss50KeyTypes(table);
+                                  && projection.canReturnTrieRows();
 
         boolean isSingle = query instanceof SinglePartitionReadCommand.Group;
         if (!isSingle && !(query instanceof PartitionRangeReadCommand))
@@ -435,11 +438,9 @@ public final class TrieReadPlan
             SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
             if (!TrieReadEligibility.isGroupEligible(group.queries))
                 return null;
-            for (int i = 0; i < group.queries.size(); i++)
-            {
-                if (!TrieReadEligibility.isCommandEligible(group.queries.get(i)))
-                    return null;
-            }
+            // The commands of a group only have different keys.
+            if (!group.queries.isEmpty() && !TrieReadEligibility.isCommandEligible(group.queries.get(0)))
+                return null;
         }
         else
         {
@@ -542,7 +543,7 @@ public final class TrieReadPlan
             {
                 ReplicaPlan.ForRangeRead rp = planIter.next();
                 boolean trackRepaired = trackRepairedCfg && rp.contacts().filter(Replica::isFull).size() > 1;
-                if (!TrieReadEligibility.isEligible(effectiveRange, rp, trackRepaired))
+                if (!TrieReadEligibility.isReplicaPlanEligible(effectiveRange, rp, trackRepaired))
                     return null;
                 rangePlans.add(rp);
                 usesSingleResponses &= rp.contacts().size() == 1;
@@ -705,7 +706,7 @@ public final class TrieReadPlan
                     cmd.trackWarnings();
             }
 
-            SinglePartitionPlan sp = planSinglePartition(cmd, cl);
+            SinglePartitionPlan sp = planReplicas(cmd, cl);
             if (sp == null)
                 return null;
             planned.add(sp);

@@ -20,7 +20,6 @@ package org.apache.cassandra.transport.messages;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.UnaryOperator;
@@ -440,6 +439,8 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
 
         public static final class Segment
         {
+            private static final int[] EMPTY_INTS = new int[0];
+
             public final byte segmentFlags;
             public final int segmentRowCount;
             @Nullable
@@ -457,102 +458,30 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             @Nullable
             public final int[] rowOrder;
 
-            private Segment(Builder b)
+            /// @param staticColumns  the indexes in the trie and the result slots of the static columns, or null if the segment has no
+            ///                       column maps
+            /// @param regularColumns like `staticColumns`, for the regular ones
+            /// @param liveTrie       is released with this segment
+            public Segment(byte flags,
+                           int rowCount,
+                           @Nullable ByteBuffer singlePartitionKey,
+                           @Nullable int[][] staticColumns,
+                           @Nullable int[][] regularColumns,
+                           RefCountedTrieBuffer liveTrie,
+                           @Nullable int[] rowOrder)
             {
-                assert ((b.segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) == (b.rowOrder != null);
-                assert b.rowOrder == null || b.rowOrder.length == b.segmentRowCount;
-                assert b.staticTrieColIds.length == b.staticResultSlots.length;
-                assert b.regularTrieColIds.length == b.regularResultSlots.length;
-                this.segmentFlags = b.segmentFlags;
-                this.segmentRowCount = b.segmentRowCount;
-                this.singlePartitionKey = b.singlePartitionKey;
-                this.staticTrieColIds = b.staticTrieColIds;
-                this.staticResultSlots = b.staticResultSlots;
-                this.regularTrieColIds = b.regularTrieColIds;
-                this.regularResultSlots = b.regularResultSlots;
-                this.liveTrieBuffer = b.liveTrieBuffer != null ? b.liveTrieBuffer : RefCountedTrieBuffer.EMPTY;
-                this.rowOrder = b.rowOrder;
-            }
-
-            public static Builder builder()
-            {
-                return new Builder();
-            }
-
-            public static final class Builder
-            {
-                private static final int[] EMPTY_INTS = new int[0];
-
-                private byte segmentFlags;
-                private int segmentRowCount;
-                @Nullable
-                private ByteBuffer singlePartitionKey;
-                private int[] staticTrieColIds = EMPTY_INTS;
-                private int[] staticResultSlots = EMPTY_INTS;
-                private int[] regularTrieColIds = EMPTY_INTS;
-                private int[] regularResultSlots = EMPTY_INTS;
-                private RefCountedTrieBuffer liveTrieBuffer = RefCountedTrieBuffer.EMPTY;
-                @Nullable
-                private int[] rowOrder;
-
-                private Builder()
-                {
-                }
-
-                public Builder flags(byte segmentFlags)
-                {
-                    this.segmentFlags = segmentFlags;
-                    return this;
-                }
-
-                public Builder rowCount(int segmentRowCount)
-                {
-                    this.segmentRowCount = segmentRowCount;
-                    return this;
-                }
-
-                public Builder singlePartitionKey(@Nullable ByteBuffer singlePartitionKey)
-                {
-                    this.singlePartitionKey = singlePartitionKey;
-                    return this;
-                }
-
-                public Builder staticColumnMap(int[] trieColIds, int[] resultSlots)
-                {
-                    this.staticTrieColIds = trieColIds;
-                    this.staticResultSlots = resultSlots;
-                    return this;
-                }
-
-                public Builder regularColumnMap(int[] trieColIds, int[] resultSlots)
-                {
-                    this.regularTrieColIds = trieColIds;
-                    this.regularResultSlots = resultSlots;
-                    return this;
-                }
-
-                public Builder liveTrie(RefCountedTrieBuffer liveTrieBuffer)
-                {
-                    this.liveTrieBuffer = liveTrieBuffer;
-                    return this;
-                }
-
-                public Builder liveTrie(byte[] liveTrieBytes)
-                {
-                    this.liveTrieBuffer = RefCountedTrieBuffer.wrapHeap(liveTrieBytes);
-                    return this;
-                }
-
-                public Builder rowOrder(@Nullable int[] rowOrder)
-                {
-                    this.rowOrder = rowOrder;
-                    return this;
-                }
-
-                public Segment build()
-                {
-                    return new Segment(this);
-                }
+                assert ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) == (rowOrder != null);
+                assert rowOrder == null || rowOrder.length == rowCount;
+                assert ((flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0) == (staticColumns != null && regularColumns != null);
+                this.segmentFlags = flags;
+                this.segmentRowCount = rowCount;
+                this.singlePartitionKey = singlePartitionKey;
+                this.staticTrieColIds = staticColumns == null ? EMPTY_INTS : staticColumns[0];
+                this.staticResultSlots = staticColumns == null ? EMPTY_INTS : staticColumns[1];
+                this.regularTrieColIds = regularColumns == null ? EMPTY_INTS : regularColumns[0];
+                this.regularResultSlots = regularColumns == null ? EMPTY_INTS : regularColumns[1];
+                this.liveTrieBuffer = liveTrie;
+                this.rowOrder = rowOrder;
             }
 
             private RefCountedTrieBuffer requireLiveTrieBuffer()
@@ -667,32 +596,28 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                         singlePk = ByteBuffer.wrap(pkBytes);
                     }
 
-                    int[] sTrie = Segment.Builder.EMPTY_INTS;
-                    int[] sSlots = Segment.Builder.EMPTY_INTS;
-                    int[] rTrie = Segment.Builder.EMPTY_INTS;
-                    int[] rSlots = Segment.Builder.EMPTY_INTS;
+                    int[][] statics = null;
+                    int[][] regulars = null;
                     if ((flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0)
                     {
                         int staticCount = TrieWireUtil.readUnsignedVInt32(body);
                         if (body.readableBytes() < staticCount * 2L)
                             throw new ProtocolException("Truncated static column remap in TRIE_ROWS segment");
-                        sTrie = new int[staticCount];
-                        sSlots = new int[staticCount];
+                        statics = new int[2][staticCount];
                         for (int s = 0; s < staticCount; s++)
                         {
-                            sTrie[s] = TrieWireUtil.readUnsignedVInt32(body);
-                            sSlots[s] = TrieWireUtil.readUnsignedVInt32(body);
+                            statics[0][s] = TrieWireUtil.readUnsignedVInt32(body);
+                            statics[1][s] = TrieWireUtil.readUnsignedVInt32(body);
                         }
 
                         int regularCount = TrieWireUtil.readUnsignedVInt32(body);
                         if (body.readableBytes() < regularCount * 2L)
                             throw new ProtocolException("Truncated regular column remap in TRIE_ROWS segment");
-                        rTrie = new int[regularCount];
-                        rSlots = new int[regularCount];
+                        regulars = new int[2][regularCount];
                         for (int r = 0; r < regularCount; r++)
                         {
-                            rTrie[r] = TrieWireUtil.readUnsignedVInt32(body);
-                            rSlots[r] = TrieWireUtil.readUnsignedVInt32(body);
+                            regulars[0][r] = TrieWireUtil.readUnsignedVInt32(body);
+                            regulars[1][r] = TrieWireUtil.readUnsignedVInt32(body);
                         }
                     }
 
@@ -702,15 +627,7 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     byte[] trieBytes = new byte[trieLen];
                     body.readBytes(trieBytes);
                     int[] rowOrder = (flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 ? readRowOrder(body, rowCount) : null;
-                    segments.add(Segment.builder()
-                                        .flags(flags)
-                                        .rowCount(rowCount)
-                                        .singlePartitionKey(singlePk)
-                                        .staticColumnMap(sTrie, sSlots)
-                                        .regularColumnMap(rTrie, rSlots)
-                                        .liveTrie(trieBytes)
-                                        .rowOrder(rowOrder)
-                                        .build());
+                    segments.add(new Segment(flags, rowCount, singlePk, statics, regulars, RefCountedTrieBuffer.wrapHeap(trieBytes), rowOrder));
                 }
                 return new TrieRows(metadata, layout, segments);
             }
@@ -735,7 +652,7 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                         int pkLen = seg.singlePartitionKey == null ? 0 : seg.singlePartitionKey.remaining();
                         TrieWireUtil.writeUnsignedVInt32(pkLen, dest);
                         if (pkLen > 0)
-                            dest.writeBytes(seg.singlePartitionKey.duplicate());
+                            CBUtil.addBytes(seg.singlePartitionKey, dest);
                     }
                     if (seg.hasColumnRemap())
                     {
@@ -757,7 +674,7 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     int trieLen = seg.liveTrieLength();
                     TrieWireUtil.writeUnsignedVInt32(trieLen, dest);
                     if (trieLen > 0)
-                        dest.writeBytes(seg.liveTrieBuffer());
+                        seg.requireLiveTrieBuffer().writeTo(dest);
                     if (seg.rowOrder != null)
                     {
                         for (int r = 0; r < seg.rowOrder.length; r++)
@@ -822,7 +739,7 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             super(Kind.TRIE_ROWS);
             this.metadata = metadata;
             this.layout = layout;
-            this.segments = Collections.unmodifiableList(new ArrayList<>(segments));
+            this.segments = segments;
         }
 
         @Override

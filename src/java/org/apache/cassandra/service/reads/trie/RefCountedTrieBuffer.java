@@ -19,14 +19,19 @@ package org.apache.cassandra.service.reads.trie;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+
+import io.netty.buffer.ByteBuf;
 
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 /// Reference-counted holder for trie payload bytes, backed either by a pooled direct [ByteBuffer] from
@@ -40,7 +45,9 @@ public final class RefCountedTrieBuffer
     public static final RefCountedTrieBuffer EMPTY = new RefCountedTrieBuffer(ByteBufferUtil.EMPTY_BYTE_BUFFER, false);
 
     private static final byte[] EMPTY_BYTES = new byte[0];
-    private static final AtomicLong ACTIVE_POOLED_COUNT = new AtomicLong();
+    /// The number of pooled buffers that are not released, which is only kept if references are debugged, as in tests.
+    @Nullable
+    private static final LongAdder ACTIVE_POOLED_COUNT = Ref.DEBUG_ENABLED ? new LongAdder() : null;
 
     private static final AtomicIntegerFieldUpdater<RefCountedTrieBuffer> REF_COUNT_UPDATER =
         AtomicIntegerFieldUpdater.newUpdater(RefCountedTrieBuffer.class, "refCount");
@@ -54,8 +61,8 @@ public final class RefCountedTrieBuffer
         this.buffer = buffer;
         this.pooled = pooled;
         this.refCount = 1;
-        if (pooled)
-            ACTIVE_POOLED_COUNT.incrementAndGet();
+        if (pooled && ACTIVE_POOLED_COUNT != null)
+            ACTIVE_POOLED_COUNT.increment();
     }
 
     /// Wraps a direct buffer previously allocated from [BufferPools#forNetworking()], taking ownership.
@@ -147,6 +154,13 @@ public final class RefCountedTrieBuffer
         return buffer.remaining();
     }
 
+    public void writeTo(ByteBuf dest)
+    {
+        if (pooled && refCount <= 0)
+            throw new IllegalStateException("RefCountedTrieBuffer has already been released");
+        CBUtil.addBytes(buffer, dest);
+    }
+
     public byte[] copyToByteArray()
     {
         ByteBuffer dup = buffer();
@@ -185,7 +199,8 @@ public final class RefCountedTrieBuffer
             {
                 if (cur == 1)
                 {
-                    ACTIVE_POOLED_COUNT.decrementAndGet();
+                    if (ACTIVE_POOLED_COUNT != null)
+                        ACTIVE_POOLED_COUNT.decrement();
                     BufferPools.forNetworking().put(buffer);
                 }
                 return;
@@ -196,6 +211,7 @@ public final class RefCountedTrieBuffer
     @VisibleForTesting
     public static long activePooledCount()
     {
-        return ACTIVE_POOLED_COUNT.get();
+        assert ACTIVE_POOLED_COUNT != null : "Pooled buffers are not counted";
+        return ACTIVE_POOLED_COUNT.sum();
     }
 }

@@ -22,8 +22,6 @@ import java.util.BitSet;
 import java.util.List;
 import javax.annotation.Nullable;
 
-import com.google.common.collect.Iterables;
-
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
@@ -256,16 +254,16 @@ final class PartitionDeletions implements AutoCloseable
         return hasCellDeletions;
     }
 
-    /// Drops the deletion of the cell whose path is what `key` has after `offset`, if there is one. To be used when
-    /// another source has something newer for the cell, as compaction drops the deletion then.
-    void dropCellDeletion(byte[] key, int offset)
+    /// Drops the deletion of the cell whose path is the `length` bytes of `key` after `offset`, if there is one. To be used
+    /// when another source has something newer for the cell, as compaction drops the deletion then.
+    void dropCellDeletion(byte[] key, int offset, int length)
     {
         int low = 0;
         int high = size - 1;
         while (low <= high)
         {
             int middle = (low + high) >>> 1;
-            int comparison = comparePositions(paths[middle], 0, paths[middle].length, onReturnPath[middle], key, offset, key.length, false);
+            int comparison = comparePositions(paths[middle], 0, paths[middle].length, onReturnPath[middle], key, offset, offset + length, false);
             if (comparison == 0)
             {
                 if (isCellDeletion(markers[middle]))
@@ -521,26 +519,26 @@ final class PartitionDeletions implements AutoCloseable
         TrieTombstoneMarker stateAt(byte[] path, int length, int commonLength)
         {
             boolean isSame = true;
-            for (ComparingWalk walk : walks)
-                isSame &= walk.isSameAt(commonLength);
+            for (int i = 0; i < walks.size(); i++)
+                isSame &= walks.get(i).isSameAt(commonLength);
             if (isSame)
                 return merged;
             states.clear();
-            for (ComparingWalk walk : walks)
+            for (int i = 0; i < walks.size(); i++)
             {
-                TrieTombstoneMarker state = walk.stateAt(path, length, commonLength);
+                TrieTombstoneMarker state = walks.get(i).stateAt(path, length, commonLength);
                 if (state != null)
                     states.add(state);
             }
-            return merged = states.size() < 2 ? Iterables.getFirst(states, null) : TrieTombstoneMarker.merge(states);
+            return merged = states.isEmpty() ? null : states.size() == 1 ? states.get(0) : TrieTombstoneMarker.merge(states);
         }
 
         @Override
         ComparingWalk covering(long timestamp)
         {
-            for (ComparingWalk walk : walks)
+            for (int i = 0; i < walks.size(); i++)
             {
-                ComparingWalk covering = walk.covering(timestamp);
+                ComparingWalk covering = walks.get(i).covering(timestamp);
                 if (covering != null)
                     return covering;
             }

@@ -59,6 +59,9 @@ final class RequestedRows
         final boolean[] isFetched;
         final boolean[] isQueried;
         final boolean[] isComplex;
+        /// The position of each fetched column among them.
+        final int[] fetchedIndex;
+        final int fetchedCount;
 
         ReadColumns(boolean isStatic, Columns all, ColumnFilter filter)
         {
@@ -66,13 +69,18 @@ final class RequestedRows
             this.isFetched = new boolean[all.size()];
             this.isQueried = new boolean[all.size()];
             this.isComplex = new boolean[all.size()];
+            this.fetchedIndex = new int[all.size()];
+            int fetched = 0;
             int i = 0;
             for (ColumnMetadata column : all)
             {
                 isFetched[i] = filter.fetches(column);
+                if (isFetched[i])
+                    fetchedIndex[i] = fetched++;
                 isQueried[i] = isFetched[i] && filter.fetchedColumnIsQueried(column);
                 isComplex[i++] = column.isComplex();
             }
+            this.fetchedCount = fetched;
         }
     }
 
@@ -81,8 +89,9 @@ final class RequestedRows
     {
         final byte[] path;
         final ReadColumns columns;
-        /// Of the cell of each simple column, and of the deletion of each complex one.
-        final long[] columnTimestamps;
+        /// Of the cell of each simple fetched column, and of the deletion of each complex one, or null if there are none.
+        @Nullable
+        private long[] columnTimestamps;
         LivenessInfo liveness = LivenessInfo.EMPTY;
         long deletion = Long.MIN_VALUE;
         private long completeSince = Long.MIN_VALUE;
@@ -91,8 +100,24 @@ final class RequestedRows
         {
             this.path = path;
             this.columns = columns;
-            this.columnTimestamps = new long[columns.isFetched.length];
-            Arrays.fill(columnTimestamps, Long.MIN_VALUE);
+        }
+
+        private long columnTimestamp(int column)
+        {
+            return columnTimestamps == null ? Long.MIN_VALUE : columnTimestamps[columns.fetchedIndex[column]];
+        }
+
+        private void addColumnTimestamp(int column, long timestamp)
+        {
+            if (timestamp == Long.MIN_VALUE)
+                return;
+            if (columnTimestamps == null)
+            {
+                columnTimestamps = new long[columns.fetchedCount];
+                Arrays.fill(columnTimestamps, Long.MIN_VALUE);
+            }
+            int index = columns.fetchedIndex[column];
+            columnTimestamps[index] = Math.max(columnTimestamps[index], timestamp);
         }
 
         /// Whether the sources have something newer than the timestamp for all of the row. The columns are only examined if the
@@ -115,10 +140,10 @@ final class RequestedRows
             examineColumns(sources);
             boolean[] isNeeded = needsAllColumns || !liveness.isLive(nowInSec) ? columns.isFetched : columns.isQueried;
             long since = columns.isStatic ? Long.MAX_VALUE : liveness.timestamp();
-            for (int i = 0; i < columnTimestamps.length; i++)
+            for (int i = 0; i < isNeeded.length; i++)
             {
                 if (isNeeded[i])
-                    since = Math.min(since, columnTimestamps[i]);
+                    since = Math.min(since, columnTimestamp(i));
             }
             completeSince = Math.max(since, deletion);
             return completeSince;
@@ -166,8 +191,8 @@ final class RequestedRows
                 if (content == null)
                     continue;
                 int column = TrieSchemaNormalizer.decodeColumnIndexAndEnd(columnPath.keyBytes, path.length, columnPath.keyPos, columnEnd);
-                if (column >= 0 && column < columnTimestamps.length)
-                    columnTimestamps[column] = Math.max(columnTimestamps[column], timestampOf(content, columns.isComplex[column]));
+                if (column >= 0 && column < columns.isFetched.length && columns.isFetched[column])
+                    addColumnTimestamp(column, timestampOf(content, columns.isComplex[column]));
             }
         }
 
@@ -194,6 +219,8 @@ final class RequestedRows
     private final ColumnFilter columnFilter;
     private final long nowInSec;
     private final boolean needsAllColumns;
+    @Nullable
+    private byte[][] clusteringPaths;
     /// Created when first needed, with the static row first, which most often has nothing new.
     @Nullable
     private RowTimestamps[] rows;
@@ -226,14 +253,30 @@ final class RequestedRows
     @Nullable
     byte[][] paths()
     {
-        return metadata.comparator.size() > 0 ? pathsFrom(rows().length - clusterings.size()) : null;
+        return metadata.comparator.size() > 0 ? clusteringPaths() : null;
     }
 
-    private byte[][] pathsFrom(int first)
+    private byte[][] clusteringPaths()
     {
-        byte[][] paths = new byte[rows().length - first][];
+        if (clusteringPaths == null)
+        {
+            byte[][] paths = new byte[clusterings.size()][];
+            int i = 0;
+            for (Clustering<?> clustering : clusterings)
+                paths[i++] = TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(clustering));
+            clusteringPaths = paths;
+        }
+        return clusteringPaths;
+    }
+
+    /// The paths of [#rows].
+    private byte[][] rowPaths()
+    {
+        if (rows().length == clusterings.size())
+            return clusteringPaths();
+        byte[][] paths = new byte[rows().length][];
         for (int i = 0; i < paths.length; i++)
-            paths[i] = rows()[first + i].path;
+            paths[i] = rows()[i].path;
         return paths;
     }
 
@@ -248,7 +291,7 @@ final class RequestedRows
                     row.addDeletion(source.trie);
             }
 
-            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), pathsFrom(0)))
+            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), rowPaths()))
             {
                 for (int i = cursor.nextBranch(); i >= 0; i = cursor.nextBranch())
                 {
@@ -270,7 +313,7 @@ final class RequestedRows
                     row.addDeletionsOfColumns(source.trie);
             }
 
-            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), pathsFrom(0)))
+            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), rowPaths()))
             {
                 for (int i = cursor.nextBranch(); i >= 0; i = cursor.nextBranch())
                     rows()[i].addColumns(cursor);
@@ -288,8 +331,8 @@ final class RequestedRows
                 created[0] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH),
                                                new ReadColumns(true, metadata.staticColumns(), columnFilter));
             ReadColumns regulars = new ReadColumns(false, metadata.regularColumns(), columnFilter);
-            for (Clustering<?> clustering : clusterings)
-                created[i++] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(clustering)), regulars);
+            for (byte[] path : clusteringPaths())
+                created[i++] = new RowTimestamps(path, regulars);
             rows = created;
         }
         return rows;

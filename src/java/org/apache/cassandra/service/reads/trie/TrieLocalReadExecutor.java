@@ -96,8 +96,11 @@ import org.apache.cassandra.utils.memory.HeapCloner;
 public final class TrieLocalReadExecutor
 {
     private static final byte[] EMPTY_BYTES = new byte[0];
+    /// What the liveness of a row that is not decoded counts towards the size of the read.
+    private static final long LIVENESS_DATA_SIZE = 8L;
     private static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
     private static final ByteBuffer RAW_COMPLEX_MARKER = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_COMPLEX_MARKER });
+    private static final ByteBuffer RAW_EMPTY_LIVENESS = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_EMPTY_LIVENESS });
 
     private TrieLocalReadExecutor()
     {
@@ -458,7 +461,8 @@ public final class TrieLocalReadExecutor
         @Nullable
         private PartitionDeletions deletions;
         private int pkPrefixLength;
-        private final PackedCellsBuilder selectedCells = new PackedCellsBuilder();
+        @Nullable
+        private PackedCellsBuilder selectedCells;
 
         final int[] colEndScratch = new int[1];
         byte[] curRowCkBuf = new byte[128];
@@ -647,13 +651,13 @@ public final class TrieLocalReadExecutor
 
             if (canCopyPartition(sources, clusteringFilter, slices))
             {
-                copyPartition(dk, pkPrefix, slices, sources);
+                copyPartition(dk, pkPrefix, sources.get(0));
                 return;
             }
 
             if (canUseRawPassThrough(sources, clusteringFilter))
             {
-                processPartitionRaw(dk, pkPrefix, slices, sources);
+                processPartitionRaw(dk, pkPrefix, slices, sources.get(0));
                 return;
             }
 
@@ -736,7 +740,6 @@ public final class TrieLocalReadExecutor
             if (limitTracker.trackLocalReadSize)
                 limitTracker.addLocalReadSize(ObjectSizes.sizeOnHeapOf(dk.getKey()));
             int rowsInPartition = 0;
-            boolean hasRowInPartition = false;
             boolean truncatedByLimit = false;
             int perPartitionAllowed = limitTracker.limits.perPartitionRemainingFor(dk);
             boolean isContinuation = limitTracker.limits.isContinuationPartition(dk);
@@ -810,7 +813,7 @@ public final class TrieLocalReadExecutor
                 if (dir == Direction.FORWARD)
                 {
                     ForwardPartitionState fwd = new ForwardPartitionState(emittedPartitionMarker, hasLiveStaticRow, staticRowLogicalBytes,
-                                                                          rowsInPartition, hasRowInPartition, truncatedByLimit);
+                                                                          rowsInPartition, truncatedByLimit);
                     Cursor<Object> cursor = mergeByPath
                                             ? mergeByPath(liveTries, liveCandidates, sliceSet, rows, deletions != null ? deletions.walk() : PartitionDeletions.walk(openDeletions(sources, sliceSet)))
                                             : openForward(liveTries.get(0), liveCandidates.get(0), sliceSet, rows, true);
@@ -819,7 +822,6 @@ public final class TrieLocalReadExecutor
                     hasLiveStaticRow = fwd.hasLiveStaticRow;
                     staticRowLogicalBytes = fwd.staticRowLogicalBytes;
                     rowsInPartition = fwd.rowsInPartition;
-                    hasRowInPartition = fwd.hasRowInPartition;
                     truncatedByLimit = fwd.truncatedByLimit;
                 }
                 else
@@ -857,7 +859,7 @@ public final class TrieLocalReadExecutor
                             if (emittedLiveness.isEmpty() && rowCells.isEmpty())
                                 continue;
 
-                            if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
+                            if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed))
                                 break;
 
                             if (deferStaticForReverse)
@@ -879,16 +881,7 @@ public final class TrieLocalReadExecutor
                                 emitPendingCells(rowFullPrefix, rowCells, false);
                             }
 
-                            long rowLogicalBytes = limitTracker.clusteringDataSize(entry.clusteringBytes, entry.clusteringBytes.length)
-                                                   + emittedLiveness.dataSize() + bytesAcc[0];
-                            limitTracker.rowCount++;
-                            rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
-                            limitTracker.addLocalReadSize(rowLogicalBytes);
-                            limitTracker.setLastClustering(dk, entry.clusteringBytes, entry.clusteringBytes.length);
-                            hasRowInPartition = true;
-
-                            if (limitTracker.limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
+                            if (countRow(dk, entry.clusteringBytes, entry.clusteringBytes.length, emittedLiveness.dataSize() + bytesAcc[0], ++rowsInPartition, perPartitionAllowed))
                             {
                                 truncatedByLimit = true;
                                 break;
@@ -913,30 +906,12 @@ public final class TrieLocalReadExecutor
             }
 
             // Step E: Static-only partition counting rule.
-            if (hasLiveStaticRow && rowsInPartition == 0 && command.selectsFullPartition() && !isContinuation && perPartitionAllowed > 0)
-            {
-                if (limitTracker.isGlobalLimitReached())
-                {
-                    limitTracker.hasMoreData = true;
-                    limitTracker.stopAll = true;
-                }
-                else
-                {
-                    limitTracker.rowCount++;
-                    rowsInPartition++;
-                    limitTracker.logicalLiveDataSize += staticRowLogicalBytes;
-                    limitTracker.setLastClustering(dk, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length);
-                    if (limitTracker.isGlobalLimitReached())
-                    {
-                        limitTracker.hasMoreData = true;
-                        limitTracker.stopAll = true;
-                    }
-                }
-            }
+            if (hasLiveStaticRow && rowsInPartition == 0 && perPartitionAllowed > 0)
+                countPartitionWithoutRows(dk, staticRowLogicalBytes);
 
             // Step F: Record deletion summary.
             Slices delSlices = slices;
-            if (truncatedByLimit && hasRowInPartition && currentMeta.comparator.size() > 0)
+            if (truncatedByLimit && rowsInPartition > 0 && currentMeta.comparator.size() > 0)
             {
                 final byte[] lastCkBytes = Arrays.copyOf(limitTracker.lastCkBuf, limitTracker.lastCkLen);
                 Clustering<?> lastCk = currentMeta.comparator.clusteringFromByteComparable(
@@ -996,27 +971,6 @@ public final class TrieLocalReadExecutor
             }
         }
 
-        /// Opens a cursor over the deletions in the given slices, or all if they are null, for each source that has some.
-        private static List<RangeCursor<TrieTombstoneMarker>> openDeletions(List<TrieSourceCollector.PartitionSource> sources, @Nullable TrieSet slices)
-        {
-            List<RangeCursor<TrieTombstoneMarker>> cursors = new ArrayList<>(sources.size());
-            try
-            {
-                for (int i = 0; i < sources.size(); i++)
-                {
-                    RangeCursor<TrieTombstoneMarker> cursor = sources.get(i).openDeletions(slices);
-                    if (cursor != null)
-                        cursors.add(cursor);
-                }
-            }
-            catch (Throwable t)
-            {
-                Throwables.close(t, cursors);
-                throw t;
-            }
-            return cursors;
-        }
-
         /// Whether the column or cell at a path in a partition is fetched.
         private boolean isPathFetched(byte[] path)
         {
@@ -1058,13 +1012,6 @@ public final class TrieLocalReadExecutor
             return TrieBackedRow.cellPath(col, ByteSource.peekable(ByteSource.preencoded(keyBytes, colEndScratch[0], keyLen - colEndScratch[0])));
         }
 
-        private void recordDeletions(byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
-        {
-            if (deletionSummaryBuilder.admitsListOfDeletions(sources))
-                deletions = PartitionDeletions.of(openDeletions(sources, null));
-            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, slices, sources, deletions, requestedRows);
-        }
-
         /// Whether the partition can be returned as it is in its sstable: that is the only source, all of the partition
         /// is requested and live, and no limit is reached in it.
         private boolean canCopyPartition(List<TrieSourceCollector.PartitionSource> sources,
@@ -1094,9 +1041,8 @@ public final class TrieLocalReadExecutor
                    && source.sstable.hasOnlyColumnsOf(columnFilter.fetchedColumns(), currentMeta);
         }
 
-        private void copyPartition(DecoratedKey dk, byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
+        private void copyPartition(DecoratedKey dk, byte[] pkPrefix, TrieSourceCollector.PartitionSource source)
         {
-            TrieSourceCollector.PartitionSource source = sources.get(0);
             try
             {
                 ByteBuffer root = TrieTableSerDe.rawPartitionRoot(source.sstableEncodingStats);
@@ -1110,8 +1056,6 @@ public final class TrieLocalReadExecutor
                 limitTracker.addLocalReadSize(ObjectSizes.sizeOnHeapOf(dk.getKey()));
             hasStaticRow |= source.liveSummary.hasStaticRow;
             limitTracker.addWholePartition(dk, source.liveSummary);
-            if (source.liveSummary.hasExpiring())
-                recordDeletions(pkPrefix, slices, sources);
         }
 
         /// Whether the partition has only live data from a single sstable, whose cells can be returned as they are encoded.
@@ -1131,9 +1075,8 @@ public final class TrieLocalReadExecutor
 
         /// Returns the requested rows of a partition that passes [#canUseRawPassThrough] without decoding them. If all
         /// that the rows hold is requested, each is copied whole, otherwise the payloads of the requested cells are.
-        private void processPartitionRaw(DecoratedKey dk, byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
+        private void processPartitionRaw(DecoratedKey dk, byte[] pkPrefix, Slices slices, TrieSourceCollector.PartitionSource sole)
         {
-            TrieSourceCollector.PartitionSource sole = sources.get(0);
             if (limitTracker.trackLocalReadSize)
                 limitTracker.addLocalReadSize(ObjectSizes.sizeOnHeapOf(dk.getKey()));
 
@@ -1148,7 +1091,6 @@ public final class TrieLocalReadExecutor
             boolean hasLiveStaticRow = false;
             long staticRowLogicalBytes = 0L;
             int rowsInPartition = 0;
-            boolean hasRowInPartition = false;
             byte[] prefix = singlePartition ? null : pkPrefix;
 
             OnDiskCursor<ByteBuffer> source = sole.claimRawForwardCursor();
@@ -1173,17 +1115,7 @@ public final class TrieLocalReadExecutor
                     {
                         boolean stopRowLoop = false;
                         if (curRowStreaming)
-                        {
-                            long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen) + 8L + curRowCellBytes;
-                            limitTracker.rowCount++;
-                            rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
-                            limitTracker.addLocalReadSize(rowLogicalBytes);
-                            limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
-                            hasRowInPartition = true;
-                            if (limitTracker.limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
-                                stopRowLoop = true;
-                        }
+                            stopRowLoop = countRow(dk, curRowCkLen, LIVENESS_DATA_SIZE + curRowCellBytes, ++rowsInPartition, perPartitionAllowed);
                         curRowDepth = -1;
                         curRowStreaming = false;
                         if (stopRowLoop)
@@ -1212,7 +1144,7 @@ public final class TrieLocalReadExecutor
                             ByteBuffer raw = BasicCursor.content(cursor, pos);
                             if (path.keyPos == 1)
                             {
-                                staticRowPayload = ByteBufferUtil.clone(raw);
+                                staticRowPayload = copyRowPayload(raw);
                             }
                             else
                             {
@@ -1278,7 +1210,7 @@ public final class TrieLocalReadExecutor
                         if (copyRows && path.keyPos > 0 && (tag == TrieCellCodec.TYPE_LIVENESS || tag == TrieCellCodec.TYPE_EMPTY_LIVENESS))
                         {
                             onRow(++rowsScanned);
-                            if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
+                            if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed))
                                 break;
                             if (!emittedPartitionMarker)
                             {
@@ -1290,7 +1222,6 @@ public final class TrieLocalReadExecutor
                             rowsInPartition++;
                             limitTracker.logicalLiveDataSize += averageRowSize;
                             limitTracker.setLastClustering(dk, path.keyBytes, path.keyPos);
-                            hasRowInPartition = true;
                             if (limitTracker.limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
                                 break;
 
@@ -1317,7 +1248,7 @@ public final class TrieLocalReadExecutor
 
                             if (tag == TrieCellCodec.TYPE_LIVENESS)
                             {
-                                if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
+                                if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed))
                                 {
                                     curRowDepth = -1;
                                     break;
@@ -1333,7 +1264,7 @@ public final class TrieLocalReadExecutor
                             else
                             {
                                 curRowStreaming = false;
-                                curRowPayload = ByteBufferUtil.clone(raw);
+                                curRowPayload = copyRowPayload(raw);
                             }
                         }
                         else if (curRowDepth >= 0 && depth > curRowDepth && isCellOrCells(tag))
@@ -1344,7 +1275,7 @@ public final class TrieLocalReadExecutor
                             {
                                 if (!curRowStreaming)
                                 {
-                                    if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
+                                    if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed))
                                     {
                                         curRowDepth = -1;
                                         break;
@@ -1381,40 +1312,11 @@ public final class TrieLocalReadExecutor
                 }
 
                 if (curRowDepth >= 0 && curRowStreaming)
-                {
-                    long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen) + 8L + curRowCellBytes;
-                    limitTracker.rowCount++;
-                    rowsInPartition++;
-                    limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
-                    limitTracker.addLocalReadSize(rowLogicalBytes);
-                    limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
-                    hasRowInPartition = true;
-                    limitTracker.limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed);
-                }
+                    countRow(dk, curRowCkLen, LIVENESS_DATA_SIZE + curRowCellBytes, ++rowsInPartition, perPartitionAllowed);
             }
 
-            // Static-only partition counting rule.
-            if (hasLiveStaticRow && rowsInPartition == 0 && command.selectsFullPartition() && !isContinuation && perPartitionAllowed > 0)
-            {
-                if (limitTracker.isGlobalLimitReached())
-                {
-                    limitTracker.hasMoreData = true;
-                    limitTracker.stopAll = true;
-                }
-                else
-                {
-                    limitTracker.rowCount++;
-                    limitTracker.logicalLiveDataSize += staticRowLogicalBytes;
-                    limitTracker.setLastClustering(dk, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length);
-                    if (limitTracker.isGlobalLimitReached())
-                    {
-                        limitTracker.hasMoreData = true;
-                        limitTracker.stopAll = true;
-                    }
-                }
-            }
-            if (sole.hasDeletionOrExpiring)
-                recordDeletions(pkPrefix, slices, sources);
+            if (hasLiveStaticRow && rowsInPartition == 0 && perPartitionAllowed > 0)
+                countPartitionWithoutRows(dk, staticRowLogicalBytes);
         }
 
         /// The live content of `source` in the given slices and the static row.
@@ -1427,6 +1329,12 @@ public final class TrieLocalReadExecutor
             System.arraycopy(sliceBounds, 0, bounds, 2, sliceBounds.length);
             Trie<ByteBuffer> trie = dir -> source;
             return trie.intersect(TrieSet.ranges(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bounds)).cursor(Direction.FORWARD);
+        }
+
+        /// Copies the payload of a row, which most rows without a liveness have in common.
+        private static ByteBuffer copyRowPayload(ByteBuffer raw)
+        {
+            return RAW_EMPTY_LIVENESS.equals(raw) ? RAW_EMPTY_LIVENESS : ByteBufferUtil.clone(raw);
         }
 
         private static boolean isCellOrCells(int type)
@@ -1484,17 +1392,15 @@ public final class TrieLocalReadExecutor
             boolean hasLiveStaticRow;
             long staticRowLogicalBytes;
             int rowsInPartition;
-            boolean hasRowInPartition;
             boolean truncatedByLimit;
 
             ForwardPartitionState(boolean emittedPartitionMarker, boolean hasLiveStaticRow, long staticRowLogicalBytes,
-                                  int rowsInPartition, boolean hasRowInPartition, boolean truncatedByLimit)
+                                  int rowsInPartition, boolean truncatedByLimit)
             {
                 this.emittedPartitionMarker = emittedPartitionMarker;
                 this.hasLiveStaticRow = hasLiveStaticRow;
                 this.staticRowLogicalBytes = staticRowLogicalBytes;
                 this.rowsInPartition = rowsInPartition;
-                this.hasRowInPartition = hasRowInPartition;
                 this.truncatedByLimit = truncatedByLimit;
             }
         }
@@ -1530,19 +1436,8 @@ public final class TrieLocalReadExecutor
                         boolean stopRowLoop = false;
                         if (curRowStreaming)
                         {
-                            long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen)
-                                                   + curRowEmittedLiveness.dataSize() + curRowCellBytes;
-                            limitTracker.rowCount++;
-                            st.rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
-                            limitTracker.addLocalReadSize(rowLogicalBytes);
-                            limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
-                            st.hasRowInPartition = true;
-                            if (limitTracker.limitReachedAfterRow(dk, st.rowsInPartition, perPartitionAllowed))
-                            {
-                                st.truncatedByLimit = true;
-                                stopRowLoop = true;
-                            }
+                            stopRowLoop = countRow(dk, curRowCkLen, curRowEmittedLiveness.dataSize() + curRowCellBytes, ++st.rowsInPartition, perPartitionAllowed);
+                            st.truncatedByLimit |= stopRowLoop;
                         }
                         curRowDepth = -1;
                         curRowStreaming = false;
@@ -1659,15 +1554,13 @@ public final class TrieLocalReadExecutor
                             }
                             else
                             {
-                                byte[] ckCopy = Arrays.copyOf(curRowCkBuf, curRowCkLen);
-                                byte[] rowFullPrefix = singlePartition ? ckCopy : TrieReadMergeResolver.concat(pkPrefix, ckCopy);
-                                deletionSummaryBuilder.recordOmittedLiveness(rowFullPrefix, liveness);
+                                deletionSummaryBuilder.recordOmittedLiveness(pkPrefix, curRowCkBuf, curRowCkLen, liveness);
                             }
                         }
 
                         if (!curRowEmittedLiveness.isEmpty())
                         {
-                            if (!limitTracker.admitsRow(dk, st.rowsInPartition, perPartitionAllowed, st.hasRowInPartition))
+                            if (!limitTracker.admitsRow(dk, st.rowsInPartition, perPartitionAllowed))
                             {
                                 curRowDepth = -1;
                                 break;
@@ -1693,7 +1586,7 @@ public final class TrieLocalReadExecutor
                         {
                             if (!curRowStreaming)
                             {
-                                if (!limitTracker.admitsRow(dk, st.rowsInPartition, perPartitionAllowed, st.hasRowInPartition))
+                                if (!limitTracker.admitsRow(dk, st.rowsInPartition, perPartitionAllowed))
                                 {
                                     curRowDepth = -1;
                                     break;
@@ -1726,18 +1619,38 @@ public final class TrieLocalReadExecutor
                 }
 
                 if (curRowDepth >= 0 && curRowStreaming)
-                {
-                    long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen)
-                                           + curRowEmittedLiveness.dataSize() + curRowCellBytes;
-                    limitTracker.rowCount++;
-                    st.rowsInPartition++;
-                    limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
-                    limitTracker.addLocalReadSize(rowLogicalBytes);
-                    limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
-                    st.hasRowInPartition = true;
-                    if (limitTracker.limitReachedAfterRow(dk, st.rowsInPartition, perPartitionAllowed))
-                        st.truncatedByLimit = true;
-                }
+                    st.truncatedByLimit |= countRow(dk, curRowCkLen, curRowEmittedLiveness.dataSize() + curRowCellBytes, ++st.rowsInPartition, perPartitionAllowed);
+            }
+        }
+
+        /// Counts a row that was returned, whose clustering is the first `clusteringLength` bytes of `curRowCkBuf`. Returns whether
+        /// that reaches a limit.
+        private boolean countRow(DecoratedKey dk, int clusteringLength, long contentSize, int rowsInPartition, int perPartitionAllowed)
+        {
+            return countRow(dk, curRowCkBuf, clusteringLength, contentSize, rowsInPartition, perPartitionAllowed);
+        }
+
+        private boolean countRow(DecoratedKey dk, byte[] clustering, int clusteringLength, long contentSize, int rowsInPartition, int perPartitionAllowed)
+        {
+            limitTracker.countRow(dk, clustering, clusteringLength, contentSize, minRowSize);
+            return limitTracker.limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed);
+        }
+
+        /// Counts a partition that has a live static row and no others, if the read selects whole partitions.
+        private void countPartitionWithoutRows(DecoratedKey dk, long staticRowSize)
+        {
+            if (!command.selectsFullPartition() || limitTracker.limits.isContinuationPartition(dk))
+                return;
+            if (!limitTracker.isGlobalLimitReached())
+            {
+                limitTracker.rowCount++;
+                limitTracker.logicalLiveDataSize += staticRowSize;
+                limitTracker.setLastClustering(dk, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length);
+            }
+            if (limitTracker.isGlobalLimitReached())
+            {
+                limitTracker.hasMoreData = true;
+                limitTracker.stopAll = true;
             }
         }
 
@@ -1747,7 +1660,7 @@ public final class TrieLocalReadExecutor
                 return LivenessInfo.EMPTY;
             if (liveness.isLive(nowInSec))
                 return liveness;
-            deletionSummaryBuilder.recordOmittedLiveness(rowFullPrefix, liveness);
+            deletionSummaryBuilder.recordOmittedLiveness(EMPTY_BYTES, rowFullPrefix, rowFullPrefix.length, liveness);
             return LivenessInfo.EMPTY;
         }
 
@@ -1771,17 +1684,10 @@ public final class TrieLocalReadExecutor
 
         private void putCellOrCells(@Nullable byte[] prefix, byte[] path, int length, Object content, ColumnMetadata column)
         {
-            if (content instanceof CellData || sink.acceptsPackedCells())
-            {
+            if (content instanceof CellData)
                 sink.put(prefix, path, length, content, true);
-                return;
-            }
-            sink.put(prefix, path, length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
-            for (PackedCells.Reader cell = ((PackedCells) content).reader(); cell.next(); )
-            {
-                byte[] cellPath = TrieReadMergeResolver.concat(path, length, PackedCells.triePath(column, cell.pathSlice()));
-                sink.put(prefix, cellPath, cellPath.length, cell.cell(), true);
-            }
+            else
+                sink.putPackedCells(prefix, path, length, (PackedCells) content, column);
         }
 
         /// [#evaluateCell] for a cell, or for each of the cells of a column if they are packed.
@@ -1857,14 +1763,16 @@ public final class TrieLocalReadExecutor
                 boolean isLive = cell.localDeletionTime == CellData.NO_DELETION_TIME || !cell.isTombstone && nowInSec < cell.localDeletionTime;
                 if (hasCellDeletions || !isLive)
                 {
-                    byte[] cellPath = TrieReadMergeResolver.concat(keyBytes, keyLen, PackedCells.triePath(col, cell.pathSlice()));
-                    if (omittedPrefix.length > 0)
-                        cellPath = TrieReadMergeResolver.concat(omittedPrefix, cellPath);
-                    if (hasCellDeletions)
-                        deletions.dropCellDeletion(cellPath, pkPrefixLength);
+                    boolean isListed = !isLive && deletionSummaryBuilder.countOmittedCell(cell.localDeletionTime, isQueried || listsUnqueriedDeletions);
+                    if (hasCellDeletions || isListed)
+                    {
+                        byte[] cellPath = TrieReadMergeResolver.concat(keyBytes, keyLen, PackedCells.triePath(col, cell.pathSlice()));
+                        dropCellDeletion(omittedPrefix, cellPath, cellPath.length);
+                        if (isListed)
+                            deletionSummaryBuilder.addOmittedCell(omittedPrefix, cellPath, cellPath.length, cell.cell());
+                    }
                     if (!isLive)
                     {
-                        deletionSummaryBuilder.recordOmittedCell(cellPath, cell.cell(), isQueried || listsUnqueriedDeletions);
                         if (isWhole)
                         {
                             isWhole = false;
@@ -1892,6 +1800,8 @@ public final class TrieLocalReadExecutor
 
         private PackedCellsBuilder clearedCells()
         {
+            if (selectedCells == null)
+                selectedCells = new PackedCellsBuilder();
             selectedCells.clear();
             return selectedCells;
         }
@@ -1949,8 +1859,7 @@ public final class TrieLocalReadExecutor
             if (!cellFetched || (!cellQueried && isRowReturned && omitsUnqueriedColumns))
                 return null;
 
-            if (deletions != null && deletions.hasCellDeletions())
-                deletions.dropCellDeletion(TrieReadMergeResolver.concat(omittedPrefix, keyBytes, keyLen), pkPrefixLength);
+            dropCellDeletion(omittedPrefix, keyBytes, keyLen);
 
             if (cell.isLive(nowInSec))
             {
@@ -1964,11 +1873,23 @@ public final class TrieLocalReadExecutor
                 return toEmit;
             }
 
-            byte[] fullCellPath = (omittedPrefix.length == 0)
-                                  ? Arrays.copyOf(keyBytes, keyLen)
-                                  : TrieReadMergeResolver.concat(omittedPrefix, keyBytes, keyLen);
-            deletionSummaryBuilder.recordOmittedCell(fullCellPath, cell, cellQueried || listsUnqueriedDeletions);
+            if (deletionSummaryBuilder.countOmittedCell(cell.localDeletionTime(), cellQueried || listsUnqueriedDeletions))
+                deletionSummaryBuilder.addOmittedCell(omittedPrefix, keyBytes, keyLen, cell);
             return null;
+        }
+
+        /// Drops the deletion of the cell with the key `prefix || key[0, length)` from those that are listed, if it is there.
+        private void dropCellDeletion(byte[] prefix, byte[] key, int length)
+        {
+            if (deletions == null || !deletions.hasCellDeletions())
+                return;
+            if (prefix.length == pkPrefixLength)
+            {
+                deletions.dropCellDeletion(key, 0, length);
+                return;
+            }
+            byte[] path = TrieReadMergeResolver.concat(prefix, key, length);
+            deletions.dropCellDeletion(path, pkPrefixLength, path.length - pkPrefixLength);
         }
 
         /// Adds the cells to emit of a row. `isLive` tells whether it is returned even if there are none.
@@ -2024,19 +1945,16 @@ public final class TrieLocalReadExecutor
                     PendingCell pc = cells.get(i);
                     if (activeComplex != null && !Arrays.equals(activeComplex, pc.complexColPath))
                     {
-                        byte[] compKey = TrieReadMergeResolver.concat(rowFullPrefix, activeComplex);
-                        sink.put(null, compKey, compKey.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
+                        sink.put(rowFullPrefix, activeComplex, activeComplex.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
                         activeComplex = null;
                     }
                     if (pc.complexColPath != null)
                         activeComplex = pc.complexColPath;
-                    byte[] cellKey = TrieReadMergeResolver.concat(rowFullPrefix, pc.relPath);
-                    sink.put(null, cellKey, cellKey.length, pc.cell, true);
+                    sink.put(rowFullPrefix, pc.relPath, pc.relPath.length, pc.cell, true);
                 }
                 if (activeComplex != null)
                 {
-                    byte[] compKey = TrieReadMergeResolver.concat(rowFullPrefix, activeComplex);
-                    sink.put(null, compKey, compKey.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
+                    sink.put(rowFullPrefix, activeComplex, activeComplex.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
                 }
                 return;
             }
@@ -2047,12 +1965,10 @@ public final class TrieLocalReadExecutor
                 PendingCell pc = cells.get(i);
                 if (pc.complexColPath != null && !Arrays.equals(lastComplex, pc.complexColPath))
                 {
-                    byte[] compKey = TrieReadMergeResolver.concat(rowFullPrefix, pc.complexColPath);
-                    sink.put(null, compKey, compKey.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
+                    sink.put(rowFullPrefix, pc.complexColPath, pc.complexColPath.length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
                     lastComplex = pc.complexColPath;
                 }
-                byte[] cellKey = TrieReadMergeResolver.concat(rowFullPrefix, pc.relPath);
-                sink.put(null, cellKey, cellKey.length, pc.cell, true);
+                sink.put(rowFullPrefix, pc.relPath, pc.relPath.length, pc.cell, true);
             }
         }
 
@@ -2147,6 +2063,27 @@ public final class TrieLocalReadExecutor
                 names[i] = columns[indexes[i]].name.bytes;
             return names;
         }
+    }
+
+    /// Opens a cursor over the deletions in the given slices, or all if they are null, for each source that has some.
+    static List<RangeCursor<TrieTombstoneMarker>> openDeletions(List<TrieSourceCollector.PartitionSource> sources, @Nullable TrieSet slices)
+    {
+        List<RangeCursor<TrieTombstoneMarker>> cursors = new ArrayList<>(sources.size());
+        try
+        {
+            for (int i = 0; i < sources.size(); i++)
+            {
+                RangeCursor<TrieTombstoneMarker> cursor = sources.get(i).openDeletions(slices);
+                if (cursor != null)
+                    cursors.add(cursor);
+            }
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursors);
+            throw t;
+        }
+        return cursors;
     }
 
     private static boolean coversAtLeast(@Nullable TrieTombstoneMarker state, long sourceMaxTs)

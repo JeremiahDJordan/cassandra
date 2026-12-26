@@ -18,6 +18,7 @@ package org.apache.cassandra.service.reads.trie;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeSet;
@@ -41,21 +42,19 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.Cells;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -69,6 +68,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 public final class TrieDeletionCheckExecutor
 {
     private static final int MAX_RANGE_BOUND_STEPS = 128;
+    private static final Comparator<PartitionCandidate> BY_PATH = (a, b) -> Arrays.compareUnsigned(a.path, b.path);
 
     private TrieDeletionCheckExecutor()
     {
@@ -207,41 +207,68 @@ public final class TrieDeletionCheckExecutor
         if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != expectedViewToken)
             return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
 
-        long purgeBefore = ReadExecutionController.purgeBefore(cfs, view, nowInSec);
-        List<DeletionAwareTrie<Object, TrieTombstoneMarker>> sources = collectSources(dk, view, currentMeta, candidates);
-        if (sources.isEmpty())
-        {
-            long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
-            if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
-                return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
-            return TrieDeletionCheckResponse.Status.OK;
-        }
-
-        List<RangeTrie<TrieTombstoneMarker>> delBranches = new ArrayList<>(sources.size());
-        for (int i = 0; i < sources.size(); i++)
-        {
-            RangeTrie<TrieTombstoneMarker> branch = TrieReadMergeResolver.partitionDeletionBranch(sources.get(i));
-            if (branch != null)
-                delBranches.add(branch);
-        }
-
+        boolean hasUnknownColumn = false;
         for (int i = 0; i < candidates.size(); i++)
         {
             PartitionCandidate cand = candidates.get(i);
-            byte[] remappedPath = cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL
-                                  ? TrieReadMergeResolver.remapCellPath(cand.relPath, currentMeta, staticMap, regularMap)
-                                  : cand.relPath;
-            if (remappedPath == null)
+            if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL)
+                cand.path = TrieReadMergeResolver.remapCellPath(cand.path, currentMeta, staticMap, regularMap);
+            hasUnknownColumn |= cand.path == null;
+        }
+        // They are in this order already, unless the columns have others here.
+        if (!hasUnknownColumn)
+            candidates.sort(BY_PATH);
+
+        long purgeBefore = ReadExecutionController.purgeBefore(cfs, view, nowInSec);
+        Slices slices = hasUnknownColumn || hasOnlyTries(view) ? Slices.ALL : buildCandidateSlices(currentMeta, candidates);
+        List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
+            dk, slices, ColumnFilter.all(currentMeta), null, null, view, currentMeta, true, false);
+        List<Lookup> lookups = new ArrayList<>(sources.size());
+        try (PartitionDeletions.Walk deletions = PartitionDeletions.walk(TrieLocalReadExecutor.openDeletions(sources, null)))
+        {
+            if (hasUnknownColumn && !sources.isEmpty())
                 return TrieDeletionCheckResponse.Status.SCHEMA_CHANGED_RETRY;
+            for (int i = 0; i < sources.size(); i++)
+                lookups.add(new Lookup(sources.get(i)));
+            if (!sources.isEmpty() && !checkCandidates(sources, lookups, deletions, candidates, nowInSec, purgeBefore, includeRepair, results))
+                return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+        }
+        finally
+        {
+            Throwable failure = Throwables.close(null, lookups);
+            failure = Throwables.perform(failure, () -> TrieSourceCollector.closeSources(sources));
+            Throwables.maybeFail(failure);
+        }
+        // Post-probe view-and-write stability check inside the same view snapshot.
+        long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
+        if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
+            return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+        return TrieDeletionCheckResponse.Status.OK;
+    }
 
-            ByteComparable keyBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath);
+    /// Adds what is deleted of the candidates, which are in the order of their paths. Returns false if one of them has something
+    /// live, which was written since the response that the check is for.
+    private static boolean checkCandidates(List<TrieSourceCollector.PartitionSource> sources,
+                                           List<Lookup> lookups,
+                                           PartitionDeletions.Walk deletions,
+                                           List<PartitionCandidate> candidates,
+                                           long nowInSec,
+                                           long purgeBefore,
+                                           boolean includeRepair,
+                                           List<TrieDeletionCheckResponse.Result> results)
+    {
+        byte[] lastPath = null;
+        for (int i = 0; i < candidates.size(); i++)
+        {
+            PartitionCandidate cand = candidates.get(i);
+            byte[] path = cand.path;
 
-            // 1. Find winning live/tombstone/expired entry at remappedPath across all sources.
+            // 1. Find winning live/tombstone/expired entry at the path across all sources.
             CellData<?, ?> bestCell = null;
             LivenessInfo bestLiveness = null;
-            for (int s = 0; s < sources.size(); s++)
+            for (int s = 0; s < lookups.size(); s++)
             {
-                Object obj = sources.get(s).get(keyBc);
+                Object obj = lookups.get(s).contentAt(path);
                 if (obj == null)
                     continue;
                 if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && obj instanceof CellData)
@@ -258,19 +285,10 @@ public final class TrieDeletionCheckExecutor
             }
 
             // 2. Find winning covering deletion (or on-disk Kind.CELL point) across all deletion branches.
-            TrieTombstoneMarker.Covering bestCovering = null;
-            RangeTrie<TrieTombstoneMarker> bestCoveringBranch = null;
-            for (int b = 0; b < delBranches.size(); b++)
-            {
-                RangeTrie<TrieTombstoneMarker> branch = delBranches.get(b);
-                TrieTombstoneMarker state = branch.applicableRange(keyBc);
-                TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
-                if (cov != null && (bestCovering == null || cov.supersedes(bestCovering)))
-                {
-                    bestCovering = cov;
-                    bestCoveringBranch = branch;
-                }
-            }
+            int commonLength = lastPath == null ? 0 : Arrays.mismatch(lastPath, path);
+            TrieTombstoneMarker state = deletions.stateAt(path, path.length, commonLength < 0 ? path.length : commonLength);
+            TrieTombstoneMarker.Covering bestCovering = state != null ? state.applicableToPointForward() : null;
+            lastPath = path;
 
             // 3. Apply covering deletion to live entry and detect concurrent live writes between Step 1 and Step 2.
             if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && bestCell != null)
@@ -278,14 +296,14 @@ public final class TrieDeletionCheckExecutor
                 if (bestCovering != null && bestCovering.deletes(bestCell))
                     bestCell = null;
                 else if (bestCell.isLive(nowInSec) && bestCell.timestamp() >= cand.minTimestampOfInterest)
-                    return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+                    return false;
             }
             else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && bestLiveness != null)
             {
                 if (bestCovering != null && bestCovering.deletes(bestLiveness))
                     bestLiveness = null;
                 else if (bestLiveness.isLive(nowInSec) && bestLiveness.timestamp() >= cand.minTimestampOfInterest)
-                    return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+                    return false;
             }
 
             // 4. Filter by purgeBefore and minTimestampOfInterest, then pick the winning sparse result.
@@ -351,9 +369,9 @@ public final class TrieDeletionCheckExecutor
                 byte kind = mapCoveringKind(reportableCov.deletionKind());
                 byte[] rangeStart = null;
                 byte[] rangeEnd = null;
-                if (includeRepair && kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION && bestCoveringBranch != null)
+                if (includeRepair && kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION)
                 {
-                    byte[][] bounds = findRangeBounds(bestCoveringBranch, remappedPath, reportableCov);
+                    byte[][] bounds = findRangeBounds(sources, path, reportableCov);
                     rangeStart = bounds[0];
                     rangeEnd = bounds[1];
                 }
@@ -372,11 +390,23 @@ public final class TrieDeletionCheckExecutor
                 results.add(liveOmittedResult);
             }
         }
-        // Post-probe view-and-write stability check inside the same view snapshot.
-        long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
-        if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
-            return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
-        return TrieDeletionCheckResponse.Status.OK;
+        return true;
+    }
+
+    /// Finds the bounds of `target` around `path` in the source that has it.
+    private static byte[][] findRangeBounds(List<TrieSourceCollector.PartitionSource> sources, byte[] path, TrieTombstoneMarker.Covering target)
+    {
+        ByteComparable key = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path);
+        for (int i = 0; i < sources.size(); i++)
+        {
+            if (!sources.get(i).mayHaveDeletionBranch())
+                continue;
+            RangeTrie<TrieTombstoneMarker> branch = sources.get(i).trie.deletionBranchAtRoot();
+            TrieTombstoneMarker state = branch.applicableRange(key);
+            if (state != null && target.equals(state.applicableToPointForward()))
+                return findRangeBounds(branch, path, target);
+        }
+        return new byte[][]{ null, null };
     }
 
     private static byte mapCoveringKind(TrieTombstoneMarker.Kind kind)
@@ -469,59 +499,62 @@ public final class TrieDeletionCheckExecutor
         return new byte[][]{ startBound, endBound };
     }
 
-    private static List<DeletionAwareTrie<Object, TrieTombstoneMarker>> collectSources(DecoratedKey dk,
-                                                                                       ColumnFamilyStore.ViewFragment view,
-                                                                                       TableMetadata currentMeta,
-                                                                                       List<PartitionCandidate> candidates)
+    private static boolean hasOnlyTries(ColumnFamilyStore.ViewFragment view)
     {
-        List<DeletionAwareTrie<Object, TrieTombstoneMarker>> sources = new ArrayList<>();
-        ColumnFilter allCols = ColumnFilter.all(currentMeta);
-        Slices legacySlices = null;
-
         for (Memtable memtable : view.memtables)
         {
-            if (memtable instanceof TrieMemtable)
-            {
-                TrieMemtable tm = (TrieMemtable) memtable;
-                DeletionAwareTrie<Object, TrieTombstoneMarker> raw = tm.partitionTrie(dk);
-                if (raw == null)
-                    continue;
-                sources.add(tm.remapping(currentMeta).apply(raw));
-            }
-            else
-            {
-                if (legacySlices == null)
-                    legacySlices = buildCandidateSlices(currentMeta, candidates);
-                UnfilteredRowIterator it = memtable.rowIterator(dk, legacySlices, allCols, false, SSTableReadsListener.NOOP_LISTENER);
-                LegacySourceToTrieAdapter.ConvertedPartition conv = LegacySourceToTrieAdapter.convertSinglePartition(it, currentMeta);
-                if (conv != null)
-                    sources.add(conv.trie);
-            }
+            if (!(memtable instanceof TrieMemtable))
+                return false;
         }
-
         for (SSTableReader sstable : view.sstables)
         {
-            if (sstable instanceof TrieTableReader)
-            {
-                TrieTableReader ttr = (TrieTableReader) sstable;
-                if (!ttr.mayContain(dk))
-                    continue;
-                DeletionAwareTrie<Object, TrieTombstoneMarker> norm = ttr.normalizedPartitionTrie(dk, currentMeta);
-                if (norm != null)
-                    sources.add(norm);
-            }
-            else
-            {
-                if (legacySlices == null)
-                    legacySlices = buildCandidateSlices(currentMeta, candidates);
-                UnfilteredRowIterator it = sstable.rowIterator(dk, legacySlices, allCols, false, SSTableReadsListener.NOOP_LISTENER);
-                LegacySourceToTrieAdapter.ConvertedPartition conv = LegacySourceToTrieAdapter.convertSinglePartition(it, currentMeta);
-                if (conv != null)
-                    sources.add(conv.trie);
-            }
+            if (!(sstable instanceof TrieTableReader))
+                return false;
+        }
+        return true;
+    }
+
+    /// Looks up the content of a source at ascending paths in one walk.
+    private static final class Lookup implements AutoCloseable
+    {
+        private final Cursor<Object> cursor;
+        private final TriePathReconstructor path = new TriePathReconstructor();
+        private boolean isExhausted;
+
+        Lookup(TrieSourceCollector.PartitionSource source)
+        {
+            Cursor<Object> claimed = source.claimForwardCursor();
+            this.cursor = claimed != null ? claimed : source.trie.cursor(Direction.FORWARD);
         }
 
-        return sources;
+        /// The content at a path that is not before that of the last call, valid until the next call, or null if there is none.
+        @Nullable
+        Object contentAt(byte[] target)
+        {
+            int common = Arrays.mismatch(path.keyBytes, 0, path.keyPos, target, 0, target.length);
+            // The cursor went past the end of a path that the source doesn't have to a later one.
+            if (isExhausted || common == target.length || (common >= 0 && common < path.keyPos && Byte.compareUnsigned(path.keyBytes[common], target[common]) > 0))
+                return null;
+            for (int depth = common < 0 ? target.length : common; depth < target.length; depth++)
+            {
+                long wanted = Cursor.encode(depth + 1, target[depth] & 0xFF, Direction.FORWARD);
+                long found = cursor.skipTo(wanted);
+                isExhausted = Cursor.isExhausted(found);
+                if (isExhausted)
+                    return null;
+                path.resetPathLength(Cursor.depth(found) - 1);
+                path.addPathByte(Cursor.incomingTransition(found));
+                if (Cursor.compare(found, wanted) != 0)
+                    return null;
+            }
+            return cursor.content();
+        }
+
+        @Override
+        public void close()
+        {
+            cursor.close();
+        }
     }
 
     private static Slices buildCandidateSlices(TableMetadata metadata, List<PartitionCandidate> candidates)
@@ -531,7 +564,7 @@ public final class TrieDeletionCheckExecutor
         TreeSet<Clustering<?>> unique = new TreeSet<>(metadata.comparator);
         for (int i = 0; i < candidates.size(); i++)
         {
-            byte[] rel = candidates.get(i).relPath;
+            byte[] rel = candidates.get(i).path;
             if (TrieBackedPartition.isStaticClusteringPath(rel, 0, rel.length))
                 continue;
             int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(rel, rel.length, metadata);
@@ -554,14 +587,15 @@ public final class TrieDeletionCheckExecutor
     private static final class PartitionCandidate
     {
         final int candidateIndex;
-        final byte[] relPath;
+        /// The path in the partition, with the index of its column in the schema of this node once that is known.
+        byte[] path;
         final byte entryKind;
         final long minTimestampOfInterest;
 
-        PartitionCandidate(int candidateIndex, byte[] relPath, byte entryKind, long minTimestampOfInterest)
+        PartitionCandidate(int candidateIndex, byte[] path, byte entryKind, long minTimestampOfInterest)
         {
             this.candidateIndex = candidateIndex;
-            this.relPath = relPath;
+            this.path = path;
             this.entryKind = entryKind;
             this.minTimestampOfInterest = minTimestampOfInterest;
         }

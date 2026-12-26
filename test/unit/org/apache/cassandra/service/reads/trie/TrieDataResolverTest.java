@@ -18,8 +18,10 @@ package org.apache.cassandra.service.reads.trie;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.AfterClass;
@@ -163,7 +165,7 @@ public class TrieDataResolverTest extends CQLTester
                     (replica, followUp, remainingNanos) -> {
                         followUps.incrementAndGet();
                         ColumnFamilyStore target = replica.equals(r1) ? replica1 : replica2;
-                        return read(query.retarget(followUp, target.metadata()), target);
+                        return () -> read(query.retarget(followUp, target.metadata()), target);
                     }).response;
             }
             finally
@@ -222,7 +224,7 @@ public class TrieDataResolverTest extends CQLTester
                 Arrays.asList(new TrieDataResolver.ReplicaResponse(r1, rsp1), new TrieDataResolver.ReplicaResponse(r2, rsp2)),
                 (replica, followUp, remainingNanos) -> {
                     ColumnFamilyStore target = replica.equals(r1) ? replica1 : replica2;
-                    return read(query.retarget(followUp, target.metadata()), target);
+                    return () -> read(query.retarget(followUp, target.metadata()), target);
                 });
         }
         finally
@@ -233,6 +235,89 @@ public class TrieDataResolverTest extends CQLTester
         assertEquals(9, merged.rowCount);
         String actual = render(TrieReadResult.single(command, replica1.metadata(), merged));
         assertEquals(expected, actual);
+        assertEquals(activeBefore, RefCountedTrieBuffer.activePooledCount());
+    }
+
+    @Test
+    public void testFailedFollowUpCancelsOthers() throws Throwable
+    {
+        ColumnFamilyStore replica1 = store(createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'"));
+        ColumnFamilyStore replica2 = store(createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'"));
+        for (int pk = 0; pk < 4; pk++)
+        {
+            for (int ck = 0; ck < 4; ck++)
+                execute("INSERT INTO " + tableName(replica1) + " (pk, ck, v) VALUES (?, ?, 'v') USING TIMESTAMP 10", pk, ck);
+            execute("DELETE FROM " + tableName(replica2) + " USING TIMESTAMP 20 WHERE pk = ? AND ck < 2", pk);
+        }
+
+        // Each partition needs more rows of the first replica.
+        for (boolean failsToStart : new boolean[]{ false, true })
+            checkFailedFollowUpCancelsOthers(replica1, replica2, failsToStart);
+    }
+
+    private void checkFailedFollowUpCancelsOthers(ColumnFamilyStore replica1, ColumnFamilyStore replica2, boolean failsToStart)
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Query query = new Query(-1, false, false, DataLimits.NO_LIMIT, 2, false);
+        ReadCommand command = query.command(replica1.metadata(), nowInSec);
+        Replica r1 = ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort(), new Murmur3Partitioner.LongToken(1));
+        Replica r2 = ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort(), new Murmur3Partitioner.LongToken(2));
+        long activeBefore = RefCountedTrieBuffer.activePooledCount();
+        TrieReadResponse.TrieDataResponse rsp1 = read(command, replica1);
+        TrieReadResponse.TrieDataResponse rsp2 = read(query.command(replica2.metadata(), nowInSec), replica2);
+        AtomicInteger started = new AtomicInteger();
+        AtomicInteger awaited = new AtomicInteger();
+        // The responses that were neither returned nor released.
+        Set<TrieReadResponse.TrieDataResponse> outstanding = new HashSet<>();
+        AtomicInteger cancelled = new AtomicInteger();
+        try
+        {
+            TrieDataResolver.resolveWithoutReadRepair(
+                command,
+                replica1.metadata(),
+                ConsistencyLevel.ALL,
+                Dispatcher.RequestTime.forImmediateExecution(),
+                Arrays.asList(new TrieDataResolver.ReplicaResponse(r1, rsp1), new TrieDataResolver.ReplicaResponse(r2, rsp2)),
+                (replica, followUp, remainingNanos) -> {
+                    if (failsToStart && started.get() == 2)
+                        throw new IllegalStateException("follow-up failed");
+                    started.incrementAndGet();
+                    TrieReadResponse.TrieDataResponse received = read(followUp, replica1);
+                    outstanding.add(received);
+                    return new TrieDataResolver.FollowUpRead()
+                    {
+                        @Override
+                        public TrieReadResponse.TrieDataResponse await()
+                        {
+                            if (awaited.incrementAndGet() == 2)
+                                throw new IllegalStateException("follow-up failed");
+                            outstanding.remove(received);
+                            return received;
+                        }
+
+                        @Override
+                        public void cancel()
+                        {
+                            cancelled.incrementAndGet();
+                            assertTrue(outstanding.remove(received));
+                            received.release();
+                        }
+                    };
+                });
+            fail("Expected the failure of the follow-up");
+        }
+        catch (IllegalStateException e)
+        {
+            assertEquals("follow-up failed", e.getMessage());
+        }
+        finally
+        {
+            rsp1.release();
+            rsp2.release();
+        }
+        assertEquals(failsToStart ? 2 : 4, started.get());
+        assertEquals(failsToStart ? 2 : 3, cancelled.get());
+        assertTrue(outstanding.isEmpty());
         assertEquals(activeBefore, RefCountedTrieBuffer.activePooledCount());
     }
 
@@ -274,7 +359,7 @@ public class TrieDataResolverTest extends CQLTester
                 (replica, followUp, remainingNanos) -> {
                     followUps.incrementAndGet();
                     ColumnFamilyStore target = replica.equals(r1) ? replica1 : replica2;
-                    return read(query.retarget(followUp, target.metadata()), target);
+                    return () -> read(query.retarget(followUp, target.metadata()), target);
                 });
         }
         finally

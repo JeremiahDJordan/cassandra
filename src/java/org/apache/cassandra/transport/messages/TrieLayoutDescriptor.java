@@ -25,6 +25,8 @@ import java.util.Objects;
 import javax.annotation.Nullable;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -157,6 +159,33 @@ public final class TrieLayoutDescriptor
     public final List<AbstractType<?>> partitionKeyTypes;
     public final List<ClusteringComponent> clusteringComponents;
     public final List<ProjectionSlot> projectionSlots;
+    /// The encoded form and the version that it is for, which most clients have in common.
+    @Nullable
+    private volatile Encoded encoded;
+
+    private static final class Encoded
+    {
+        final ProtocolVersion version;
+        final byte[] bytes;
+
+        Encoded(ProtocolVersion version, byte[] bytes)
+        {
+            this.version = version;
+            this.bytes = bytes;
+        }
+    }
+
+    private byte[] encoded(ProtocolVersion version)
+    {
+        Encoded current = encoded;
+        if (current == null || current.version != version)
+        {
+            ByteBuf buffer = Unpooled.buffer();
+            Codec.write(this, buffer, version);
+            encoded = current = new Encoded(version, ByteBufUtil.getBytes(buffer));
+        }
+        return current.bytes;
+    }
 
     public TrieLayoutDescriptor(byte partitionerId,
                                 List<AbstractType<?>> partitionKeyTypes,
@@ -402,6 +431,17 @@ public final class TrieLayoutDescriptor
         @Override
         public void encode(TrieLayoutDescriptor desc, ByteBuf dest, ProtocolVersion version)
         {
+            dest.writeBytes(desc.encoded(version));
+        }
+
+        @Override
+        public int encodedSize(TrieLayoutDescriptor desc, ProtocolVersion version)
+        {
+            return desc.encoded(version).length;
+        }
+
+        private static void write(TrieLayoutDescriptor desc, ByteBuf dest, ProtocolVersion version)
+        {
             dest.writeByte(desc.partitionerId);
 
             TrieWireUtil.writeUnsignedVInt32(desc.partitionKeyTypes.size(), dest);
@@ -430,39 +470,6 @@ public final class TrieLayoutDescriptor
                     DataType.codec.writeOne(dt, dest, version);
                 }
             }
-        }
-
-        @Override
-        public int encodedSize(TrieLayoutDescriptor desc, ProtocolVersion version)
-        {
-            int size = 1; // partitionerId
-            size += TrieWireUtil.sizeOfUnsignedVInt(desc.partitionKeyTypes.size());
-            for (int i = 0; i < desc.partitionKeyTypes.size(); i++)
-                size += DataType.codec.oneSerializedSize(DataType.fromType(desc.partitionKeyTypes.get(i), version), version);
-
-            size += TrieWireUtil.sizeOfUnsignedVInt(desc.clusteringComponents.size());
-            for (int i = 0; i < desc.clusteringComponents.size(); i++)
-            {
-                ClusteringComponent cc = desc.clusteringComponents.get(i);
-                size += DataType.codec.oneSerializedSize(DataType.fromType(cc.baseType, version), version);
-                size += 1;
-            }
-
-            size += TrieWireUtil.sizeOfUnsignedVInt(desc.projectionSlots.size());
-            for (int i = 0; i < desc.projectionSlots.size(); i++)
-            {
-                ProjectionSlot slot = desc.projectionSlots.get(i);
-                size += 1;
-                if (slot.isKeyComponent())
-                    size += TrieWireUtil.sizeOfUnsignedVInt(slot.index);
-                if (slot.isComplex())
-                {
-                    size += 1;
-                    Pair<DataType, Object> dt = DataType.fromType(slot.cellPathType != null ? slot.cellPathType : Int32Type.instance, version);
-                    size += DataType.codec.oneSerializedSize(dt, version);
-                }
-            }
-            return size;
         }
     }
 }

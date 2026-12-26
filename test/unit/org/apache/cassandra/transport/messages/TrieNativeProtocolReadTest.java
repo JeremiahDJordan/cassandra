@@ -64,6 +64,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.service.reads.trie.RefCountedTrieBuffer;
 import org.apache.cassandra.transport.Connection;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Message;
@@ -255,21 +256,18 @@ public class TrieNativeProtocolReadTest extends CQLTester
             layoutBuf.release();
         }
 
-        ResultMessage.TrieRows.Segment seg1 = ResultMessage.TrieRows.Segment.builder()
-            .flags((byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION
-                           | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW
-                           | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_COLUMN_REMAP))
-            .rowCount(3)
-            .singlePartitionKey(ByteBufferUtil.bytes(42))
-            .staticColumnMap(new int[]{ 0 }, new int[]{ 2 })
-            .regularColumnMap(new int[]{ 0, 2 }, new int[]{ 3, 5 })
-            .liveTrie(new byte[]{ 1, 2, 3, 4, 5 })
-            .build();
-        ResultMessage.TrieRows.Segment seg2 = ResultMessage.TrieRows.Segment.builder()
-            .flags(ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED)
-            .rowCount(2)
-            .liveTrie(new byte[]{ 9, 8, 7 })
-            .build();
+        ResultMessage.TrieRows.Segment seg1 = new ResultMessage.TrieRows.Segment(
+            (byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION
+                    | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW
+                    | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_COLUMN_REMAP),
+            3,
+            ByteBufferUtil.bytes(42),
+            new int[][]{ { 0 }, { 2 } },
+            new int[][]{ { 0, 2 }, { 3, 5 } },
+            RefCountedTrieBuffer.wrapHeap(new byte[]{ 1, 2, 3, 4, 5 }),
+            null);
+        ResultMessage.TrieRows.Segment seg2 = new ResultMessage.TrieRows.Segment(ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED, 2, null, null, null,
+                                                                                 RefCountedTrieBuffer.wrapHeap(new byte[]{ 9, 8, 7 }), null);
 
         ResultSet.ResultMetadata rsMeta = new ResultSet.ResultMetadata(Arrays.asList(
             meta.partitionKeyColumns().get(0),

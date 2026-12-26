@@ -49,11 +49,8 @@ import org.apache.cassandra.db.rows.Cells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.RangeCursor;
-import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -153,112 +150,6 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
             return (!info.isEmpty() && del.deletes(info)) ? LivenessInfo.EMPTY : info;
         }
         return content;
-    }
-
-    /// Returns a lazy [RangeTrie] view over a partition trie's root deletion branch, or `null` if none exists.
-    @Nullable
-    public static RangeTrie<TrieTombstoneMarker> partitionDeletionBranch(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
-    {
-        if (partitionTrie == null || !partitionTrie.hasDeletionBranchAtRoot())
-            return null;
-        boolean hasBranch;
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> probe = partitionTrie.cursor(Direction.FORWARD))
-        {
-            long pos = probe.getPositionAndAssertFresh();
-            try (RangeCursor<TrieTombstoneMarker> dc = DeletionAwareCursor.deletionBranchCursor(probe, pos))
-            {
-                hasBranch = dc != null && !Cursor.isExhausted(dc.encodedPosition());
-            }
-        }
-        if (!hasBranch)
-            return null;
-
-        return dir -> {
-            DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partitionTrie.cursor(dir);
-            try
-            {
-                long pos = cursor.getPositionAndAssertFresh();
-                RangeCursor<TrieTombstoneMarker> dc = DeletionAwareCursor.deletionBranchCursor(cursor, pos);
-                if (dc == null)
-                {
-                    cursor.close();
-                    return RangeCursor.empty(dir, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                }
-                return new ClosingParentRangeCursor(dc, cursor);
-            }
-            catch (Throwable t)
-            {
-                cursor.close();
-                throw t;
-            }
-        };
-    }
-
-    private static final class ClosingParentRangeCursor implements RangeCursor<TrieTombstoneMarker>
-    {
-        private final RangeCursor<TrieTombstoneMarker> delegate;
-        private final DeletionAwareCursor<Object, TrieTombstoneMarker> parent;
-
-        ClosingParentRangeCursor(RangeCursor<TrieTombstoneMarker> delegate, DeletionAwareCursor<Object, TrieTombstoneMarker> parent)
-        {
-            this.delegate = delegate;
-            this.parent = parent;
-        }
-
-        @Override
-        public TrieTombstoneMarker state()
-        {
-            return delegate.state();
-        }
-
-        @Override
-        public RangeCursor<TrieTombstoneMarker> tailCursor(Direction direction)
-        {
-            return delegate.tailCursor(direction);
-        }
-
-        @Override
-        public long encodedPosition()
-        {
-            return delegate.encodedPosition();
-        }
-
-        @Override
-        public long advance()
-        {
-            return delegate.advance();
-        }
-
-        @Override
-        public long advanceMultiple(TransitionsReceiver receiver)
-        {
-            return delegate.advanceMultiple(receiver);
-        }
-
-        @Override
-        public long skipTo(long encodedSkipPosition)
-        {
-            return delegate.skipTo(encodedSkipPosition);
-        }
-
-        @Override
-        public ByteComparable.Version byteComparableVersion()
-        {
-            return delegate.byteComparableVersion();
-        }
-
-        @Override
-        public void close()
-        {
-            try
-            {
-                delegate.close();
-            }
-            finally
-            {
-                parent.close();
-            }
-        }
     }
 
     /// Computes a deterministic per-table schema UUID covering table ID, PK/clustering columns, regular/static columns

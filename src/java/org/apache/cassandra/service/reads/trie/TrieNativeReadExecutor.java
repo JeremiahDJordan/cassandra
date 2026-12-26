@@ -100,7 +100,7 @@ public final class TrieNativeReadExecutor
         if (plan.mode == TrieReadPlan.NativeMode.EMPTY)
         {
             return plan.returnsTrieRows
-                   ? new ResultMessage.TrieRows(resultMetadata(plan), plan.projection.layout, Collections.emptyList())
+                   ? new ResultMessage.TrieRows(resultMetadata(plan), plan.projection.layoutDescriptor(), Collections.emptyList())
                    : new ResultMessage.Rows(new ResultSet(resultMetadata(plan)));
         }
 
@@ -199,8 +199,6 @@ public final class TrieNativeReadExecutor
             if (readTracker != QueryInfoTracker.ReadTracker.NOOP)
                 reportRows(plan, rawSegments, readTracker);
 
-            int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projection.columns);
-
             // Wire TRIE_ROWS segments share the bytes of the raw TrieDataResponse segments; ROWS are encoded from them.
             TrieRowsEncoder encoder = null;
             if (plan.returnsTrieRows)
@@ -218,7 +216,7 @@ public final class TrieNativeReadExecutor
                     continue;
 
                 totalRows += rsp.rowCount;
-                totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
+                totalProjectedBytes += estimateProjectedSegmentBytes(rsp, plan.projection.duplicateFactor);
                 lastWithRows = rsp;
                 if (encoder == null)
                     wireSegments.add(buildWireSegment(plan.projection.columns, rsp, rowOrder));
@@ -254,7 +252,7 @@ public final class TrieNativeReadExecutor
             ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, plan.restrictions, plan.selection);
             if (encoder != null)
                 return new ResultMessage.Rows(new ResultSet(resultMetadata, encoder.build(rowOrder)));
-            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.projection.layout, wireSegments);
+            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.projection.layoutDescriptor(), wireSegments);
             returnedTrieRows = true;
             return result;
         }
@@ -613,27 +611,10 @@ public final class TrieNativeReadExecutor
 
                         if (remainingRows != DataLimits.NO_LIMIT && subRows > remainingRows)
                         {
-                            // Boundary sub-range exceeded remaining page/query limit: release trailing results and re-read
-                            // only this single boundary sub-range with the exact remaining row limit.
-                            res.release();
                             cancelRangeBatch(batch, b + 1);
-                            TrieReadPlan.RangeSubQueryPlan exactPlan = buildSubRangePlan(
-                                effectiveCmd, rangePlans.get(idx + b), (idx + b) == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
-                            TrieReadResult exactRes = TrieCoordinatorExecutor.executeRangeSubQuery(exactPlan, requestTime);
-                            if (exactRes == null)
-                            {
-                                releaseDataResponses(out);
-                                return null;
-                            }
-                            int exactRows = 0;
-                            for (int s = 0; s < exactRes.segments().size(); s++)
-                            {
-                                TrieReadResponse.TrieDataResponse seg = exactRes.segments().get(s);
-                                out.add(seg);
-                                exactRows += seg.rowCount;
-                            }
-                            batchRows += exactRows;
-                            remainingRows = Math.max(0, remainingRows - exactRows);
+                            out.add(firstRows(res, remainingRows, plan));
+                            batchRows += remainingRows;
+                            remainingRows = 0;
                             consumedSubRanges = b + 1;
                             break;
                         }
@@ -670,6 +651,19 @@ public final class TrieNativeReadExecutor
         }
     }
 
+    /// Returns the first rows of `result` in a response of their own and releases it.
+    private static TrieReadResponse.TrieDataResponse firstRows(TrieReadResult result, int count, TrieReadPlan.NativePlan plan)
+    {
+        try
+        {
+            return TrieRowWalk.firstRows(result.segments().get(0), count, result.command().selectsFullPartition(), plan.table.partitioner);
+        }
+        finally
+        {
+            result.release();
+        }
+    }
+
     private static TrieReadPlan.RangeSubQueryPlan buildSubRangePlan(PartitionRangeReadCommand effectiveCmd,
                                                                     ReplicaPlan.ForRangeRead rp,
                                                                     boolean isFirst,
@@ -701,7 +695,7 @@ public final class TrieNativeReadExecutor
     private static ResultSet.ResultMetadata resultMetadata(TrieReadPlan.NativePlan plan)
     {
         ResultSet.ResultMetadata metadata = plan.selection.getResultMetadata();
-        return plan.returnsTrieRows ? metadata.copyWithResultMetadataId(plan.projection.resultMetadataId) : metadata.copy();
+        return plan.returnsTrieRows ? metadata.copyWithResultMetadataId(plan.projection.resultMetadataId()) : metadata.copy();
     }
 
     private static void cancelSingleBatch(TrieCoordinatorExecutor.AsyncSinglePartitionRead[] batch, int fromIdx)
@@ -753,121 +747,96 @@ public final class TrieNativeReadExecutor
         }
     }
 
-    private static int computeDuplicateProjectionFactor(List<ColumnMetadata> projectedColumns)
-    {
-        int maxDup = 1;
-        int n = projectedColumns.size();
-        for (int i = 0; i < n; i++)
-        {
-            ColumnMetadata col = projectedColumns.get(i);
-            if (!col.isStatic() && !col.isRegular())
-                continue;
-            int hits = 1;
-            for (int j = i + 1; j < n; j++)
-            {
-                if (projectedColumns.get(j).equals(col))
-                    hits++;
-            }
-            if (hits > maxDup)
-                maxDup = hits;
-        }
-        return maxDup;
-    }
-
     private static ResultMessage.TrieRows.Segment buildWireSegment(List<ColumnMetadata> projectedColumns,
                                                                    TrieReadResponse.TrieDataResponse rsp,
                                                                    @Nullable int[] rowOrder)
     {
-        int n = projectedColumns.size();
-        int[] sTrieTmp = new int[n];
-        int[] sSlotTmp = new int[n];
-        int sCount = 0;
-        int sProjectedOrdinal = 0;
-        int[] rTrieTmp = new int[n];
-        int[] rSlotTmp = new int[n];
-        int rCount = 0;
-        int rProjectedOrdinal = 0;
-        boolean isIdentity = true;
-
-        for (int slot = 0; slot < n; slot++)
-        {
-            ColumnMetadata col = projectedColumns.get(slot);
-            if (col.isStatic())
-            {
-                int ordinal = sProjectedOrdinal++;
-                int trieId = rsp.columnIndex(col);
-                if (trieId >= 0)
-                {
-                    sTrieTmp[sCount] = trieId;
-                    sSlotTmp[sCount] = slot;
-                    sCount++;
-                    if (trieId != ordinal)
-                        isIdentity = false;
-                }
-                else
-                {
-                    isIdentity = false;
-                }
-            }
-            else if (col.isRegular())
-            {
-                int ordinal = rProjectedOrdinal++;
-                int trieId = rsp.columnIndex(col);
-                if (trieId >= 0)
-                {
-                    rTrieTmp[rCount] = trieId;
-                    rSlotTmp[rCount] = slot;
-                    rCount++;
-                    if (trieId != ordinal)
-                        isIdentity = false;
-                }
-                else
-                {
-                    isIdentity = false;
-                }
-            }
-        }
+        ColumnMap statics = ColumnMap.of(projectedColumns, true, rsp);
+        ColumnMap regulars = ColumnMap.of(projectedColumns, false, rsp);
+        boolean isIdentity = statics.isIdentity && regulars.isIdentity;
 
         byte segFlags = 0;
         if (rsp.isSinglePartition())
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION;
         if (rsp.isReversed())
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED;
-        if (sCount > 0 && (!rsp.isSinglePartition() || rsp.hasStaticRow()))
+        if (statics.count > 0 && (!rsp.isSinglePartition() || rsp.hasStaticRow()))
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW;
         if (rowOrder != null)
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
         if (!isIdentity)
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_COLUMN_REMAP;
 
-        ResultMessage.TrieRows.Segment.Builder builder = ResultMessage.TrieRows.Segment.builder()
-                                                                                       .flags(segFlags)
-                                                                                       .rowCount(rsp.rowCount)
-                                                                                       .singlePartitionKey(rsp.singlePartitionKey())
-                                                                                       .liveTrie(rsp.retainLiveTrieBuffer())
-                                                                                       .rowOrder(rowOrder);
-        if (!isIdentity)
+        return new ResultMessage.TrieRows.Segment(segFlags,
+                                                  rsp.rowCount,
+                                                  rsp.singlePartitionKey(),
+                                                  isIdentity ? null : statics.toWire(projectedColumns, rsp),
+                                                  isIdentity ? null : regulars.toWire(projectedColumns, rsp),
+                                                  rsp.retainLiveTrieBuffer(),
+                                                  rowOrder);
+    }
+
+    /// How many of the projected static or regular columns a response has, and whether each has the index in it that it has among
+    /// them.
+    private static final class ColumnMap
+    {
+        final boolean isStatic;
+        final int count;
+        final boolean isIdentity;
+
+        private ColumnMap(boolean isStatic, int count, boolean isIdentity)
         {
-            int[] sTrie = new int[sCount];
-            int[] sSlots = new int[sCount];
-            System.arraycopy(sTrieTmp, 0, sTrie, 0, sCount);
-            System.arraycopy(sSlotTmp, 0, sSlots, 0, sCount);
-
-            int[] rTrie = new int[rCount];
-            int[] rSlots = new int[rCount];
-            System.arraycopy(rTrieTmp, 0, rTrie, 0, rCount);
-            System.arraycopy(rSlotTmp, 0, rSlots, 0, rCount);
-
-            builder.staticColumnMap(sTrie, sSlots);
-            builder.regularColumnMap(rTrie, rSlots);
+            this.isStatic = isStatic;
+            this.count = count;
+            this.isIdentity = isIdentity;
         }
-        return builder.build();
+
+        static ColumnMap of(List<ColumnMetadata> projectedColumns, boolean isStatic, TrieReadResponse.TrieDataResponse rsp)
+        {
+            int ordinal = 0;
+            int count = 0;
+            boolean isIdentity = true;
+            for (int slot = 0; slot < projectedColumns.size(); slot++)
+            {
+                ColumnMetadata column = projectedColumns.get(slot);
+                if (!isIncluded(column, isStatic))
+                    continue;
+                int index = rsp.columnIndex(column);
+                if (index >= 0)
+                    count++;
+                isIdentity &= index == ordinal++;
+            }
+            return new ColumnMap(isStatic, count, isIdentity);
+        }
+
+        private static boolean isIncluded(ColumnMetadata column, boolean isStatic)
+        {
+            return isStatic ? column.isStatic() : column.isRegular();
+        }
+
+        /// The index in the response and the position in the results of each column that the response has.
+        int[][] toWire(List<ColumnMetadata> projectedColumns, TrieReadResponse.TrieDataResponse rsp)
+        {
+            int[] trieIndexes = new int[count];
+            int[] slots = new int[count];
+            int i = 0;
+            for (int slot = 0; slot < projectedColumns.size(); slot++)
+            {
+                ColumnMetadata column = projectedColumns.get(slot);
+                int index = isIncluded(column, isStatic) ? rsp.columnIndex(column) : -1;
+                if (index < 0)
+                    continue;
+                trieIndexes[i] = index;
+                slots[i++] = slot;
+            }
+            return new int[][]{ trieIndexes, slots };
+        }
     }
 
     private static long estimateProjectedSegmentBytes(TrieReadResponse.TrieDataResponse rsp, int dupFactor)
     {
         long base = Math.max(rsp.logicalLiveDataSize, rsp.liveTrieLength());
-        return base * Math.max(1, dupFactor);
+        return base * dupFactor;
     }
 
     private static void releaseDataResponses(@Nullable List<TrieReadResponse.TrieDataResponse> responses)

@@ -569,7 +569,7 @@ final class TrieSaiLocalReadExecutor
             if (lt.trackLocalReadSize)
                 lt.addLocalReadSize(ObjectSizes.sizeOnHeapOf(key.getKey()));
             int perPartitionAllowed = lt.limits.perPartitionRemainingFor(key);
-            if (perPartitionAllowed <= 0 || !lt.admitsRow(key, 0, perPartitionAllowed, false))
+            if (perPartitionAllowed <= 0 || !lt.admitsRow(key, 0, perPartitionAllowed))
                 return 0;
             ctx.maybeDelayForTesting();
 
@@ -578,11 +578,7 @@ final class TrieSaiLocalReadExecutor
             ctx.sink.put(null, rowFullPrefix, rowFullPrefix.length, row.liveness, false);
             ctx.emitPendingCells(rowFullPrefix, row.emitCells, false);
 
-            long rowLogicalBytes = lt.clusteringDataSize(row.rowPath, row.rowPath.length) + row.liveness.dataSize() + row.emitCellBytes;
-            lt.rowCount++;
-            lt.logicalLiveDataSize += rowLogicalBytes;
-            lt.addLocalReadSize(rowLogicalBytes);
-            lt.setLastClustering(key, row.rowPath, row.rowPath.length);
+            lt.countRow(key, row.rowPath, row.rowPath.length, row.liveness.dataSize() + row.emitCellBytes, 0);
             lt.limitReachedAfterRow(key, 1, perPartitionAllowed);
             return 1;
         }

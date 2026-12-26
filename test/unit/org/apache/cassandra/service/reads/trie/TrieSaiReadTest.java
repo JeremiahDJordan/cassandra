@@ -495,7 +495,7 @@ public class TrieSaiReadTest extends SAITester
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 0, 1, 3 }))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Arrays.asList(segment(2, new int[]{ 1, 0 }), segment(1, null))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(
-            ResultMessage.TrieRows.Segment.builder().flags((byte) 0x20).rowCount(1).liveTrie(new byte[]{ 0 }).build())));
+            new ResultMessage.TrieRows.Segment((byte) 0x20, 1, null, null, null, RefCountedTrieBuffer.wrapHeap(new byte[]{ 0 }), null))));
 
         ByteBuf truncated = Unpooled.buffer();
         try
@@ -833,12 +833,7 @@ public class TrieSaiReadTest extends SAITester
     private static ResultMessage.TrieRows.Segment segment(int rowCount, int[] rowOrder)
     {
         byte flags = rowOrder == null ? 0 : ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
-        return ResultMessage.TrieRows.Segment.builder()
-                                             .flags(flags)
-                                             .rowCount(rowCount)
-                                             .liveTrie(new byte[]{ 0 })
-                                             .rowOrder(rowOrder)
-                                             .build();
+        return new ResultMessage.TrieRows.Segment(flags, rowCount, null, null, null, RefCountedTrieBuffer.wrapHeap(new byte[]{ 0 }), rowOrder);
     }
 
     private static ResultMessage.TrieRows roundTrip(ResultMessage.TrieRows message)

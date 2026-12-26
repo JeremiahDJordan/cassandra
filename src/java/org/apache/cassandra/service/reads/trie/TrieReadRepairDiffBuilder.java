@@ -145,9 +145,8 @@ final class TrieReadRepairDiffBuilder
         for (int i = 0; i < rm.cells.size(); i++)
         {
             CellMerge cm = rm.cells.get(i);
-            byte[] fullCellPath = TrieReadMergeResolver.concat(rm.clusteringPath, cm.relCellPath);
-            byte[] fullComplexColPath = cm.complexColPath != null ? TrieReadMergeResolver.concat(rm.clusteringPath, cm.complexColPath) : null;
-
+            byte[] fullCellPath = null;
+            byte[] fullComplexColPath = null;
             if (cm.isDeleted())
             {
                 if (!cm.queried
@@ -161,6 +160,11 @@ final class TrieReadRepairDiffBuilder
                 {
                     if (cm.returnedBy(r) != null)
                     {
+                        if (fullCellPath == null)
+                        {
+                            fullCellPath = cellPath(rm, cm);
+                            fullComplexColPath = complexColumnPath(rm, cm);
+                        }
                         applyDeletionToBuilderClipped(repair.builderFor(replicaStates.get(r).replica, dk),
                                                       dk, rm.clusteringPath, fullCellPath, fullComplexColPath, cm.maxDeletion);
                     }
@@ -173,6 +177,8 @@ final class TrieReadRepairDiffBuilder
                 for (int r = 0; r < replicaStates.size(); r++)
                 {
                     CellData<?, ?> rCell = cm.returnedBy(r);
+                    if (rCell == winner)
+                        continue;
                     if (rCell == null
                         || rCell.timestamp() != winner.timestamp()
                         || rCell.ttl() != winner.ttl()
@@ -181,13 +187,28 @@ final class TrieReadRepairDiffBuilder
                     {
                         // The merged cell's value is a slice of a response buffer, released before the repair is sent.
                         if (copy == null)
+                        {
                             copy = new BufferCellData(ByteBufferUtil.clone(winner.buffer()), winner.timestamp(), winner.localDeletionTime(), winner.ttl(), winner.isCounterCell());
+                            fullCellPath = cellPath(rm, cm);
+                            fullComplexColPath = complexColumnPath(rm, cm);
+                        }
                         repair.builderFor(replicaStates.get(r).replica, dk)
                               .addCellData(rm.clusteringPath, fullCellPath, fullComplexColPath, copy);
                     }
                 }
             }
         }
+    }
+
+    private static byte[] cellPath(RowMerge row, CellMerge cell)
+    {
+        return TrieReadMergeResolver.concat(row.clusteringPath, cell.relCellPath);
+    }
+
+    @Nullable
+    private static byte[] complexColumnPath(RowMerge row, CellMerge cell)
+    {
+        return cell.complexColPath != null ? TrieReadMergeResolver.concat(row.clusteringPath, cell.complexColPath) : null;
     }
 
     private void repairExactDeletionTrieMarkers(int srcIdx, ReplicaChunk chunk)

@@ -50,6 +50,7 @@ final class TrieDeletionSummaryBuilder
     private static final byte[] STATIC_ROW_START = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH);
     static final byte[] STATIC_ROW_END = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.BOTTOM_PATH);
     private static final int ESTIMATED_MARKER_WIRE_BYTES = 32;
+    private static final int ESTIMATED_ENTRY_WIRE_BYTES = 24;
     /// Listing more markers than this costs more than it saves when the sources of a partition are merged.
     private static final int MAX_LISTED_MARKERS = 256;
 
@@ -94,49 +95,35 @@ final class TrieDeletionSummaryBuilder
         this.describesDeletions = describesDeletions;
     }
 
-    /// Counts a deleted or expired cell, and lists it if `isListed` is set.
-    void recordOmittedCell(byte[] fullCellPath, CellData<?, ?> cell, boolean isListed)
+    /// Counts a deleted or expired cell. Returns whether it is to be given to [#addOmittedCell], which can still leave it out.
+    boolean countOmittedCell(long localDeletionTime, boolean isListed)
     {
-        if (cell.isTombstone())
-        {
-            recordCellDeletion(fullCellPath, cell.timestamp(), cell.localDeletionTime(), isListed);
-            return;
-        }
         limitTracker.countVisitedTombstone();
-        if (cell.localDeletionTime() < purgeBefore || !describesDeletions || !isListed)
+        return localDeletionTime >= purgeBefore && describesDeletions && isListed && exactMode;
+    }
+
+    /// Adds a deleted or expired cell whose key is `prefix || path[0, pathLength)`.
+    void addOmittedCell(byte[] prefix, byte[] path, int pathLength, CellData<?, ?> cell)
+    {
+        boolean isTombstone = cell.isTombstone();
+        if (!consumeExactBudget(ESTIMATED_ENTRY_WIRE_BYTES + prefix.length + pathLength + (isTombstone ? 0L : cell.valueSize())))
             return;
-        recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
-            fullCellPath,
-            TrieReadResponse.OMITTED_EXPIRED_CELL,
+        exactOmittedEntries.add(new TrieReadResponse.OmittedLiveEntry(
+            TrieReadMergeResolver.concat(prefix, path, pathLength),
+            isTombstone ? TrieReadResponse.OMITTED_CELL_TOMBSTONE : TrieReadResponse.OMITTED_EXPIRED_CELL,
             cell.timestamp(),
             cell.localDeletionTime(),
-            cell.ttl(),
-            ByteBufferUtil.clone(cell.buffer())));
+            isTombstone ? CellData.NO_TTL : cell.ttl(),
+            isTombstone ? null : ByteBufferUtil.clone(cell.buffer())));
     }
 
-    /// Records the deletion of a cell. Compacted sstables have it in the deletion branch, others and memtables as a cell,
-    /// so it must not show in the summary where it is from.
-    private void recordCellDeletion(byte[] fullCellPath, long timestamp, long localDeletionTime, boolean isListed)
+    /// Counts the expired liveness of the row with the key `prefix || path[0, pathLength)`, and adds it.
+    void recordOmittedLiveness(byte[] prefix, byte[] path, int pathLength, LivenessInfo liveness)
     {
-        limitTracker.countVisitedTombstone();
-        if (localDeletionTime < purgeBefore || !describesDeletions || !isListed)
+        if (!countOmittedCell(liveness.localExpirationTime(), true) || !consumeExactBudget(ESTIMATED_ENTRY_WIRE_BYTES + prefix.length + pathLength))
             return;
-        recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
-            fullCellPath,
-            TrieReadResponse.OMITTED_CELL_TOMBSTONE,
-            timestamp,
-            localDeletionTime,
-            CellData.NO_TTL,
-            null));
-    }
-
-    void recordOmittedLiveness(byte[] rowFullPrefix, LivenessInfo liveness)
-    {
-        limitTracker.countVisitedTombstone();
-        if (liveness.localExpirationTime() < purgeBefore || !describesDeletions)
-            return;
-        recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
-            rowFullPrefix,
+        exactOmittedEntries.add(new TrieReadResponse.OmittedLiveEntry(
+            TrieReadMergeResolver.concat(prefix, path, pathLength),
             TrieReadResponse.OMITTED_EXPIRED_LIVENESS,
             liveness.timestamp(),
             liveness.localExpirationTime(),
@@ -144,19 +131,20 @@ final class TrieDeletionSummaryBuilder
             null));
     }
 
-    private void recordOmittedEntry(TrieReadResponse.OmittedLiveEntry entry)
+    /// Records the deletion of a cell in the deletion branch. Compacted sstables have it there, others and memtables as a cell, so
+    /// it must not show in the summary where it is from.
+    private void recordCellDeletion(byte[] pkPrefix, byte[] path, TrieTombstoneMarker.Covering deletion)
     {
-        if (!exactMode)
+        byte[] prefix = singlePartition ? EMPTY_BYTES : pkPrefix;
+        if (!countOmittedCell(deletion.localDeletionTime(), true) || !consumeExactBudget(ESTIMATED_ENTRY_WIRE_BYTES + prefix.length + path.length))
             return;
-        int estBytes = 24 + entry.keyPath.length + (entry.valueBytes != null ? entry.valueBytes.remaining() : 0);
-        if (exactEntryCount + 1 > exactMaxEntries || exactEstimatedBytes + estBytes > exactMaxBytes)
-        {
-            switchToSummarized();
-            return;
-        }
-        exactOmittedEntries.add(entry);
-        exactEntryCount++;
-        exactEstimatedBytes += estBytes;
+        exactOmittedEntries.add(new TrieReadResponse.OmittedLiveEntry(
+            TrieReadMergeResolver.concat(prefix, path),
+            TrieReadResponse.OMITTED_CELL_TOMBSTONE,
+            deletion.markedForDeleteAt(),
+            deletion.localDeletionTime(),
+            CellData.NO_TTL,
+            null));
     }
 
     /// Whether the partition with the given sources has few enough deletion markers to list them all. A deletion has up to
@@ -349,7 +337,7 @@ final class TrieDeletionSummaryBuilder
         if (point != null && point.deletionKind() == TrieTombstoneMarker.Kind.CELL)
         {
             if (isPathListed.test(path) && !isIrrelevant(point))
-                recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime(), true);
+                recordCellDeletion(pkPrefix, path, point);
             return exactMode;
         }
 
@@ -421,8 +409,10 @@ final class TrieDeletionSummaryBuilder
         return true;
     }
 
-    private boolean consumeExactBudget(int estBytes)
+    private boolean consumeExactBudget(long estBytes)
     {
+        if (!exactMode)
+            return false;
         if (exactEntryCount + 1 > exactMaxEntries || exactEstimatedBytes + estBytes > exactMaxBytes)
         {
             switchToSummarized();

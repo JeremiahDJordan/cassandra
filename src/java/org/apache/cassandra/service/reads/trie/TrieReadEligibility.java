@@ -28,16 +28,10 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
-import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteType;
 import org.apache.cassandra.db.marshal.BytesType;
-import org.apache.cassandra.db.marshal.CollectionType;
-import org.apache.cassandra.db.marshal.DecimalType;
-import org.apache.cassandra.db.marshal.DoubleType;
-import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -46,10 +40,8 @@ import org.apache.cassandra.db.marshal.SimpleDateType;
 import org.apache.cassandra.db.marshal.TimeType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
-import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
-import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -77,19 +69,22 @@ public final class TrieReadEligibility
                                      ReplicaPlan.ForRead<?, ?> replicaPlan,
                                      boolean trackRepairedStatus)
     {
-        if (!DatabaseDescriptor.isTrieReadPathEnabled())
-            return false;
+        return DatabaseDescriptor.isTrieReadPathEnabled()
+               && isCommandEligible(command)
+               && isReplicaPlanEligible(command, replicaPlan, trackRepairedStatus)
+               && isTableEligible(command.metadata());
+    }
+
+    /// The part of [#isEligible] that depends on the replicas, for the plans of a query whose command and table were checked.
+    static boolean isReplicaPlanEligible(ReadCommand command, ReplicaPlan.ForRead<?, ?> replicaPlan, boolean trackRepairedStatus)
+    {
         if (trackRepairedStatus)
-            return false;
-        if (!isCommandEligible(command))
             return false;
         // Filtered reads from several replicas need replica filtering protection, which the trie path does not have.
         if (command.indexQueryPlan() != null && !command.isTopK()
             && (replicaPlan.contacts().size() != 1 || replicaPlan.readQuorum() != 1))
             return false;
-        if (!allReplicasEligible(replicaPlan.readCandidates()))
-            return false;
-        return isTableEligible(command.metadata());
+        return allReplicasEligible(replicaPlan.readCandidates());
     }
 
     public static boolean isCommandEligible(ReadCommand command)
@@ -248,8 +243,6 @@ public final class TrieReadEligibility
     private static boolean isExactOss50KeyType(AbstractType<?> type)
     {
         AbstractType<?> t = type instanceof ReversedType ? ((ReversedType<?>) type).baseType : type;
-        if (canonicalizesInOss50(t))
-            return false;
         return t instanceof AsciiType
                || t instanceof UTF8Type
                || t instanceof BytesType
@@ -263,27 +256,5 @@ public final class TrieReadEligibility
                || t instanceof UUIDType
                || t instanceof TimeUUIDType
                || t instanceof InetAddressType;
-    }
-
-    private static boolean canonicalizesInOss50(AbstractType<?> type)
-    {
-        AbstractType<?> t = type instanceof ReversedType ? ((ReversedType<?>) type).baseType : type;
-        if (t instanceof DecimalType
-            || t instanceof IntegerType
-            || t instanceof FloatType
-            || t instanceof DoubleType
-            || t instanceof BooleanType
-            || t instanceof TupleType
-            || t instanceof UserType
-            || (t instanceof CollectionType && !t.isMultiCell()))
-        {
-            return true;
-        }
-        for (AbstractType<?> sub : t.subTypes())
-        {
-            if (canonicalizesInOss50(sub))
-                return true;
-        }
-        return false;
     }
 }

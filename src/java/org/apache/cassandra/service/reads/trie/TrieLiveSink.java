@@ -31,11 +31,11 @@ import com.dynatrace.hash4j.hashing.HashValue128;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
@@ -43,6 +43,7 @@ import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.io.sstable.format.trie.LivePartitionCopy;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -73,19 +74,10 @@ abstract class TrieLiveSink implements AutoCloseable
         }
     }
 
+    private static final int INITIAL_BUFFER_CAPACITY = 4096;
+
     boolean suppressed;
     boolean hasAnyOutput;
-
-    static int initialBufferCapacity(ReadCommand command)
-    {
-        int bytesLimit = command.limits().bytes();
-        if (bytesLimit != DataLimits.NO_LIMIT)
-            return Math.min(64 * 1024, Math.max(4096, bytesLimit));
-        int rowLimit = command.limits().count();
-        if (rowLimit == DataLimits.NO_LIMIT)
-            return 16 * 1024;
-        return Math.min(64 * 1024, Math.max(4096, rowLimit * 256));
-    }
 
     static TrieLiveSink create(ReadCommand command,
                                TableMetadata meta,
@@ -120,12 +112,6 @@ abstract class TrieLiveSink implements AutoCloseable
         return false;
     }
 
-    /// True if this sink accepts [PackedCells] at the path of a column. The others are to be given a marker and each cell.
-    boolean acceptsPackedCells()
-    {
-        return false;
-    }
-
     /// Tells the sink the liveness of a row whose cells are put before it.
     void startRow(LivenessInfo liveness)
     {
@@ -138,6 +124,17 @@ abstract class TrieLiveSink implements AutoCloseable
     }
 
     abstract void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf);
+
+    /// Adds the cells of `column` at its path.
+    void putPackedCells(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, PackedCells cells, ColumnMetadata column)
+    {
+        put(prefix, keyBytes, keyLen, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
+        for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+        {
+            byte[] cellPath = TrieReadMergeResolver.concat(keyBytes, keyLen, PackedCells.triePath(column, cell.pathSlice()));
+            put(prefix, cellPath, cellPath.length, cell.cell(), true);
+        }
+    }
 
     void putRaw(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, ByteBuffer raw, boolean isLeaf)
     {
@@ -181,13 +178,12 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        boolean acceptsPackedCells()
+        void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
-            return true;
         }
 
         @Override
-        void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
+        void putPackedCells(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, PackedCells cells, ColumnMetadata column)
         {
         }
 
@@ -239,6 +235,13 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
+        void putPackedCells(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, PackedCells cells, ColumnMetadata column)
+        {
+            if (!suppressed)
+                digest.addPackedCells(prefix, keyBytes, keyLen, cells, column);
+        }
+
+        @Override
         FinishedTrie finishData()
         {
             throw new IllegalStateException("DigestSink cannot build a data response");
@@ -257,7 +260,8 @@ abstract class TrieLiveSink implements AutoCloseable
         private final TableMetadata meta;
         private final EncodingStats streamingStats;
         private final Direction direction;
-        private final TrieTableSerDe.ContentSerDe serDe;
+        @Nullable
+        private TrieTableSerDe.ContentSerDe serDe;
         @Nullable
         private PooledDirectDataOutputBuffer out;
         @Nullable
@@ -272,15 +276,20 @@ abstract class TrieLiveSink implements AutoCloseable
             this.meta = meta;
             this.streamingStats = streamingStats;
             this.direction = direction;
-            SerializationHeader header = new SerializationHeader(false, meta, meta.regularAndStaticColumns(), streamingStats);
-            this.serDe = new TrieTableSerDe.ContentSerDe(header);
+        }
+
+        private TrieTableSerDe.ContentSerDe serDe()
+        {
+            if (serDe == null)
+                serDe = new TrieTableSerDe.ContentSerDe(new SerializationHeader(false, meta, meta.regularAndStaticColumns(), streamingStats));
+            return serDe;
         }
 
         /// The output is taken from the buffer pool when there is something to write.
         private ForwardOnDiskTrieWriter<Object> writer()
         {
             if (writer == null)
-                openWriter(initialBufferCapacity(command));
+                openWriter(INITIAL_BUFFER_CAPACITY);
             return writer;
         }
 
@@ -289,7 +298,7 @@ abstract class TrieLiveSink implements AutoCloseable
             PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(capacity);
             try
             {
-                writer = new ForwardOnDiskTrieWriter<>(buffer, serDe, direction);
+                writer = new ForwardOnDiskTrieWriter<>(buffer, serDe(), direction);
             }
             catch (Throwable t)
             {
@@ -307,7 +316,7 @@ abstract class TrieLiveSink implements AutoCloseable
             // The payload of the root is followed by its length and the type of the node.
             long length = copy.length() + root.remaining() + 2;
             if (writer == null)
-                openWriter(Math.toIntExact(pkPrefix.length == 0 ? length : Math.max(initialBufferCapacity(command), 2 * length)));
+                openWriter(Math.toIntExact(pkPrefix.length == 0 ? length : Math.max(INITIAL_BUFFER_CAPACITY, 2 * length)));
             writer.addBranch(pkPrefix, pkPrefix.length, root, copy);
         }
 
@@ -324,12 +333,6 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        boolean acceptsPackedCells()
-        {
-            return true;
-        }
-
-        @Override
         boolean isReverseStreaming()
         {
             return direction == Direction.REVERSE;
@@ -338,7 +341,7 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void startRow(LivenessInfo liveness)
         {
-            serDe.startBranch(liveness);
+            serDe().startBranch(liveness);
         }
 
         @Override
@@ -375,6 +378,12 @@ abstract class TrieLiveSink implements AutoCloseable
             {
                 throw new IllegalStateException("Failed to serialize live trie response", e);
             }
+        }
+
+        @Override
+        void putPackedCells(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, PackedCells cells, ColumnMetadata column)
+        {
+            put(prefix, keyBytes, keyLen, cells, true);
         }
 
         @Override
@@ -448,13 +457,7 @@ abstract class TrieLiveSink implements AutoCloseable
             if (value instanceof CellData)
             {
                 CellData<?, ?> cell = (CellData<?, ?>) value;
-                if (cell.timestamp() < streamingStats.minTimestamp)
-                    return false;
-                if (cell.isExpiring() && cell.ttl() < streamingStats.minTTL)
-                    return false;
-                if (cell.isExpiring() || cell.isTombstone())
-                    return fitsDeletionTime(cell.localDeletionTime());
-                return true;
+                return fitsStreamingStats(cell.timestamp(), cell.isTombstone(), cell.ttl(), cell.localDeletionTime());
             }
             if (value instanceof PackedCells)
             {
@@ -463,27 +466,26 @@ abstract class TrieLiveSink implements AutoCloseable
                     return fitsStreamingStats(cells.onlyRowTimes());
                 for (PackedCells.Reader cell = cells.reader(); cell.next(); )
                 {
-                    if (!fitsStreamingStats(cell.cell()))
+                    if (!fitsStreamingStats(cell.timestamp, cell.isTombstone, cell.ttl, cell.localDeletionTime))
                         return false;
                 }
                 return true;
             }
-            if (value instanceof LivenessInfo)
+            if (value instanceof LivenessInfo && !((LivenessInfo) value).isEmpty())
             {
                 LivenessInfo info = (LivenessInfo) value;
-                if (info.isEmpty())
-                    return true;
-                if (info.timestamp() < streamingStats.minTimestamp)
-                    return false;
-                if (info.isExpiring() && info.ttl() < streamingStats.minTTL)
-                    return false;
-                return !info.isExpiring() || fitsDeletionTime(info.localExpirationTime());
+                return fitsStreamingStats(info.timestamp(), false, info.ttl(), info.localExpirationTime());
             }
             return true;
         }
 
-        private boolean fitsDeletionTime(long localDeletionTime)
+        private boolean fitsStreamingStats(long timestamp, boolean isTombstone, int ttl, long localDeletionTime)
         {
+            boolean isExpiring = !isTombstone && ttl != CellData.NO_TTL;
+            if (timestamp < streamingStats.minTimestamp || (isExpiring && ttl < streamingStats.minTTL))
+                return false;
+            if (!isExpiring && !isTombstone)
+                return true;
             long delta = localDeletionTime - streamingStats.minLocalDeletionTime;
             return delta >= 0 && delta <= Integer.MAX_VALUE;
         }
@@ -501,7 +503,7 @@ abstract class TrieLiveSink implements AutoCloseable
                 if (root > 0)
                 {
                     // Cells that were put before their row come first here, and find its times in the serializer.
-                    OnDiskTrie<Object> written = OnDiskTrie.open(co.buffer(), serDe, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
+                    OnDiskTrie<Object> written = OnDiskTrie.open(co.buffer(), serDe(), TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
                     for (Map.Entry<ByteComparable.Preencoded, Object> entry : written.entrySet())
                     {
                         byte[] key = entry.getKey().asByteComparableArray(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
@@ -659,7 +661,7 @@ abstract class TrieLiveSink implements AutoCloseable
             EncodingStats stats = collector.get();
             SerializationHeader header = new SerializationHeader(false, meta, meta.regularAndStaticColumns(), stats);
             TrieTableSerDe.ContentSerDe serDe = new TrieTableSerDe.ContentSerDe(header);
-            try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(initialBufferCapacity(command));
+            try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(INITIAL_BUFFER_CAPACITY);
                  ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, serDe))
             {
                 for (int i = 0; i < sorted.size(); i++)

@@ -113,6 +113,13 @@ public final class TrieCellCodec
             in.readUnsignedVInt();
     }
 
+    /// The size of the liveness in a payload that starts with the unsigned byte `header`, as [LivenessInfo#dataSize] has it.
+    public static int livenessDataSize(int header)
+    {
+        boolean isExpiring = type(header) == TYPE_LIVENESS && (header & IS_EXPIRING) != 0;
+        return isExpiring ? Long.BYTES + Integer.BYTES + Long.BYTES : Long.BYTES;
+    }
+
     static int timeCount(int header)
     {
         if ((header & HAS_TIMES) != 0)

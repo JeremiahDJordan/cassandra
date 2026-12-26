@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.util.Collections;
 import java.util.List;
 import javax.annotation.Nullable;
 
@@ -28,18 +29,37 @@ import org.apache.cassandra.utils.MD5Digest;
 /// What the results of a selection of plain columns have in common, which a [Selection] keeps for its next executions.
 public final class TrieProjection
 {
+    private final TableMetadata table;
+    @Nullable
+    private final MD5Digest selectionMetadataId;
     final List<ColumnMetadata> columns;
-    /// The layout of `TRIE_ROWS` results and the id of their metadata, or null if they cannot be returned in that format.
+    /// How often the column is selected that is selected most often.
+    final int duplicateFactor;
+    /// Null until it is needed, as only `TRIE_ROWS` results have a layout.
     @Nullable
-    final TrieLayoutDescriptor layout;
-    @Nullable
-    final MD5Digest resultMetadataId;
+    private volatile Layout layout;
 
-    private TrieProjection(List<ColumnMetadata> columns, @Nullable TrieLayoutDescriptor layout, @Nullable MD5Digest resultMetadataId)
+    /// The layout of `TRIE_ROWS` results and the id of their metadata, or nulls if they cannot be returned in that format.
+    private static final class Layout
     {
+        @Nullable
+        final TrieLayoutDescriptor descriptor;
+        @Nullable
+        final MD5Digest resultMetadataId;
+
+        Layout(@Nullable TrieLayoutDescriptor descriptor, @Nullable MD5Digest resultMetadataId)
+        {
+            this.descriptor = descriptor;
+            this.resultMetadataId = resultMetadataId;
+        }
+    }
+
+    private TrieProjection(TableMetadata table, List<ColumnMetadata> columns, @Nullable MD5Digest selectionMetadataId)
+    {
+        this.table = table;
         this.columns = columns;
-        this.layout = layout;
-        this.resultMetadataId = resultMetadataId;
+        this.selectionMetadataId = selectionMetadataId;
+        this.duplicateFactor = computeDuplicateFactor(columns);
     }
 
     /// Returns null if the selection is not one of plain columns.
@@ -47,11 +67,46 @@ public final class TrieProjection
     public static TrieProjection of(TableMetadata table, Selection selection)
     {
         List<ColumnMetadata> columns = selection.tryExtractPlainProjectedColumns();
-        if (columns == null)
-            return null;
-        TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, columns);
-        if (layout == null)
-            return new TrieProjection(columns, null, null);
-        return new TrieProjection(columns, layout, layout.computeResultMetadataId(selection.getResultMetadata().getResultMetadataId()));
+        return columns == null ? null : new TrieProjection(table, columns, selection.getResultMetadata().getResultMetadataId());
+    }
+
+    private Layout layout()
+    {
+        Layout current = layout;
+        if (current == null)
+        {
+            TrieLayoutDescriptor descriptor = TrieReadEligibility.hasExactOss50KeyTypes(table) ? TrieLayoutDescriptor.from(table, columns) : null;
+            layout = current = new Layout(descriptor, descriptor == null ? null : descriptor.computeResultMetadataId(selectionMetadataId));
+        }
+        return current;
+    }
+
+    boolean canReturnTrieRows()
+    {
+        return layout().descriptor != null;
+    }
+
+    @Nullable
+    TrieLayoutDescriptor layoutDescriptor()
+    {
+        return layout().descriptor;
+    }
+
+    @Nullable
+    MD5Digest resultMetadataId()
+    {
+        return layout().resultMetadataId;
+    }
+
+    private static int computeDuplicateFactor(List<ColumnMetadata> columns)
+    {
+        int factor = 1;
+        for (int i = 0; i < columns.size(); i++)
+        {
+            ColumnMetadata column = columns.get(i);
+            if (column.isStatic() || column.isRegular())
+                factor = Math.max(factor, Collections.frequency(columns, column));
+        }
+        return factor;
     }
 }

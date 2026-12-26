@@ -541,8 +541,7 @@ public final class TrieCoordinatorExecutor
                 plan.consistencyLevel,
                 requestTime,
                 allData,
-                (replica, followUp, remNanos) -> sendSingleRequest(replica, followUp, Verb.TRIE_READ_REQ, plan.consistencyLevel, 1,
-                                                                   requestTime, Clock.Global.nanoTime() + remNanos));
+                (replica, followUp, remNanos) -> startFollowUp(replica, followUp, plan.consistencyLevel, requestTime, remNanos));
             if (!deferRepair && resolved.pendingRepair != null)
             {
                 try
@@ -698,14 +697,7 @@ public final class TrieCoordinatorExecutor
                 cl,
                 requestTime,
                 dataList,
-                (replica, followUp, remNanos) -> sendSingleRequest(
-                    replica,
-                    followUp,
-                    followUp.isSinglePartitionRead() ? Verb.TRIE_READ_REQ : Verb.TRIE_RANGE_REQ,
-                    cl,
-                    1,
-                    requestTime,
-                    Clock.Global.nanoTime() + remNanos));
+                (replica, followUp, remNanos) -> startFollowUp(replica, followUp, cl, requestTime, remNanos));
             if (resolved.pendingRepair != null)
             {
                 try
@@ -748,6 +740,33 @@ public final class TrieCoordinatorExecutor
                                                                    (TrieReadResponse.TrieDataResponse) result.responses[i]));
         }
         return TrieTopKResolver.resolve(command, cl, requestTime, responses);
+    }
+
+    private static TrieDataResolver.FollowUpRead startFollowUp(Replica target,
+                                                               ReadCommand command,
+                                                               ConsistencyLevel cl,
+                                                               Dispatcher.RequestTime requestTime,
+                                                               long remainingNanos)
+    {
+        TrieReadRequest req = TrieReadRequest.simple(Collections.singletonList(target),
+                                                     Collections.singletonList(command),
+                                                     command.isSinglePartitionRead() ? Verb.TRIE_READ_REQ : Verb.TRIE_RANGE_REQ,
+                                                     cl, 1, ResponseUse.MERGED, command, requestTime, Clock.Global.nanoTime() + remainingNanos);
+        req.start(true);
+        return new TrieDataResolver.FollowUpRead()
+        {
+            @Override
+            public TrieReadResponse.TrieDataResponse await()
+            {
+                return (TrieReadResponse.TrieDataResponse) req.await().responses[0];
+            }
+
+            @Override
+            public void cancel()
+            {
+                req.cancelAndRelease();
+            }
+        };
     }
 
     private static TrieReadResponse.TrieDataResponse sendSingleRequest(Replica target,
