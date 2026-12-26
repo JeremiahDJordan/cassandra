@@ -66,6 +66,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MergeIterator;
 import org.apache.cassandra.utils.Reducer;
 import org.apache.cassandra.utils.Simulate;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -122,6 +123,9 @@ public class Journal<K, V>
     private final AtomicReference<Segments<K, V>> segments = new AtomicReference<>();
 
     private volatile State state = State.UNINITIALIZED;
+
+    // of a completed segment, which stays active then
+    private volatile Throwable closeFailure;
     private static final AtomicReferenceFieldUpdater<Journal, State> stateUpdater = AtomicReferenceFieldUpdater.newUpdater(Journal.class, State.class, "state");
 
     private final WaitQueue segmentPrepared = newWaitQueue();
@@ -357,23 +361,29 @@ public class Journal<K, V>
 
         // ensure prompt shutdown, though the above state change suffices semantically
         allocator.shutdown();
-        wakeAllocator();
-        discardAvailableSegment();
-        segmentPrepared.signalAll(); // Wake up all threads waiting on the new segment
-
         compactor.shutdown();
-        compactor.awaitQuiescence();
+        Descriptor lastSegment;
+        try
+        {
+            wakeAllocator();
+            discardAvailableSegment();
+            segmentPrepared.signalAll(); // Wake up all threads waiting on the new segment
 
-        currentSegment.discardUnusedTail();
-        flusher.requestExtraFlush();
+            compactor.awaitQuiescence();
 
-        Descriptor lastSegment = finaliseSegments(); // this flushes any pending writes
+            currentSegment.discardUnusedTail();
+            flusher.requestExtraFlush();
 
-        flusher.shutdown();
-        logger.debug("Shutting down " + releaser + " and " + closer);
-        releaser.shutdown();
-        closer.shutdown();
-        metrics.deregister();
+            lastSegment = finaliseSegments(); // this flushes any pending writes
+        }
+        finally
+        {
+            flusher.shutdown();
+            logger.debug("Shutting down " + releaser + " and " + closer);
+            releaser.shutdown();
+            closer.shutdown();
+            metrics.deregister();
+        }
         Invariants.require(stateUpdater.compareAndSet(this, State.STOPPING, State.STOPPED_READABLE),
                            "Unexpected journal state after stopping", state);
         return lastSegment;
@@ -767,19 +777,32 @@ public class Journal<K, V>
         Segments<K, V> segments = swapSegments(ignore -> Segments.none());
 
         List<Segment<K, V>> all = segments.allSorted(false);
+        Throwable failure = null;
         for (Segment<K, V> segment : all)
         {
-            if (segment.isActive())
-                ((ActiveSegment<K, V>) segment).closeAndIfEmptyDiscard(this);
-            else
-                segment.close(this);
+            try
+            {
+                if (segment.isActive())
+                    ((ActiveSegment<K, V>) segment).closeAndIfEmptyDiscard(this);
+                else
+                    segment.close(this);
+            }
+            catch (Throwable t)
+            {
+                failure = Throwables.merge(failure, t);
+            }
         }
+        Throwables.maybeFail(failure);
     }
 
     private Descriptor finaliseSegments()
     {
         while (true)
         {
+            Throwable failure = closeFailure;
+            if (failure != null)
+                throw new IllegalStateException("Journal " + name + " can't be stopped cleanly, as a segment could not be closed", failure);
+
             ActiveSegment<K, V> oldestActive = oldestActiveSegment();
             oldestActive.discardUnusedTail();
             flusher.awaitFsync(oldestActive, oldestActive.writtenToAtLeast());
@@ -914,12 +937,20 @@ public class Journal<K, V>
         @Override
         public void run()
         {
-            activeSegment.discardUnusedTail();
-            activeSegment.updateWrittenTo();
-            activeSegment.fsync();
-            activeSegment.persistComponents();
-            replaceCompletedSegment(activeSegment, StaticSegment.open(activeSegment.descriptor, keySupport, FAIL));
-            activeSegment.release(Journal.this);
+            try
+            {
+                activeSegment.discardUnusedTail();
+                activeSegment.updateWrittenTo();
+                activeSegment.fsync();
+                activeSegment.persistComponents();
+                replaceCompletedSegment(activeSegment, StaticSegment.open(activeSegment.descriptor, keySupport, FAIL));
+                activeSegment.release(Journal.this);
+            }
+            catch (Throwable t)
+            {
+                closeFailure = t;
+                throw t;
+            }
         }
     }
 

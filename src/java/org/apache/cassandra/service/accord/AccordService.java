@@ -174,6 +174,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Condition;
@@ -1436,7 +1437,7 @@ public class AccordService implements IAccordService, Shutdownable
     @Override
     public synchronized void shutdown()
     {
-        if (state.compareTo(State.SHUTDOWN) >= 0)
+        if (state.compareTo(State.SHUTTING_DOWN) >= 0)
             return;
 
         if (state.compareTo(State.STOPPED) < 0)
@@ -1447,34 +1448,45 @@ public class AccordService implements IAccordService, Shutdownable
         long deadlineNanos = nanoTime() + DatabaseDescriptor.getAccord().shutdown_grace_period.toDuration().toNanos();
         executorFactory().startThread("ShutdownAccord", () -> {
             AccordCommandStores commandStores = (AccordCommandStores)node.commandStores();
-            boolean safeShutdown = commandStores.awaitStoreTermination(deadlineNanos);
-            if (!safeShutdown)
-                logger.warn("Cannot write safe replay marker as not all command stores terminated promptly");
+            Throwable failure = Throwables.perform((Throwable) null,
+                                                   () -> stopJournalAndSaveState(commandStores, deadlineNanos),
+                                                   commandStores::shutdownExecutors,
+                                                   journal::close);
+            if (failure == null)
+                logger.info("Accord Shutdown");
+            else
+                logger.error("Accord Shutdown with an error", failure);
 
-            commandStores.waitForQuiescence();
-            Descriptor lastSegment = journal.stop();
-            if (lastSegment == null && safeShutdown)
-                logger.warn("Cannot write safe replay marker as no segment descriptor reported by journal");
-
-            if (safeShutdown && lastSegment != null)
-            {
-                Future<Boolean> save = toFuture(commandStores.saveState(lastSegment));
-                if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
-                    logger.error("Timeout waiting to write safe replay markers");
-                else if (save.cause() != null)
-                    logger.error("Failed to write some safe replay markers", save.cause());
-                else if (!save.getNow())
-                    logger.error("Failed to write some safe replay markers");
-                else
-                    logger.info("Written safe replay markers");
-            }
-
-            commandStores.shutdownExecutors();
-            journal.close();
             state = State.SHUTDOWN;
-            isShutdown.signalAll();
-            logger.info("Accord Shutdown");
+            isShutdown.signalAll(); // also after a failure, as the drain of the node waits for it
+            if (failure != null)
+                JVMStabilityInspector.inspectThrowable(failure);
         }, DAEMON, JOB);
+    }
+
+    private void stopJournalAndSaveState(AccordCommandStores commandStores, long deadlineNanos)
+    {
+        boolean safeShutdown = commandStores.awaitStoreTermination(deadlineNanos);
+        if (!safeShutdown)
+            logger.warn("Cannot write safe replay marker as not all command stores terminated promptly");
+
+        commandStores.waitForQuiescence();
+        Descriptor lastSegment = journal.stop();
+        if (lastSegment == null && safeShutdown)
+            logger.warn("Cannot write safe replay marker as no segment descriptor reported by journal");
+
+        if (safeShutdown && lastSegment != null)
+        {
+            Future<Boolean> save = toFuture(commandStores.saveState(lastSegment));
+            if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
+                logger.error("Timeout waiting to write safe replay markers");
+            else if (save.cause() != null)
+                logger.error("Failed to write some safe replay markers", save.cause());
+            else if (!save.getNow())
+                logger.error("Failed to write some safe replay markers");
+            else
+                logger.info("Written safe replay markers");
+        }
     }
 
     @Override

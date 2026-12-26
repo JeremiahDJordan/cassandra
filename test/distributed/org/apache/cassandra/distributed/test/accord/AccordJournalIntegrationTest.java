@@ -34,6 +34,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -41,15 +42,18 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.journal.Journal;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.journal.ReplayMarkers;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 @RequiresClusterMetadataService
 public class AccordJournalIntegrationTest extends TestBaseImpl
@@ -127,6 +131,35 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
                 }
                 Assert.assertTrue(StorageService.instance.isDrained());
                 Assert.assertTrue(ReplayMarkers.readStopMarker() < ReplayMarkers.readStartMarker());
+            });
+        }
+    }
+
+    /**
+     * Neither the marker nor the state of the journal can be written any more
+     */
+    @Test
+    public void drainWithoutJournalDirectoryTest() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                       .set("accord.shutdown_grace_period", "120s"))
+                                           .start()))
+        {
+            insertData(cluster, createTable(cluster));
+            cluster.get(1).runOnInstance(() -> {
+                new File(DatabaseDescriptor.getAccordJournalDirectory()).deleteRecursive();
+                long startedAt = nanoTime();
+                try
+                {
+                    StorageService.instance.drain();
+                }
+                catch (Exception e)
+                {
+                    throw new RuntimeException(e);
+                }
+                Assert.assertTrue(StorageService.instance.isDrained());
+                Assert.assertTrue(nanoTime() - startedAt < SECONDS.toNanos(60));
             });
         }
     }
