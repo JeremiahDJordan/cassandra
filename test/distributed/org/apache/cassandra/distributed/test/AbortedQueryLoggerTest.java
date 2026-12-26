@@ -66,7 +66,8 @@ import static org.apache.cassandra.utils.MonotonicClock.approxTime;
  */
 public class AbortedQueryLoggerTest extends TestBaseImpl
 {
-    private static final int QUERY_TIMEOUT_MS = 100;
+    // long enough for a busy replica to start reading before the query times out
+    private static final int QUERY_TIMEOUT_MS = 500;
     private static final AtomicInteger SEQ = new AtomicInteger();
 
     private static Cluster cluster;

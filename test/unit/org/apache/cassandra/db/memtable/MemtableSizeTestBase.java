@@ -18,10 +18,15 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.lang.ref.Reference;
 import java.lang.reflect.Field;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 import com.google.common.base.Throwables;
+import com.google.common.collect.ForwardingSet;
 import com.google.common.collect.ImmutableList;
 import org.junit.Assert;
 import org.junit.Test;
@@ -43,7 +48,8 @@ public abstract class MemtableSizeTestBase extends CQLTester
     // Note: To see a printout of the usage for each object, add .enableDebug() here (most useful with smaller number of
     // partitions).
     static final MemoryMeter meter = new MemoryMeter().ignoreKnownSingletons()
-                                                      .withGuessing(MemoryMeter.Guess.FALLBACK_UNSAFE);
+                                                      .withGuessing(MemoryMeter.Guess.FALLBACK_UNSAFE)
+                                                      .withTrackerProvider(VisitedObjects::new);
 
     static String keyspace;
     String table;
@@ -225,6 +231,28 @@ public abstract class MemtableSizeTestBase extends CQLTester
 
         long rowSize = memtable.getEstimatedAverageRowSize();
         double expectedRowSize = (double) memtable.getLiveDataSize() / (partitions * rowsPerPartition);
-        Assert.assertEquals(expectedRowSize, rowSize, (partitions * rowsPerPartition) * 0.05);  // 5% accuracy
+        // 5% of the row size, plus a byte as getEstimatedAverageRowSize() truncates
+        Assert.assertEquals(expectedRowSize, rowSize, expectedRowSize * 0.05 + 1);
+    }
+
+    /**
+     * Keeps the meter from following references: the Cleaner of a direct buffer leads to all others of the JVM, and from
+     * there to the objects of any reference that the garbage collector has linked to one of them.
+     */
+    private static class VisitedObjects extends ForwardingSet<Object>
+    {
+        private final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        @Override
+        protected Set<Object> delegate()
+        {
+            return visited;
+        }
+
+        @Override
+        public boolean contains(Object object)
+        {
+            return object instanceof Reference || super.contains(object);
+        }
     }
 }

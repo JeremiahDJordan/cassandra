@@ -40,6 +40,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v9.V9SSTableComponentsWriter;
+import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -312,7 +313,7 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
         // with the query optimizer, and without it, so that the plans intersect the iterators of all the indexes
         for (int optimizationLevel : OPTIMIZATION_LEVELS)
         {
-            CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_LEVEL.setInt(optimizationLevel);
+            QueryController.QUERY_OPT_LEVEL = optimizationLevel;
             for (String query : queries)
                 assertQuery(query, optimizationLevel);
         }
@@ -354,7 +355,7 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     {
         for (int optimizationLevel : OPTIMIZATION_LEVELS)
         {
-            CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_LEVEL.setInt(optimizationLevel);
+            QueryController.QUERY_OPT_LEVEL = optimizationLevel;
             String description = String.format("%s (version %s, %d SSTables, optimization level %d)", query, version,
                                                getCurrentColumnFamilyStore().getLiveSSTables().size(), optimizationLevel);
             try

@@ -214,12 +214,9 @@ public class PropertyFileSnitch extends AbstractNetworkTopologySnitch
         }
 
         if (gossipStarted)
-        {
             StorageService.instance.gossipSnitchInfo();
-            return true;
-        }
 
-        return false;
+        return true;
     }
 
     /**

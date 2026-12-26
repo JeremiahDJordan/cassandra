@@ -197,6 +197,14 @@ public class TrieMemtable extends AbstractAllocatorMemtable
         return FACTORY;
     }
 
+    @Override
+    public boolean appliesUpdatesAtomically()
+    {
+        // A failed merge leaves the trie without any of the update's rows and deletions, and put() completes the index
+        // transaction under the shard lock.
+        return true;
+    }
+
     public boolean isClean()
     {
         for (MemtableShard shard : shards)
@@ -309,9 +317,38 @@ public class TrieMemtable extends AbstractAllocatorMemtable
     @Override
     public long getEstimatedAverageRowSize()
     {
-        if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
-            estimatedAverageRowSize = new MemtableAverageRowSize(this);
+        if (estimatedAverageRowSize == null || getOperations() > estimatedAverageRowSize.operations * 1.5)
+            estimatedAverageRowSize = sampleAverageRowSize();
         return estimatedAverageRowSize.rowSize;
+    }
+
+    /**
+     * Samples the rows like {@link MemtableAverageRowSize}, taking the size of each from its
+     * {@link TrieBackedPartition.RowData}, which is what {@link TriePartitionUpdater} adds to {@link #getLiveDataSize}.
+     * {@code Row.dataSize()} also counts the clustering, which is part of the trie, and the shadowable flag of the row
+     * deletion, and would make {@link Memtable#estimateRowCount} underestimate.
+     */
+    private MemtableAverageRowSize sampleAverageRowSize()
+    {
+        long operations = getOperations();
+        long rowCount = 0;
+        long totalSize = 0;
+        try (OpOrder.Group protectData = readOrdering().start())
+        {
+            Iterator<Map.Entry<ByteComparable.Preencoded, Trie<Object>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, PartitionData.class).iterator();
+            while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
+            {
+                // the static row sorts before BOTTOM_PATH
+                Iterator<Object> rows = partitions.next().getValue().subtrie(TrieBackedPartition.BOTTOM_PATH, null).valueIterator();
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
+                {
+                    rowCount++;
+                    totalSize += ((TrieBackedPartition.RowData) rows.next()).dataSize();
+                }
+            }
+        }
+        return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, operations);
     }
 
     /**
@@ -654,7 +691,11 @@ public class TrieMemtable extends AbstractAllocatorMemtable
             {
                 // The stats give the minimum local deletion time, which goes down before the update is visible, for the
                 // reads that purge the tombstones older than it
-                stats = stats.mergeWith(update.stats());
+                stats = stats.mergeWith(new EncodingStats(EncodingStats.NO_STATS.minTimestamp,
+                                                          update.stats().minLocalDeletionTime,
+                                                          EncodingStats.NO_STATS.minTTL));
+
+                Throwable mergeFailure = null;
                 try
                 {
                     indexer.start();
@@ -678,15 +719,26 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                     allocator.offHeap().adjust(data.usedSizeOffHeap() - offHeap, opGroup);
                     allocator.onHeap().adjust((data.usedSizeOnHeap() - onHeap) + updater.heapSize, opGroup);
                     partitionCount += updater.partitionsAdded;
-                }
-                finally
-                {
-                    indexer.commit();
+                    // A failed merge leaves the trie unchanged, so the update's effects must not be applied.
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
-
+                    stats = stats.mergeWith(update.stats());
+                }
+                catch (Throwable t)
+                {
+                    mergeFailure = t;
+                    throw t;
+                }
+                finally
+                {
                     columns = columns.mergeTo(update.columns());
+                    // Last, so that a failure in Indexer#finish doesn't skip the updates above. A failed merge leaves
+                    // the trie without any of the update's rows and deletions, so the indexes must not see it either.
+                    if (mergeFailure == null)
+                        indexer.commit();
+                    else
+                        abortIndexTransaction(indexer, mergeFailure);
                 }
             }
             finally

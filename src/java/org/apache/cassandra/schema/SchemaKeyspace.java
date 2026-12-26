@@ -46,6 +46,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.FieldIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.Terms;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.WhereClause;
@@ -53,6 +54,7 @@ import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
@@ -63,7 +65,9 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -77,12 +81,14 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.RowIterators;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -93,6 +99,7 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
@@ -135,6 +142,9 @@ public final class SchemaKeyspace
      * column is cdc is disabled as the columns breaks pre-cdc to post-cdc upgrades (typically, 3.0 -> 3.X).
      */
     private static final Set<String> TABLES_WITH_CDC_ADDED = ImmutableSet.of(TABLES, VIEWS);
+
+    // set while keyspaces are fetched from rows merged with mutations that aren't written
+    private static final ThreadLocal<MergedRows> mergedRows = new ThreadLocal<>();
 
     private static final TableMetadata Keyspaces =
         parse(KEYSPACES,
@@ -1568,7 +1578,66 @@ public final class SchemaKeyspace
 
     private static UntypedResultSet query(String query, Object... variables)
     {
-        return executeInternal(query, variables);
+        MergedRows rows = mergedRows.get();
+        return rows == null ? executeInternal(query, variables) : rows.query(query, variables);
+    }
+
+    /**
+     * The rows of the schema tables with mutations merged in memory, read by the queries that read the tables.
+     */
+    private static final class MergedRows
+    {
+        private final Map<DecoratedKey, List<Mutation>> mutations = new HashMap<>();
+        private final boolean replace;
+        private final Map<Pair<TableId, DecoratedKey>, PartitionUpdate> partitions = new HashMap<>();
+
+        private MergedRows(Collection<Mutation> mutations, boolean replace)
+        {
+            for (Mutation mutation : mutations)
+                this.mutations.computeIfAbsent(mutation.key(), k -> new ArrayList<>()).add(mutation);
+            this.replace = replace;
+        }
+
+        private UntypedResultSet query(String query, Object... variables)
+        {
+            SelectStatement select = (SelectStatement) QueryProcessor.prepareInternal(query).statement;
+            int nowInSec = FBUtilities.nowInSeconds();
+            ReadQuery read = select.getQuery(QueryProcessor.internalQueryState(), QueryProcessor.makeInternalOptions(select, variables), nowInSec);
+            List<PartitionIterator> results = new ArrayList<>();
+            for (SinglePartitionReadCommand command : ((SinglePartitionReadCommand.Group) read).queries)
+            {
+                assert command.rowFilter().isEmpty() : query;
+                PartitionUpdate partition = partitions.computeIfAbsent(Pair.create(command.metadata().id, command.partitionKey()),
+                                                                       k -> merge(command.metadata(), command.partitionKey(), nowInSec));
+                UnfilteredRowIterator rows = command.clusteringIndexFilter().getUnfilteredRowIterator(command.columnFilter(), partition);
+                results.add(PartitionIterators.singletonIterator(UnfilteredRowIterators.filter(rows, nowInSec)));
+            }
+            return UntypedResultSet.create(select.process(PartitionIterators.concat(results), nowInSec));
+        }
+
+        private PartitionUpdate merge(TableMetadata table, DecoratedKey key, int nowInSec)
+        {
+            List<PartitionUpdate> updates = new ArrayList<>();
+            if (!replace)
+                updates.add(current(table, key, nowInSec));
+            for (Mutation mutation : mutations.getOrDefault(key, Collections.emptyList()))
+            {
+                PartitionUpdate update = mutation.getPartitionUpdate(table);
+                if (update != null)
+                    updates.add(update);
+            }
+            return updates.isEmpty() ? PartitionUpdate.emptyUpdate(table, key) : PartitionUpdate.merge(updates);
+        }
+
+        private static PartitionUpdate current(TableMetadata table, DecoratedKey key, int nowInSec)
+        {
+            SinglePartitionReadCommand command = SinglePartitionReadCommand.fullPartitionRead(table, nowInSec, key);
+            try (ReadExecutionController executionController = command.executionController();
+                 UnfilteredRowIterator partition = command.queryMemtableAndDisk(getSchemaCFS(table.name), executionController))
+            {
+                return PartitionUpdate.fromIterator(partition, command.columnFilter());
+            }
+        }
     }
 
     /*
@@ -1590,6 +1659,26 @@ public final class SchemaKeyspace
     {
         mutations.forEach(Mutation::apply);
         SchemaKeyspace.flush();
+    }
+
+    /**
+     * Fetches the given keyspaces as they would be after writing {@code mutations}, from the current rows of the schema
+     * tables merged in memory with the mutations, or from the mutations alone if {@code replace}, without writing them.
+     */
+    static Keyspaces fetchKeyspaces(Set<String> toFetch, Collection<Mutation> mutations, boolean replace)
+    {
+        if (toFetch.isEmpty())
+            return org.apache.cassandra.schema.Keyspaces.none();
+
+        mergedRows.set(new MergedRows(mutations, replace));
+        try
+        {
+            return fetchKeyspaces(toFetch);
+        }
+        finally
+        {
+            mergedRows.remove();
+        }
     }
 
     static Keyspaces fetchKeyspaces(Set<String> toFetch)

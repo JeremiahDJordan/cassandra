@@ -26,14 +26,20 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 
 class MemtableAverageRowSize
 {
-    private final static long MAX_ROWS = 100;
+    static final long MAX_ROWS = 100;
 
     public final long rowSize;
     public final long operations;
 
+    MemtableAverageRowSize(long rowSize, long operations)
+    {
+        this.rowSize = rowSize;
+        this.operations = operations;
+    }
 
     public MemtableAverageRowSize(Memtable memtable)
     {
+        this.operations = memtable.getOperations();
         DataRange range = DataRange.allData(memtable.metadata().partitioner);
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(memtable.metadata(), true).build();
 
@@ -56,7 +62,6 @@ class MemtableAverageRowSize
                 }
             }
         }
-        this.operations = memtable.getOperations();
         this.rowSize = (rowCount > 0)
                        ? totalSize / rowCount
                        : 0;

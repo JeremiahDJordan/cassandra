@@ -233,6 +233,8 @@ import static java.util.stream.Collectors.toMap;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SKIP_SCHEMA_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DRAIN_EXECUTOR_TIMEOUT_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACEMENT_ALLOW_EMPTY;
 import static org.apache.cassandra.index.SecondaryIndexManager.getIndexName;
 import static org.apache.cassandra.index.SecondaryIndexManager.isIndexColumnFamily;
@@ -1867,6 +1869,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         setMode(Mode.NORMAL, true);
     }
 
+    @VisibleForTesting
+    public void setStartingModeUnsafe()
+    {
+        setMode(Mode.STARTING, true);
+    }
+
     private void setMode(Mode m, boolean log)
     {
         setMode(m, null, log);
@@ -1973,6 +1981,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     /**
+     * With the skip_schema_check properties a node also goes on when it can't pull the schema from any live node, as from
+     * nodes of another major version, and would then join without streaming any table.
+     */
+    private static void checkHasSchema()
+    {
+        if (Schema.instance.isEmpty())
+            throw new IllegalStateException(String.format("Could not get the schema in time. At least one node with the same major version " +
+                                                          "must be up to supply it, and not be skipped with -D%s or -D%s",
+                                                          IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
+    }
+
+    /**
      * Bootstrap node by fetching data from other nodes.
      * If node is bootstrapping as a new node, then this also announces bootstrapping to the cluster.
      *
@@ -1984,6 +2004,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public boolean bootstrap(final Collection<Token> tokens, long bootstrapTimeoutMillis)
     {
+        // before the node saves its tokens and announces the bootstrap; one that hasn't seen a seed fails below
+        if (Gossiper.instance.seenAnySeed())
+            checkHasSchema();
+
         isBootstrapMode = true;
         updateTokens(tokens); // DON'T use setToken, that makes us part of the ring locally which is incorrect until we are done bootstrapping
 
@@ -2014,6 +2038,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.announceShutdown();
             throw new IllegalStateException("Unable to contact any seeds: " + Gossiper.instance.getSeeds());
         }
+        checkHasSchema();
 
         if (Boolean.getBoolean("cassandra.reset_bootstrap_progress"))
         {
@@ -2331,7 +2356,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             keyspace = Schema.instance.getNonLocalStrategyKeyspaces().iterator().next().name;
 
         Map<List<String>, List<String>> map = new HashMap<>();
-        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadata().getPendingRangesMM(keyspace).asMap().entrySet())
+        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadataForKeyspace(keyspace).getPendingRangesMM(keyspace).asMap().entrySet())
         {
             map.put(entry.getKey().asList(), Replicas.stringify(entry.getValue(), withPort));
         }
@@ -3973,7 +3998,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
             throw new RuntimeException("Cleanup of the system keyspace is neither necessary nor wise");
 
-        if (!getTokenMetadata().getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).isEmpty())
+        if (!getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).isEmpty())
             throw new RuntimeException("Node is involved in cluster membership changes. Not safe to run cleanup.");
 
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
@@ -4918,7 +4943,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                                                     + " Perform a forceful decommission to ignore.");
                     }
                     // TODO: do we care about fixing transient/full self-movements here? probably
-                    if (getTokenMetadata().getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
+                    if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
                         throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
                 }
             }
@@ -5109,7 +5134,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (String keyspaceName : keyspacesToProcess)
         {
             // TODO: do we care about fixing transient/full self-movements here?
-            if (getTokenMetadata().getPendingRanges(keyspaceName, localAddress).size() > 0)
+            if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, localAddress).size() > 0)
                 throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
         }
 

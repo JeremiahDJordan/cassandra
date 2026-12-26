@@ -215,7 +215,9 @@ public class IteratorFromCursor implements UnfilteredPartitionIterator
     {
         builder.newRow((Clustering) cursor.clusteringKey());
         builder.addPrimaryKeyLivenessInfo(cursor.clusteringKeyLivenessInfo());
-        builder.addRowDeletion(Row.Deletion.regular(cursor.rowLevelDeletion()));
+        DeletionTime rowDeletion = cursor.rowLevelDeletion();
+        builder.addRowDeletion(rowDeletion.isLive() ? Row.Deletion.LIVE
+                                                    : new Row.Deletion(rowDeletion, cursor.rowLevelDeletionIsShadowable()));
         while (true)
         {
             switch (cursor.advance())

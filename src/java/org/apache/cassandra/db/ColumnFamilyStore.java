@@ -531,7 +531,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         try
         {
-            reloadCompactionStrategy(CompactionParams.fromMap(options), CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
+            CompactionParams params = CompactionParams.fromMap(options);
+            params.validateAllowed();
+            reloadCompactionStrategy(params, CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
         }
         catch (Throwable t)
         {
@@ -655,18 +657,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             this.strategyContainer.disable();
         }
 
-        // create the private ColumnFamilyStores for the secondary column indexes
         indexManager = new SecondaryIndexManager(this);
-        for (IndexMetadata info : metadata.get().indexes)
-        {
-            initialBuilds.add(indexManager.addIndex(info, true));
-        }
 
+        // The metrics must exist before the indexes are added: adding an index can start its initial build, which
+        // records metrics, and SAI loads (and may invalidate, which updates the tracked size of) the index components
+        // of the SSTables right away when the node starts. The index manager is created first, as some gauges read it.
         metric = new TableMetrics(this, memtableFactory.createMemtableMetrics(metadata));
 
         if (data.loadsstables && sstables != null)
         {
             data.updateInitialSSTableSize(sstables);
+        }
+
+        // create the private ColumnFamilyStores for the secondary column indexes
+        for (IndexMetadata info : metadata.get().indexes)
+        {
+            initialBuilds.add(indexManager.addIndex(info, true));
         }
 
         if (registerBookeeping)
@@ -1057,7 +1063,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     /**
      * #{@inheritDoc}
      */
-    public synchronized List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify, boolean copyData)
+    public List<String> importNewSSTables(Set<String> srcPaths, boolean resetLevel, boolean clearRepaired, boolean verifySSTables, boolean verifyTokens, boolean invalidateCaches, boolean extendedVerify, boolean copyData)
     {
         SSTableImporter.Options options = SSTableImporter.Options.options(srcPaths)
                                                                  .resetLevel(resetLevel)
@@ -2653,13 +2659,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!skipMemtable)
         {
             Memtable current = getTracker().getView().getCurrentMemtable();
-            if (!current.isClean())
-            {
-                if (current.shouldSwitch(FlushReason.SNAPSHOT))
-                    FBUtilities.waitOnFuture(switchMemtableIfCurrent(current, FlushReason.SNAPSHOT));
-                else
-                    current.performSnapshot(snapshotName);
-            }
+            if (!current.shouldSwitch(FlushReason.SNAPSHOT) && !current.isClean())
+                current.performSnapshot(snapshotName);
+            // waits for the flushes that are running too, whose rows aren't in the current memtable any more
+            if (hasRowsToFlush())
+                forceBlockingFlush(FlushReason.SNAPSHOT);
         }
         return snapshotWithoutMemtable(snapshotName, predicate, ephemeral, rateLimiter);
     }
@@ -3165,6 +3169,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             FBUtilities.waitOnFuture(dumpMemtable(ColumnFamilyStore.FlushReason.DROP));
     }
 
+    /**
+     * @return whether an operation runs with compactions disabled on this table
+     * (see {@link #runWithCompactionsDisabled})
+     */
+    public boolean isRunningWithCompactionsDisabled()
+    {
+        return longRunningSerializedOperationsLock.isLocked();
+    }
+
     @Override
     public <V> V runWithCompactionsDisabled(Callable<V> callable, boolean interruptValidation, boolean interruptViews, TableOperation.StopTrigger trigger)
     {
@@ -3206,7 +3219,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 // interrupt in-progress compactions
                 CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
 
-                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
+                // keep interrupting until done, as operations holding matching sstables may start new tasks meanwhile
+                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
 
                 // doublecheck that we finished, instead of timing out
                 if (!allCompactionsFinished(toInterruptFor, sstablesPredicate))
@@ -3630,6 +3644,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public boolean isIndex()
     {
         return metadata().isIndex();
+    }
+
+    /**
+     * @return true if the table or one of its index tables has rows in a memtable, also in one that is being flushed
+     */
+    private boolean hasRowsToFlush()
+    {
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+        {
+            View view = cfs.getTracker().getView();
+            if (!view.getCurrentMemtable().isClean() || view.liveMemtables.size() > 1 || !view.flushingMemtables.isEmpty())
+                return true;
+        }
+        return false;
     }
 
     public Iterable<ColumnFamilyStore> concatWithIndexes()
@@ -4117,7 +4145,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public Set<SSTableReader> getPendingRepairSSTables(UUID sessionID)
     {
-        return Sets.filter(data.getLiveSSTables(), pendingRepairPredicate(sessionID));
+        return ImmutableSet.copyOf(Iterables.filter(data.getLiveSSTables(), pendingRepairPredicate(sessionID)));
     }
 
     public static Predicate<SSTableReader> pendingRepairPredicate(@Nonnull UUID sessionID)

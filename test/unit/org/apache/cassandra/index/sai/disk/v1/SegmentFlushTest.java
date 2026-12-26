@@ -41,9 +41,11 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -54,6 +56,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -65,6 +68,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.Util.dk;
@@ -134,6 +138,47 @@ public class SegmentFlushTest
         // not exceeds max rowId per segment
         testFlushBetweenRowIds(0, SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, 1);
         testFlushBetweenRowIds(Long.MAX_VALUE - SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, Long.MAX_VALUE - 1, 1);
+    }
+
+    /**
+     * The memory limit is exceeded after each element of a collection, so its row is in several segments.
+     */
+    @Test
+    public void testFlushBetweenElementsOfRow() throws Exception
+    {
+        Path tmpDir = Files.createTempDirectory("SegmentFlushTest");
+        try
+        {
+            IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(new File(tmpDir.toFile()), "ks", "cf", new SequenceBasedSSTableId(1)));
+            ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", SetType.getInstance(UTF8Type.instance, true));
+            IndexContext indexContext = new IndexContext("ks",
+                                                         "cf",
+                                                         TableId.generate(),
+                                                         UTF8Type.instance,
+                                                         new ClusteringComparator(),
+                                                         column,
+                                                         IndexTarget.Type.VALUES,
+                                                         IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null),
+                                                         MockSchema.newCFS("ks"));
+            IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+            SSTableIndexWriter writer = new SSTableIndexWriter(components, new NamedMemoryLimiter(0, "SegmentFlushTest"), () -> false, () -> false, 1);
+
+            Row.Builder builder = BTreeRow.sortedBuilder();
+            builder.newRow(Clustering.EMPTY);
+            for (String element : Arrays.asList("a", "b", "c"))
+                builder.addCell(BufferCell.live(column, 0, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(UTF8Type.instance.decompose(element))));
+            writer.addRow(SAITester.TEST_FACTORY.create(dk("1"), Clustering.EMPTY), builder.build(), 0);
+            writer.complete(Stopwatch.createStarted());
+
+            List<SegmentMetadata> segmentMetadatas = SegmentMetadata.loadForTesting(MetadataSource.loadMetadata(components), indexContext);
+            assertEquals(3, segmentMetadatas.size());
+            for (SegmentMetadata segmentMetadata : segmentMetadatas)
+                assertEquals(1, segmentMetadata.numRows);
+        }
+        finally
+        {
+            new File(tmpDir).deleteRecursive();
+        }
     }
 
     private void testFlushBetweenRowIds(long sstableRowId1, long sstableRowId2, int segments) throws Exception

@@ -31,7 +31,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertTrue;
 
 
 public class AdaptiveCompressorTest
@@ -96,29 +95,19 @@ public class AdaptiveCompressorTest
     }
 
     @Test
-    public void averageRelativeTimeCompressingIsMeasuredProperly() throws IOException, InterruptedException
+    public void averageRelativeTimeCompressingIsMeasuredProperly()
     {
-        var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 15, 15, 0);
+        var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 0, 15, 0);
+
+        // compressing 900 ns out of every 1000 ns
         AdaptiveCompressor c1 = new AdaptiveCompressor(params, () -> 0.0);
-        ByteBuffer src = getSrcByteBuffer();
-        ByteBuffer dest = getDstByteBuffer(c1);
-        for (int i = 0; i < 20000; i++)
-        {
-            compress(c1, src, dest);
-        }
-        assertTrue(c1.getThreadLocalState().getRelativeTimeSpentCompressing() > 0.8);
-        assertTrue(c1.getThreadLocalState().getRelativeTimeSpentCompressing() < 1.0);
+        recordCompressions(c1.getThreadLocalState(), 900, 1000);
+        assertEquals(0.9, c1.getThreadLocalState().getRelativeTimeSpentCompressing(), 0.001);
 
-
-        var params2 = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 0, 0, 0);
-        AdaptiveCompressor c2 = new AdaptiveCompressor(params2, () -> 0.0);
-        for (int i = 0; i < 100; i++)
-        {
-            Thread.sleep(1);
-            compress(c2, src, dest);
-        }
-        assertTrue(c2.getThreadLocalState().getRelativeTimeSpentCompressing() < 0.02);
-        assertTrue(c2.getThreadLocalState().getRelativeTimeSpentCompressing() > 0.0);
+        // compressing 10 us out of every 1 ms
+        AdaptiveCompressor c2 = new AdaptiveCompressor(params, () -> 0.0);
+        recordCompressions(c2.getThreadLocalState(), 10_000, 1_000_000);
+        assertEquals(0.01, c2.getThreadLocalState().getRelativeTimeSpentCompressing(), 0.001);
     }
 
     @Test
@@ -146,19 +135,14 @@ public class AdaptiveCompressorTest
     }
 
     @Test
-    public void compressionLevelDoesNotDecreaseWhenCompressionIsNotABottleneck() throws IOException, InterruptedException
+    public void compressionLevelDoesNotDecreaseWhenCompressionIsNotABottleneck()
     {
         var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 2, 8, 0);
         // Simulate high write load
         AdaptiveCompressor c = new AdaptiveCompressor(params, () -> 1.0);
-        ByteBuffer src = getSrcByteBuffer();
-        ByteBuffer dest = getDstByteBuffer(c);
 
-        for (int i = 0; i < 200; i++)
-        {
-            Thread.sleep(1); // creates artificial bottleneck that is much slower than compression
-            compress(c, src, dest);
-        }
+        // compressing 10 us out of every 1 ms, much less than the time spent elsewhere
+        recordCompressions(c.getThreadLocalState(), 10_000, 1_000_000);
 
         assertEquals(8, c.getThreadLocalState().currentCompressionLevel);
     }
@@ -210,6 +194,17 @@ public class AdaptiveCompressorTest
         src.put(srcData, 0, n);
         src.flip().position(0);
         return src;
+    }
+
+    private static void recordCompressions(AdaptiveCompressor.State state, long compressionNanos, long intervalNanos)
+    {
+        long time = intervalNanos;
+        for (int i = 0; i < 100; i++)
+        {
+            state.adjustCompressionLevel(time);
+            state.recordCompressionDuration(time, time + compressionNanos);
+            time += intervalNanos;
+        }
     }
 
     private static void compress(AdaptiveCompressor c, ByteBuffer src, ByteBuffer dest) throws IOException

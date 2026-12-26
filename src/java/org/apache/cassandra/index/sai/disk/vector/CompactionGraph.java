@@ -134,10 +134,8 @@ public class CompactionGraph implements Closeable, Accountable
     private final File postingsFile;
     private final File vectorsByOrdinalTmpFile;
     private final OnDiskVectorValuesWriter onDiskVectorValuesWriter;
-    private final File termsFile;
     private final int dimension;
     private Structure postingsStructure;
-    private final long termsOffset;
     private int lastRowId = -1;
     private int rowsAdded = 0;
     private int maxOrdinal = -1; // Inclusive
@@ -231,15 +229,13 @@ public class CompactionGraph implements Closeable, Accountable
                                         compactionSimdPool,
                                         compactionFjp);
 
-        termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
-        termsOffset = (termsFile.exists() ? termsFile.length() : 0)
-                      + SAICodecUtils.headerSize();
-
         globalMean = JVectorVersionUtil.shouldWriteNVQ(dimension, context.version()) ? vts.createFloatVector(new float[dimension])
                                                                                      : null;
     }
 
-    private RandomAccessOnDiskGraphIndexWriter createTermsWriter(OrdinalMapper ordinalMapper, NVQuantization nvq) throws IOException
+    private RandomAccessOnDiskGraphIndexWriter createTermsWriter(File termsFile, long termsOffset,
+                                                                 OrdinalMapper ordinalMapper, NVQuantization nvq)
+    throws IOException
     {
         // We call termsFile.toJavaIOFile().toPath() to get a local file.
         var path = termsFile.toJavaIOFile().toPath();
@@ -541,8 +537,11 @@ public class CompactionGraph implements Closeable, Accountable
 
             // Null if we not using nvq
             NVQuantization nvq = createNVQ();
+            // registered only now, so that an index whose vectors are all invalid has no graph component
+            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+            long termsOffset = (termsFile.exists() ? termsFile.length() : 0) + SAICodecUtils.headerSize();
             long termsLength;
-            try(var writer = createTermsWriter(ordinalMapper.get(), nvq))
+            try(var writer = createTermsWriter(termsFile, termsOffset, ordinalMapper.get(), nvq))
             {
                 writer.getOutput().seek(termsFile.length()); // position at the end of the previous segment before writing our own header
                 SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(writer.getOutput()), perIndexComponents.version());
