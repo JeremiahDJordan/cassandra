@@ -33,6 +33,7 @@ import accord.utils.Gens;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.Serializers;
 import org.apache.cassandra.io.UnversionedSerializer;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -59,6 +60,24 @@ public class TableMetadatasTest
             UnversionedSerializer<TableMetadata> serializer = tableSerializer(metadatas);
             for (var metadata : tables.values())
                 Serializers.testSerde(output, serializer, metadata);
+        });
+    }
+
+    @Test
+    public void testDroppedTables()
+    {
+        @SuppressWarnings({ "resource", "IOResourceOpenedButNotSafelyClosed" }) DataOutputBuffer output = new DataOutputBuffer();
+        qt().forAll(tables(), Gens.random()).check((tables, rs) -> {
+            TableMetadatas metadatas = toMetadatas(tables);
+            tables.keySet().removeIf(id -> rs.nextBoolean());
+            Schema.instance = Mockito.mock(SchemaProvider.class);
+            Mockito.when(Schema.instance.getTableMetadata(Mockito.<TableId>any())).thenAnswer(invocation -> tables.get(invocation.<TableId>getArgument(0)));
+            Serializers.testSerde(output, SelfSerializer.instance, metadatas);
+
+            output.clear();
+            metadatas.serializeSelf(output);
+            TableMetadatas withDropped = TableMetadatas.deserializeSelf(new DataInputBuffer(output.toByteArray()));
+            Serializers.testSerde(output, SelfSerializer.instance, withDropped);
         });
     }
 
