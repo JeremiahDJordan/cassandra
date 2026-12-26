@@ -18,15 +18,25 @@
 
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+import org.awaitility.Awaitility;
 import org.junit.Test;
+
+import accord.topology.EpochReady;
 
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.AssertionUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -41,17 +51,47 @@ public class AccordReadyEpochTest extends TestBaseImpl
     private static final String INSERT = withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)");
     private static final String SELECT = withKeyspace("SELECT v FROM %s.tbl WHERE k = ?");
 
-    /**
-     * Nodes 1 and 2 have an acknowledged write that node 3, the third replica, hasn't. The replication factor is raised
-     * while Accord can't bring the write to the other nodes. These must not decide without nodes 1 and 2, also after a
-     * schema change that has nothing to do with it.
-     */
     @Test
     public void testSchemaChangeWhileReplicasAreNotReady() throws Throwable
+    {
+        testWhileReplicasAreNotReady(cluster -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int PRIMARY KEY)")), 5);
+    }
+
+    @Test
+    public void testRestartWhileReplicasAreNotReady() throws Throwable
+    {
+        testWhileReplicasAreNotReady(AccordReadyEpochTest::restartNodes3To5, 5);
+    }
+
+    @Test
+    public void testRestartAfterTwoChanges() throws Throwable
+    {
+        testWhileReplicasAreNotReady(AccordReadyEpochTest::restartNodes3To5, 4, 5);
+    }
+
+    /**
+     * Nodes 4 and 5 lose the key again before they have synced
+     */
+    @Test
+    public void testRestartAndDecreaseOfReplicationFactor() throws Throwable
+    {
+        testWhileReplicasAreNotReady(cluster -> {
+            restartNodes3To5(cluster);
+            alterReplicationFactor(cluster, 3);
+        }, 5);
+    }
+
+    /**
+     * Nodes 1 and 2 have an acknowledged write that node 3, the third replica, hasn't. The replication factor is raised
+     * while Accord can't bring the write to the other nodes. These must not decide without nodes 1 and 2, also not after
+     * the given change.
+     */
+    private static void testWhileReplicasAreNotReady(Consumer<Cluster> change, int... replicationFactors) throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(5)
                                            .withConfig(c -> c.with(NETWORK, GOSSIP)
                                                              .set("read_request_timeout", "5s")
+                                                             .set("accord.catchup_on_start_fail_latency", "5s")
                                                              .set("accord.topology_watermark_interval", "1s"))
                                            .start(), 3))
         {
@@ -64,13 +104,39 @@ public class AccordReadyEpochTest extends TestBaseImpl
             cluster.filters().outbound().allVerbs().from(3, 4, 5).to(1, 2).messagesMatching((from, to, message) -> isAccord(message.verb())).drop();
             cluster.coordinator(1).execute(INSERT, ConsistencyLevel.QUORUM, k, 2);
 
-            cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 5}"));
+            for (int replicationFactor : replicationFactors)
+                alterReplicationFactor(cluster, replicationFactor);
             assertNotOutdated(cluster, k);
 
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int PRIMARY KEY)"));
+            change.accept(cluster);
             // the nodes exchange once per second which epochs are ready
             Thread.sleep(15000);
             assertNotOutdated(cluster, k);
+
+            cluster.filters().reset();
+            Awaitility.await().atMost(2, TimeUnit.MINUTES).ignoreExceptions()
+                      .until(() -> Arrays.deepEquals(cluster.coordinator(3).execute(SELECT, ConsistencyLevel.SERIAL, k), new Object[][]{ row(2) }));
+            for (int node = 1; node <= 5; node++)
+                Awaitility.await("node " + node).atMost(2, TimeUnit.MINUTES).until(cluster.get(node).callsOnInstance(AccordReadyEpochTest::isReadyToCoordinate)::call);
+        }
+    }
+
+    private static boolean isReadyToCoordinate()
+    {
+        return AccordService.instance().epochReadyFor(ClusterMetadata.current(), EpochReady::coordinate).isDone();
+    }
+
+    private static void alterReplicationFactor(Cluster cluster, int replicationFactor)
+    {
+        cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': ") + replicationFactor + '}');
+    }
+
+    private static void restartNodes3To5(Cluster cluster)
+    {
+        for (int node = 3; node <= 5; node++)
+        {
+            ClusterUtils.stopUnchecked(cluster.get(node));
+            cluster.get(node).startup();
         }
     }
 
