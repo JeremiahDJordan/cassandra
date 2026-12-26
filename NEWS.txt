@@ -167,6 +167,9 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A counter update that isn't coordinated by one of its replicas fails if its result doesn't reach the consistency
+      level. Before, the client was told that it had succeeded. As with any counter update that fails, it may have been
+      counted, so repeating it can count it twice. (CASSANDRA-XXXXX)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       6.0-alpha3 or later, or 5.0.10 or later. Earlier versions, including 6.0-alpha1 and 6.0-alpha2, do not
       recognize the option. When one of them coordinates a schema change that validates the whole table definition,

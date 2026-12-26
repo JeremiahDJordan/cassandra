@@ -37,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
@@ -2167,10 +2169,41 @@ public class StorageProxy implements StorageProxyMBean
 
     // Must be called on a replica of the mutation. This replica becomes the
     // leader of this mutation.
-    public static AbstractWriteResponseHandler<IMutation> applyCounterMutationOnLeader(CounterMutation cm, String localDataCenter, Runnable callback, Dispatcher.RequestTime requestTime)
+    public static void applyCounterMutationOnLeader(CounterMutation cm, String localDataCenter, Consumer<AbstractWriteResponseHandler<?>> callback, Dispatcher.RequestTime requestTime)
     throws UnavailableException, OverloadedException
     {
-        return performWrite(cm, cm.consistency(), localDataCenter, counterWritePerformer, callback, WriteType.COUNTER, requestTime);
+        performWriteOnLeader(cm, cm.consistency(), localDataCenter, counterWritePerformer, callback, requestTime);
+    }
+
+    /**
+     * Sends the result of a counter mutation that this node has applied as the leader to the replicas again, which is
+     * harmless for those that have it.
+     */
+    public static void sendAppliedCounterMutation(CounterMutation cm, String localDataCenter, Consumer<AbstractWriteResponseHandler<?>> callback, Dispatcher.RequestTime requestTime)
+    throws UnavailableException, OverloadedException
+    {
+        cm.clearCachedSerializationsForRetry();
+        performWriteOnLeader(cm.applied(), cm.consistency(), localDataCenter, standardWritePerformer, callback, requestTime);
+    }
+
+    /**
+     * @param callback called at most once, when the write has reached the consistency level or can't reach it any more
+     */
+    private static void performWriteOnLeader(IMutation mutation, ConsistencyLevel consistencyLevel, String localDataCenter, WritePerformer performer, Consumer<AbstractWriteResponseHandler<?>> callback, Dispatcher.RequestTime requestTime)
+    {
+        // set before the write starts, as the handler can call back before performWrite returns
+        AtomicReference<AbstractWriteResponseHandler<?>> handler = new AtomicReference<>();
+        performWrite(mutation, consistencyLevel, localDataCenter,
+                     (toWrite, targets, responseHandler, dataCenter, time) -> {
+                         handler.set(responseHandler);
+                         performer.apply(toWrite, targets, responseHandler, dataCenter, time);
+                     },
+                     () -> {
+                         AbstractWriteResponseHandler<?> responseHandler = handler.getAndSet(null);
+                         if (responseHandler != null)
+                             callback.accept(responseHandler);
+                     },
+                     WriteType.COUNTER, requestTime);
     }
 
     // Same as applyCounterMutationOnLeader but must with the difference that it use the MUTATION stage to execute the write (while
