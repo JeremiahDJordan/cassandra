@@ -247,6 +247,12 @@ Upgrading
       All of these are also refused if no member of the CMS answers within cms_await_timeout. nodetool assassinate isn't
       refused, but says in the log if Accord is behind.
       (CASSANDRA-XXXXX)
+    - If Accord replays its journal at the start of a node and a write fails, the start ends with an error that names
+      the table, the key and the transaction. Before, the node started without the write. If it fails in each start,
+      accord.journal.failure_policy: ALLOW_UNSAFE_STARTUP starts the node without it, and the next start tries it again.
+      accord.journal.replay: REBOOTSTRAP_INCOMPLETE fetches the data from the other replicas instead. If the write can't
+      be read from the journal, the error only names the transaction, and later starts don't try it again. Repair the
+      tables that use Accord in that case.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

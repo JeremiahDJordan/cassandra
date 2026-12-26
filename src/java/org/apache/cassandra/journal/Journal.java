@@ -1037,6 +1037,8 @@ public class Journal<K, V>
     public boolean handleError(String message, Throwable t)
     {
         Params.FailurePolicy policy = params.failurePolicy();
+        // while the node starts, inspecting the error ends the JVM
+        logger.error("{}. Journal {} failure policy is {}.", message, name, policy);
         JVMStabilityInspector.inspectJournalThrowable(t, name, policy);
 
         switch (policy)
