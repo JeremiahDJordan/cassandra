@@ -193,6 +193,7 @@ import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 import static org.apache.cassandra.utils.Throwables.merge;
+import static org.apache.cassandra.utils.Throwables.perform;
 import static org.apache.cassandra.utils.concurrent.CountDownLatch.newCountDownLatch;
 
 public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner, SSTable.Owner
@@ -1439,6 +1440,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 }
                 catch (Throwable t)
                 {
+                    // the writers can't be aborted while the flush runnables still write to them
+                    for (Future<SSTableMultiWriter> future : futures)
+                        t = perform(t, () -> Uninterruptibles.getUninterruptibly(future));
                     t = Flushing.abortRunnables(flushRunnables, t);
                     t = txn.abort(t);
                     Throwables.throwIfUnchecked(t);
