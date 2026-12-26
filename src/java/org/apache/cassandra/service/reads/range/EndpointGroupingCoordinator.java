@@ -62,8 +62,6 @@ import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.transport.Dispatcher;
 
-import javax.annotation.Nullable;
-
 /**
  * Coordinates the process of endpoint grouping queries for given vnode ranges based on concurrency factor:
  * <ol>
@@ -404,7 +402,7 @@ public class EndpointGroupingCoordinator
         }
 
         @Override
-        protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, DataResolver.ResolveContext context, @Nullable Runnable onShortRead)
+        protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, DataResolver.ResolveContext context, Runnable followUpReadCallback)
         {
             UnfilteredPartitionIterator originalResponse = responses.get(i).payload.makeIterator(command);
 
@@ -416,7 +414,8 @@ public class EndpointGroupingCoordinator
                                                   new EndpointShortReadResponseProtection(command,
                                                                                           context.replicas.get(i),
                                                                                           originalResponse,
-                                                                                          () -> { responses.clearUnsafe(i); if (onShortRead != null) onShortRead.run(); },
+                                                                                          () -> responses.clearUnsafe(i),
+                                                                                          followUpReadCallback,
                                                                                           singleResultCounter,
                                                                                           context.mergedResultCounter(),
                                                                                           requestTime),
@@ -437,11 +436,12 @@ public class EndpointGroupingCoordinator
                                                        Replica source,
                                                        UnfilteredPartitionIterator firstResponse,
                                                        Runnable preFetchCallback,
+                                                       Runnable followUpReadCallback,
                                                        DataLimits.Counter singleResultCounter,
                                                        DataLimits.Counter mergedResultCounter,
                                                        Dispatcher.RequestTime requestTime)
             {
-                super(command, source, firstResponse, preFetchCallback, singleResultCounter, mergedResultCounter, requestTime);
+                super(command, source, firstResponse, preFetchCallback, followUpReadCallback, singleResultCounter, mergedResultCounter, requestTime);
             }
 
             @Override
