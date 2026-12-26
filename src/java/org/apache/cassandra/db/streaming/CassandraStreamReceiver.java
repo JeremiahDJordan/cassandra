@@ -26,11 +26,13 @@ import java.util.Set;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.primitives.Ranges;
+import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -46,9 +48,11 @@ import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.service.accord.AccordDataStore;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.TimeOnlyRequestBookkeeping.LatencyRequestBookkeeping;
@@ -56,8 +60,6 @@ import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.streaming.IncomingStream;
 import org.apache.cassandra.streaming.StreamReceiver;
 import org.apache.cassandra.streaming.StreamSession;
-import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Refs;
@@ -65,8 +67,8 @@ import org.apache.cassandra.utils.concurrent.Refs;
 import static accord.local.durability.DurabilityService.SyncLocal.Self;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.local.durability.DurabilityService.SyncRemote.NoRemote;
-import static com.google.common.base.Preconditions.checkNotNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPAIR_MUTATION_REPAIR_ROWS_PER_BATCH;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
@@ -75,6 +77,7 @@ public class CassandraStreamReceiver implements StreamReceiver
     private static final Logger logger = LoggerFactory.getLogger(CassandraStreamReceiver.class);
 
     private static final int MAX_ROWS_PER_BATCH = REPAIR_MUTATION_REPAIR_ROWS_PER_BATCH.getInt();
+    private static final long MAX_CONFLICT_RETRY_NANOS = SECONDS.toNanos(1);
 
     private final ColumnFamilyStore cfs;
     private final StreamSession session;
@@ -216,24 +219,61 @@ public class CassandraStreamReceiver implements StreamReceiver
         txn.finish();
     }
 
+    private void awaitEarlierTransactions(Ranges accordRanges)
+    {
+        IAccordService accordService = AccordService.instance();
+        long startedAtNanos = nanoTime();
+        long timeoutNanos = DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos();
+        long deadlineNanos = startedAtNanos + timeoutNanos;
+        try
+        {
+            // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
+            Timestamp min = maxConflict(accordService, accordRanges, startedAtNanos, deadlineNanos);
+            AccordService.getBlocking(accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, deadlineNanos - nanoTime(), NANOSECONDS).chain()
+                                      , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair), startedAtNanos, deadlineNanos);
+        }
+        catch (RuntimeException e)
+        {
+            abort();
+            throw new RuntimeException(String.format("Could not add the streamed data of %s.%s, as Accord could not apply the earlier transactions of %s. " +
+                                                     "This needs a quorum of the replicas, and this node must have fetched the ranges for Accord ('Completed bootstrap of' in its log), " +
+                                                     "within accord.range_syncpoint_timeout. Repair the ranges again once both are the case. " +
+                                                     "If the quorum needs a node that has been removed, mark this node as hard removed for Accord first.",
+                                                     cfs.getKeyspaceName(), cfs.getTableName(), ranges), e);
+        }
+    }
+
+    /**
+     * Accord asks the replicas only once, with the timeout of a read
+     */
+    private static Timestamp maxConflict(IAccordService accordService, Ranges ranges, long startedAtNanos, long deadlineNanos)
+    {
+        while (true)
+        {
+            try
+            {
+                return AccordService.getBlocking(accordService.maxConflict(ranges), ranges, new LatencyRequestBookkeeping(null), startedAtNanos, deadlineNanos);
+            }
+            catch (RequestTimeoutException e)
+            {
+                if (deadlineNanos - nanoTime() <= MAX_CONFLICT_RETRY_NANOS)
+                    throw e;
+
+                logger.debug("Could not get the max conflict of {} yet, trying again", ranges, e);
+                Uninterruptibles.sleepUninterruptibly(MAX_CONFLICT_RETRY_NANOS, NANOSECONDS);
+            }
+        }
+    }
+
     @Override
     public void finished()
     {
-        CassandraVersion minVersion = ClusterMetadata.current().directory.clusterMinVersion.cassandraVersion;
-        checkNotNull(minVersion, "Unable to determine minimum cluster version");
-        if (session.streamOperation().requiresBarrierTransaction()
-            && cfs.metadata().requiresAccordSupport()
-            && CassandraVersion.CASSANDRA_5_0.compareTo(minVersion) >= 0)
+        if (session.streamOperation().requiresBarrierTransaction() && cfs.metadata().requiresAccordSupport())
         {
-            IAccordService accordService = AccordService.instance();
-            Ranges accordRanges = AccordTopology.toAccordRanges(cfs.getTableId(), ranges);
-            long startedAtNanos = nanoTime();
-            long timeoutNanos = DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos();
-            long deadlineNanos = startedAtNanos + timeoutNanos;
-            // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
-            AccordService.getBlocking(accordService.maxConflict(accordRanges)
-                                                   .flatMap(min -> accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, timeoutNanos, NANOSECONDS).chain())
-                                      , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair), startedAtNanos, deadlineNanos);
+            // Accord doesn't apply transactions of these before their repair has finished, so waiting would never end
+            Ranges accordRanges = AccordTopology.toAccordRanges(cfs.getTableId(), ranges).without(AccordDataStore.syncing());
+            if (!accordRanges.isEmpty())
+                awaitEarlierTransactions(accordRanges);
         }
 
         boolean requiresWritePath = requiresWritePath(cfs);
