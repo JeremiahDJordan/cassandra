@@ -75,7 +75,7 @@ public class AccordJournalSimulationTest extends SimulationTestBase
                      Keyspace.setInitialized();
 
                      AccordConfig.JournalConfig spec = new AccordConfig.JournalConfig();
-                     spec.flushPeriod = new DurationSpec.IntSecondsBound(1);
+                     spec.flushPeriod = new DurationSpec.IntMillisecondsBound("1s");
 
                      State.journal = new Journal<>("AccordJournal",
                                                    new File("/journal"),

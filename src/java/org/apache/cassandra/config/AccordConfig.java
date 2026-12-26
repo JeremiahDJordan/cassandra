@@ -467,21 +467,21 @@ public class AccordConfig
         public StopMarkerFailurePolicy stopMarkerFailurePolicy = StopMarkerFailurePolicy.EXIT;
         public RecoverableCrcFailurePolicy crcFailureOnRebuildPolicy = RecoverableCrcFailurePolicy.FAIL;
         public FlushMode flushMode = FlushMode.PERIODIC;
-        public volatile DurationSpec flushPeriod; // pulls default from 'commitlog_sync_period'
-        public DurationSpec periodicFlushLagBlock = new DurationSpec.IntMillisecondsBound("1500ms");
+        public volatile DurationSpec.IntMillisecondsBound flushPeriod; // pulls default from 'commitlog_sync_period', or from 'commitlog_sync_group_window' with GROUP
+        public DurationSpec.IntMillisecondsBound periodicFlushLagBlock = new DurationSpec.IntMillisecondsBound("1500ms");
         public DurationSpec.IntMillisecondsBound compactionPeriod = new DurationSpec.IntMillisecondsBound("60000ms");
         private volatile long flushCombinedBlockPeriod = Long.MIN_VALUE;
         public Version version = Version.DOWNGRADE_SAFE_VERSION;
         public boolean enable_compaction = true;
 
-        public JournalConfig setFlushPeriod(DurationSpec newFlushPeriod)
+        public JournalConfig setFlushPeriod(DurationSpec.IntMillisecondsBound newFlushPeriod)
         {
             flushPeriod = newFlushPeriod;
             flushCombinedBlockPeriod = Long.MIN_VALUE;
             return this;
         }
 
-        public void setPeriodicFlushLagBlock(DurationSpec newPeriodicFlushLagBlock)
+        public void setPeriodicFlushLagBlock(DurationSpec.IntMillisecondsBound newPeriodicFlushLagBlock)
         {
             periodicFlushLagBlock = newPeriodicFlushLagBlock;
             flushCombinedBlockPeriod = Long.MIN_VALUE;

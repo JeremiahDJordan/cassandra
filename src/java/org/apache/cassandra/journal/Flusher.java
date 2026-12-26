@@ -77,6 +77,7 @@ final class Flusher<K, V>
     volatile long flushStartedAt;
     // the time of the earliest flush that has completed an fsync; all Allocations written before this time are durable
     volatile long fsyncFinishedFor = flushStartedAt;
+    // the end of what has been synced, where the next record starts
     volatile RecordPointer fsyncFinishedForPosition = new RecordPointer(0, 0);
 
     // a signal that writers can wait on to be notified of a completed flush in PERIODIC FlushMode
@@ -424,6 +425,11 @@ final class Flusher<K, V>
         boolean isDurable(RecordPointer recordPointer);
     }
 
+    private boolean startsBeforeFsyncedPosition(RecordPointer pointer)
+    {
+        return pointer.compareTo(fsyncFinishedForPosition) < 0;
+    }
+
     private class BatchMode implements Mode<K, V>
     {
         @Override
@@ -447,7 +453,7 @@ final class Flusher<K, V>
         @Override
         public boolean isDurable(RecordPointer pointer)
         {
-            return pointer.compareTo(fsyncFinishedForPosition) <= 0;
+            return startsBeforeFsyncedPosition(pointer);
         }
     }
 
@@ -472,7 +478,7 @@ final class Flusher<K, V>
         @Override
         public boolean isDurable(RecordPointer pointer)
         {
-            return pointer.compareTo(fsyncFinishedForPosition) <= 0;
+            return startsBeforeFsyncedPosition(pointer);
         }
     }
 
