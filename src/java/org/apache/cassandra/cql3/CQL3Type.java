@@ -121,11 +121,12 @@ public interface CQL3Type
     }
 
     /**
-     * The text of a type inside another one. CQL has no name for {@link EmptyType}, so empty would be a user type there.
+     * The text of a type inside another one or in a statement. CQL has no name for {@link EmptyType}, so empty would be
+     * a user type there.
      */
     static String nestedText(AbstractType<?> type)
     {
-        return type == EmptyType.instance ? "'" + EmptyType.class.getName() + '\'' : type.asCQL3Type().toString();
+        return type.unwrap() == EmptyType.instance ? "'" + EmptyType.class.getName() + '\'' : type.asCQL3Type().toString();
     }
 
     enum Native implements CQL3Type
