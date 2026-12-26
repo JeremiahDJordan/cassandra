@@ -43,6 +43,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.FSWriteError;
@@ -69,6 +70,7 @@ import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Refs;
+import org.apache.lucene.index.CorruptIndexException;
 
 public class SSTableImporter
 {
@@ -153,7 +155,7 @@ public class SSTableImporter
                         }
 
                         if (options.verifySSTables || options.verifyTokens)
-                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                            verifySSTableForImport(descriptor, entry.getValue(), options);
                     }
                     catch (Throwable t)
                     {
@@ -532,6 +534,14 @@ public class SSTableImporter
                                                           StorageCompatibilityMode.CASSANDRA_5, descriptor, String.join("; ", unreadable)));
     }
 
+    private static Set<IndexContext> indexContexts(StorageAttachedIndexGroup group)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : group.getIndexes())
+            contexts.add(index.getIndexContext());
+        return contexts;
+    }
+
     /**
      * Checks that the SSTable to import has complete SAI components for every SAI index of the table.
      * <p>
@@ -540,10 +550,7 @@ public class SSTableImporter
      */
     private void checkSAIComponentsComplete(Descriptor descriptor, StorageAttachedIndexGroup group)
     {
-        Set<IndexContext> contexts = new HashSet<>();
-        for (StorageAttachedIndex index : group.getIndexes())
-            contexts.add(index.getIndexContext());
-
+        Set<IndexContext> contexts = indexContexts(group);
         IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, cfs.metadata(), contexts);
         if (!indexDescriptor.perSSTableComponents().isComplete())
             throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
@@ -561,23 +568,17 @@ public class SSTableImporter
         }
     }
 
-    /**
-     * Verify an sstable for import, throws exception if there is a failure verifying.
-     *
-     * @param verifyTokens to verify that the tokens are owned by the current node
-     * @param verifySSTables to verify the sstables given. If this is false a "quick" verification will be run, just deserializing metadata
-     * @param extendedVerify to validate the values in the sstables
-     */
-    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, boolean verifyTokens, boolean verifySSTables, boolean extendedVerify)
+    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, Options options)
     {
         SSTableReader reader = null;
         try
         {
-            reader = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            reader = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
             IVerifier.Options verifierOptions = IVerifier.options()
-                                                         .extendedVerification(extendedVerify)
-                                                         .checkOwnsTokens(verifyTokens)
-                                                         .quick(!verifySSTables)
+                                                         .extendedVerification(options.extendedVerify)
+                                                         .checkOwnsTokens(options.verifyTokens)
+                                                         .quick(!options.verifySSTables)
+                                                         .verifyAttachedIndexes(false)
                                                          .invokeDiskFailurePolicy(false)
                                                          .mutateRepairStatus(false).build();
 
@@ -585,6 +586,7 @@ public class SSTableImporter
             {
                 verifier.verify();
             }
+            verifyAttachedIndexes(reader, options.validateIndexChecksum);
         }
         catch (Throwable t)
         {
@@ -596,6 +598,54 @@ public class SSTableImporter
                 reader.selfRef().release();
             invalidateFileSystemCache(descriptor, components);
         }
+    }
+
+    /**
+     * Throws an exception if the files of a storage-attached index are damaged, or if missing ones can't be built, and
+     * changes none of them. Missing ones are built when the sstable is in the data directory.
+     */
+    private void verifyAttachedIndexes(SSTableReader reader, boolean validateChecksum) throws CorruptIndexException
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        if (group == null)
+            return;
+
+        Set<IndexContext> contexts = indexContexts(group);
+        if (contexts.isEmpty())
+            return;
+
+        IndexDescriptor descriptor = IndexDescriptor.load(reader, contexts, () -> StorageAttachedIndexGroup.versionForNewSSTables(cfs));
+        IndexComponents.ForRead perSSTable = descriptor.perSSTableComponents();
+        if (perSSTable.isComplete())
+        {
+            if (perSSTable.isEmpty())
+                throw new CorruptIndexException("Missing SAI components of all indexes", reader.getFilename());
+            verifyComponents(perSSTable, validateChecksum);
+        }
+
+        for (IndexContext context : contexts)
+        {
+            IndexComponents.ForRead perIndex = descriptor.perIndexComponents(context);
+            if (perSSTable.isComplete() && perIndex.isComplete())
+                verifyComponents(perIndex, validateChecksum);
+            else if (!descriptor.versionForNewComponents().canWrite(context))
+                throw new IllegalStateException(String.format("SSTable %s has SAI components of version %s, in which the index %s can't be built",
+                                                              reader.getFilename(), descriptor.versionForNewComponents(), context.getIndexName()));
+        }
+    }
+
+    private static void verifyComponents(IndexComponents.ForRead components, boolean validateChecksum) throws CorruptIndexException
+    {
+        if (components.isEmpty())
+            return;
+
+        if (!components.isValid(validateChecksum))
+            throw new CorruptIndexException("Damaged SAI components of " + (components.context() == null ? "all indexes" : "index " + components.context().getIndexName()),
+                                            components.descriptor().toString());
+
+        // Opening an index always checks the metadata checksum.
+        if (!validateChecksum)
+            components.onDiskFormat().validateIndexComponent(components.get(components.metadataComponent()), true);
     }
 
     /**
