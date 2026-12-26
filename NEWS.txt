@@ -327,6 +327,9 @@ Upgrading
       sender's schema version, and the sender keeps the hint and sends it again later; it used to be acknowledged and
       deleted. While the schema versions differ, a hint for a dropped table waits, with the hints after it, until the
       versions agree or the hints expire, and a decommission whose hint transfer keeps failing fails.
+    - nodetool import refuses a source directory that is the data directory of a table or an index of the node, because it
+      would take the live SSTables of that table. Import from a copy of a snapshot or a backup instead. To load new
+      SSTables from the data directory of the table itself, use nodetool refresh.
 
 4.0.20
 ======
