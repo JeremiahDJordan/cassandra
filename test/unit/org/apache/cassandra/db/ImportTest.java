@@ -19,6 +19,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,6 +57,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -223,6 +225,33 @@ public class ImportTest extends CQLTester
             assertEquals(0, sstable.getSSTableLevel());
     }
 
+
+    /**
+     * An increment after an import starts from the imported value and not from an outdated one in the counter cache.
+     */
+    @Test
+    public void importInvalidatesCounterCacheTest() throws Throwable
+    {
+        CacheService.instance.setCounterCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, c counter)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ByteBuffer key = ByteBufferUtil.bytes(0);
+        ColumnMetadata column = cfs.metadata().getColumn(ByteBufferUtil.bytes("c"));
+
+        execute("UPDATE %s SET c = c + 1 WHERE pk = 0");
+        ClockAndCount outdated = cfs.getCachedCounter(key, Clustering.EMPTY, column, null);
+        execute("UPDATE %s SET c = c + 4 WHERE pk = 0");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        cfs.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        cfs.putCachedCounter(key, Clustering.EMPTY, column, null, outdated);
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(false).build());
+
+        execute("UPDATE %s SET c = c + 1 WHERE pk = 0");
+        assertRows(execute("SELECT c FROM %s WHERE pk = 0"), row(6L));
+    }
 
     @Test
     public void importClearRepairedTest() throws Throwable
