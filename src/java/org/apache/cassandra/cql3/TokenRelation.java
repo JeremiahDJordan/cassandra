@@ -245,6 +245,6 @@ public final class TokenRelation extends Relation
         return Collections.singletonList(new ColumnSpecification(firstColumn.ksName,
                                                                  firstColumn.cfName,
                                                                  new ColumnIdentifier("partition key token", true),
-                                                                 table.partitioner.getTokenValidator()));
+                                                                 table.partitioner.getTokenValidator().unwrap()));
     }
 }
