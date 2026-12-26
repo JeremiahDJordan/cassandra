@@ -3170,6 +3170,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 {
                     logger.trace("cleaning out row cache");
                     invalidateCaches();
+                    for (ColumnFamilyStore viewCfs : viewManager.allViewsCfs())
+                        viewCfs.invalidateCaches();
                 }
             }
         };
