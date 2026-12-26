@@ -92,7 +92,27 @@ public final class DataStaxFeatureSupport
         {
             if (!node.equals(local)
                 && (datacenter == null || datacenter.equals(snitch.getDatacenter(node)))
-                && !supports(node, supportedVersion))
+                && !supports(node, supportedVersion, false))
+                nodes.add(node);
+        }
+        return nodes;
+    }
+
+    /**
+     * Returns the nodes among the given ones, plus this node, that don't support what the given messaging versions
+     * support. For a change that also reaches the nodes that are down, such as one of the schema: a node whose version
+     * isn't known counts, as after a restart of this node, which only keeps the versions in memory.
+     */
+    public static Set<InetAddressAndPort> nodesNotSupporting(Iterable<InetAddressAndPort> endpoints, IntPredicate supportedVersion)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        if (!supportedVersion.test(MessagingService.featureVersion()))
+            nodes.add(local);
+
+        for (InetAddressAndPort node : endpoints)
+        {
+            if (!node.equals(local) && !supports(node, supportedVersion, true))
                 nodes.add(node);
         }
         return nodes;
@@ -101,9 +121,9 @@ public final class DataStaxFeatureSupport
     /**
      * Whether the given peer supports what the given messaging versions support: the version it announced and every
      * connection to it are supported. A peer whose version isn't known doesn't while it's alive, as it's about to
-     * announce it.
+     * announce it, or always if {@code unknownIsUnsupported}.
      */
-    private static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion)
+    public static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion, boolean unknownIsUnsupported)
     {
         MessagingService messaging = MessagingService.instance();
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
@@ -115,6 +135,9 @@ public final class DataStaxFeatureSupport
 
         if (messagingVersion != null)
             return true;
+
+        if (unknownIsUnsupported)
+            return false;
 
         // the failure detector logs an error for a node without a gossip state, such as one of a custom token metadata provider
         return Gossiper.instance.getEndpointStateForEndpoint(node) == null || !IFailureDetector.instance.isAlive(node);

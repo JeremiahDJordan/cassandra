@@ -82,8 +82,9 @@ chmod +x "${STUB_DIR}/bin/ant"
 export PATH="${STUB_DIR}/bin:${PATH}"
 
 # the project must look built, or run-tests.sh stops early
+project_name="$(grep '<project\s*basedir=' "${CASSANDRA_DIR}/build.xml" | sed -ne 's/.*name="\([^"]*\)".*/\1/p')"
 version="$(grep 'property\s*name="base.version"' "${CASSANDRA_DIR}/build.xml" | sed -ne 's/.*value="\([^"]*\)".*/\1/p')"
-touch "${DIST_DIR}/apache-cassandra-${version}-SNAPSHOT.jar"
+touch "${DIST_DIR}/${project_name}-${version}-SNAPSHOT.jar"
 
 ################################
 #
@@ -175,6 +176,26 @@ expect_rc "run-tests.sh allows a split on test" 0
 
 ################################
 #
+# Cases: repeated runs
+#
+################################
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh allows a repeated run without a split" 0
+if [ "$(grep -c 'testclasslist ' "${STUB_INVOCATIONS}")" -eq 2 ]; then
+  pass "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+else
+  fail "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+fi
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -c 2/4 -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh rejects a split on a repeated run" 1
+expect_out "run-tests.sh explains the rejected split on a repeated run" "Repeated tests not valid with splits"
+
+################################
+#
 # Cases: run-tests.sh --summary
 #
 ################################
@@ -231,6 +252,29 @@ stub_rc resolver-dist-lib 1
 run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -s -a test -t StorageServiceServerTest
 expect_rc "run-tests.sh -s stops when the ant setup target fails" 1
 expect_no_invocation "run-tests.sh -s runs no test after a failed setup target" "testclasslist"
+
+# the libraries are only resolved again when one is missing or a build file is newer than their list
+libs_case() {
+  reset_stub
+  run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test -t StorageServiceServerTest
+  expect_rc "run-tests.sh exits 0 with ${1}" 0
+}
+mkdir -p "${DIST_DIR}/lib/jars" && echo jar > "${DIST_DIR}/lib/jars/a.jar"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+libs_case "the libraries in place"
+expect_no_invocation "run-tests.sh doesn't resolve libraries that are in place" "resolver-dist-lib"
+printf 'build/lib/jars/a.jar\nbuild/lib/jars/b.jar' > "${DIST_DIR}/resolved-libs.txt"
+libs_case "a library missing"
+expect_invocation "run-tests.sh resolves a missing library" "resolver-dist-lib"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+touch -d "2001-01-01" "${DIST_DIR}/resolved-libs.txt"
+libs_case "a newer build file"
+expect_invocation "run-tests.sh resolves the libraries after a change of a build file" "resolver-dist-lib"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+mkdir -p "${STUB_DIR}/home/.ant" && touch -d "2100-01-01" "${STUB_DIR}/home/.ant/build.properties"
+HOME="${STUB_DIR}/home" libs_case "a newer build.properties"
+expect_invocation "run-tests.sh resolves the libraries after a change of build.properties" "resolver-dist-lib"
+rm -r "${DIST_DIR}/lib" "${DIST_DIR}/resolved-libs.txt"
 
 ################################
 #
@@ -324,7 +368,7 @@ reset_stub
 SPACED_DIR="${STUB_DIR}/spaced dist"
 SENTINEL="${STUB_DIR}/spaced"
 mkdir -p "${SPACED_DIR}/test/output" "${SPACED_DIR}/test/logs" "${SENTINEL}"
-touch "${SPACED_DIR}/apache-cassandra-${version}-SNAPSHOT.jar"
+touch "${SPACED_DIR}/${project_name}-${version}-SNAPSHOT.jar"
 touch "${SPACED_DIR}/test/output/TEST-stale.xml" "${SPACED_DIR}/test/logs/stale.log"
 touch "${SENTINEL}/keep-me"
 run_case env DIST_DIR="${SPACED_DIR}" "${CASSANDRA_DIR}/.build/run-tests.sh" -a test -t StorageServiceServerTest

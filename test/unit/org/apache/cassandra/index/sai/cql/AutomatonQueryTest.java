@@ -627,15 +627,17 @@ public class AutomatonQueryTest extends SAITester
     }
 
     @Test
-    public void testNoIndexRejection()
+    public void testNoIndexRequiresAllowFiltering()
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
         execute("INSERT INTO %s (pk, v) VALUES (?, ?)", 1, "abc");
 
-        assertInvalidMessage("is only supported on properly indexed columns",
+        // without an index, LIKE needs ALLOW FILTERING
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
                              "SELECT pk FROM %s WHERE v LIKE '%%a'");
-        assertInvalidMessage("is only supported on properly indexed columns",
-                             "SELECT pk FROM %s WHERE v LIKE '%%a' ALLOW FILTERING");
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE '%%a' ALLOW FILTERING"));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE '%%c' ALLOW FILTERING"), row(1));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE 'a%%c' ALLOW FILTERING"), row(1));
     }
 
     // ---------------------------------------------------------------------------------------------------------

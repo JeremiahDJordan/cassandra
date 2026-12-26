@@ -161,7 +161,7 @@ public class BTreeRow extends AbstractRow
 
     private static long minDeletionTime(Cell<?> cell)
     {
-        return cell.isTombstone() ? Long.MIN_VALUE : cell.localDeletionTime();
+        return cell.minDeletionTime();
     }
 
     private static long minDeletionTime(LivenessInfo info)
@@ -974,9 +974,21 @@ public class BTreeRow extends AbstractRow
                     return cell;
                 }
 
-                // TODO: relax this in the case our outer provider is sorted (want to delay until remaining changes are
-                // bedded in, as less important; galloping makes it pretty cheap anyway)
-                Arrays.sort(cells, lb, ub, (Comparator<Object>) column.cellComparator());
+                // the cells usually arrive sorted and without duplicates, which one pass can tell
+                Comparator<Object> comparator = (Comparator<Object>) column.cellComparator();
+                boolean mayHaveDuplicates = false;
+                for (int i = lb + 1; i < ub; i++)
+                {
+                    int cmp = comparator.compare(cells[i - 1], cells[i]);
+                    if (cmp > 0)
+                    {
+                        Arrays.sort(cells, lb, ub, comparator);
+                        mayHaveDuplicates = true;
+                        break;
+                    }
+                    mayHaveDuplicates |= cmp == 0;
+                }
+
                 DeletionTime deletion = DeletionTime.LIVE;
                 // Deal with complex deletion (for which we've use "fake" ComplexColumnDeletion cells that we need to remove).
                 // Note that in almost all cases we'll at most one of those fake cell, but the contract of {{Row.Builder.addComplexDeletion}}
@@ -1002,7 +1014,7 @@ public class BTreeRow extends AbstractRow
 
                     if (deletion == DeletionTime.LIVE || c.timestamp() >= deletion.markedForDeleteAt())
                     {
-                        if (previous != null && column.cellComparator().compare(previous, c) == 0)
+                        if (mayHaveDuplicates && previous != null && comparator.compare(previous, c) == 0)
                         {
                             c = Cells.reconcile(previous, c);
                             buildFrom[buildFromCount - 1] = c;

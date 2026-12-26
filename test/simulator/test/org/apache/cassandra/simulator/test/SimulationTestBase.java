@@ -319,6 +319,13 @@ public class SimulationTestBase
         Iterators.advance(testSchedule, Integer.MAX_VALUE);
         ActionSchedule checkSchedule = new ActionSchedule(simulated.time, simulated.futureScheduler, () -> 0, runnableScheduler, new Work(UNLIMITED, Collections.singletonList(ActionList.of(toAction(check, classLoader, factory, simulated)))));
         Iterators.advance(checkSchedule, Integer.MAX_VALUE);
+
+        if (failures.hasFailure())
+        {
+            AssertionError error = new AssertionError("Simulation failed with seed " + seed);
+            failures.get().forEach(error::addSuppressed);
+            throw error;
+        }
     }
 
     public static Action toAction(IIsolatedExecutor.SerializableRunnable r, ClassLoader classLoader, InterceptingExecutorFactory factory, SimulatedSystems simulated)

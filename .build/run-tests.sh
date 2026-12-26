@@ -498,7 +498,7 @@ _main() {
 
   # "-repeat" is a reserved suffix on target types
   if [[ ${test_target} == *"-repeat" ]] ; then
-    [[ "${split_chunk}" =~ ^[0-9]+/[0-9]+$ ]] && { error 1 "Repeated tests not valid with splits"; }
+    [[ "${split_chunk}" =~ ^[0-9]+/[0-9]+$ ]] && [[ "1/1" != "${split_chunk}" ]] && { error 1 "Repeated tests not valid with splits"; }
     if [[ -z "${test_name_regexp}" ]] ; then
       error 1 "Repeated tests requires use of -t option"
     fi
@@ -538,7 +538,8 @@ _main() {
 
   # cheap trick to ensure dependency libraries are in place. allows us to stash only project specific build artifacts.
   #  also recreate some of the non-build files we need
-  ant -quiet -silent resolver-dist-lib _createVersionPropFile
+  . .build/sh/_libs-resolved.sh
+  libs_resolved || ant -quiet -silent resolver-dist-lib _createVersionPropFile
 
   local test_status=0
   case ${target} in

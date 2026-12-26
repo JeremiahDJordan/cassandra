@@ -122,6 +122,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.MigrationCoordinator;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaCompatibility;
@@ -941,6 +942,13 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
+            // trigger init early or else it could try to init and touch a thread pool that got shutdown
+            HintsService hints = HintsService.instance;
+
+            // A running optional task (such as the default role setup) may write: let it finish while the stages and
+            // the commit log are up.
+            error = parallelRun(error, executor, () -> ExecutorUtils.shutdownAndWait(1L, MINUTES, ScheduledExecutors.optionalTasks));
+
             error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
             {
@@ -948,8 +956,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
             }
 
-            // trigger init early or else it could try to init and touch a thread pool that got shutdown
-            HintsService hints = HintsService.instance;
             ThrowingRunnable shutdownHints = () -> {
                 // this is to allow shutdown in the case hints were halted already
                 try
@@ -1018,6 +1024,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             error = parallelRun(error, executor, () -> waitForDeletions(1L, MINUTES));
             error = parallelRun(error, executor, () -> SSTableReader.shutdownBlocking(1L, MINUTES));
 
+            // before the commit log, which its writes go through
+            error = parallelRun(error, executor, () -> Nodes.getInstance().shutdownNowAndWait(1L, MINUTES));
+
             // CommitLog must shut down after Stage, or threads from the latter may attempt to use the former.
             // (ex. A Mutation stage thread may attempt to add a mutation to the CommitLog.)
             error = parallelRun(error, executor, CommitLog.instance::shutdownBlocking);
@@ -1057,11 +1066,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             {
                 super.shutdown();
                 startedAt.set(0L);
-
-                // when the instance is eventually stopped, we need to release buffer pools manually
-                // they are assumed to gone along with JVM, but this is not the case in dtests
-                BufferPools.forNetworking().unsafeReset(true);
-                BufferPools.forChunkCache().unsafeReset(true);
             }
         });
     }
@@ -1262,6 +1266,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     throws InterruptedException, ExecutionException, TimeoutException
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
+            return;
+        // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
+        if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
             return;
         Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0,
                                                                         TimeUnit.MILLISECONDS);

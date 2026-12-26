@@ -60,8 +60,9 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     private final ReadCommand command;
     private final Replica source;
 
-    private UnfilteredPartitionIterator firstResponse; // the replica's response to the command, until moreContents() replaces it
-    private ShortReadRowsProtection lastRowsProtection; // the protection of the last partition of the replica's response
+    private UnfilteredPartitionIterator response; // the replica's last response, to the command or to moreContents()
+    private boolean isFirstResponse = true; // whether that is the response to the command
+    private ShortReadRowsProtection lastRowsProtection; // the protection of the last partition of the first response
 
     private final Runnable preFetchCallback; // called immediately before fetching more contents
 
@@ -71,6 +72,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     private DecoratedKey lastPartitionKey; // key of the last observed partition
 
     private boolean partitionsFetched; // whether we've seen any new partitions since iteration start or last moreContents() call
+    private int lastQueried; // # rows requested from the replica last time, by the original read command or by moreContents()
     protected boolean rangeFetched = false; // fetched by original read request or SRP request
 
     private final Dispatcher.RequestTime requestTime;
@@ -85,11 +87,16 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     {
         this.command = command;
         this.source = source;
-        this.firstResponse = firstResponse;
+        this.response = firstResponse;
         this.preFetchCallback = preFetchCallback;
         this.singleResultCounter = singleResultCounter;
         this.mergedResultCounter = mergedResultCounter;
         this.requestTime = requestTime;
+        this.lastQueried = command.limits().count() != DataLimits.NO_LIMIT
+                           ? command.limits().count()
+                           : command.limits().perPartitionCount();
+        if (lastQueried == DataLimits.NO_LIMIT)
+            lastQueried = command.limits().rows();
     }
 
     @Override
@@ -125,8 +132,9 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
                                                                          (cmd) -> executeReadCommand(cmd, sharedReplicaPlan),
                                                                          singleResultCounter,
                                                                          mergedResultCounter,
-                                                                         firstResponse);
-        if (firstResponse != null)
+                                                                         response,
+                                                                         isFirstResponse);
+        if (isFirstResponse)
             lastRowsProtection = protection;
         return Transformation.apply(MoreRows.extend(partition, protection), protection);
     }
@@ -137,7 +145,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
      */
     private boolean isCutByGroupByLimit(UnfilteredRowIterator partition)
     {
-        return firstResponse != null
+        return isFirstResponse
                && command.limits().isGroupByLimit()
                && !command.isLimitedToOnePartition() // moreContents() only runs for range reads
                && !command.limits().isReplicaExhausted(singleResultCounter)
@@ -145,7 +153,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
                && command.limits().isReplicaExhausted(mergedResultCounter)
                && partition.staticRow().isEmpty()
                && !partition.hasNext()
-               && !firstResponse.hasNext();
+               && !response.hasNext();
     }
 
     /*
@@ -180,10 +188,10 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
             return null;
 
         // the merged result needs no more rows from the replica (GROUP BY, see DataLimits#isCompleteWithLastRowOf)
-        if (firstResponse != null && (lastRowsProtection != null
-                                      ? lastRowsProtection.isCompleteWithLastRow()
-                                      : command.limits().isCompleteWithLastRowOf(mergedResultCounter, singleResultCounter, null, null,
-                                                                                 command.metadata().comparator, command.isReversed())))
+        if (isFirstResponse && (lastRowsProtection != null
+                                ? lastRowsProtection.isCompleteWithLastRow()
+                                : command.limits().isCompleteWithLastRowOf(mergedResultCounter, singleResultCounter, null, null,
+                                                                           command.metadata().comparator, command.isReversed())))
             return null;
 
         /*
@@ -192,7 +200,8 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
          */
         if (rangeExhausted())
             return null;
-        firstResponse = null;
+        isFirstResponse = false;
+        lastRowsProtection = null;
         partitionsFetched = false;
         rangeFetched = true;
 
@@ -207,6 +216,8 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         // a GROUP BY without a limit has no number of groups to aim for: ask for as many rows as the read's row limit
         if (toQuery == DataLimits.NO_LIMIT)
             toQuery = command.limits().rows();
+        toQuery = ShortReadProtection.fetchSize(command, toQuery, lastQueried);
+        lastQueried = toQuery;
 
         ColumnFamilyStore.metricsFor(command.metadata().id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", toQuery, source);
@@ -217,7 +228,8 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         // If we've arrived here, all responses have been consumed, and we're about to request more.
         preFetchCallback.run();
 
-        return makeAndExecuteFetchAdditionalPartitionReadCommand(toQuery);
+        response = makeAndExecuteFetchAdditionalPartitionReadCommand(toQuery);
+        return response;
     }
 
     public boolean rangeExhausted()
@@ -243,7 +255,8 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         DataLimits newLimits = cmd.limits().forShortReadRetry(toQuery);
 
         // lastPartitionKey is null when the replica hasn't returned any partition of the range, as when the only one was
-        // cut by a GROUP BY limit: read the range again
+        // cut by a GROUP BY limit, or, with endpoint grouping, when the replica reached the limit before getting to the
+        // range (see EndpointGroupingCoordinator): read the range again
         DataRange newDataRange = cmd.dataRange();
         if (lastPartitionKey != null)
         {

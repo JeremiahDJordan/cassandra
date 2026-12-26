@@ -213,6 +213,22 @@ public class RepairedDataTombstonesTest extends CQLTester
     }
 
     @Test
+    public void readTestWithShardedSkipListMemtableData() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // sharded memtables need storage compatibility with Cassandra 5.0
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            readTestWithMemtableData("skiplist_sharded");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
     public void readTestWithTrieMemtableData() throws Throwable
     {
         readTestWithMemtableData("trie");
@@ -580,9 +596,10 @@ public class RepairedDataTombstonesTest extends CQLTester
     private static ReadQuery groupSearch(ColumnFamilyStore cfs)
     {
         List<SinglePartitionReadCommand> commands = new ArrayList<>();
+        long nowInSec = FBUtilities.nowInSeconds();
         for (int id = 1; id <= 2; id++)
         {
-            ReadCommand cmd = Util.cmd(cfs, Util.dk(ByteBufferUtil.bytes(id))).filterOn("t", Operator.EQ, "live").build();
+            ReadCommand cmd = Util.cmd(cfs, Util.dk(ByteBufferUtil.bytes(id))).withNowInSeconds(nowInSec).filterOn("t", Operator.EQ, "live").build();
             assertNotNull(cmd.indexQueryPlan());
             commands.add((SinglePartitionReadCommand) cmd);
         }
