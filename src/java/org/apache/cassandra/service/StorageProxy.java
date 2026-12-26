@@ -2459,9 +2459,18 @@ public class StorageProxy implements StorageProxyMBean
                                                    QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        return Paxos.useV2()
-                ? Paxos.read(group, consistencyLevel, requestTime)
-                : legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
+        if (!Paxos.useV2())
+            return legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
+
+        try
+        {
+            return Paxos.read(group, consistencyLevel, requestTime);
+        }
+        catch (RequestExecutionException e)
+        {
+            readTracker.onError(e);
+            throw e;
+        }
     }
 
     private static PartitionIterator legacyReadWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState clientState, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
