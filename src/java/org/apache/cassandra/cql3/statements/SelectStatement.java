@@ -554,7 +554,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             return getRangeCommand(options, state, columnFilter, rowFilter, limit, nowInSec, potentialTxnConflicts);
         }
 
-        if (restrictions.usesSecondaryIndexing() && !rowFilter.isStrict())
+        // A serial read stays a read of its partition, as a range read doesn't go through Paxos.
+        if (restrictions.usesSecondaryIndexing() && !rowFilter.isStrict() && !options.getConsistency().isSerialConsistency())
             return getRangeCommand(options, state, columnFilter, rowFilter, limit, nowInSec, potentialTxnConflicts);
 
         return getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, potentialTxnConflicts);

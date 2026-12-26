@@ -32,6 +32,7 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
 import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.transport.ProtocolVersion;
 
 /**
@@ -48,6 +49,9 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
 
         if (state != null)
         {
+            if (state.partitionKey == null)
+                throw new InvalidRequestException("Cannot continue a read of a single partition as a range read. The consistency level can't be changed between its pages.");
+
             lastReturnedKey = query.metadata().partitioner.decorateKey(state.partitionKey);
             lastReturnedRow = state.rowMark;
             restoreState(lastReturnedKey, state.remaining, state.remainingInPartition);
