@@ -235,11 +235,12 @@ public class SSTableImporter
             finally
             {
                 addLock.unlock();
-            }
-            for (SSTableReader reader : newSSTables)
-            {
-                if (options.invalidateCaches && cfs.isRowCacheEnabled())
-                    invalidateCachesForSSTable(reader);
+                // also if an index build fails, because the sstables are live then
+                for (SSTableReader reader : newSSTables)
+                {
+                    if (options.invalidateCaches && cfs.isRowCacheEnabled())
+                        invalidateCachesForSSTable(reader);
+                }
             }
         }
         catch (Throwable t)

@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.db;
 
+import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -35,6 +37,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.CacheService;
 
@@ -359,13 +362,84 @@ public class RowCacheCQLTest extends CQLTester
         }
     }
 
+    /**
+     * An import whose index build fails removes the imported partitions from the cache, because the sstables are live.
+     */
+    @Test
+    public void testIndexFailureDuringImport()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        cfs.clearUnsafe();
+        sstables.forEach(sstable -> sstable.selfRef().release());
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        FailingIndex.shouldFail = true;
+        try
+        {
+            SSTableImporter.Options options = SSTableImporter.Options.options().invalidateCaches(true).build();
+            assertThatThrownBy(() -> new SSTableImporter(cfs).importNewSSTables(options)).hasMessageContaining("Failed adding SSTables");
+        }
+        finally
+        {
+            FailingIndex.shouldFail = false;
+        }
+
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0), row(1));
+    }
+
+    @Test
+    public void testIndexFailureDuringTruncate()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(() -> getCurrentColumnFamilyStore().truncateBlocking()).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            FailingIndex.shouldFail = false;
+        }
+
+        assertEmpty(execute("SELECT ck FROM %s WHERE pk = 0"));
+    }
+
     public static class FailingIndex extends StubIndex
     {
-        static volatile boolean shouldFail;
+        public static volatile boolean shouldFail;
 
         public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
         {
             super(baseCfs, metadata);
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+
+        @Override
+        public Callable<?> getTruncateTask(long truncatedAt)
+        {
+            return () -> {
+                if (shouldFail)
+                    throw new RuntimeException("Index failure");
+                return null;
+            };
         }
 
         @Override
