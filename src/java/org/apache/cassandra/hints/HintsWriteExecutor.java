@@ -235,8 +235,17 @@ final class HintsWriteExecutor
         {
             // If we exceed the size limit for a hints file then close the current writer,
             // if we still have more to write, we'll open a new file in the next iteration.
-            if (!flushInternal(iterator, store.getOrOpenWriter()))
-                store.closeWriter();
+            try
+            {
+                if (!flushInternal(iterator, store.getOrOpenWriter()))
+                    store.closeWriter();
+            }
+            catch (Throwable t)
+            {
+                // hints that follow a partly written one can't be read
+                store.abandonWriter(t);
+                throw t;
+            }
         }
     }
 
