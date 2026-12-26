@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
@@ -34,6 +36,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 @RequiresClusterMetadataService
 public class AccordStreamBarrierTest extends TestBaseImpl
@@ -67,6 +70,30 @@ public class AccordStreamBarrierTest extends TestBaseImpl
             to.off();
             from.off();
             cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().success();
+            assertRows(cluster.get(3).executeInternal(SELECT), row(1, 1));
+        }
+    }
+
+    /**
+     * Node 3 gets no answer the first times that it asks for the latest transactions
+     */
+    @Test
+    public void testRepairAsksReplicasAgain() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                             .set("read_request_timeout", "2s")
+                                                             .set("accord.range_syncpoint_timeout", "60s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
+            for (int i = 1; i <= 2; i++)
+                cluster.get(i).executeInternal(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"));
+
+            AtomicInteger dropped = new AtomicInteger();
+            cluster.filters().outbound().verbs(Verb.ACCORD_GET_MAX_CONFLICT_RSP.id).to(3).messagesMatching((from, to, message) -> dropped.getAndIncrement() < 6).drop();
+            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().success();
+            assertTrue(dropped.get() > 6);
             assertRows(cluster.get(3).executeInternal(SELECT), row(1, 1));
         }
     }

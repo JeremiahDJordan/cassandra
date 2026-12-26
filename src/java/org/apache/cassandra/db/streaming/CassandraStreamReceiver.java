@@ -29,11 +29,13 @@ import java.util.concurrent.locks.Lock;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.primitives.Ranges;
+import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -55,6 +57,7 @@ import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
@@ -76,6 +79,7 @@ import static accord.local.durability.DurabilityService.SyncLocal.Self;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.local.durability.DurabilityService.SyncRemote.NoRemote;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPAIR_MUTATION_REPAIR_ROWS_PER_BATCH;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
@@ -84,6 +88,7 @@ public class CassandraStreamReceiver implements StreamReceiver
     private static final Logger logger = LoggerFactory.getLogger(CassandraStreamReceiver.class);
 
     private static final int MAX_ROWS_PER_BATCH = REPAIR_MUTATION_REPAIR_ROWS_PER_BATCH.getInt();
+    private static final long MAX_CONFLICT_RETRY_NANOS = SECONDS.toNanos(1);
 
     // the operations whose receiver is a replica of the data, or a pending one, and gets the current writes too;
     // REGION_DECOMMISSION doesn't tell whether its receiver does
@@ -284,8 +289,8 @@ public class CassandraStreamReceiver implements StreamReceiver
         try
         {
             // TODO (expected): use the source bounds for the streams to avoid waiting unnecessarily long
-            AccordService.getBlocking(accordService.maxConflict(accordRanges)
-                                                   .flatMap(min -> accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, timeoutNanos, NANOSECONDS).chain())
+            Timestamp min = maxConflict(accordService, accordRanges, startedAtNanos, deadlineNanos);
+            AccordService.getBlocking(accordService.sync("[Stream #" + session.planId() + ']', TxnId.atLeast(min), accordRanges, null, null, Self, NoRemote, UnknownReadable, deadlineNanos - nanoTime(), NANOSECONDS).chain()
                                       , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair.tableOrKeyspaceMetric()), startedAtNanos, deadlineNanos);
         }
         catch (RuntimeException e)
@@ -293,8 +298,31 @@ public class CassandraStreamReceiver implements StreamReceiver
             abort();
             throw new RuntimeException(String.format("Could not add the streamed data of %s.%s, as Accord could not apply the earlier transactions of %s. " +
                                                      "This needs a quorum of the replicas, and this node must have fetched the ranges for Accord ('Completed bootstrap of' in its log), " +
-                                                     "within accord.range_syncpoint_timeout. Repair the ranges again once both are the case.",
+                                                     "within accord.range_syncpoint_timeout. Repair the ranges again once both are the case. " +
+                                                     "If the quorum needs a node that has been removed, mark this node as hard removed for Accord first.",
                                                      cfs.getKeyspaceName(), cfs.getTableName(), ranges), e);
+        }
+    }
+
+    /**
+     * Accord asks the replicas only once, with the timeout of a read
+     */
+    private static Timestamp maxConflict(IAccordService accordService, Ranges ranges, long startedAtNanos, long deadlineNanos)
+    {
+        while (true)
+        {
+            try
+            {
+                return AccordService.getBlocking(accordService.maxConflict(ranges), ranges, new LatencyRequestBookkeeping(null), startedAtNanos, deadlineNanos);
+            }
+            catch (RequestTimeoutException e)
+            {
+                if (deadlineNanos - nanoTime() <= MAX_CONFLICT_RETRY_NANOS)
+                    throw e;
+
+                logger.debug("Could not get the max conflict of {} yet, trying again", ranges, e);
+                Uninterruptibles.sleepUninterruptibly(MAX_CONFLICT_RETRY_NANOS, NANOSECONDS);
+            }
         }
     }
 
