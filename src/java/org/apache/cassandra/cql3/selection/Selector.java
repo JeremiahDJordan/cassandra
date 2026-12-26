@@ -613,7 +613,8 @@ public abstract class Selector
     }
 
     /**
-     * Returns a selector like this one that doesn't share its state, for the selectors that the GROUP BY clause supports.
+     * Returns a selector like this one that doesn't share its state and doesn't mask columns, for the selectors that the
+     * GROUP BY clause supports.
      */
     public Selector copy()
     {

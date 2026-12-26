@@ -17,6 +17,7 @@
 package org.apache.cassandra.db.compaction.unified;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Random;
 
 import org.junit.BeforeClass;
@@ -24,10 +25,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.ShardManager;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -54,7 +57,12 @@ public class ShardedMultiWriterTest extends CQLTester
     public static void setUpClass()
     {
         UCS_L0_SHARDS_ENABLED.setBoolean(true);
-        CQLTester.setUpClass();
+        // The shards are split at the node's token and at tokens allocated from it. A random one can leave a shard
+        // without data or with a single partition.
+        prePrepareServer();
+        ServerTestUtils.prepareServerNoRegister();
+        ServerTestUtils.registerLocal(Collections.singleton(new Murmur3Partitioner.LongToken(0)));
+        ServerTestUtils.markCMS();
         StorageService.instance.initServer();
     }
 
@@ -126,18 +134,16 @@ public class ShardedMultiWriterTest extends CQLTester
                     if (rdr.getBounds().contains(token))
                         spannedTokens++;
             }
-            // We don't have an even distribution because the first token is selected at random and we split along
-            // token boundaries, so we don't assert even distribution. We do however konw that the coverage should
-            // add up to about 1 without crossing that boundary. The coverage is measured by measuring the distance
-            // between the min and the max token in each shard, so we have a large delta in the assertion.
+            // We don't have an even distribution because we split along token boundaries, so we don't assert even
+            // distribution. We do however know that the coverage should add up to about 1 without crossing that
+            // boundary. The coverage is measured by measuring the distance between the min and the max token in each
+            // shard, so we have a large delta in the assertion.
             assertThat(tokenSpaceCoverage).isLessThanOrEqualTo(1.0);
             assertEquals(1.0, tokenSpaceCoverage, 0.1);
             // If we have more split points than tokens, the sstables must be split along token boundaries
             var numSplitPoints = numShards - 1;
             var expectedSpannedTokens = Math.max(0, tokens.size() - numSplitPoints);
-            // There is a chance that the sstable bounds don't contain a token boundary due to the random selection
-            // of the first token, so we can only assert that we don't have more spanned tokens than expected.
-            assertThat(spannedTokens).isLessThanOrEqualTo(expectedSpannedTokens);
+            assertEquals(expectedSpannedTokens, spannedTokens);
         }
         else
         {

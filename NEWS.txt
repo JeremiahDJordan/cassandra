@@ -1709,6 +1709,16 @@ Upgrading
       batches, and a decommission whose batchlog replay fails at such a batch reports the same error. As before, the
       mutations of a dropped table are left out of the replay of their batch, and a batch that fails with an I/O
       error, such as a truncated one, is skipped and deleted.
+    - If dynamic data masking is enabled, a SELECT that groups by a function of a masked column, such as
+      GROUP BY k, floor(time, 1h), requires the UNMASK or SELECT_MASKED permission, as a restriction of the column in
+      WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries failed.
+      In 5.0 they returned wrong groups. Until all nodes are upgraded, they can fail or return wrong or incomplete
+      results.
+    - A SELECT with a function on several elements of GROUP BY, such as
+      GROUP BY k, floor(c1, 1h), floor(c2, 1h), is refused, because a function is only supported on the last element.
+      Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too
+      many groups if the function returns the same for several of the values, and the right ones otherwise.
+      GROUP BY k, c1, floor(c2, 1h) returns the same groups as before.
     - Trie memtables read clustering keys, range tombstone bounds, set elements and map keys back from their
       byte-comparable form, which can differ from the form written by a skip-list memtable. An empty value of a
       fixed-length type (such as an int written as an empty blob) in a tuple or user type comes back as a null

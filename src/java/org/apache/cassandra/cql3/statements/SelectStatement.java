@@ -397,7 +397,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             List<ColumnMetadata> queriedMaskedColumns = table.columns()
                                                              .stream()
                                                              .filter(ColumnMetadata::isMasked)
-                                                             .filter(restrictions::isRestricted)
+                                                             .filter(c -> restrictions.isRestricted(c) || isGroupedByFunctionOf(c))
                                                              .collect(Collectors.toList());
 
             if (!queriedMaskedColumns.isEmpty())
@@ -405,6 +405,17 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                                        "cannot query masked columns %s",
                                                        state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
         }
+    }
+
+    /**
+     * The start time of a function such as floor can be used to find the values of the column, as a restriction can.
+     * If masking is disabled, all users see the values anyway.
+     */
+    private boolean isGroupedByFunctionOf(ColumnMetadata column)
+    {
+        return DatabaseDescriptor.getDynamicDataMaskingEnabled()
+               && aggregationSpecFactory != null
+               && aggregationSpecFactory.usesFunctionOf(column);
     }
 
     @Override
@@ -2348,6 +2359,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             Selector.Factory selectorFactory = null;
             for (Selectable.Raw raw : parameters.groups)
             {
+                checkNull(selectorFactory, "Functions are only supported on the last element of the GROUP BY clause");
+
                 Selectable selectable = raw.prepare(metadata);
                 ColumnMetadata def = null;
 
@@ -2372,7 +2385,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                     def = (ColumnMetadata) selectable;
                     checkTrue(def.isPartitionKey() || def.isClusteringColumn(),
                               "Group by is currently only supported on the columns of the PRIMARY KEY, got %s", def.name);
-                    checkNull(selectorFactory, "Functions are only supported on the last element of the GROUP BY clause");
                 }
 
                 while (true)

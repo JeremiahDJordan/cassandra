@@ -136,6 +136,12 @@ public abstract class AggregationSpecification
             }
 
             @Override
+            public boolean usesFunctionOf(ColumnMetadata column)
+            {
+                return columns.contains(column);
+            }
+
+            @Override
             public AggregationSpecification newInstance(QueryOptions options)
             {
                 Selector selector = factory.newInstance(options);
@@ -164,6 +170,14 @@ public abstract class AggregationSpecification
 
         public default void addFunctionsTo(List<Function> functions)
         {
+        }
+
+        /**
+         * Checks if the aggregates are based on a function of the specified column.
+         */
+        public default boolean usesFunctionOf(ColumnMetadata column)
+        {
+            return false;
         }
     }
 
