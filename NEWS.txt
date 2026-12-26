@@ -414,6 +414,9 @@ Upgrading
       that the write is older than the TRUNCATE. It merges them within accord.journal.compaction_period (one minute by
       default) after a segment is full. Writes that were under way during the TRUNCATE can come back too, and all rows
       if the journal couldn't be synced, which is logged. If rows have come back, truncate the table again.
+    - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
+      of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
+      To load new SSTables from the data directory of the table itself, use nodetool refresh. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
