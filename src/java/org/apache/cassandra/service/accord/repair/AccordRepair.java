@@ -80,7 +80,7 @@ public class AccordRepair
     private volatile Throwable shouldAbort = null;
     private volatile Thread waiting;
 
-    public AccordRepair(SharedContext ctx, ColumnFamilyStore cfs, TimeUUID repairId, String keyspace, Collection<Range<Token>> ranges, SyncRemote syncRemote, List<InetAddressAndPort> endpoints)
+    public AccordRepair(SharedContext ctx, ColumnFamilyStore cfs, TimeUUID repairId, Collection<Range<Token>> ranges, SyncRemote syncRemote, List<InetAddressAndPort> endpoints)
     {
         this.ctx = ctx;
         this.cfs = cfs;
@@ -101,7 +101,7 @@ public class AccordRepair
             }
         }
         else including = null;
-        this.ranges = AccordTopology.toAccordRanges(keyspace, ranges);
+        this.ranges = AccordTopology.toAccordRanges(cfs.getTableId(), ranges);
     }
 
     public Epoch minEpoch()
@@ -180,6 +180,10 @@ public class AccordRepair
         {
             IAccordService service = AccordService.instance();
             Ranges ranges = AccordService.intersecting(Ranges.of(range));
+            // Accord doesn't manage this range
+            if (ranges.isEmpty())
+                return Pair.create(repairedRanges, IAccordService.NO_HLC);
+
             waiting = Thread.currentThread();
             RequestBookkeeping bookkeeping = LatencyRequestBookkeeping.forTable(latency);
             long timeoutNanos = getAccordRepairTimeoutNanos();

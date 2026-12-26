@@ -1241,7 +1241,7 @@ public class AccordService implements IAccordService, Shutdownable
             return keys;
 
         TableId tableId = tableId(keys, r -> ((AccordRoutableKey)r).table());
-        return sliceToAccord(tableId, keys, Keys::overlapping);
+        return sliceToAccord(tableId, keys, Keys::overlapping, false);
     }
 
     public static Ranges intersecting(Ranges ranges)
@@ -1250,13 +1250,17 @@ public class AccordService implements IAccordService, Shutdownable
             return ranges;
 
         TableId tableId = tableId(ranges, r -> ((TokenRange)r).table());
-        return sliceToAccord(tableId, ranges, Ranges::overlapping);
+        return sliceToAccord(tableId, ranges, Ranges::overlapping, true);
     }
 
-    private static <C extends Seekables<?, ?>> C sliceToAccord(TableId tableId, C collection, BiFunction<C, Ranges, C> slice)
+    private static <C extends Seekables<?, ?>> C sliceToAccord(TableId tableId, C collection, BiFunction<C, Ranges, C> slice, boolean includeNotMigrating)
     {
         ClusterMetadata cm = ClusterMetadata.current();
         TableMetadata tm = getTableMetadata(cm, tableId);
+
+        // Accord manages the ranges that don't migrate away from it yet
+        if (includeNotMigrating && tm.params.transactionalMigrationFrom.migratingFromAccord())
+            return collection;
 
         // Barriers can be needed just because it's an Accord managed range, but it could also be a migration back to Paxos
         // in which case we do want to barrier the migrating/migrated ranges even though the target for the migration is not Accord

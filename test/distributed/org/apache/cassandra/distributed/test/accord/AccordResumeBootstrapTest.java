@@ -49,6 +49,7 @@ import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -167,7 +168,6 @@ public class AccordResumeBootstrapTest extends TestBaseImpl
 
     private static void syncAllReplicas(IInvokableInstance instance, List<Integer> keys)
     {
-        String keyspace = KEYSPACE;
         instance.runOnInstance(() -> {
             List<Range<Token>> tokens = new ArrayList<>();
             for (int k : keys)
@@ -175,7 +175,7 @@ public class AccordResumeBootstrapTest extends TestBaseImpl
                 Token token = token(k);
                 tokens.add(new Range<>(token.decreaseSlightly(), token));
             }
-            Ranges ranges = AccordTopology.toAccordRanges(keyspace, tokens);
+            Ranges ranges = AccordTopology.toAccordRanges(Schema.instance.getTableMetadata(KEYSPACE, "tbl").id, tokens);
             TxnId min = TxnId.minForEpoch(AccordService.instance().topology().epoch());
             AccordService.toFuture(AccordService.instance().sync("test", min, ranges, null, null, SyncLocal.NoLocal, SyncRemote.All, SyncReadable.UnknownReadable, 2, TimeUnit.MINUTES))
                          .awaitThrowUncheckedOnInterrupt().rethrowIfFailed();

@@ -44,7 +44,6 @@ import accord.utils.Invariants;
 import accord.utils.SortedArrays.SortedArrayList;
 import accord.utils.TinyEnumSet;
 
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -250,21 +249,6 @@ public class AccordTopology
         for (int i = 0; i < normalizedRanges.size(); i++)
             tokenRanges[i] = range(tableId, normalizedRanges.get(i));
         return Ranges.of(tokenRanges);
-    }
-
-    public static accord.primitives.Ranges toAccordRanges(String keyspace, Collection<Range<Token>> ranges)
-    {
-        Keyspace ks = Keyspace.open(keyspace);
-        Ranges accordRanges = Ranges.EMPTY;
-        if (ks == null)
-            return accordRanges;
-
-        for (TableMetadata tbm : ks.getMetadata().tables)
-        {
-            accordRanges = accordRanges.with(toAccordRanges(tbm.id, ranges));
-        }
-
-        return accordRanges;
     }
 
     private static Map<Id, String> createDCMap(Directory directory)
