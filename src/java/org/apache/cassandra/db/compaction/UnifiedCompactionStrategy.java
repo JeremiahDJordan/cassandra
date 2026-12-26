@@ -300,8 +300,7 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
         }
         catch (Throwable t)
         {
-            if (txn != null)
-                txn.close();
+            Throwables.close(t, txn);
             throw rejectTasks(tasks, t);
         }
     }
@@ -456,7 +455,7 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
             }
             catch (Throwable e)
             {
-                transaction.close();
+                perform(e, () -> onCompleted(transaction.opId(), e), transaction::close);
                 throw e;
             }
         }
@@ -795,27 +794,42 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
         SharedCompactionProgress sharedProgress = new SharedCompactionProgress(transaction.opId(), transaction.opType(), TableOperation.Unit.BYTES);
         SharedCompactionObserver sharedObserver = new SharedCompactionObserver(transaction.opId(), this, additionalObserver);
         SharedTableOperation sharedOperation = new SharedTableOperation(sharedProgress);
-        List<UnifiedCompactionTask> tasks = shardManager.splitSSTablesInShardsLimited(
-            sstables,
-            operationRange,
-            shardingStats.shardCountForDensity,
-            shardingStats.coveredShardCount,
-            parallelism,
-            (rangeSSTables, range) -> new UnifiedCompactionTask(realm,
-                                                                this,
-                                                                new PartialLifecycleTransaction(compositeTransaction),
-                                                                gcBefore,
-                                                                keepOriginals,
-                                                                shardManager,
-                                                                shardingStats,
-                                                                range,
-                                                                rangeSSTables,
-                                                                sharedProgress,
-                                                                sharedObserver,
-                                                                sharedOperation)
-        );
-        assert tasks.size() <= parallelism : "Task size: " + tasks.size() + " vs parallelism of: " + parallelism;
-        assert tasks.size() <= coveredShardCount : "Task size: " + tasks.size() + " vs covered shard count: " + coveredShardCount;
+        List<UnifiedCompactionTask> tasks = new ArrayList<>();
+        try
+        {
+            shardManager.splitSSTablesInShardsLimited(
+                sstables,
+                operationRange,
+                shardingStats.shardCountForDensity,
+                shardingStats.coveredShardCount,
+                parallelism,
+                (rangeSSTables, range) ->
+                {
+                    UnifiedCompactionTask task = new UnifiedCompactionTask(realm,
+                                                                           this,
+                                                                           new PartialLifecycleTransaction(compositeTransaction),
+                                                                           gcBefore,
+                                                                           keepOriginals,
+                                                                           shardManager,
+                                                                           shardingStats,
+                                                                           range,
+                                                                           rangeSSTables,
+                                                                           sharedProgress,
+                                                                           sharedObserver,
+                                                                           sharedOperation);
+                    tasks.add(task);
+                    return task;
+                });
+            assert tasks.size() <= parallelism : "Task size: " + tasks.size() + " vs parallelism of: " + parallelism;
+            assert tasks.size() <= coveredShardCount : "Task size: " + tasks.size() + " vs covered shard count: " + coveredShardCount;
+        }
+        catch (Throwable t)
+        {
+            // Reject the already constructed tasks. The caller closes the transaction.
+            compositeTransaction.cancelInitialization();
+            sharedObserver.disableReportingOnComplete();
+            throw rejectTasks(tasks, t);
+        }
 
         if (tasks.isEmpty())
             transaction.close(); // this should not be reachable normally, close the transaction for safety
