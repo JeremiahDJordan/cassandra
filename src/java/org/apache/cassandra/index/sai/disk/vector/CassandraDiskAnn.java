@@ -304,7 +304,7 @@ public class CassandraDiskAnn
         if (features.contains(FeatureId.FUSED_PQ))
         {
             var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
-            var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
+            var asf = view.approximateScoreFunctionFor(queryVector, approximateSimilarityFunction(queryVector));
             ssp = new DefaultSearchScoreProvider(asf, rr);
         }
         else if (compressedVectors == null)
@@ -347,9 +347,7 @@ public class CassandraDiskAnn
     /** @return whether the approximate scores of a search of {@code queryVector} are cosine ones, for dot product */
     private boolean switchesToCosine(VectorFloat<?> queryVector)
     {
-        return !features.contains(FeatureId.FUSED_PQ)
-               && compressedVectors != null
-               && approximateSimilarityFunction(queryVector) != similarityFunction;
+        return approximateSimilarityFunction(queryVector) != similarityFunction;
     }
 
     /**
