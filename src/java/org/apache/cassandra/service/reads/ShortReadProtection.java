@@ -41,6 +41,7 @@ public class ShortReadProtection
 {
     public static UnfilteredPartitionIterator extend(Replica source,
                                                      Runnable preFetchCallback,
+                                                     Runnable followUpReadCallback,
                                                      UnfilteredPartitionIterator partitions,
                                                      ReadCommand command,
                                                      DataLimits.Counter mergedResultCounter,
@@ -55,6 +56,7 @@ public class ShortReadProtection
         ShortReadPartitionsProtection protection = new ShortReadPartitionsProtection(command,
                                                                                      source,
                                                                                      preFetchCallback,
+                                                                                     followUpReadCallback,
                                                                                      singleResultCounter,
                                                                                      mergedResultCounter,
                                                                                      requestTime);
