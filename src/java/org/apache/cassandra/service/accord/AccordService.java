@@ -760,7 +760,6 @@ public class AccordService implements IAccordService, Shutdownable
         if (rebootstrap != null)
         {
             // rebootstrap requires durability service (which requires TCM)
-            rebootstrapOnStart = null;
             logger.info("Rebootstrapping ({}) in epoch {}", rebootstrap, node.epoch());
             EpochReady ready = node.commandStores().rebootstrap(node, null, rebootstrap);
 
@@ -779,6 +778,7 @@ public class AccordService implements IAccordService, Shutdownable
             logger.info("Rebootstrap: Coordination state has been successfully fetched from peers; now participating in quorum decisions");
 
             getBlocking(ready.reads());
+            rebootstrapOnStart = null;
             logger.info("Rebootstrap ({}) complete in epoch {}", rebootstrap, node.epoch());
         }
         else
@@ -1369,7 +1369,9 @@ public class AccordService implements IAccordService, Shutdownable
         AccordCommandStores commandStores = (AccordCommandStores)node.commandStores();
         Set<TableId> tableIds = commandStores.shutdownStores();
         commandStores.waitForQuiescence();
-        journal.writeSafeStopMarker();
+        // without the marker the next start knows that our journal is incomplete, which only a finished rebootstrap changes
+        if (rebootstrapOnStart == null)
+            journal.writeSafeStopMarker();
         scheduler.shutdownNow();
         toFuture(flushCaches()).map(ignore -> {
             return AccordColumnFamilyStores.commandsForKey.forceFlush(DRAIN);
@@ -1408,7 +1410,8 @@ public class AccordService implements IAccordService, Shutdownable
             if (lastSegment == null && safeShutdown)
                 logger.warn("Cannot write safe replay marker as no segment descriptor reported by journal");
 
-            if (safeShutdown && lastSegment != null)
+            // stores that were still to be rebootstrapped have not replayed the journal
+            if (safeShutdown && lastSegment != null && rebootstrapOnStart == null)
             {
                 Future<Boolean> save = toFuture(commandStores.saveState(lastSegment));
                 if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))
