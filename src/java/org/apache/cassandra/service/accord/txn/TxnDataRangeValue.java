@@ -44,7 +44,6 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -92,20 +91,16 @@ public class TxnDataRangeValue extends ArrayList<FilteredPartition> implements T
     @Override
     public TxnDataValue without(Ranges ranges)
     {
-        TokenRange range = range();
-        if (range == null || !ranges.intersects(range))
-            return this;
-
-        if (ranges.contains(range))
-            return null;
-
-        TxnDataRangeValue result = new TxnDataRangeValue();
+        TxnDataRangeValue result = new TxnDataRangeValue(size());
         for (FilteredPartition p : this)
         {
             if (!ranges.contains(new TokenKey(p.metadata().id, p.partitionKey().getToken())))
                 result.add(p);
         }
-        return result;
+
+        if (result.size() == size())
+            return this;
+        return result.isEmpty() ? null : result;
     }
 
     @Override
@@ -121,6 +116,7 @@ public class TxnDataRangeValue extends ArrayList<FilteredPartition> implements T
     {
         // Sorting isn't preserved when merging TxnDataRangeValues together so sort here
         sort();
+        removeDuplicates();
         return () -> PartitionIterators.concat(Lists.transform(this, v -> PartitionIterators.singletonIterator(v.rowIterator(reversed))));
     }
 
@@ -129,24 +125,27 @@ public class TxnDataRangeValue extends ArrayList<FilteredPartition> implements T
         sort(Comparator.comparing(FilteredPartition::partitionKey));
     }
 
+    /**
+     * If a replica could only answer for a part of a range, another one is asked for all of it, so both can have the same partition
+     */
+    private void removeDuplicates()
+    {
+        int size = Math.min(size(), 1);
+        for (int i = 1; i < size(); i++)
+        {
+            FilteredPartition partition = get(i);
+            if (!partition.partitionKey().equals(get(size - 1).partitionKey()))
+                set(size++, partition);
+        }
+        removeRange(size, size());
+    }
+
     public @Nullable TableId tableId()
     {
         if (isEmpty())
             return null;
         return get(0).metadata().id;
     }
-
-    public @Nullable TokenRange range()
-    {
-        if (isEmpty())
-            return null;
-        FilteredPartition first = get(0);
-        FilteredPartition last = get(size() - 1);
-        return TokenRange.create(new TokenKey(first.metadata().id, first.partitionKey().getToken()),
-                                 new TokenKey(last.metadata().id, last.partitionKey().getToken()));
-    }
-
-
 
     @Override
     public long estimatedSizeOnHeap()

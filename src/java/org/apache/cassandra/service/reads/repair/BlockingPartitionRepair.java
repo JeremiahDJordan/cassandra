@@ -73,6 +73,7 @@ public class BlockingPartitionRepair
     private final int blockFor;
     private volatile long mutationsSentTime;
     private final Set<Replica> toBeRepaired;
+    private final Set<InetAddressAndPort> answeredPending = ConcurrentHashMap.newKeySet();
 
     @VisibleForTesting
     public BlockingPartitionRepair(ReadCoordinator coordinator, DecoratedKey key, Map<Replica, Mutation> repairs, ReplicaPlan.ForWrite repairPlan)
@@ -126,6 +127,10 @@ public class BlockingPartitionRepair
     @VisibleForTesting
     void ack(InetAddressAndPort from)
     {
+        // a pending replica only counts once, whether it could apply the repair or not
+        if (repairPlan.pending().endpoints().contains(from) && !answeredPending.add(from))
+            return;
+
         pendingRepairs.remove(repairPlan.lookup(from));
         latch.decrement();
     }
@@ -135,6 +140,22 @@ public class BlockingPartitionRepair
     {
         repairPlan.collectSuccess(msg.from());
         ack(msg.from());
+    }
+
+    /**
+     * A pending replica can't apply the repair before Accord has given it the data of the range. A node that joins, replaces
+     * another one or moves waits for this before it serves reads. The repair doesn't wait for a pending replica then, but still for
+     * all others that it would need without it.
+     *
+     * @return whether the replica is a pending one
+     */
+    public boolean onPendingUnavailable(InetAddressAndPort from)
+    {
+        if (!repairPlan.pending().endpoints().contains(from))
+            return false;
+
+        ack(from);
+        return true;
     }
 
     private static PartitionUpdate extractUpdate(Mutation mutation)
