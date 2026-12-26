@@ -510,4 +510,64 @@ public class CoordinatorSessionTest extends AbstractRepairTest
         Assert.assertTrue(sessionResult.isDone());
         Assert.assertNotNull(sessionResult.cause());
     }
+
+    @Test
+    public void participantDiesDuringPrepare()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(AsyncPromise::uncancellable);
+        prepare(coordinator, PARTICIPANT1);
+
+        // PARTICIPANT1 has answered, so only the death of the others matters
+        coordinator.convict(PARTICIPANT1, Double.MAX_VALUE);
+        Assert.assertEquals(PREPARING, coordinator.getState());
+
+        coordinator.convict(PARTICIPANT2, Double.MAX_VALUE);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantRestartsDuringPrepare()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(AsyncPromise::uncancellable);
+        prepare(coordinator, PARTICIPANT1);
+
+        coordinator.onRestart(PARTICIPANT2, null);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantDiesDuringPropose()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Promise<CoordinatedRepairResult> repairFuture = AsyncPromise.uncancellable();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(() -> repairFuture);
+        for (InetAddressAndPort participant : PARTICIPANTS)
+            prepare(coordinator, participant);
+
+        // the repair sessions of the tables handle the death of a participant themselves
+        coordinator.convict(PARTICIPANT2, Double.MAX_VALUE);
+        Assert.assertEquals(REPAIRING, coordinator.getState());
+
+        repairFuture.trySuccess(CoordinatedRepairResult.success(Lists.newArrayList(createResult(coordinator))));
+        coordinator.handleFinalizePromise(PARTICIPANT1, true);
+        coordinator.convict(PARTICIPANT1, Double.MAX_VALUE);
+        Assert.assertEquals(REPAIRING, coordinator.getState());
+
+        coordinator.convict(PARTICIPANT2, Double.MAX_VALUE);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertFalse(coordinator.finalizeCommitCalled);
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    private static void prepare(CoordinatorSession coordinator, InetAddressAndPort participant)
+    {
+        coordinator.handlePrepareResponse(participant, true);
+    }
 }
