@@ -98,6 +98,7 @@ import static java.lang.String.format;
 import static org.apache.cassandra.schema.SchemaConstants.FILENAME_LENGTH;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
 import static org.apache.cassandra.utils.Throwables.merge;
+import static org.apache.cassandra.utils.Throwables.perform;
 
 public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 {
@@ -1142,6 +1143,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
                 }
                 catch (Throwable t)
                 {
+                    // the writers can't be aborted while the flush runnables still write to them
+                    for (Future<SSTableMultiWriter> future : futures)
+                        t = perform(t, () -> Uninterruptibles.getUninterruptibly(future));
                     t = memtable.abortRunnables(flushRunnables, t);
                     t = txn.abort(t);
                     throw Throwables.propagate(t);
