@@ -56,8 +56,13 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
@@ -66,6 +71,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
+import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -676,7 +682,7 @@ public class Paxos
                 Tracing.trace("Reading existing values for CAS precondition");
 
                 BeginResult begin = begin(requestTime, proposeDeadline, readCommand, consistencyForConsensus,
-                        true, minimumBallot, failedAttemptsDueToContention);
+                        true, false, minimumBallot, failedAttemptsDueToContention);
                 Ballot ballot = begin.ballot;
                 Participants participants = begin.participants;
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
@@ -829,16 +835,37 @@ public class Paxos
             throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
         long deadline = requestTime.computeDeadline(DatabaseDescriptor.getReadRpcTimeout(NANOSECONDS));
-        return read(group, consistencyForConsensus, requestTime, deadline);
+        return read(group, consistencyForConsensus, requestTime, deadline, null);
     }
 
     public static PartitionIterator read(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyForConsensus, long deadline)
             throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        return read(group, consistencyForConsensus, Dispatcher.RequestTime.forImmediateExecution(), deadline);
+        return read(group, consistencyForConsensus, Dispatcher.RequestTime.forImmediateExecution(), deadline, null);
     }
 
-    private static PartitionIterator read(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyForConsensus, Dispatcher.RequestTime requestTime, long deadline)
+    /**
+     * Runs a read in a Paxos round, between the prepare and the proposal of an empty update, and again if another operation
+     * gets in between, so it can ask replicas for more data.
+     */
+    public static PartitionIterator readInRound(PartitionRangeReadCommand command,
+                                                DecoratedKey key,
+                                                ConsistencyLevel consistencyForConsensus,
+                                                Dispatcher.RequestTime requestTime,
+                                                Function<ConsistencyLevel, PartitionIterator> readInRound)
+            throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        ClusteringIndexFilter noRows = new ClusteringIndexSliceFilter(Slices.NONE, false);
+        SinglePartitionReadCommand noData = SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), key, ColumnFilter.NONE, noRows);
+        long deadline = requestTime.computeDeadline(DatabaseDescriptor.getRangeRpcTimeout(NANOSECONDS));
+        return read(SinglePartitionReadCommand.Group.one(noData), consistencyForConsensus, requestTime, deadline, readInRound);
+    }
+
+    private static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                          ConsistencyLevel consistencyForConsensus,
+                                          Dispatcher.RequestTime requestTime,
+                                          long deadline,
+                                          @Nullable Function<ConsistencyLevel, PartitionIterator> readInRound)
             throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
         long start = nanoTime();
@@ -853,8 +880,23 @@ public class Paxos
             while (true)
             {
                 // does the work of applying in-progress writes; throws UAE or timeout if it can't
-                final BeginResult begin = begin(requestTime, deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
+                final BeginResult begin = begin(requestTime, deadline, read, consistencyForConsensus, false, readInRound == null, minimumBallot, failedAttemptsDueToContention);
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
+
+                PartitionIterator result = begin.readResponse;
+                if (readInRound != null)
+                {
+                    // without a promise, another update could be committed during the read, and a quorum might not have
+                    // the latest commit yet
+                    if (!begin.isPromised)
+                    {
+                        minimumBallot = begin.retryWithAtLeast;
+                        if (!waitForContention(deadline, ++failedAttemptsDueToContention, group.metadata(), read.partitionKey(), consistencyForConsensus, READ))
+                            throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention);
+                        continue;
+                    }
+                    result = readFully(readInRound, consistencyForConsensus, read.nowInSec());
+                }
 
                 switch (PAXOS_VARIANT)
                 {
@@ -862,12 +904,12 @@ public class Paxos
 
                     case v2_without_linearizable_reads_or_rejected_writes:
                     case v2_without_linearizable_reads:
-                        return begin.readResponse;
+                        return result;
 
                     case v2:
                         // no need to submit an empty proposal, as the promise will be treated as complete for future optimistic reads
-                        if (begin.isLinearizableRead)
-                            return begin.readResponse;
+                        if (readInRound == null && begin.isLinearizableRead)
+                            return result;
                 }
 
                 Proposal proposal = Proposal.empty(begin.ballot, read.partitionKey(), read.metadata());
@@ -880,7 +922,7 @@ public class Paxos
                         throw propose.maybeFailure().markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention);
 
                     case SUCCESS:
-                        return begin.readResponse;
+                        return result;
 
                     case SUPERSEDED:
                         switch (propose.superseded().hadSideEffects)
@@ -918,6 +960,35 @@ public class Paxos
             Keyspace.open(table.keyspace).getColumnFamilyStore(table.name).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
             if (failedAttemptsDueToContention > 0)
                 casReadMetrics.contention.update(failedAttemptsDueToContention);
+        }
+    }
+
+    private static PartitionIterator readFully(Function<ConsistencyLevel, PartitionIterator> read, ConsistencyLevel consistency, long nowInSec)
+    {
+        try
+        {
+            return PartitionIterators.readFully(read.apply(nonSerial(consistency)), nowInSec);
+        }
+        catch (UnavailableException e)
+        {
+            mark(false, m -> m.unavailables, consistency);
+            throw e;
+        }
+        catch (ReadTimeoutException e)
+        {
+            mark(false, m -> m.timeouts, consistency);
+            throw e;
+        }
+        catch (ReadAbortException e)
+        {
+            casReadMetrics.markAbort(e);
+            readMetricsMap.get(consistency).markAbort(e);
+            throw e;
+        }
+        catch (ReadFailureException e)
+        {
+            mark(false, m -> m.failures, consistency);
+            throw e;
         }
     }
 
@@ -971,11 +1042,11 @@ public class Paxos
                                      SinglePartitionReadCommand query,
                                      ConsistencyLevel consistencyForConsensus,
                                      final boolean isWrite,
+                                     boolean acceptEarlyReadPermission,
                                      Ballot minimumBallot,
                                      int failedAttemptsDueToContention)
             throws WriteTimeoutException, WriteFailureException, ReadTimeoutException, ReadFailureException
     {
-        boolean acceptEarlyReadPermission = !isWrite; // if we're reading, begin by assuming a read permission is sufficient
         Participants initialParticipants = Participants.get(query.metadata(), query.partitionKey(), consistencyForConsensus);
         initialParticipants.assureSufficientLiveNodes(isWrite);
         PaxosPrepare preparing = prepare(minimumBallot, initialParticipants, query, isWrite, acceptEarlyReadPermission);
