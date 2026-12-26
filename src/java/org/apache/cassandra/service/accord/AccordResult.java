@@ -51,6 +51,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.api.AccordAgent;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.txn.RetryWithNewProtocolResult;
+import org.apache.cassandra.service.consensus.migration.UnknownMigrationStateException;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
@@ -202,7 +203,7 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             trySuccess((V) RetryWithNewProtocolResult.instance);
             return false;
         }
-        else if (fail instanceof RequestTimeoutException || fail instanceof TimeoutException || fail instanceof CancellationException)
+        else if (fail instanceof RequestTimeoutException || fail instanceof TimeoutException || fail instanceof CancellationException || fail instanceof UnknownMigrationStateException)
         {
             report = bookkeeping.newTimeout(txnId, keysOrRanges);
         }

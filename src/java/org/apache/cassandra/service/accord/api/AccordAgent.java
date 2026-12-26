@@ -81,6 +81,7 @@ import org.apache.cassandra.service.accord.serializers.TableMetadatasAndKeys;
 import org.apache.cassandra.service.accord.txn.TxnQuery;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
+import org.apache.cassandra.service.consensus.migration.UnknownMigrationStateException;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -234,7 +235,7 @@ public class AccordAgent implements Agent, OwnershipEventListener
         if (t instanceof CancellationException)
             return t.getCause() == null;
         return t instanceof TimeoutException || t instanceof LogFaultException || t instanceof CoordinationFailed
-               || t instanceof InconsistentEntryException;
+               || t instanceof InconsistentEntryException || t instanceof UnknownMigrationStateException;
     }
 
     @Override

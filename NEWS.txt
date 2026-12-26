@@ -122,6 +122,10 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - Do not change the transactional_mode of a table until every node runs 6.0-alpha3 or later. Whether Accord may
+      execute a transaction while its table migrates is decided by the epoch that the transaction executes in.
+      Earlier versions use the current schema instead, and apply transactions that they have rejected, so replicas
+      can differ if both versions execute transactions of a migrating table. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
