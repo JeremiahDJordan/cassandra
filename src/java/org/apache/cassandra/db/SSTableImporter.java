@@ -35,6 +35,8 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -269,6 +271,11 @@ public class SSTableImporter
             finally
             {
                 // also if the build of an index fails, because the sstables are live then
+
+                // whatever the options say, because the next update of a counter adds to its cached count
+                if (cfs.metadata().isCounter())
+                    invalidateCounterCache(newSSTables);
+
                 for (SSTableReader reader : newSSTables)
                 {
                     if (options.invalidateCaches && cfs.isRowCacheEnabled())
@@ -450,6 +457,14 @@ public class SSTableImporter
         {
             throw new RuntimeException("Failed to import sstable " + reader.getFilename(), ex);
         }
+    }
+
+    private void invalidateCounterCache(Set<SSTableReader> sstables)
+    {
+        List<Bounds<Token>> bounds = new ArrayList<>(sstables.size());
+        for (SSTableReader sstable : sstables)
+            bounds.add(new Bounds<>(sstable.getFirst().getToken(), sstable.getLast().getToken()));
+        cfs.invalidateCounterCache(bounds);
     }
 
     /**
