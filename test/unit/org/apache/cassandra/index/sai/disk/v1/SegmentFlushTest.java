@@ -99,7 +99,7 @@ public class SegmentFlushTest
         // Required because it configures SEGMENT_BUILD_MEMORY_LIMIT, which is needed for Version.AA
         if (DatabaseDescriptor.getRawConfig() == null)
             DatabaseDescriptor.setConfig(DatabaseDescriptor.loadConfig());
-        return Version.ALL.stream().map(v -> new Object[]{v}).collect(Collectors.toList());
+        return Version.ALL.stream().filter(v -> !v.onOrAfter(Version.JA)).map(v -> new Object[]{v}).collect(Collectors.toList());
     }
 
     @BeforeClass

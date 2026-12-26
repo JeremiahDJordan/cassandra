@@ -56,6 +56,7 @@ import org.apache.cassandra.index.sai.disk.v1.kdtree.BKDTreeRamBuffer;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.MutableOneDimPointValues;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
@@ -63,6 +64,7 @@ import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.metrics.QuickSlidingWindowReservoir;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.util.BytesRef;
@@ -238,6 +240,19 @@ public abstract class SegmentBuilder
         @Override
         protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
         {
+            if (components.version().onOrAfter(Version.JA))
+            {
+                IndexContext ctx = components.context();
+                CompressionParams compression = ctx.getIndexWriterConfig().compressionFor(ctx.getKeyspace(), false);
+                try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeFrequencies(), compression))
+                {
+                    TermsIterator termsWithPostings = ramIndexer.getTermsWithPostings(minTerm, maxTerm, byteComparableVersion);
+                    SegmentMetadata.ComponentMetadataMap metadataMap = writer.writeAll(metadataBuilder.intercept(termsWithPostings), ramIndexer.getDocLengths());
+                    metadataBuilder.setComponentsMetadata(metadataMap);
+                }
+                return;
+            }
+
             try (InvertedIndexWriter writer = new InvertedIndexWriter(components, writeFrequencies()))
             {
                 TermsIterator termsWithPostings = ramIndexer.getTermsWithPostings(minTerm, maxTerm, byteComparableVersion);
@@ -495,7 +510,7 @@ public abstract class SegmentBuilder
         }
     }
 
-    private SegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
+    protected SegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
     {
         IndexContext context = Objects.requireNonNull(components.context(), "IndexContext must be set on segment builder");
         this.components = components;
@@ -507,6 +522,12 @@ public abstract class SegmentBuilder
         this.lastValidSegmentRowID = testLastValidSegmentRowId >= 0 ? testLastValidSegmentRowId : LAST_VALID_SEGMENT_ROW_ID;
 
         minimumFlushBytes = limiter.limitBytes() / ACTIVE_BUILDER_COUNT.getAndIncrement();
+    }
+
+    protected void initMemoryTracking(long initialBytes)
+    {
+        totalBytesAllocated = initialBytes;
+        totalBytesAllocatedConcurrent.add(initialBytes);
     }
 
     public SegmentMetadata flush() throws IOException

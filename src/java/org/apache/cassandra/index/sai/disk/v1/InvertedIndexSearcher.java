@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import org.apache.cassandra.index.sai.plan.QueryController;
@@ -33,7 +34,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -41,6 +41,7 @@ import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.TermsIterator;
@@ -56,12 +57,10 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.BM25Utils.EagerDocTF;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
@@ -208,11 +207,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         return reader.intersect(automaton, commonPrefix, listener, context, rows);
     }
 
-    private static Cell<?> readColumn(CellReader cells, PrimaryKey key)
-    {
-        return cells.read(key.partitionKey(), key.clustering());
-    }
-
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException
     {
@@ -302,7 +296,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                     // We defer creating the primary key because it reads the token from disk, which is only needed
                     // for the top rows just before they are materialized from disk, so we wait until after scoring
                     // and sorting to read the token.
-                    return new LazyDocTF(pkm, segmentRowIdOffset + rowId, docLength, merged.frequencies());
+                    return new BM25Utils.LazyDocTF(pkm, segmentRowIdOffset + rowId, docLength, merged.frequencies());
                 }
                 catch (IOException e)
                 {
@@ -312,24 +306,31 @@ public class InvertedIndexSearcher extends IndexSearcher
         };
     }
 
-    @Override
-    public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext queryContext, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
+    private static Cell<?> readColumn(CellReader cells, PrimaryKey key)
     {
-        if (!orderer.isBM25())
-            return super.orderResultsBy(reader, queryContext, keys, orderer, limit);
-        
+        return cells.read(key.partitionKey(), key.clustering());
+    }
+
+    public static CloseableIterator<PrimaryKeyWithSortKey> orderResultsByBM25(SSTableReader sstable,
+                                                                              IndexContext indexContext,
+                                                                              SegmentMetadata metadata,
+                                                                              @Nullable SegmentMetadata.ComponentMetadata docLengthsMeta,
+                                                                              QueryContext queryContext,
+                                                                              List<PrimaryKey> keys,
+                                                                              Orderer orderer) throws IOException
+    {
         if (docLengthsMeta == null)
         {
             throw new InvalidRequestException(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                             indexContext.getIndexName()));
         }
 
-        var queryTerms = orderer.getQueryTerms();
-        var analyzer = indexContext.getAnalyzerFactory().create();
+        List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<PrimaryKey> keysIterator = keys.iterator();
         try (CellReader cells = sstable.cellReader(indexContext.getDefinition()))
         {
-            Iterator<BM25Utils.DocTF> documents = new AbstractIterator<>()
+            Iterator<BM25Utils.DocTF> documents = new AbstractIterator<BM25Utils.DocTF>()
             {
                 @Override
                 protected BM25Utils.DocTF computeNext()
@@ -355,6 +356,14 @@ public class InvertedIndexSearcher extends IndexSearcher
                                            sstable.descriptor.id,
                                            metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
         }
+    }
+
+    @Override
+    public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext queryContext, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
+    {
+        if (!orderer.isBM25())
+            return super.orderResultsBy(reader, queryContext, keys, orderer, limit);
+        return orderResultsByBM25(sstable, indexContext, metadata, docLengthsMeta, queryContext, keys, orderer);
     }
 
     @Override
@@ -414,53 +423,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         public void close()
         {
             FileUtils.closeQuietly(source, currentPostingList);
-        }
-    }
-
-    /**
-     * A {@link BM25Utils.DocTF} that is lazy in that it does not create the {@link PrimaryKey} until it is required.
-     */
-    private static class LazyDocTF implements BM25Utils.DocTF
-    {
-        private final PrimaryKeyMap pkm;
-        private final long sstableRowId;
-        private final int docLength;
-        private final Map<ByteBuffer, Integer> frequencies;
-
-        LazyDocTF(PrimaryKeyMap pkm, long sstableRowId, int docLength, Map<ByteBuffer, Integer> frequencies)
-        {
-            this.pkm = pkm;
-            this.sstableRowId = sstableRowId;
-            this.docLength = docLength;
-            this.frequencies = frequencies;
-        }
-
-        @Override
-        public int getTermFrequency(ByteBuffer term)
-        {
-            return frequencies.getOrDefault(term, 0);
-        }
-
-        @Override
-        public int termCount()
-        {
-            return docLength;
-        }
-
-        @Override
-        public PrimaryKeyWithSortKey primaryKey(IndexContext context, Memtable source, float score)
-        {
-            // Only sstables use this class, so this should never be called
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public PrimaryKeyWithSortKey primaryKey(IndexContext context, SSTableId<?> source, float score)
-        {
-            // We can eagerly get the token now, even though it might not technically be required until we know
-            // we have the best score. (Perhaps this should be lazy too?)
-            // BM25 scores are exact.
-            return new PrimaryKeyWithScore(context, source, pkm.primaryKeyFromRowId(sstableRowId), score, false);
         }
     }
 }

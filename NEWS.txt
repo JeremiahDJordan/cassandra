@@ -474,6 +474,21 @@ New features
       negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged and has a
       single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving the row
       order.
+    - An opt-in storage-attached index (SAI) on-disk format version (`ja`) is available for string (literal) and
+      1D numeric indexes by setting `-Dcassandra.sai.latest.version=ja`. The default write version remains `ga`, and
+      older versions (`aa` through `ga`) continue to read and write unchanged. Older releases cannot read `ja`
+      components, so enable `-Dcassandra.sai.latest.version=ja` only after all cluster nodes are upgraded and rebuild
+      indexes in an older format before downgrading. When set explicitly, `-Dcassandra.sai.latest.version=ja` overrides
+      the storage compatibility mode default SAI version except in `DSE_6_8`, `DSE_6_9`, and `CASSANDRA_5` (which writes
+      Apache `aa` components). Format `ja` replaces the per-term dictionary trie and 1D BKD tree with a unified
+      shortest-prefix compact trie over flat two-section leaf blocks (4 KiB default) with inline small postings, hybrid
+      SIMD-BP128 and 1024-bit dense bitset posting lists, and a streaming auxiliary postings pyramid for wide numeric
+      ranges. Optional key-only block compression is available on non-vector SAI indexes via the `compression` index
+      option (for example, `WITH OPTIONS = {'compression': '{"class": "ZstdCompressor", "compression_level": 1}'}`),
+      compressing only key blocks of up to 32 KiB (4 KiB by default) when compression saves at least 12.5% and leaving
+      postings uncompressed (the option only compresses blocks on format `ja` and is accepted in schema but ignored when
+      writing `ga`). Creating an index with the `compression` option requires all cluster nodes to be on messaging
+      version DS 23 or later and a `storage_compatibility_mode` of `UPGRADING` or `NONE`.
 
 Upgrading
 ---------

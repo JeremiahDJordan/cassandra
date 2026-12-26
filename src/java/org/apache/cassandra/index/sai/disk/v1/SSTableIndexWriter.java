@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
@@ -449,6 +450,10 @@ public class SSTableIndexWriter implements PerIndexWriter
         else if (apacheTermType != null)
         {
             builder = new SegmentBuilder.ApacheNumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter);
+        }
+        else if (perIndexComponents.version().onOrAfter(Version.JA))
+        {
+            builder = new V10NumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter, indexContext.getIndexWriterConfig());
         }
         else
         {

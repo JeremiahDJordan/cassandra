@@ -19,8 +19,8 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
-import java.util.Arrays;
 import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -40,13 +40,17 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.ImmutableOneDimPointValues;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.memory.MemoryIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
@@ -175,26 +179,61 @@ public class MemtableIndexWriter implements PerIndexWriter
         long totalTermCount;
         SegmentMetadataBuilder metadataBuilder = new SegmentMetadataBuilder(0, perIndexComponents);
         SegmentMetadata.ComponentMetadataMap indexMetas;
+        boolean isJA = perIndexComponents.version().onOrAfter(Version.JA);
         if (TypeUtil.isLiteral(termComparator))
         {
-            try (InvertedIndexWriter writer = new InvertedIndexWriter(perIndexComponents, writeFrequencies()))
+            // Convert PrimaryKey->length map to rowId->length using RowMapping
+            Int2IntHashMap docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
+            MemoryIndex[] rangeIndexes = ((TrieMemtableIndex) memtableIndex).getRangeIndexes();
+            for (int i = 0; i < rangeIndexes.length; i++)
             {
-                // Convert PrimaryKey->length map to rowId->length using RowMapping
-                var docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
-                Arrays.stream(((TrieMemtableIndex) memtableIndex).getRangeIndexes())
-                      .map(TrieMemoryIndex.class::cast)
-                      .forEach(trieMemoryIndex ->
-                          trieMemoryIndex.getDocLengths().forEach((pk, length) -> {
-                              int rowId = rowMapping.get(pk);
-                              if (rowId >= 0)
-                                  docLengths.put(rowId, (int) length);
-                          })
-                      );
+                TrieMemoryIndex trieMemoryIndex = (TrieMemoryIndex) rangeIndexes[i];
+                for (Map.Entry<PrimaryKey, Integer> entry : trieMemoryIndex.getDocLengths().entrySet())
+                {
+                    int rowId = rowMapping.get(entry.getKey());
+                    if (rowId >= 0)
+                        docLengths.put(rowId, entry.getValue().intValue());
+                }
+            }
 
-                indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
-                numPostings = writer.getPostingsCount();
-                totalTermCount = docLengths.values().stream().mapToInt(i -> i).sum();
-                numRows = docLengths.size();
+            if (isJA)
+            {
+                CompressionParams compression = indexContext().getIndexWriterConfig().compressionFor(indexContext().getKeyspace(), true);
+                try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(perIndexComponents, writeFrequencies(), compression))
+                {
+                    indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
+                    numPostings = writer.getPostingsCount();
+                }
+            }
+            else
+            {
+                try (InvertedIndexWriter writer = new InvertedIndexWriter(perIndexComponents, writeFrequencies()))
+                {
+                    indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
+                    numPostings = writer.getPostingsCount();
+                }
+            }
+
+            long termSum = 0L;
+            for (Int2IntHashMap.ValueIterator it = docLengths.values().iterator(); it.hasNext(); )
+                termSum += it.nextValue();
+            totalTermCount = termSum;
+            numRows = docLengths.size();
+        }
+        else if (isJA)
+        {
+            CompressionParams compression = indexContext().getIndexWriterConfig().compressionFor(indexContext().getKeyspace(), true);
+            long expectedPoints = indexContext().isNonFrozenCollection() ? -1L : rowMapping.size();
+            try (V10NumericIndexWriter writer = new V10NumericIndexWriter(perIndexComponents,
+                                                                          TypeUtil.fixedSizeOf(termComparator),
+                                                                          indexContext().getIndexWriterConfig(),
+                                                                          compression,
+                                                                          expectedPoints))
+            {
+                indexMetas = writer.writeAll(metadataBuilder.intercept(terms));
+                numPostings = writer.getPointCount();
+                numRows = numPostings;
+                totalTermCount = numPostings;
             }
         }
         else

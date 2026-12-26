@@ -50,6 +50,7 @@ import org.apache.cassandra.index.sai.disk.v6.V6OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v7.V7OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v8.V8OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -97,6 +98,9 @@ public class Version implements Comparable<Version>
     // Replaces primary key components with partition key and clustering key components and
     // uses key lookup store instead of sorted terms.
     public static final Version GA = new Version("ga", V9OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ga"));
+    // Unified shortest-prefix compact trie over flat two-section leaf blocks for strings and 1D numerics,
+    // with inline small postings, SIMD-friendly 128-element blocks, and optional key-only block compression.
+    public static final Version JA = new Version("ja", V10OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ja"));
 
     /**
      * The format Apache Cassandra 5.0 writes, which new components take in storage_compatibility_mode CASSANDRA_5 (see
@@ -107,7 +111,7 @@ public class Version implements Comparable<Version>
 
     // These are in reverse-chronological order so that the latest version is first. Version matching tests
     // are more likely to match the latest version, so we want to test that one first.
-    public static final List<Version> ALL = Lists.newArrayList(GA, FB, FA, ED, EC, EB, DC, DB, CA, BA, AA);
+    public static final List<Version> ALL = Lists.newArrayList(JA, GA, FB, FA, ED, EC, EB, DC, DB, CA, BA, AA);
 
     public static final Version EARLIEST = AA;
     public static final Version VECTOR_EARLIEST = BA;
@@ -115,7 +119,8 @@ public class Version implements Comparable<Version>
     public static final Version ROW_AWARE_EARLIEST = BA;
     public static final Version JVECTOR_EARLIEST = CA;
     public static final Version BM25_EARLIEST = EC;
-    public static final Version LATEST = ALL.get(0);
+    // GA stays the default and fallback version while JA is opt-in.
+    public static final Version LATEST = GA;
 
     // This is volatile rather than final so that tests may use reflection to change it and safely publish across threads,
     // but it should not be changed outside of tests.

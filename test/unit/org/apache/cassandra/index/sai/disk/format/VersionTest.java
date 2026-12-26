@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.index.sai.disk.format;
 
+import java.util.Collections;
+import java.util.Map;
 import java.util.Optional;
 import javax.annotation.Nullable;
 
@@ -26,6 +28,14 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.VectorType;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Indexes;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,6 +137,44 @@ public class VersionTest
         finally
         {
             DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
+        }
+    }
+
+    @Test
+    public void testDefaultNeverSelectsOrFallsBackToJA()
+    {
+        assertEquals(Version.JA, Version.parse("ja"));
+        assertTrue(Version.ALL.contains(Version.JA));
+
+        TableMetadata vectorTable = TableMetadata.builder("ks", "vec_tbl")
+                                                 .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                 .addRegularColumn("v", VectorType.getInstance(FloatType.instance, 3))
+                                                 .indexes(Indexes.of(
+                                                     IndexMetadata.fromSchemaMetadata("vec_idx",
+                                                                                      IndexMetadata.Kind.CUSTOM,
+                                                                                      Map.of(IndexTarget.TARGET_OPTION_NAME, "v",
+                                                                                             IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getName()))))
+                                                 .build();
+
+        assertEquals(Version.GA, Version.AA.forTable(vectorTable, Collections.emptyList(), Collections::emptyList));
+        assertEquals(Version.GA, Version.BA.forTable(vectorTable, Collections.emptyList(), Collections::emptyList));
+        assertEquals(Version.JA, Version.JA.forTable(vectorTable, Collections.emptyList(), Collections::emptyList));
+
+        if (!CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent())
+        {
+            StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
+            try
+            {
+                for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                    assertThat(Version.Selector.DEFAULT.select("ks")).as("mode=" + mode).isNotEqualTo(Version.JA);
+                }
+            }
+            finally
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
+            }
         }
     }
 

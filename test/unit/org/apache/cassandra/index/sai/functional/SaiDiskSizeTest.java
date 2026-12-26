@@ -104,12 +104,17 @@ public class SaiDiskSizeTest extends SAITester
                                       new Object[]{ v, 118531, 116579, "pk, v_int", 2 },
                                       new Object[]{ v, 59215, 57290, "pk, v_int", 100 });
                                   case "ga":
-                                  default:
-                                      return // A new version assumes the latest size by default
-                                      Stream.of(
+                                      return Stream.of(
                                       new Object[]{ v, 34967, 34722, "pk", 1 },
                                       new Object[]{ v, 39379, 39346, "pk, v_int", 2 },
                                       new Object[]{ v, 33615, 31348, "pk, v_int", 100 });
+                                  case "ja":
+                                  default:
+                                      return // A new version assumes the latest size by default
+                                      Stream.of(
+                                      new Object[]{ v, 35285, 35050, "pk", 1 },
+                                      new Object[]{ v, 39831, 39700, "pk, v_int", 2 },
+                                      new Object[]{ v, 34067, 31750, "pk, v_int", 100 });
                               }
                           })
                           .collect(Collectors.toList());

@@ -286,6 +286,11 @@ public class SegmentsSystemViewTest extends SAITester
                         }
                     }
                 }
+                else if (version.onOrAfter(Version.JA))
+                {
+                    addComponentSizeToMap(lengths, IndexComponentType.TERMS_DATA, index.getIndexContext(), indexDescriptor);
+                    addComponentSizeToMap(lengths, IndexComponentType.POSTING_LISTS, index.getIndexContext(), indexDescriptor);
+                }
                 else
                 {
                     addComponentSizeToMap(lengths, IndexComponentType.KD_TREE, index.getIndexContext(), indexDescriptor);

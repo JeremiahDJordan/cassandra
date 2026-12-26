@@ -148,7 +148,7 @@ public class SegmentMetadataBuilder
      * @param term the term value
      * @param rowCount the number of rows with this term value in the segment
      */
-    void add(ByteComparable term, int rowCount)
+    public void add(ByteComparable term, int rowCount)
     {
         if (built)
             throw new IllegalStateException("Segment metadata already built, no more additions allowed");
