@@ -377,7 +377,7 @@ public class AccordTestUtils
         Ranges ranges = topology.rangesForNode(node);
         return new AccordCommandStore(0, time, agent, null,
                                                            progressLogFactory,
-                                                           cs -> new DefaultLocalListeners(null, new NoOpRemoteListeners(), new NoOpNotifySink()),
+                                                           cs -> new DefaultLocalListeners(cs, new NoOpRemoteListeners(), new NoOpNotifySink()),
                                       new RangesForEpoch(1, ranges), journal, executor);
     }
 
