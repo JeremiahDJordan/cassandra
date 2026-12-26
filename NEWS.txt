@@ -294,6 +294,15 @@ Upgrading
       filters as at SERIAL, because it reads from several replicas. If it filters on several columns with a
       storage-attached index, and with an operator that the index doesn't support, such as a = 1 AND b != 2, it is refused
       then. (CASSANDRA-XXXXX)
+    - SERIAL and LOCAL_SERIAL reads of a partition that use an index and filter on several columns go through Paxos or
+      Accord, as other serial reads of a partition do. They could return an old value before. They can time out under
+      contention, and each page has to be read within read_request_timeout instead of range_request_timeout, with Paxos
+      v1 also within cas_contention_timeout. For an aggregation the time counts until it starts its last page. With Paxos
+      v1 such reads are unavailable while the partition has more than one pending replica. On tables that use Accord or
+      migrate to it, they are refused at LOCAL_SERIAL, which Accord doesn't support. A page at another consistency level
+      can't follow one at SERIAL or LOCAL_SERIAL. During an upgrade, the next page of such a query fails if a node that
+      isn't upgraded yet serves it and an upgraded one has served the page before. Run the query again from the start.
+      (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
