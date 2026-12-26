@@ -167,6 +167,9 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - ALTER TABLE ... WITH transactional_mode is refused if it starts a migration and the node that gets the statement
+      has paxos_variant: v1, the default. Set v2 on all nodes first. Before, the migration started, and conditional
+      writes and SERIAL reads of the table failed until all nodes had been restarted with v2. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
