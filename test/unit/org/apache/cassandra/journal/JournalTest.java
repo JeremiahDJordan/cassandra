@@ -20,8 +20,10 @@ package org.apache.cassandra.journal;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
@@ -30,6 +32,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -122,6 +125,89 @@ public class JournalTest
         }
 
         journal.stop();
+    }
+
+    @Test(timeout = 60_000)
+    public void testOnDurableDuringSync() throws Exception
+    {
+        Journal<TimeUUID, Long> journal = startJournalWithoutPeriodicSync(Params.FailurePolicy.STOP);
+        try
+        {
+            journal.asyncWrite(nextTimeUUID(), 1L);
+            RecordPointer pointer = journal.asyncWrite(nextTimeUUID(), 2L);
+            CountDownLatch synced = new CountDownLatch(1);
+            journal.onDurable(pointer, synced::countDown);
+
+            AtomicBoolean checked = new AtomicBoolean();
+            CountDownLatch durable = new CountDownLatch(1);
+            journal.onDurable(new RecordPointer(pointer)
+            {
+                @Override
+                public int compareTo(RecordPointer that)
+                {
+                    // the sync ends between the first check and the submission of the callback
+                    if (checked.compareAndSet(false, true))
+                    {
+                        journal.fsync();
+                        Uninterruptibles.awaitUninterruptibly(synced);
+                        return 1;
+                    }
+                    return super.compareTo(that);
+                }
+            }, durable::countDown);
+            assertTrue(durable.await(10, SECONDS));
+        }
+        finally
+        {
+            journal.stop();
+        }
+    }
+
+    @Test
+    public void testSyncRunsAllCallbacks() throws IOException
+    {
+        Journal<TimeUUID, Long> journal = startJournalWithoutPeriodicSync(Params.FailurePolicy.STOP);
+        try
+        {
+            AtomicInteger callbacks = new AtomicInteger();
+            for (long i = 0; i < 5000; i++)
+                journal.onDurable(journal.asyncWrite(nextTimeUUID(), i), callbacks::incrementAndGet);
+            journal.fsync();
+            Util.spinAssertEquals(5000, callbacks::get, 10);
+        }
+        finally
+        {
+            journal.stop();
+        }
+    }
+
+    @Test
+    public void testCallbackThatFails() throws IOException
+    {
+        Journal<TimeUUID, Long> journal = startJournalWithoutPeriodicSync(Params.FailurePolicy.ALLOW_UNSAFE_STARTUP);
+        try
+        {
+            AtomicInteger before = new AtomicInteger();
+            AtomicInteger after = new AtomicInteger();
+            journal.asyncWrite(nextTimeUUID(), 1L);
+            RecordPointer pointer = journal.asyncWrite(nextTimeUUID(), 2L);
+            journal.onDurable(pointer, before::incrementAndGet);
+            journal.onDurable(pointer, () -> { throw new IllegalStateException("The callback fails"); });
+            journal.onDurable(pointer, after::incrementAndGet);
+            journal.fsync();
+            Util.spinAssertEquals(1, after::get, 10);
+
+            CountDownLatch nextSync = new CountDownLatch(1);
+            journal.onDurable(journal.asyncWrite(nextTimeUUID(), 3L), nextSync::countDown);
+            journal.fsync();
+            assertTrue(Uninterruptibles.awaitUninterruptibly(nextSync, 10, SECONDS));
+            assertEquals(1, before.get());
+            assertEquals(1, after.get());
+        }
+        finally
+        {
+            journal.stop();
+        }
     }
 
     @Test(timeout = 60_000)
@@ -241,6 +327,27 @@ public class JournalTest
 
         Assertions.assertThatThrownBy(journal::stop).hasMessageContaining("a segment could not be closed");
         journal.awaitTerminationUntil(nanoTime() + SECONDS.toNanos(30));
+    }
+
+    private static Journal<TimeUUID, Long> startJournalWithoutPeriodicSync(Params.FailurePolicy failurePolicy) throws IOException
+    {
+        Journal<TimeUUID, Long> journal = startJournal(new TestParams()
+        {
+            @Override
+            public FailurePolicy failurePolicy()
+            {
+                return failurePolicy;
+            }
+
+            @Override
+            public long flushPeriod(TimeUnit units)
+            {
+                return units.convert(1, TimeUnit.HOURS);
+            }
+        });
+        // the flusher syncs once when it starts
+        Util.spinAssertEquals(true, () -> journal.flusher.fsyncFinishedFor != 0, 10);
+        return journal;
     }
 
     private static Journal<TimeUUID, Long> startJournal(TestParams params) throws IOException
