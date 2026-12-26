@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Repair the Paxos state of the keys that a transaction reads while their table migrates to Accord (CASSANDRA-XXXXX)
  * Read from a quorum in transactions that write while a table migrates to Accord (CASSANDRA-XXXXX)
  * Use one thread for all reads of a transaction whose reads Cassandra executes (CASSANDRA-XXXXX)
  * Don't execute an Accord transaction for its coordinator if it needs a quorum read (CASSANDRA-XXXXX)

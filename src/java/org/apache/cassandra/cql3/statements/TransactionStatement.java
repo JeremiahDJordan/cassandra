@@ -79,6 +79,7 @@ import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
 import org.apache.cassandra.service.accord.serializers.TableMetadatasAndKeys;
@@ -95,6 +96,9 @@ import org.apache.cassandra.service.accord.txn.TxnUpdate;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
 import org.apache.cassandra.service.accord.txn.TxnWrite;
 import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingDecision;
+import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingTarget;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -104,6 +108,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
 
 import static accord.primitives.Txn.Kind.Read;
 import static com.google.common.base.Preconditions.checkArgument;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -556,7 +561,12 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
     @Nullable
     public Txn createTxn(ClientState state, QueryOptions options)
     {
-        ClusterMetadata cm = ClusterMetadata.current();
+        return createTxn(ClusterMetadata.current(), state, options);
+    }
+
+    @Nullable
+    private Txn createTxn(ClusterMetadata cm, ClientState state, QueryOptions options)
+    {
         TableMetadatas.Complete tables = collectTables();
         TableMetadatasAndKeys.KeyCollector keyCollector = new TableMetadatasAndKeys.KeyCollector(tables);
 
@@ -665,6 +675,27 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return select.getLimit(options) != 1;
     }
 
+    /**
+     * Repairs the Paxos state of the keys that are read, if their range is migrating to Accord, as conditional updates and
+     * SERIAL reads do.
+     *
+     * @return the lowest HLC of the transaction, so that its writes are newer than those of Paxos
+     */
+    private static long migrateReadKeys(ClusterMetadata cm, Txn txn, Dispatcher.RequestTime requestTime)
+    {
+        long minHLC = IAccordService.NO_HLC;
+        for (Key key : (Keys) txn.read().keys())
+        {
+            PartitionKey pk = (PartitionKey) key;
+            ConsensusRoutingDecision decision = ConsensusRequestRouter.instance.routeAndMaybeMigrate(cm, pk.partitionKey(), pk.table(), ConsistencyLevel.SERIAL, requestTime,
+                                                                                                     DatabaseDescriptor.getCasContentionTimeout(NANOSECONDS), txn.isWrite());
+            if (decision.target != ConsensusRoutingTarget.accord)
+                throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
+            minHLC = Math.max(minHLC, decision.minHLC);
+        }
+        return minHLC;
+    }
+
     @Override
     public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
@@ -691,11 +722,14 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 returning.add(reference.toTxnReference(options));
         }
 
-        Txn txn = createTxn(state.getClientState(), options);
+        // the read level and the repair of the keys have to go by the same state of the migration
+        ClusterMetadata cm = ClusterMetadata.current();
+        Txn txn = createTxn(cm, state.getClientState(), options);
         if (txn == null)
             return new ResultMessage.Void();
 
-        TxnResult txnResult = AccordService.instance().coordinate(minEpoch, txn, options.getConsistency(), requestTime);
+        long minHLC = migrateReadKeys(cm, txn, requestTime);
+        TxnResult txnResult = AccordService.instance().coordinate(Math.max(minEpoch, cm.epoch.getEpoch()), txn, options.getConsistency(), requestTime, minHLC);
         if (txnResult.kind() == retry_new_protocol)
             throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
         TxnValidationRejection.maybeThrow(txnResult);
