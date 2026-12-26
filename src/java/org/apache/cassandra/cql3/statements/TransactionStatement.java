@@ -489,24 +489,19 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return merged;
     }
 
-    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, Keys keys, @Nullable ConsistencyLevel consistencyLevel)
+    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, List<TxnNamedRead> reads, @Nullable ConsistencyLevel consistencyLevel)
     {
-        // Write transactions are read/write so it creates a read and ends up needing a consistency level
-        // which is fine to leave null
-        if (keys.isEmpty())
-            return null;
-
         // Null means no specific consistency behavior is required from Accord, it's functionally similar to
         // reading at ONE if you are reading data that wasn't written via Accord
         if (consistencyLevel == null)
             return null;
 
-        for (Key key : keys)
+        for (TxnNamedRead read : reads)
         {
             // readCLForMode should return either null or the supplied consistency level
             // in which case we will read everything at that CL since Accord doesn't support per table
             // read consistency
-            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, key, consistencyLevel);
+            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, read.key().asKey(), consistencyLevel);
             if (readCL != null)
                 return readCL;
         }
@@ -526,6 +521,9 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         // the statement can have been prepared when the table was still migrating
         TableParams tableParams = getTableMetadata(cm, tableId).params;
         TransactionalMode mode = tableParams.transactionalMode;
+        if (!mode.accordIsEnabled)
+            throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
+
         TransactionalMigrationFromMode migrationFromMode = tableParams.transactionalMigrationFrom;
         return mode.readCLForMode(migrationFromMode, consistencyLevel, cm, tableId, token);
     }
@@ -586,7 +584,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             Preconditions.checkState(hasNoConditions, "No condition should exist without updates present");
             List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
             Keys keys = keyCollector.build();
-            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
+            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, reads, options.getSerialConsistency(new QueryState(state))), Domain.Key);
             Txn.Kind kind = shouldReadEphemerally(keys, getTableMetadata(cm, (TableId)keys.get(0).prefix()).params, Read, read);
             return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
         }
@@ -629,7 +627,10 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
             boolean returnsNoResult = returningSelect == null && returningReferences == null;
             AccordUpdate update = TxnUpdate.create(tables, writeKeys, builder.build(), commitCL, AccordTimestamps.NORMALISED, returnsNoResult);
-            TxnRead read = createTxnRead(tables, reads, null, Domain.Key);
+            // While a table migrates, data that wasn't written via Accord can be on a quorum of the replicas only. The serial
+            // consistency of the request isn't used, as Accord doesn't support LOCAL_SERIAL.
+            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, reads, ConsistencyLevel.SERIAL);
+            TxnRead read = createTxnRead(tables, reads, readCL, Domain.Key);
             return new Txn.InMemory(keys, read, returnsNoResult ? TxnQuery.NONE : TxnQuery.ALL, update, new TableMetadatasAndKeys(tables, keys));
         }
     }
@@ -654,7 +655,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
         // Return a read only txn
         Keys keys = keyCollector.build();
-        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
+        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, reads, options.getSerialConsistency(new QueryState(state))), Domain.Key);
         Txn.Kind kind = shouldReadEphemerally(keys, getTableMetadata(cm, (TableId)keys.get(0).prefix()).params, Read, read);
         return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
     }
