@@ -1983,6 +1983,12 @@ Upgrading
       parallelism to parallel. The node that coordinates a repair decides whether it counts, so don't run these
       repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
       nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
+    - With accord.journal.flush_mode: BATCH or GROUP, a write to the journal of Accord is only acknowledged once it is
+      synced. Before, the first write after each sync was acknowledged at once, and a crash of the host could lose it.
+      With GROUP a write waits for up to one period, and a transaction takes about two of them, so the period must be
+      well below the request timeouts. It is commitlog_sync_group_window by default. If that isn't set, a node with GROUP
+      and Accord enabled only starts with accord.journal.flush_period. This setting and periodic_flush_lag_block couldn't
+      be read from cassandra.yaml before. The default mode, PERIODIC, doesn't change.
     - A repair that streams data to a table with Accord transactions waits until the node that gets the data has
       applied the earlier transactions of its ranges. The repair fails if that takes longer than
       accord.range_syncpoint_timeout, 3 minutes by default. Before, the data was visible at once.

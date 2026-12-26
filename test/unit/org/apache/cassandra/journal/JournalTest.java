@@ -128,6 +128,30 @@ public class JournalTest
         journal.stop();
     }
 
+    @Test
+    public void testRecordIsNotDurableBeforeSync() throws IOException
+    {
+        Journal<TimeUUID, Long> journal = startJournalWithoutPeriodicSync(Params.FailurePolicy.STOP);
+        try
+        {
+            RecordPointer first = journal.asyncWrite(nextTimeUUID(), 1L);
+            journal.fsync();
+            Util.spinAssertEquals(true, () -> journal.flusher.isDurable(first), 10);
+
+            AtomicBoolean durable = new AtomicBoolean();
+            RecordPointer pointer = journal.asyncWrite(nextTimeUUID(), 2L);
+            journal.onDurable(pointer, () -> durable.set(true));
+            assertFalse(durable.get());
+
+            journal.fsync();
+            Util.spinAssertEquals(true, durable::get, 10);
+        }
+        finally
+        {
+            journal.stop();
+        }
+    }
+
     @Test(timeout = 60_000)
     public void testOnDurableDuringSync() throws Exception
     {
