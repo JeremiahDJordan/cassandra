@@ -85,7 +85,7 @@ class HintsWriter implements AutoCloseable
             descriptor.serialize(dob);
             ByteBuffer descriptorBytes = dob.unsafeGetBufferAndFlip();
             updateChecksum(crc, descriptorBytes);
-            channel.write(descriptorBytes);
+            writeFully(channel, descriptorBytes);
             descriptor.hintsFileSize(channel.position());
 
             if (descriptor.isEncrypted())
@@ -96,7 +96,15 @@ class HintsWriter implements AutoCloseable
         }
         catch (Throwable e)
         {
-            channel.close();
+            try
+            {
+                channel.close();
+            }
+            catch (IOException t)
+            {
+                e.addSuppressed(t);
+            }
+            file.tryDelete();
             throw e;
         }
     }
@@ -166,7 +174,13 @@ class HintsWriter implements AutoCloseable
     protected void writeBuffer(ByteBuffer bb) throws IOException
     {
         updateChecksum(globalCRC, bb);
-        channel.write(bb);
+        writeFully(channel, bb);
+    }
+
+    private static void writeFully(FileChannel channel, ByteBuffer bb) throws IOException
+    {
+        while (bb.hasRemaining())
+            channel.write(bb);
     }
 
     /**
@@ -179,6 +193,7 @@ class HintsWriter implements AutoCloseable
 
         private final long initialSize;
         private long bytesWritten;
+        private boolean failed;
         private long hintsWritten;
 
         Session(ByteBuffer buffer, long initialSize)
@@ -216,7 +231,7 @@ class HintsWriter implements AutoCloseable
             if (hint.remaining() > buffer.remaining())
             {
                 buffer.flip();
-                writeBuffer(buffer);
+                write(buffer);
                 buffer.clear();
             }
 
@@ -228,7 +243,7 @@ class HintsWriter implements AutoCloseable
             }
             else
             {
-                writeBuffer(hint);
+                write(hint);
             }
         }
 
@@ -284,6 +299,10 @@ class HintsWriter implements AutoCloseable
         @Override
         public void close() throws IOException
         {
+            // no hint can follow a partly written one
+            if (failed)
+                return;
+
             flushBuffer();
             maybeFsync();
             maybeSkipCache();
@@ -295,13 +314,20 @@ class HintsWriter implements AutoCloseable
             HintsServiceMetrics.hintsOnDisk.inc(hintsWritten);
         }
 
+        private void write(ByteBuffer bb) throws IOException
+        {
+            failed = true;
+            writeBuffer(bb);
+            failed = false;
+        }
+
         private void flushBuffer() throws IOException
         {
             buffer.flip();
 
             if (buffer.remaining() > 0)
             {
-                writeBuffer(buffer);
+                write(buffer);
             }
 
             buffer.clear();
