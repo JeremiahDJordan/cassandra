@@ -1189,6 +1189,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         Rebuild.rebuild(sourceDc, keyspace, tokens, specificSources, excludeLocalDatacenterNodes);
     }
 
+    public List<String> getAccordTablesLeftOutOfRebuild(String keyspace)
+    {
+        return Rebuild.accordTables(keyspace);
+    }
+
     public void setRpcTimeout(long value)
     {
         DatabaseDescriptor.setRpcTimeout(value);
