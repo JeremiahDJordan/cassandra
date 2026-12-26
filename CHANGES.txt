@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Sync system table files that are moved to another disk (CASSANDRA-XXXXX)
  * Fail a Paxos cleanup session when the node at work dies (CASSANDRA-XXXXX)
  * Replay batches of coordinators whose clock is behind (CASSANDRA-XXXXX)
  * Leave out later row deletions when restoring to a point in time (CASSANDRA-XXXXX)
