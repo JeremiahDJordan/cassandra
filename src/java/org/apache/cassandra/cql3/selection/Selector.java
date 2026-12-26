@@ -570,6 +570,14 @@ public abstract class Selector
         throw invalidRequest("Only column names and monotonic scalar functions are supported in the GROUP BY clause.");
     }
 
+    /**
+     * Returns a selector like this one that doesn't share its state, for the selectors that the GROUP BY clause supports.
+     */
+    public Selector copy()
+    {
+        throw new UnsupportedOperationException();
+    }
+
     protected abstract int serializedSize(int version);
 
     protected abstract void serialize(DataOutputPlus out, int version) throws IOException;
