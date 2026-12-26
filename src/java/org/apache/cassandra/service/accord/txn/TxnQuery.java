@@ -19,6 +19,7 @@
 package org.apache.cassandra.service.accord.txn;
 
 import java.io.IOException;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
@@ -44,10 +45,13 @@ import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory.State;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ObjectSizes;
 
@@ -230,24 +234,23 @@ public abstract class TxnQuery implements Query
     @Override
     public Result compute(TxnId txnId, Timestamp executeAt, Seekables<?, ?> keys, @Nullable Data data, @Nullable Read read, @Nullable Update update)
     {
-        TxnValidationRejection rejection = TxnUpdate.validationRejection(update);
-        if (rejection != null) return rejection;
-
-        // TODO (required): This is not the cluster metadata of the current transaction
         ClusterMetadata clusterMetadata = ClusterMetadata.current();
         checkState(clusterMetadata.epoch.getEpoch() >= executeAt.epoch(), "TCM epoch %d is < executeAt epoch %d", clusterMetadata.epoch.getEpoch(), executeAt.epoch());
-        boolean reads = read != null && !read.keys().isEmpty();
-        if (transactionShouldBeBlocked(clusterMetadata, reads, keys, data, update))
+        boolean writes = update != null && !update.keys().isEmpty();
+        // nothing has been agreed for a transaction that only reads, so it can be tried again if the state has changed since
+        if ((writes || data != NOOP_DATA)
+            && (isRejected(this, executeAt, keys, read) || !writes && isRejected(TableMigrationHistory.instance::getLatest, keys, read)))
         {
             if (txnId.isWrite())
                 ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.accordMigrationRejects.mark();
             else
                 ClientRequestsMetricsProvider.instance.metrics(null).accordReadMetrics.accordMigrationRejects.mark();
-            // Prevent writes from being applied
-            if (update != null)
-                ((TxnUpdate)update).failCondition();
             return RetryWithNewProtocolResult.instance;
         }
+
+        TxnValidationRejection rejection = TxnUpdate.validationRejection(update);
+        if (rejection != null) return rejection;
+
         return doCompute(txnId, executeAt, keys, data, read, update);
     }
 
@@ -288,30 +291,36 @@ public abstract class TxnQuery implements Query
         }
     };
 
-    private static boolean transactionShouldBeBlocked(ClusterMetadata clusterMetadata, boolean reads, Seekables<?, ?> keys, Data data, Update update)
+    /**
+     * A transaction is rejected, and must not write anything, if one of its keys isn't managed by Accord in the epoch that it
+     * executes in. The coordinator, a node that recovers the transaction, or the replicas can decide this at different times, so
+     * it must not depend on anything else that can change.
+     */
+    static boolean isRejected(Query query, Timestamp executeAt, Seekables<?, ?> keys, @Nullable Read read)
     {
-        if (data == NOOP_DATA && (update == null || update.keys().isEmpty()))
-            return false;
+        return query != UNSAFE_EMPTY && isRejected(tableId -> TableMigrationHistory.instance.get(tableId, executeAt.epoch()), keys, read);
+    }
 
+    private static boolean isRejected(Function<TableId, State> states, Seekables<?, ?> keys, @Nullable Read read)
+    {
         // TxnQuery needs to be smart enough to allow blind writes through for the non-transactional use cases during migration
         // This also allows blind write TransactionStatement to run before TransactionStatemetns with reads can run,
         // but this is harmless since we only promise that TransactionStatement works when migrated to Accord.
         // TODO (lowpri): This could look at read keys vs write keys to see if it can run in more cases
-        if (reads)
-            return !transactionIsSafeToReadAndWrite(clusterMetadata, keys);
+        if (read != null && !read.keys().isEmpty())
+            return !transactionIsSafeToReadAndWrite(states, keys);
         else
-            return !transactionIsSafeToWrite(clusterMetadata, keys);
+            return !transactionIsSafeToWrite(states, keys);
     }
 
-    private static boolean transactionIsSafeToReadAndWrite(ClusterMetadata clusterMetadata, Seekables<?, ?> keys)
+    private static boolean transactionIsSafeToReadAndWrite(Function<TableId, State> states, Seekables<?, ?> keys)
     {
         switch (keys.domain())
         {
             case Key:
                 for (PartitionKey partitionKey : (Seekables<PartitionKey, ?>)keys)
                 {
-                    // TODO (required): This is looking at ClusterMetadata, but not the ClusterMetadata for the specified epoch, just that epoch or later. Need to store ConsensusMigrationState in the global Topologies Accord stores for itself.
-                    if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(clusterMetadata, partitionKey.table(), partitionKey.partitionKey()))
+                    if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(states.apply(partitionKey.table()), partitionKey.partitionKey()))
                         return false;
                 }
                 break;
@@ -319,8 +328,7 @@ public abstract class TxnQuery implements Query
                 for (accord.primitives.Range range : (Ranges)keys)
                 {
                     TokenRange tokenRange = (TokenRange)range;
-                    // TODO (required): This is looking at ClusterMetadata, but not the ClusterMetadata for the specified epoch, just that epoch or later. Need to store ConsensusMigrationState in the global Topologies Accord stores for itself.
-                    if (!ConsensusRequestRouter.instance.isRangeManagedByAccordForReadAndWrite(clusterMetadata, tokenRange.table(), tokenRange))
+                    if (!ConsensusRequestRouter.instance.isRangeManagedByAccordForReadAndWrite(states.apply(tokenRange.table()), tokenRange))
                         return false;
                 }
                 break;
@@ -331,14 +339,13 @@ public abstract class TxnQuery implements Query
         return true;
     }
 
-    private static boolean transactionIsSafeToWrite(ClusterMetadata clusterMetadata, Seekables<?, ?> keys)
+    private static boolean transactionIsSafeToWrite(Function<TableId, State> states, Seekables<?, ?> keys)
     {
         checkState(keys.domain().isKey(), "Only key transactions are supported for writes");
 
         for (PartitionKey partitionKey : (Seekables<PartitionKey, ?>)keys)
         {
-            // TODO (required): This is looking at ClusterMetadata, but not the ClusterMetadata for the specified epoch, just that epoch or later. Need to store ConsensusMigrationState in the global Topologies Accord stores for itself.
-            if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForWrite(clusterMetadata, partitionKey.table(), partitionKey.partitionKey()))
+            if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForWrite(states.apply(partitionKey.table()), partitionKey.partitionKey()))
                 return false;
         }
         return true;

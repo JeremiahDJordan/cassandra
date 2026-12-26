@@ -165,6 +165,7 @@ import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnUpdate;
 import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory;
 import org.apache.cassandra.service.consensus.migration.TableMigrationState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -276,8 +277,17 @@ public class AccordService implements IAccordService, Shutdownable
         private MetadataChangeListener() {}
 
         @Override
+        public void notifyPreCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+        {
+            // once the epoch is committed Accord can execute a transaction in it
+            TableMigrationHistory.instance.update(next);
+        }
+
+        @Override
         public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
         {
+            // the history may have been started since the call before the commit
+            TableMigrationHistory.instance.update(next);
             while (true)
             {
                 Sink curSink = sink.get();
@@ -310,6 +320,7 @@ public class AccordService implements IAccordService, Shutdownable
         public void unsafeResetForTesting(ClusterMetadata metadata)
         {
             sink.set(Collector.EMPTY.update(metadata));
+            TableMigrationHistory.instance.reset();
         }
     }
 
@@ -653,6 +664,8 @@ public class AccordService implements IAccordService, Shutdownable
             List<TopologyUpdate> images = journal.loadTopologies();
             TopologyUpdate last = images.isEmpty() ? null : images.get(images.size() - 1);
             boolean initialiseCommandStores = last != null && !last.commandStores.isEmpty();
+            // needed to compute the writes of the transactions that are executed by the replay
+            TableMigrationHistory.instance.start(images.isEmpty() ? Epoch.EMPTY : Epoch.create(images.get(0).global.epoch()));
             if (initialiseCommandStores)
                 node.commandStores().initializeTopologyUnsafe(last);
 
@@ -1045,6 +1058,7 @@ public class AccordService implements IAccordService, Shutdownable
         // done, so TCM listener will only report epochs that are _at least_ min epoch.
         Topology topology = AccordTopology.createAccordTopology(metadata);
         topology().reportTopology(topology);
+        TableMigrationHistory.instance.truncateBefore(Epoch.create(topology().minEpoch()));
     }
 
 

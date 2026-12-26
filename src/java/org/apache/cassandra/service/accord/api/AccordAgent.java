@@ -87,6 +87,7 @@ import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.service.accord.txn.TxnQuery;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
+import org.apache.cassandra.service.consensus.migration.UnknownMigrationStateException;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -289,7 +290,7 @@ public class AccordAgent implements Agent, OwnershipEventListener
             return t.getCause() == null;
         return t instanceof TimeoutException || t instanceof LogFaultException || t instanceof CoordinationFailed
                || t instanceof InconsistentEntryException || t instanceof OverlappingCommandStoresException
-               || t instanceof DeletedCommandStoresException;
+               || t instanceof DeletedCommandStoresException || t instanceof UnknownMigrationStateException;
     }
 
     @Override
