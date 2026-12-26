@@ -2438,6 +2438,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public int getMemtableFlushPeriodInMs()
     {
+        // An index table is flushed together with its base table, not by a period of its own. If such a flush failed, a
+        // later one of the base table would mark the writes as persisted without their index entries.
+        if (isIndex())
+            return 0;
+
         int flushPeriodInMs = metadata().params.memtableFlushPeriodInMs;
         flushPeriodInMs = pickSmallerFlushPeriod(flushPeriodInMs, CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.getInt());
 
