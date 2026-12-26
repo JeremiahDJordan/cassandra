@@ -32,6 +32,7 @@ import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.memtable.Flushing;
@@ -80,6 +81,24 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     }
 
     @Test
+    public void testCommitLogIsSyncedIfIndexTableIsFlushedAlone() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("commit_failure_policy", "ignore"))
+                                           .withInstanceInitializer(CommitLogSyncFailure::install)
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX tbl_v_idx ON %s.tbl (v) USING 'legacy_local_table'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 10)"), ConsistencyLevel.ALL);
+
+            cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.enabled = true);
+            cluster.get(1).runOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").indexManager.flushAllIndexesBlocking());
+            assertTrue(cluster.get(1).callOnInstance(() -> CommitLogSyncFailure.failed));
+        }
+    }
+
+    @Test
     public void testFlushWithFailedCommitLogSync() throws Throwable
     {
         for (String policy : new String[]{ "ignore", "stop_commit" })
@@ -111,14 +130,15 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     }
 
     /**
-     * The stop policy fails on a node that isn't in the normal state, as it can't stop gossip.
+     * The stop policy can't stop gossip on a node that isn't in the normal state, but has to stop the commit log.
      */
     @Test
-    public void testFlushWithFailedCommitLogSyncIfPolicyFails() throws Throwable
+    public void testFlushWithFailedCommitLogSyncIfGossipCantBeStopped() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(1)
                                            .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
                                                              .set("commit_failure_policy", "stop")
+                                                             .set("commitlog_sync_period_in_ms", 600000)
                                                              .set("disk_failure_policy", "stop"))
                                            .withInstanceInitializer(CommitLogSyncFailure::install)
                                            .start()))
@@ -129,7 +149,7 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
 
             cluster.get(1).runOnInstance(() -> {
                 StorageService.instance.markDecommissionFailed();
-                CommitLogSyncFailure.enabled = true;
+                CommitLogSyncFailure.isLogThreadFailing = CommitLogSyncFailure.enabled = true;
             });
             cluster.get(1).nodetoolResult("flush", KEYSPACE, "tbl").asserts().success();
             Awaitility.await().atMost(1, TimeUnit.MINUTES)
@@ -142,6 +162,7 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(1)
                                            .withConfig(c -> c.set("commit_failure_policy", "fail_writes")
+                                                             .set("commitlog_sync_period_in_ms", 600000)
                                                              .set("disk_failure_policy", "ignore"))
                                            .withInstanceInitializer(CommitLogSyncFailure::install)
                                            .start()))
@@ -154,11 +175,15 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
 
             cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.isLogThreadFailing = CommitLogSyncFailure.enabled = true);
             cluster.get(1).nodetoolResult("flush", KEYSPACE, "tbl").asserts().success();
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            while (System.nanoTime() - end < 0)
+            // longer than the interval at which the commit log updates its headers without a sync
+            for (int i = 0; i < 10; i++)
+            {
                 assertThatThrownBy(() -> cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, 2)).isNotNull();
+                TimeUnit.MILLISECONDS.sleep(100);
+            }
 
             cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.isLogThreadFailing = CommitLogSyncFailure.enabled = false);
+            // long before the next periodic sync
             Awaitility.await().atMost(1, TimeUnit.MINUTES).ignoreExceptions()
                       .untilAsserted(() -> cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, 3));
         }

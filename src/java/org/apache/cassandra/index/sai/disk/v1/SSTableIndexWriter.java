@@ -134,7 +134,6 @@ public class SSTableIndexWriter implements PerIndexWriter
         if (!column.isPartitionKey() && column.isStatic() != row.isStatic())
             return;
 
-        boolean addedRow = false;
         if (indexContext.indexesCollectionElements())
         {
             Iterator<ByteBuffer> valueIterator = indexContext.getValuesOf(key.partitionKey(), row, nowInSec);
@@ -143,7 +142,7 @@ public class SSTableIndexWriter implements PerIndexWriter
                 while (valueIterator.hasNext())
                 {
                     ByteBuffer value = valueIterator.next();
-                    addedRow |= addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
+                    addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
                 }
             }
         }
@@ -152,12 +151,9 @@ public class SSTableIndexWriter implements PerIndexWriter
             ByteBuffer value = indexContext.getValueOf(key.partitionKey(), row, nowInSec);
             if (value != null)
             {
-                addedRow = addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
+                addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
             }
         }
-        if (addedRow)
-            currentBuilder.incRowCount();
-
     }
 
     private ByteBuffer indexTerm(ByteBuffer value)
@@ -285,12 +281,12 @@ public class SSTableIndexWriter implements PerIndexWriter
         throw runtimeException;
     }
 
-    private boolean addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId, AbstractType<?> type) throws IOException
+    private void addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId, AbstractType<?> type) throws IOException
     {
         // The size of literal values is checked term by term once they're analyzed (see SegmentBuilder#analyzeAndAdd),
         // as the memtable index does: a value may be larger than the max term size, but not its terms.
         if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version()))
-            return false;
+            return;
 
         if (currentBuilder == null)
         {
@@ -303,11 +299,11 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
 
         if (!term.hasRemaining() && (apacheTermType == null ? TypeUtil.skipsEmptyValue(indexContext.getValidator()) : apacheTermType.skipsEmptyValue()))
-            return false;
+            return;
 
         long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
+        currentBuilder.countRow(sstableRowId);
         limiter.increment(allocated);
-        return true;
     }
 
     private boolean shouldFlush(long sstableRowId)

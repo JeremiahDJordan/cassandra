@@ -50,6 +50,7 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.DseUpgradeGuards;
@@ -498,12 +499,17 @@ public class SSTableImporter
 
     /**
      * Depending on the options passed in, this might reset level on the sstable to 0 and/or remove the repair information
-     * from the sstable
+     * and the commit log intervals from the sstable
      */
     private void maybeMutateMetadata(Descriptor descriptor, Options options) throws IOException
     {
         if (descriptor.fileFor(Components.STATS).exists())
         {
+            // with copyData the intervals are cleared in the copy, see SSTable#hardlink and SSTable#copy
+            if (!options.copyData)
+            {
+                descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+            }
             if (options.resetLevel)
             {
                 descriptor.getMetadataSerializer().mutateLevel(descriptor, 0);
