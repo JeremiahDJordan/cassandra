@@ -488,7 +488,10 @@ New features
       compressing only key blocks of up to 32 KiB (4 KiB by default) when compression saves at least 12.5% and leaving
       postings uncompressed (the option only compresses blocks on format `ja` and is accepted in schema but ignored when
       writing `ga`). Creating an index with the `compression` option requires all cluster nodes to be on messaging
-      version DS 23 or later and a `storage_compatibility_mode` of `UPGRADING` or `NONE`.
+      version DS 23 or later and a `storage_compatibility_mode` of `UPGRADING` or `NONE`. Optional native Google Highway
+      SIMD acceleration for `ja` BP128 posting unpacking is built separately from `src/native/sai-ja-hwy` (not bundled
+      in the default Java build) and is controlled by `-Dcassandra.sai.ja.native_simd` (true by default) and
+      `-Dcassandra.sai.ja.native_simd.path`, falling back to pure-Java kernels when the shared library is absent.
 
 Upgrading
 ---------
