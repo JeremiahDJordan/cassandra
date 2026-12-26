@@ -56,6 +56,9 @@ using the provided 'sstableupgrade' tool.
 
 Upgrading
 ---------
+    - nodetool import refuses a source directory that is the data directory of a table or an index of the node, because it
+      would take the live SSTables of that table. Import from a copy of a snapshot or a backup instead. To load new
+      SSTables from the data directory of the table itself, use nodetool refresh. (CASSANDRA-XXXXX)
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
