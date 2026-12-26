@@ -122,6 +122,9 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - An unset map key in a condition, such as IF m[?] = 1, and the deletion of an unset element of a set are refused, as
+      a null key or element is. Before, an unset key was looked up as an empty one if the type of the keys has an empty
+      value, and the empty element was deleted. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
