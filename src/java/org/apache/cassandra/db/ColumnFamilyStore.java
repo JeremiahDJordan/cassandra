@@ -1706,13 +1706,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
             UpdateTransaction indexer = newUpdateTransaction(update, context, updateIndexes, mt);
 
-            // updateIndexes == false identifies the nested index-table write performed
-            // from within an enclosing mutation (CassandraTableWriteHandler.write via CassandraIndex)
-            long timeDelta = updateIndexes ? mt.put(update, indexer, opGroup)
-                                           : mt.putNested(update, indexer, opGroup);
-
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            long timeDelta;
+            try
+            {
+                // updateIndexes == false identifies the nested index-table write performed
+                // from within an enclosing mutation (CassandraTableWriteHandler.write via CassandraIndex)
+                timeDelta = updateIndexes ? mt.put(update, indexer, opGroup)
+                                          : mt.putNested(update, indexer, opGroup);
+            }
+            finally
+            {
+                // also if the put throws, because an index can fail after the memtable applied the update
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
             int dataSize = update.dataSize();
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
