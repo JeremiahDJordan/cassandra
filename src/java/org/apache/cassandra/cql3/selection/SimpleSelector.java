@@ -218,6 +218,12 @@ public final class SimpleSelector extends Selector
     }
 
     @Override
+    public Selector copy()
+    {
+        return new SimpleSelector(column, idx, masker == null, ProtocolVersion.CURRENT);
+    }
+
+    @Override
     public boolean equals(Object o)
     {
         if (this == o)
