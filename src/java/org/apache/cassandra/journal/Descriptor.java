@@ -139,7 +139,7 @@ public final class Descriptor implements Comparable<Descriptor>
                       component.extension);
     }
 
-    static List<Descriptor> list(File directory)
+    public static List<Descriptor> list(File directory)
     {
         try
         {
