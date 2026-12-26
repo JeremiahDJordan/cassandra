@@ -215,7 +215,7 @@ public class AutoSavingCache<K extends CacheKey, V> extends InstrumentingCache<K
                 logger.info("Reading saved cache: {}, {}, {}", dataPath, crcPath, metadataPath);
                 try (FileInputStreamPlus metadataIn = metadataPath.newInputStream())
                 {
-                    cacheLoader.deserializeMetadata(metadataIn);
+                    cacheLoader.deserializeMetadata(metadataIn, metadataPath.lastModified());
                 }
 
                 in = streamFactory.getInputStream(dataPath, crcPath);
@@ -477,7 +477,7 @@ public class AutoSavingCache<K extends CacheKey, V> extends InstrumentingCache<K
      * 3. {@link #cleanupAfterSerialize()} is called to clean up any resources allocated for serialization.
      * <p>
      * Deserializations:
-     * 1. {@link #deserializeMetadata(DataInputPlus)} is called to deserialize any metadata.
+     * 1. {@link #deserializeMetadata(DataInputPlus, long)} is called to deserialize any metadata.
      * 2. {@link #deserialize(DataInputPlus)} is called for each key in the cache.
      * 3. {@link #cleanupAfterDeserialize()} is called to clean up any resources allocated for deserialization.
      * <p>
@@ -524,7 +524,10 @@ public class AutoSavingCache<K extends CacheKey, V> extends InstrumentingCache<K
             }
         }
 
-        public void deserializeMetadata(DataInputPlus in) throws IOException
+        /**
+         * @param savedAt the time in milliseconds at which the cache was saved
+         */
+        public void deserializeMetadata(DataInputPlus in, long savedAt) throws IOException
         {
             int tableEntries = in.readUnsignedVInt32();
             if (tableEntries == 0)
