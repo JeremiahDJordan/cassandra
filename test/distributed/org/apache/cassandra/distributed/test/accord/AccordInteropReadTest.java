@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.impl.RowUtil;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.distributed.util.QueryResultUtil;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -115,6 +116,34 @@ public class AccordInteropReadTest extends TestBaseImpl
                 String update = "UPDATE ks.tbl SET v = 1 WHERE k = %d AND c = " + i + " IF s = %s AND v = null";
                 assertRows(cluster.coordinator(i).execute(String.format(update, 1, 2), ConsistencyLevel.QUORUM), row(true));
                 assertRows(cluster.coordinator(i).execute(String.format(update, 2, "null"), ConsistencyLevel.QUORUM), row(true));
+            }
+        }
+    }
+
+    /**
+     * The replicas return the rows that match in one of the columns, and are asked for more if these turn out not to match in both
+     */
+    @Test
+    public void filteringReadWithLimitTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(2)
+                                        .withConfig(config -> config.with(GOSSIP).with(NETWORK)).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks WITH REPLICATION={'class':'SimpleStrategy', 'replication_factor':2}");
+            cluster.schemaChange("CREATE TABLE ks.tbl (k int, c int, a int, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE' AND " + TransactionalMode.test_interop_read.asCqlParam());
+            cluster.schemaChange("CREATE INDEX ON ks.tbl (a) USING 'sai'");
+            cluster.schemaChange("CREATE INDEX ON ks.tbl (b) USING 'sai'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, "ks");
+            SAIUtil.setNonStrictReplicaFiltering(cluster, true);
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 1, 1)"));
+            cluster.get(2).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 1, 1)"));
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 2, 1)"));
+            cluster.get(2).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, b) VALUES (1, 2, 1)"));
+
+            for (String key : new String[]{ "k = 1 AND ", "" })
+            {
+                String query = "SELECT c FROM ks.tbl WHERE " + key + "a = 1 AND b = 1 LIMIT 1 ALLOW FILTERING";
+                assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.QUORUM), row(2));
             }
         }
     }
