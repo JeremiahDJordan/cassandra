@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.tools.nodetool;
 
+import java.util.List;
+
 import org.apache.cassandra.tools.NodeProbe;
 
 import picocli.CommandLine.Command;
@@ -60,6 +62,10 @@ public class Rebuild extends AbstractCommand
         {
             throw new IllegalArgumentException("Cannot specify tokens without keyspace.");
         }
+
+        List<String> accordTables = probe.getAccordTablesLeftOutOfRebuild(keyspace);
+        if (!accordTables.isEmpty())
+            probe.output().out.println(org.apache.cassandra.service.Rebuild.accordTablesMessage(accordTables));
 
         probe.rebuild(sourceDataCenterName, keyspace, tokens, specificSources, excludeLocalDatacenterNodes);
     }

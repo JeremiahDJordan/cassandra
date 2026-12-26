@@ -45,8 +45,10 @@ import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamResultFuture;
@@ -103,6 +105,10 @@ public class Rebuild
             logger.info("rebuild from dc: {}, {}, {}", sourceDc == null ? "(any dc)" : sourceDc,
                         keyspace == null ? "(All keyspaces)" : keyspace,
                         tokens == null ? "(All tokens)" : tokens);
+
+            List<String> accordTables = accordTables(keyspace);
+            if (!accordTables.isEmpty())
+                logger.warn(accordTablesMessage(accordTables));
 
             StorageService.instance.repairPaxosForTopologyChange("rebuild");
             ClusterMetadata metadata = ClusterMetadata.current();
@@ -186,6 +192,33 @@ public class Rebuild
         }
     }
 
+
+    /**
+     * @param keyspace the keyspace to rebuild, or null for all
+     * @return the tables that a rebuild leaves out, as they use Accord
+     */
+    public static List<String> accordTables(String keyspace)
+    {
+        List<String> tables = new ArrayList<>();
+        for (KeyspaceMetadata ksm : Schema.instance.getNonLocalStrategyKeyspaces())
+        {
+            if (keyspace != null && !keyspace.equals(ksm.name))
+                continue;
+
+            for (TableMetadata table : ksm.tables)
+            {
+                if (table.requiresAccordSupport())
+                    tables.add(table.toString());
+            }
+        }
+        return tables;
+    }
+
+    public static String accordTablesMessage(List<String> tables)
+    {
+        return String.format("A rebuild doesn't stream tables that use Accord: %s. Accord fetches the ranges that this node gains. " +
+                             "If the node has lost data of these tables, run nodetool repair --full on them.", String.join(", ", tables));
+    }
 
     private static RangesAtEndpoint rangesForRebuildWithTokens(String tokens, String keyspace)
     {
