@@ -110,7 +110,7 @@ public class AccordRegainRangesTest extends AccordTestBase
 
                 ActiveEpochs activeEpochs = AccordService.instance().topology().active();
                 PreviouslyOwned previouslyOwned = AccordService.instance().node().commandStores().getPreviouslyOwnedFromSnapshot();
-                assertEquals(previouslyOwned.regains(regainedRange), regainedRange);
+                assertEquals(previouslyOwned.regains(regainedRange, Long.MAX_VALUE), regainedRange);
                 for (int i = 0; i < previouslyOwned.size(); i++)
                 {
                     long epoch = previouslyOwned.epochs(i);
