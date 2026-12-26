@@ -221,6 +221,44 @@ public class AccordExecutorRangeScanTest
         }
     }
 
+    /**
+     * The parent declares the key, but doesn't load anything, so it hasn't scanned the range transactions for the task that it submits
+     */
+    @Test
+    public void scanOfTaskSubmittedByTaskThatLoadsNothingTest() throws InterruptedException
+    {
+        testScanOfSubmittedTask(LoadKeys.NONE, FindKeys.DECLARED);
+    }
+
+    /**
+     * The parent has only looked for its conflicts, and not for what supersedes it
+     */
+    @Test
+    public void scanOfTaskSubmittedByTaskThatFindsLessTest() throws InterruptedException
+    {
+        testScanOfSubmittedTask(LoadKeys.SYNC, FindKeys.CONFLICTS);
+    }
+
+    private static void testScanOfSubmittedTask(LoadKeys loadKeys, FindKeys findKeys) throws InterruptedException
+    {
+        Fixture f = new Fixture();
+        try
+        {
+            f.blockScan();
+            f.releaseScan.signal();
+            ExecutionContext parent = ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(f.key), loadKeys, findKeys, "parent");
+            AtomicReference<Throwable> parentFailure = new AtomicReference<>();
+            f.store.execute(parent, (Consumer<? super SafeCommandStore>) ignore -> f.submitRecoveryTask(LoadKeys.SYNC, f.key), (success, fail) -> parentFailure.set(fail));
+            f.assertRanCleanly();
+            assertNull(parentFailure.get());
+            assertTrue("the task ran without a scan of the range transactions", f.scanStarted.await(1, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            f.close();
+        }
+    }
+
     private static boolean hasCause(Throwable t, Class<? extends Throwable> type)
     {
         for (Throwable cur = t ; cur != null ; cur = cur.getCause())
