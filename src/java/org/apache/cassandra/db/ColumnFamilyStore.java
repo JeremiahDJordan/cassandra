@@ -1362,10 +1362,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
         try
         {
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
-            long timeDelta = topLevel ? mt.put(update, indexer, opGroup)
-                                      : mt.putNested(update, indexer, opGroup);
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            long timeDelta;
+            try
+            {
+                timeDelta = topLevel ? mt.put(update, indexer, opGroup)
+                                     : mt.putNested(update, indexer, opGroup);
+            }
+            finally
+            {
+                // also if the put throws, because an index can fail after the memtable applied the update
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
                 metric.topWritePartitionSize.addSample(key.getKey(), update.dataSize());
