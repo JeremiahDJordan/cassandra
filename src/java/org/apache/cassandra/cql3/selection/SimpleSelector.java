@@ -234,7 +234,8 @@ public final class SimpleSelector extends Selector
     @Override
     public Selector copy()
     {
-        return new SimpleSelector(column, idx, masker == null);
+        // the rows are grouped by the real values
+        return new SimpleSelector(column, idx, true);
     }
 
     @Override
