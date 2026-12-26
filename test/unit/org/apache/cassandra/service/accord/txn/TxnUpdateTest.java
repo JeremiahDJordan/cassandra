@@ -53,6 +53,7 @@ import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -735,6 +736,10 @@ public class TxnUpdateTest
             TxnUpdate created = TxnUpdate.create(metadatas, keys, update.blocks, null, AccordTimestamps.OVERWRITE, true);
             assertThat(created.permitsReplicaExecution()).isTrue();
             assertThat(TxnUpdate.permitsReplicaExecution(new Txn.InMemory(keys, TxnRead.empty(Domain.Key), TxnQuery.NONE, created))).isTrue();
+            // but not if they'd have to read at a consistency level
+            SinglePartitionReadCommand command = SinglePartitionReadCommand.fullPartitionRead(tables.get(0), 0, fragments.get(0).key.partitionKey());
+            TxnRead read = TxnRead.createCasRead(Collections.singletonMap(TxnData.txnDataName(TxnData.TxnDataNameKind.CAS_READ), command), ConsistencyLevel.SERIAL, new TableMetadatasAndKeys(metadatas, Keys.of(new PartitionKey(tables.get(0).id, command.partitionKey()))));
+            assertThat(TxnUpdate.permitsReplicaExecution(new Txn.InMemory(keys, read, TxnQuery.NONE, created))).isFalse();
             // and must be explicitly flagged
             TxnUpdate notFlagged = new TxnUpdate(metadatas, fragments, TxnCondition.none(), null, AccordTimestamps.OVERWRITE);
             assertThat(notFlagged.permitsReplicaExecution()).isFalse();
