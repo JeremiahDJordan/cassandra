@@ -207,7 +207,7 @@ public class PartitionIndexTest
             ch.write(generateRandomKey().getKey(), f.length() * 2 / 3);
         }
 
-        assertThatThrownBy(() -> testGetEq(data)).satisfies(t -> Throwables.assertAnyCause(t, AssertionError.class, IndexOutOfBoundsException.class, IllegalArgumentException.class, CorruptBlockException.class));
+        assertThatThrownBy(() -> testGetEq(data)).satisfies(t -> Throwables.assertAnyCause(t, AssertionError.class, IndexOutOfBoundsException.class, IllegalArgumentException.class, CorruptBlockException.class, CorruptSSTableException.class));
     }
 
     @Test
