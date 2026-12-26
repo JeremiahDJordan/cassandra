@@ -451,9 +451,9 @@ public class CacheService implements CacheServiceMBean
         }
 
         @Override
-        public void deserializeMetadata(DataInputPlus in) throws IOException
+        public void deserializeMetadata(DataInputPlus in, long savedAt) throws IOException
         {
-            super.deserializeMetadata(in);
+            super.deserializeMetadata(in, savedAt);
             Map<ColumnFamilyStore, Map<ImmutableTriple<SSTableId, String, SSTableFormat<?, ?>>, SSTableReader>> tmpReaders = new HashMap<>();
             int sstablesNum = in.readUnsignedVInt32();
             readers.clear();
@@ -475,7 +475,12 @@ public class CacheService implements CacheServiceMBean
                         Set<SSTableReader> liveReaders = cfs.getLiveSSTables();
                         readersMap = new HashMap<>(liveReaders.size());
                         for (SSTableReader r : liveReaders)
-                            readersMap.put(ImmutableTriple.of(r.descriptor.id, r.descriptor.version.toString(), r.descriptor.version.format), r);
+                        {
+                            // Sequential identifiers can start again after a restart, and then a newer sstable has the
+                            // identifier of the one whose positions were saved
+                            if (r.getDataCreationTime() <= savedAt)
+                                readersMap.put(ImmutableTriple.of(r.descriptor.id, r.descriptor.version.toString(), r.descriptor.version.format), r);
+                        }
                         tmpReaders.put(cfs, readersMap);
                     }
                     reader = readersMap.get(ImmutableTriple.of(id, version, format));
