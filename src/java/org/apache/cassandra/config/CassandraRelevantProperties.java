@@ -904,6 +904,12 @@ public enum CassandraRelevantProperties
      */
     SAI_INTERSECTION_CLAUSE_LIMIT("cassandra.sai.intersection_clause_limit", "2"),
 
+    /** Enable native Google Highway SIMD kernels for SAI format JA when the shared library is available. */
+    SAI_JA_NATIVE_SIMD("cassandra.sai.ja.native_simd", "true"),
+    /** Optional explicit path to the native Google Highway shared library for SAI format JA. */
+    SAI_JA_NATIVE_SIMD_PATH("cassandra.sai.ja.native_simd.path", ""),
+    /** Native SIMD provider selection for SAI format JA (auto, ffm, jni, or scalar). */
+
     SAI_JVECTOR_VERSION("cassandra.sai.jvector_version", "2"),
 
     /** Latest version to be used for SAI index writing */
