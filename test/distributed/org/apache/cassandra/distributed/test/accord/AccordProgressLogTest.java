@@ -18,8 +18,12 @@
 
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Assert;
@@ -33,7 +37,12 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.utils.Clock;
+
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class AccordProgressLogTest extends TestBaseImpl
 {
@@ -124,6 +133,73 @@ public class AccordProgressLogTest extends TestBaseImpl
             long timeDeltaMillis = TimeUnit.NANOSECONDS.toMillis(fetchStartedAt.get() - coordinationStartedAt);
             Assert.assertTrue("Fetch started in " + timeDeltaMillis + "ms", timeDeltaMillis >= 100);
             Assert.assertTrue("Fetch started in " + timeDeltaMillis + "ms", timeDeltaMillis <= 4000);
+        }
+    }
+
+    @Test
+    public void testFetchFromLastReplica() throws Throwable
+    {
+        testFetchFromLastReplica(false, true);
+    }
+
+    @Test
+    public void testFetchFromLastReplicaWithClockAhead() throws Throwable
+    {
+        testFetchFromLastReplica(true, true);
+    }
+
+    @Test
+    public void testFetchWhileLastReplicaDoesNotAnswer() throws Throwable
+    {
+        testFetchFromLastReplica(true, false);
+    }
+
+    // only the replica that the others ask last has the write
+    private void testFetchFromLastReplica(boolean clockAhead, boolean answers) throws Throwable
+    {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withoutVNodes()
+                                           // without the dynamic snitch node 1 is always asked last
+                                           .withConfig(c -> c.with(Feature.NETWORK, Feature.GOSSIP)
+                                                             .set("dynamic_snitch", false)
+                                                             .set("read_request_timeout", "30s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH " + TransactionalMode.full.asCqlParam()));
+            String insert = withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (0, ?)");
+            cluster.coordinator(1).execute(insert, ConsistencyLevel.QUORUM, 0);
+            if (clockAhead)
+                cluster.get(1).runOnInstance(() -> AccordService.instance().node().uniqueNow(TimeUnit.MILLISECONDS.toMicros(Clock.Global.currentTimeMillis()) + TimeUnit.MINUTES.toMicros(10)));
+
+            AtomicInteger requests = new AtomicInteger();
+            cluster.filters().outbound().verbs(Verb.ACCORD_CHECK_STATUS_REQ.id).messagesMatching((from, to, message) -> {
+                requests.incrementAndGet();
+                return false;
+            }).drop();
+            cluster.filters().outbound().verbs(Verb.ACCORD_APPLY_REQ.id, Verb.ACCORD_APPLY_AND_WAIT_REQ.id).to(2, 3).drop();
+            IMessageFilters.Filter dropFetch = cluster.filters().outbound().verbs(Verb.ACCORD_CHECK_STATUS_REQ.id).to(1).drop();
+            if (answers)
+                dropFetch.off();
+            cluster.coordinator(1).execute(insert, ConsistencyLevel.QUORUM, 1);
+
+            // the read must not bring the write to the replica that coordinates it
+            cluster.filters().outbound().verbs(Verb.ACCORD_READ_REQ.id, Verb.ACCORD_STABLE_THEN_READ_REQ.id).from(2).to(1).drop();
+            Future<Object[][]> result = executor.submit(() -> cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 0"), ConsistencyLevel.QUORUM));
+            if (!answers)
+            {
+                Thread.sleep(5000);
+                Assert.assertFalse(result.isDone());
+                Assert.assertTrue(requests.get() + " requests for the status", requests.get() <= 50);
+                dropFetch.off();
+            }
+
+            assertRows(result.get(10, TimeUnit.SECONDS), row(0, 1));
+            Assert.assertTrue(requests.get() + " requests for the status", requests.get() <= 50);
+        }
+        finally
+        {
+            executor.shutdownNow();
         }
     }
 }
