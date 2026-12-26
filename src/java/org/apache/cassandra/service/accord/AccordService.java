@@ -530,7 +530,7 @@ public class AccordService implements IAccordService, Shutdownable
                              journal.durableBeforePersister(),
                              journal);
         this.requestHandler = new AccordVerbHandler<>(node, endpointMapper);
-        this.responseHandler = new AccordResponseVerbHandler<>(callbacks, endpointMapper);
+        this.responseHandler = new AccordResponseVerbHandler<>(node, callbacks, endpointMapper);
     }
 
     public static void applyProtocolModifiers(AccordConfig config)

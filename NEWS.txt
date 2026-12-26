@@ -222,6 +222,13 @@ Upgrading
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord
       mark_hard_removed does. If the node can't be marked, the command fails although the bootstrap has been aborted, and
       says what to do. Repeating it fails, as the node is not a member any more.
+    - A node that joins or replaces another one, and the new replicas during a move, decommission or removenode, have
+      no vote on the fast path of Accord until they serve reads. If such a node fails and is aborted while another
+      replica is down, the remaining replicas can go on. With a replication factor of 3, transactions on the ranges of
+      the operation need one more round trip meanwhile if one of the replicas from before is down or slow, so always
+      while a dead node is replaced or removed. This starts once all nodes run this version. Do not start or leave
+      unfinished a join, replacement, move, decommission or removenode during a rolling upgrade, nor while the cluster
+      also has nodes with an earlier build of 6.0-alpha3.
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
