@@ -115,6 +115,7 @@ import org.apache.cassandra.service.accord.serializers.TableMetadatasAndKeys;
 import org.apache.cassandra.service.accord.txn.TxnData;
 import org.apache.cassandra.service.accord.txn.TxnQuery;
 import org.apache.cassandra.service.accord.txn.TxnRead;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
@@ -219,12 +220,15 @@ public class AccordTestUtils
     public static AsyncChain<Pair<Writes, PersistableResult>> processTxnResultDirect(SafeCommandStore safeStore, TxnId txnId, PartialTxn txn, Timestamp executeAt)
     {
         TxnRead read = (TxnRead) txn.read();
+        // the table may not have existed yet in the epoch of executeAt, for which the writes would be rejected
+        Timestamp decidedAt = executeAt.withEpochAtLeast(ClusterMetadata.current().epoch.getEpoch());
         return AsyncChains.allOf(read.keys().stream().map(key -> read.read(safeStore, key, executeAt))
                                                           .collect(Collectors.toList()))
                                                .map(list -> {
                                                    Data data = list.stream().reduce(Data::merge).orElse(new TxnData());
-                                                   return Pair.create(txnId.is(Write) ? txn.execute(txnId, executeAt, data) : null,
-                                                                      txn.query().compute(txnId, executeAt, txn.keys(), data, txn.read(), txn.update()).toPersistable());
+                                                   Writes writes = txnId.is(Write) ? txn.execute(txnId, decidedAt, data) : null;
+                                                   return Pair.create(writes == null ? null : new Writes(txnId, executeAt, writes.keys, writes.write),
+                                                                      txn.query().compute(txnId, decidedAt, txn.keys(), data, txn.read(), txn.update()).toPersistable());
                                                });
     }
 
