@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +36,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -157,6 +159,38 @@ public class BootWithMetadataTest extends TestBaseImpl
     }
 
     /**
+     * The other nodes learn of the new CMS although no member of the old one ever comes back
+     */
+    @Test
+    public void newCMSWithoutOldMembersTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(3)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                               .set("accord.enabled", false)
+                                                               // the start of the test framework waits for the old CMS
+                                                               .set(Constants.KEY_DTEST_FULL_STARTUP, true))
+                                             .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY)"));
+            String filename = dump(cluster.get(2));
+            String resetFilename = filename + ".reset";
+            String address = cluster.get(2).config().broadcastAddress().getHostString() + ':' + cluster.get(2).config().broadcastAddress().getPort();
+            ToolRunner.invoke("tools/bin/cmsofflinetool", "resetcms", "-f", filename, "-ip", address, "-o", resetFilename)
+                      .assertOnExitCode();
+            for (int i = 3; i >= 1; i--)
+                cluster.get(i).shutdown().get();
+
+            startAll(cluster, resetFilename, 3);
+            for (int i = 2; i <= 3; i++)
+            {
+                cluster.get(i).runOnInstance(() -> assertEquals(Collections.singleton(InetAddressAndPort.getByNameUnchecked("127.0.0.2")),
+                                                                ClusterMetadata.current().fullCMSMembers()));
+                cluster.get(i).schemaChangeInternal(withKeyspace("CREATE TABLE %s.t" + i + " (k int PRIMARY KEY)"));
+            }
+        }
+    }
+
+    /**
      * The node says that Accord doesn't follow the cluster metadata if it keeps its state
      */
     @Test
@@ -204,7 +238,7 @@ public class BootWithMetadataTest extends TestBaseImpl
             for (int i = 1; i <= 3; i++)
                 kill(cluster.get(i));
 
-            startAll(cluster, resetFilename);
+            startAll(cluster, resetFilename, 1, 3);
             for (int k = 0; k < 20; k++)
                 assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
 
@@ -220,7 +254,7 @@ public class BootWithMetadataTest extends TestBaseImpl
                 cluster.get(i).shutdown().get();
             for (int i = 1; i <= 3; i++)
                 removeAccordState(cluster.get(i));
-            startAll(cluster, null);
+            startAll(cluster, null, 1, 3);
 
             for (int k = 0; k < 20; k++)
                 assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
@@ -238,7 +272,7 @@ public class BootWithMetadataTest extends TestBaseImpl
     /**
      * Starts node 2, with the given cluster metadata if there is a file, and the others without waiting for it
      */
-    private static void startAll(Cluster cluster, String filename) throws Exception
+    private static void startAll(Cluster cluster, String filename, int... others) throws Exception
     {
         ExecutorService executor = Executors.newFixedThreadPool(3);
         try
@@ -254,8 +288,8 @@ public class BootWithMetadataTest extends TestBaseImpl
                 await().atMost(1, TimeUnit.MINUTES)
                        .until(() -> first.isDone() || !CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.isPresent());
             }
-            starts.add(executor.submit(() -> cluster.get(1).startup()));
-            starts.add(executor.submit(() -> cluster.get(3).startup()));
+            for (int node : others)
+                starts.add(executor.submit(() -> cluster.get(node).startup()));
             for (Future<?> future : starts)
                 future.get(5, TimeUnit.MINUTES);
         }

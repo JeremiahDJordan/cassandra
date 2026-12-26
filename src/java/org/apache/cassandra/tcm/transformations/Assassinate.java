@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -81,6 +82,7 @@ public class Assassinate extends PrepareLeave
         ClusterMetadataService.instance()
                               .commit(new Assassinate(nodeId, ClusterMetadataService.instance().placementProvider()));
         Gossiper.instance.unsafeBroadcastLeftStatus(endpoint, tokens, metadata.directory.allJoinedEndpoints());
+        AccordTopology.warnIfBehind(metadata);
     }
 
     @Override

@@ -251,6 +251,7 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         Dse51ColumnTypes.checkSchemaChange(proposed);
 
         checkCompatibility(metadata, localDiff);
+        AccordTopology.awaitCaughtUpForSchemaChange(metadata, localDiff);
 
         Pair<ClusterMetadata, KeyspacesDiff> result = commit(metadata);
         KeyspacesDiff diff = result.right;

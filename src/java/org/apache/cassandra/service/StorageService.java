@@ -193,6 +193,7 @@ import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget;
 import org.apache.cassandra.service.disk.usage.DiskUsageBroadcaster;
@@ -1276,6 +1277,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (sequence.kind() == MultiStepOperation.Kind.REPLACE && sequence.nextStep() != Transformation.Kind.MID_REPLACE)
             throw new IllegalStateException("Can not finish joining ring, sequence is in an incorrect state. " +
                                             "If no progress is made, cancel the join process for this node and retry");
+        AccordTopology.awaitCaughtUpForTopologyChange(metadata);
 
         // Create a temporary new copy of the sequence with the finishJoining flag set to true and with streaming
         // disabled, then execute its next step (the MID_*). We do this because effectively we want to jump over the
