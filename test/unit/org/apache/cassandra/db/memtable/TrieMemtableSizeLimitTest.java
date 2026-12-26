@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.util.HashMap;
+import java.util.Map;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -43,6 +46,26 @@ public class TrieMemtableSizeLimitTest extends CQLTester
         for (int i = 0; i < 20000; i++)
             execute("INSERT INTO %s (k, v) VALUES (?, 0)", String.format("%0200d", i));
         assertFlushed(getCurrentColumnFamilyStore());
+    }
+
+    /**
+     * The base table has a single row, so only the table of the index reaches the limit.
+     */
+    @Test
+    public void testIndexTableIsFlushedWithBaseTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<int, int>) WITH memtable = 'trie'");
+        createIndex("CREATE INDEX ON %s (KEYS(m)) USING 'legacy_local_table'");
+        for (int i = 0; i < 50; i++)
+        {
+            Map<Integer, Integer> map = new HashMap<>();
+            for (int j = 0; j < 1000; j++)
+                map.put(i * 1000 + j, j);
+            execute("UPDATE %s SET m = m + ? WHERE k = 0", map);
+        }
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertFlushed(cfs.indexManager.getAllIndexColumnFamilyStores().iterator().next());
+        assertFlushed(cfs);
     }
 
     private static void assertFlushed(ColumnFamilyStore cfs)
