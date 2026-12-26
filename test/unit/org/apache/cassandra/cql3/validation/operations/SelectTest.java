@@ -315,6 +315,51 @@ public class SelectTest extends CQLTester
         assertRowCount(execute("SELECT firstname, lastname FROM %s WHERE userid IN (?, ?)", id1, id2), 2);
     }
 
+    /**
+     * The decimals 1.1 and 1.10 are equal, but are the keys of different partitions.
+     */
+    @Test
+    public void testSelectKeyInWithEqualValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k decimal, c decimal, v int, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, v) VALUES (3, 0, 3)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1.10, 0, 110)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1.1, 0, 11)");
+        execute("INSERT INTO %s (k, c, v) VALUES (-2, 0, -2)");
+
+        assertRows(execute("SELECT v FROM %s WHERE k IN (1.1, 1.1)"), row(11));
+        assertRowsIgnoringOrder(execute("SELECT v FROM %s WHERE k IN (1.1, 1.10, 1.1)"), row(11), row(110));
+        assertRowsNet(executeNetWithPaging("SELECT v FROM %s WHERE k IN (1.1, 1.10, 1.1)", 1), row(11), row(110));
+        assertRows(execute("SELECT v FROM %s WHERE k IN (1.1, 1.100)"), row(11));
+        // equal clusterings are the same row
+        assertRows(execute("SELECT v FROM %s WHERE k = 3 AND c IN (0, 0.0)"), row(3));
+
+        execute("UPDATE %s SET v = 5 WHERE k IN (1.1, 1.10) AND c = 0");
+        assertRows(execute("SELECT v FROM %s WHERE k = 1.1"), row(5));
+        assertRows(execute("SELECT v FROM %s WHERE k = 1.10"), row(5));
+        // in the order of the type
+        assertRows(execute("SELECT v FROM %s WHERE k IN (3, 1.10, -2, 1.1, 3, 1.10)"), row(-2), row(5), row(5), row(3));
+
+        execute("DELETE FROM %s WHERE k IN (1.1, 1.10)");
+        assertEmpty(execute("SELECT v FROM %s WHERE k = 1.1"));
+        assertEmpty(execute("SELECT v FROM %s WHERE k = 1.10"));
+        assertRows(execute("SELECT v FROM %s WHERE k IN (3, 1.10, -2, 1.1)"), row(-2), row(3));
+    }
+
+    @Test
+    public void testSelectCompositeKeyInWithEqualValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b decimal, v int, PRIMARY KEY ((a, b)))");
+        execute("INSERT INTO %s (a, b, v) VALUES (1, 1.1, 1)");
+        execute("INSERT INTO %s (a, b, v) VALUES (0, 1.10, 110)");
+        execute("INSERT INTO %s (a, b, v) VALUES (0, 1.1, 11)");
+        execute("INSERT INTO %s (a, b, v) VALUES (0, 2, 2)");
+
+        assertRows(execute("SELECT v FROM %s WHERE a IN (0, 0) AND b IN (1.1, 1.1)"), row(11));
+        assertRowsIgnoringOrder(execute("SELECT v FROM %s WHERE a = 0 AND b IN (1.10, 1.1)"), row(11), row(110));
+        assertRowsIgnoringOrder(execute("SELECT v FROM %s WHERE a IN (1, 0) AND b IN (2, 1.10, 1.1)"), row(11), row(110), row(2), row(1));
+    }
+
     @Test
     public void testSetContainsWithIndex() throws Throwable
     {

@@ -129,6 +129,9 @@ New features
 
 Upgrading
 ---------
+    - SELECT, UPDATE and DELETE with an IN on a partition key column reach each partition that it names, also when two
+      values are equal for their type but have different bytes, such as the decimals 1.1 and 1.10. Earlier releases read
+      or changed only one of these partitions.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted
