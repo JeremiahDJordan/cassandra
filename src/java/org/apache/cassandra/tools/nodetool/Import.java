@@ -62,7 +62,7 @@ public class Import extends NodeToolCmd
 
     @Option(title = "no_invalidate_caches",
             name = {"-c", "--no-invalidate-caches"},
-            description = "Don't invalidate the row cache when importing")
+            description = "Don't invalidate the row cache when importing. The counter cache is always invalidated")
     private boolean noInvalidateCaches = false;
 
     @Option(title = "quick",
