@@ -38,6 +38,9 @@ public class Assassinate extends AbstractCommand
         try
         {
             probe.assassinateEndpoint(endpoint);
+            if (!probe.getAccordManagedKeyspaces().isEmpty())
+                probe.output().err.println("WARNING: the cluster has Accord tables. If the log says that Accord is behind the cluster metadata, the nodes " +
+                                           "that take over ranges can lack rows of these tables. Run a full repair of them once Accord has caught up.");
         }
         catch (UnknownHostException e)
         {
