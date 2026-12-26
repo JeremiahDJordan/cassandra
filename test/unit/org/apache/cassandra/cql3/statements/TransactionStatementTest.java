@@ -23,6 +23,8 @@ import java.util.Arrays;
 import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.AdditionalAnswers;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -35,9 +37,14 @@ import org.apache.cassandra.cql3.ast.Mutation;
 import org.apache.cassandra.cql3.ast.Select;
 import org.apache.cassandra.cql3.ast.Txn;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaProvider;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -719,6 +726,39 @@ public class TransactionStatementTest
                        "  END IF\n" +
                        "COMMIT TRANSACTION";
         Assertions.assertThat(prepare(query)).isNotNull();
+    }
+
+    /**
+     * The table is altered after the first part of the statement has been prepared.
+     */
+    @Test
+    public void shouldRejectStatementWithTwoVersionsOfTable()
+    {
+        SchemaTestUtil.announceNewTable(parse("CREATE TABLE altered (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'", "ks").build());
+        SchemaProvider schema = Schema.instance;
+        TableMetadata before = schema.getTableMetadata("ks", "altered");
+        SchemaTestUtil.announceTableUpdate(before.unbuild().addRegularColumn("v2", Int32Type.instance).build());
+
+        SchemaProvider altered = Mockito.mock(SchemaProvider.class, AdditionalAnswers.delegatesTo(schema));
+        Mockito.doReturn(before)
+               .doAnswer(invocation -> schema.validateTable("ks", "altered"))
+               .when(altered).validateTable("ks", "altered");
+        CQLStatement statement;
+        Schema.instance = altered;
+        try
+        {
+            statement = prepare("BEGIN TRANSACTION\n" +
+                                "  LET row1 = (SELECT v FROM ks.altered WHERE k = 1);\n" +
+                                "  UPDATE ks.altered SET v = 2 WHERE k = 1;\n" +
+                                "COMMIT TRANSACTION");
+        }
+        finally
+        {
+            Schema.instance = schema;
+        }
+        QueryOptions options = QueryProcessor.makeInternalOptions(statement, new Object[0]);
+        Assertions.assertThatThrownBy(() -> statement.execute(QueryState.forInternalCalls(), options, Dispatcher.RequestTime.forImmediateExecution()))
+                  .isInstanceOf(StaleTableMetadataException.class);
     }
 
     private static CQLStatement prepare(String query)
