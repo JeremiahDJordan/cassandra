@@ -17,7 +17,6 @@ package org.apache.cassandra.crypto;
 
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.InvalidKeyException;
@@ -35,7 +34,6 @@ import java.util.Base64;
 
 import org.apache.cassandra.io.util.FileUtils;
 
-import static java.nio.file.StandardOpenOption.APPEND;
 import static org.apache.cassandra.crypto.LocalSystemKey.KEY_DEFAULT_PERMISSIONS;
 
 public class LocalFileSystemKeyProvider implements IKeyProvider
@@ -72,17 +70,7 @@ public class LocalFileSystemKeyProvider implements IKeyProvider
         {
             String mapKey = getMapKey(cipherName, keyStrength);
             SecretKey secretKey = keys.get(mapKey);
-            if (secretKey == null)
-            {
-                secretKey = generateNewKey(cipherName, keyStrength);
-                checkKey(cipherName, secretKey);
-                SecretKey previous = keys.putIfAbsent(mapKey, secretKey);
-                if (previous == null)
-                    appendKey(cipherName, keyStrength, secretKey);
-                else
-                    secretKey = previous;
-            }
-            return secretKey;
+            return secretKey == null ? addKey(mapKey, cipherName, keyStrength) : secretKey;
         }
         catch (IOException e)
         {
@@ -92,6 +80,20 @@ public class LocalFileSystemKeyProvider implements IKeyProvider
         {
             throw new KeyGenerationException("Failed to generate secret key: " + e.getMessage(), e);
         }
+    }
+
+    private synchronized SecretKey addKey(String mapKey, String cipherName, int keyStrength) throws IOException, NoSuchAlgorithmException, KeyGenerationException
+    {
+        SecretKey secretKey = keys.get(mapKey);
+        if (secretKey != null)
+            return secretKey;
+
+        secretKey = generateNewKey(cipherName, keyStrength);
+        checkKey(cipherName, secretKey);
+        // data mustn't be encrypted with a key that isn't in the file
+        LocalSystemKey.appendKey(keyPath, cipherName, keyStrength, secretKey);
+        keys.put(mapKey, secretKey);
+        return secretKey;
     }
 
     private void checkKey(String cipherName, SecretKey secretKey) throws KeyGenerationException
@@ -117,20 +119,6 @@ public class LocalFileSystemKeyProvider implements IKeyProvider
     private String getMapKey(String cipherName, int keyStrength)
     {
         return cipherName + ":" + keyStrength;
-    }
-
-    private synchronized void appendKey(String cipherName, int keyStrength, SecretKey key) throws IOException
-    {
-        PrintStream ps = null;
-        try
-        {
-            ps = new PrintStream(Files.newOutputStream(keyPath, APPEND));
-            ps.println(cipherName + ":" + keyStrength + ":" + Base64.getEncoder().encodeToString(key.getEncoded()));
-        }
-        finally
-        {
-            FileUtils.closeQuietly(ps);
-        }
     }
 
     private synchronized void loadKeys() throws IOException
