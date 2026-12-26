@@ -775,9 +775,7 @@ public class SSTableCursorReader implements AutoCloseable
             return;
         }
         dataReader.seek(position - 1);
-        // The exact byte, not isEndOfPartition, which is (b & 1) != 0 and so accepts 128 of the 256
-        // values. The writer emits END_OF_PARTITION alone for this marker, so the stronger test
-        // costs nothing and rejects a mis-sized bound that happens to land on an odd byte.
+        // Not isEndOfPartition, which returns false for bytes of a row or a marker.
         int marker = dataReader.readUnsignedByte();
         if (marker != UnfilteredSerializer.END_OF_PARTITION)
             throw new IOException("Seeking to a partition at: " + position + " did not land after an end-of-partition marker; found 0x"
@@ -1425,7 +1423,7 @@ public class SSTableCursorReader implements AutoCloseable
                 state = afterPartitionEnd();
                 break;
             case UNFILTERED_END:
-                if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+                if (basicUnfilteredFlags == UnfilteredSerializer.END_OF_PARTITION)
                 {
                     state = PARTITION_END;
                 }
@@ -1450,11 +1448,21 @@ public class SSTableCursorReader implements AutoCloseable
         return state;
     }
 
+    /**
+     * Reads the flags of the next unfiltered and fails if they are those of an end of partition with other flags.
+     */
+    private int readUnfilteredFlags() throws IOException
+    {
+        int flags = dataReader.readUnsignedByte();
+        UnfilteredSerializer.isEndOfPartition(flags);
+        return flags;
+    }
+
     private int checkNextFlagsAfterPartitionStart(boolean autoContinue) throws IOException
     {
         long preFlagsPosition = dataReader.getPosition();
-        basicUnfilteredFlags = dataReader.readUnsignedByte();
-        if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+        basicUnfilteredFlags = readUnfilteredFlags();
+        if (basicUnfilteredFlags == UnfilteredSerializer.END_OF_PARTITION)
         {
             state = !autoContinue ? PARTITION_END : afterPartitionEnd();
         }
@@ -1516,7 +1524,7 @@ public class SSTableCursorReader implements AutoCloseable
     private int checkNextFlagsAfterStaticRowOrUnfilteredStart(boolean autoContinue) throws IOException
     {
         long preFlagsPosition = dataReader.getPosition();
-        int flags = this.basicUnfilteredFlags = dataReader.readUnsignedByte();
+        int flags = this.basicUnfilteredFlags = readUnfilteredFlags();
         readRowExtendedFlags(flags, false, preFlagsPosition);
 
         if (!autoContinue) {
@@ -1542,7 +1550,7 @@ public class SSTableCursorReader implements AutoCloseable
         unfilteredEnd = NO_UNFILTERED_END;
 
         long preFlagsPosition = dataReader.getPosition();
-        int flags = this.basicUnfilteredFlags = dataReader.readUnsignedByte();
+        int flags = this.basicUnfilteredFlags = readUnfilteredFlags();
         readRowExtendedFlags(flags, false, preFlagsPosition);
         return this.state = CELL_END;
     }
@@ -1563,7 +1571,7 @@ public class SSTableCursorReader implements AutoCloseable
 
     private int nextStateMidPartition(int basicUnfilteredFlags)
     {
-        if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+        if (basicUnfilteredFlags == UnfilteredSerializer.END_OF_PARTITION)
         {
             return afterPartitionEnd();
         }

@@ -25,6 +25,7 @@ import org.junit.Test;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.rows.UnfilteredSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.RandomAccessReader;
@@ -32,6 +33,7 @@ import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_HEADER_START;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.ROW_START;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -99,6 +101,38 @@ public class SSTableCursorReaderCorruptCellCountTest extends CQLTester
                    tripped.getCause() instanceof VIntCoding.VIntOutOfRangeException);
     }
 
+    @Test
+    public void rowFlagsCorruptedToEndOfPartition() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v bigint, PRIMARY KEY (pk, ck)) " +
+                    "WITH compression = {'enabled': 'false'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 3; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, 1)", ck);
+        flush();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+
+        // the flags of the first row are the last byte that is read with the partition header
+        long flagsOffset;
+        try (SSTableCursorReader cursor = new SSTableCursorReader(sstable))
+        {
+            assertEquals(ROW_START, cursor.readPartitionHeader(new PartitionDescriptor(sstable.getPartitioner().createReusableKey(0))));
+            flagsOffset = position(cursor) - 1;
+        }
+        byte flags;
+        try (RandomAccessFile file = new RandomAccessFile(sstable.getDataChannel().file().toJavaIOFile(), "r"))
+        {
+            file.seek(flagsOffset);
+            flags = file.readByte();
+        }
+        patchFile(sstable, flagsOffset, new byte[]{ (byte) (flags | UnfilteredSerializer.END_OF_PARTITION) });
+
+        assertThatThrownBy(() -> walkFully(sstable)).isInstanceOf(CorruptSSTableException.class)
+                                                    .hasRootCauseMessage("Corrupt flags value for unfiltered partition (end of partition set with other flags): " +
+                                                                         (Byte.toUnsignedInt(flags) | UnfilteredSerializer.END_OF_PARTITION));
+    }
+
     /**
      * Drives a raw cursor up to {@code CELL_HEADER_START} for the row's sole column and returns
      * the file offset there. With no row-level complex deletion (guaranteed by the scenario
@@ -118,11 +152,16 @@ public class SSTableCursorReaderCorruptCellCountTest extends CQLTester
             state = cursor.readRowHeader(rHeader);
             assertEquals("expected the row's sole column to be ready to read", CELL_HEADER_START, state);
 
-            Field dataReaderField = SSTableCursorReader.class.getDeclaredField("dataReader");
-            dataReaderField.setAccessible(true);
-            RandomAccessReader dataReader = (RandomAccessReader) dataReaderField.get(cursor);
-            return dataReader.getPosition();
+            return position(cursor);
         }
+    }
+
+    private static long position(SSTableCursorReader cursor) throws Exception
+    {
+        Field dataReaderField = SSTableCursorReader.class.getDeclaredField("dataReader");
+        dataReaderField.setAccessible(true);
+        RandomAccessReader dataReader = (RandomAccessReader) dataReaderField.get(cursor);
+        return dataReader.getPosition();
     }
 
     private static byte[] encodeMaliciousCount() throws Exception

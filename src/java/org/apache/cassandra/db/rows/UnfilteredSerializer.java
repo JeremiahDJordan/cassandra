@@ -750,9 +750,16 @@ public class UnfilteredSerializer
             Cell.serializer.skip(in, column, header);
     }
 
-    public static boolean isEndOfPartition(int flags)
+    public static boolean isEndOfPartition(int flags) throws IOException
     {
-        return (flags & END_OF_PARTITION) != 0;
+        if ((flags & END_OF_PARTITION) == 0)
+            return false;
+
+        // The end of a partition is always written without other flags. Corrupt flags of a row or a marker must not end
+        // the partition, or the rows after it would be missing without an error.
+        if (flags != END_OF_PARTITION)
+            throw new IOException("Corrupt flags value for unfiltered partition (end of partition set with other flags): " + flags);
+        return true;
     }
 
     public static Unfiltered.Kind kind(int flags)
