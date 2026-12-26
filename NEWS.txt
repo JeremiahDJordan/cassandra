@@ -394,6 +394,10 @@ Upgrading
       node. The node logs this as an error with the names of the table and its views. If other replicas have the right
       rows, run nodetool repair --full for the views on all nodes, within their gc_grace_seconds, otherwise drop them and
       create them again. A repair of the table doesn't help. Tables that don't use Accord still refuse the write.
+    - Do not change the transactional_mode of a table until every node runs 6.0-alpha3 or later. Whether Accord may
+      execute a transaction while its table migrates is decided by the epoch that the transaction executes in.
+      Earlier versions use the current schema instead, and apply transactions that they have rejected, so replicas
+      can differ if both versions execute transactions of a migrating table. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

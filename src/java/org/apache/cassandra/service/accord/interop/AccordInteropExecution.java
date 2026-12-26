@@ -46,6 +46,7 @@ import accord.primitives.Timestamp;
 import accord.primitives.TimestampWithUniqueHlc;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.primitives.Writes;
 import accord.topology.ActiveEpochs;
 import accord.topology.Shard;
 import accord.topology.Topologies;
@@ -92,6 +93,8 @@ import org.apache.cassandra.service.accord.txn.TxnDataRangeValue;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.UnrecoverableRepairUpdate;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory;
+import org.apache.cassandra.service.consensus.migration.UnknownMigrationStateException;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
@@ -263,19 +266,16 @@ public class AccordInteropExecution implements ReadCoordinator
         TxnRead read = (TxnRead) txn.read();
         Keys keys = (Keys) read.keys();
         TableMetadatasAndKeys tablesAndKeys = (TableMetadatasAndKeys) txn.implementationDefined;
-        ClusterMetadata cm = ClusterMetadata.current();
         List<AsyncChain<Data>> results = new ArrayList<>();
         keys.forEach(key -> {
                          read.forEachWithKey(key, fragment -> {
                              SinglePartitionReadCommand command = (SinglePartitionReadCommand) fragment.command(tablesAndKeys.tables);
 
                              // This should only rarely occur when coordinators start a transaction in a migrating range
-                             // because they haven't yet updated their cluster metadata.
-                             // It would be harmless to do the read, because it will be rejected in `TxnQuery` anyways,
-                             // but it's faster to skip the read
+                             // because they haven't yet updated their cluster metadata. `TxnQuery` rejects the transaction then.
                              AccordClientRequestMetrics metrics = txnId.isWrite() ? accordWriteMetrics : accordReadMetrics;
-                             // TODO (required): This doesn't use the metadata from the correct epoch
-                             if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(cm, command.metadata().id, command.partitionKey()))
+                             TableMigrationHistory.State state = TableMigrationHistory.instance.get(command.metadata().id, executeAt.epoch());
+                             if (!ConsensusRequestRouter.instance.isKeyManagedByAccordForReadAndWrite(state, command.partitionKey()))
                              {
                                  metrics.migrationSkippedReads.mark();
                                  results.add(AsyncChains.success(TxnData.emptyPartition(fragment.txnDataName(), command)));
@@ -399,9 +399,21 @@ public class AccordInteropExecution implements ReadCoordinator
         }
         AsyncChain<Data> result;
         if (updateKind == AccordUpdate.Kind.UNRECOVERABLE_REPAIR)
+        {
             result = executeUnrecoverableRepairUpdate();
+        }
         else
-            result = readChains();
+        {
+            try
+            {
+                result = readChains();
+            }
+            catch (UnknownMigrationStateException e)
+            {
+                callback.accept(null, e);
+                return;
+            }
+        }
 
         result.begin((data, failure) -> {
             if (failure == null)
@@ -413,7 +425,19 @@ public class AccordInteropExecution implements ReadCoordinator
                     Invariants.require(uniqueHlc > executeAt.hlc());
                     executeAt = new TimestampWithUniqueHlc(executeAt, uniqueHlc);
                 }
-                ((CoordinationAdapter)node.coordinationAdapter(txnId, Standard)).persist(node, executor, executes, route, ballot, CoordinationFlags.none(), txnId, txn, executeAt, deps, txnId.is(Write) ? txn.execute(txnId, executeAt, data) : null, txn.result(txnId, executeAt, data), callback);
+                Writes writes;
+                Result queryResult;
+                try
+                {
+                    writes = txnId.is(Write) ? txn.execute(txnId, executeAt, data) : null;
+                    queryResult = txn.result(txnId, executeAt, data);
+                }
+                catch (Throwable t)
+                {
+                    callback.accept(null, t);
+                    return;
+                }
+                ((CoordinationAdapter)node.coordinationAdapter(txnId, Standard)).persist(node, executor, executes, route, ballot, CoordinationFlags.none(), txnId, txn, executeAt, deps, writes, queryResult, callback);
             }
             else
             {
