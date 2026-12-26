@@ -1048,6 +1048,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         if (!indexes.isEmpty())
         {
+            // the row cache can lack the rows of sstables that were just streamed or imported
+            baseCfs.invalidateCachedPartition(key);
+
             SinglePartitionReadCommand cmd = SinglePartitionReadCommand.fullPartitionRead(baseCfs.metadata(),
                                                                                           FBUtilities.nowInSeconds(),
                                                                                           key);
