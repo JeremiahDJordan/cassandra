@@ -138,6 +138,7 @@ import org.apache.cassandra.service.accord.api.TokenKey.KeyspaceSplitter;
 import org.apache.cassandra.service.accord.execution.AccordExecutor;
 import org.apache.cassandra.service.accord.execution.SafeTask;
 import org.apache.cassandra.service.accord.execution.TaskRunner;
+import org.apache.cassandra.service.accord.interop.AccordInteropAdapter;
 import org.apache.cassandra.service.accord.interop.AccordInteropAdapter.AccordInteropFactory;
 import org.apache.cassandra.service.accord.journal.AccordJournal;
 import org.apache.cassandra.service.accord.journal.ReplayMarkers;
@@ -532,6 +533,7 @@ public class AccordService implements IAccordService, Shutdownable
     {
         if (config.coordinator_backlog_execution != null)
             ProtocolModifiers.Configure.setCoordinatorBacklogExecution(config.coordinator_backlog_execution);
+        ProtocolModifiers.Configure.setPermitBacklogExecution(AccordInteropAdapter::permitsBacklogExecution);
         if (config.permit_coordinator_local_execution != null)
             ProtocolModifiers.Configure.setPermitCoordinatorLocalExecution(config.permit_coordinator_local_execution);
         if (config.permit_local_delivery != null)
