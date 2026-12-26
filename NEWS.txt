@@ -391,6 +391,9 @@ Upgrading
       so that the rebuild covers the writes that are still in the memtable. A custom index can miss such a write if its
       indexer fails after the memtable applied it. If that happens while the rebuild runs, another rebuild can be
       needed. On a memtable that doesn't flush for index builds, a rebuild may not repair such a row.
+    - A read that needs an index the replica doesn't know or hasn't registered yet (ANN, BM25, SAI ORDER BY, the :
+      operator, or an index named in the query's index hints), as right after CREATE INDEX, fails on that replica
+      with an index-not-available error instead of an internal error or rows that don't match the query.
 
 4.0.20
 ======
