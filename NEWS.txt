@@ -62,6 +62,11 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - A SELECT with a function on several elements of GROUP BY, such as
+      GROUP BY k, floor(c1, 1h), floor(c2, 1h), is refused, because a function is only supported on the last element.
+      Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too many
+      groups if the function returns the same for several of the values, and the right ones otherwise.
+      GROUP BY k, c1, floor(c2, 1h) returns the same groups as before. (CASSANDRA-XXXXX)
 
 4.1.11
 ======
