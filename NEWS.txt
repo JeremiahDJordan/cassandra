@@ -167,6 +167,11 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A SELECT in a transaction that doesn't restrict the whole partition key is refused when the transaction is prepared.
+      It failed at the execution before. While a table migrates to Accord, a transaction at ONE, LOCAL_ONE or NODE_LOCAL
+      filters as at SERIAL, because it reads from several replicas. If it filters on several columns with a
+      storage-attached index, and with an operator that the index doesn't support, such as a = 1 AND b != 2, it is refused
+      then. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
