@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -819,7 +820,10 @@ public class StorageProxy implements StorageProxyMBean
 
                 Commit proposal = Commit.newProposal(ballot, proposalPair.left);
                 Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", ballot);
-                if (proposePaxos(proposal, replicaPlan, true, requestTime, casMetrics))
+                // An empty update has no effect, so if only some of the replicas accepted it, we can just try again. It is
+                // proposed after a read, which can take longer than the timeout of a write, so its time starts here.
+                boolean isEmpty = proposal.update.isEmpty();
+                if (proposePaxos(proposal, replicaPlan, !isEmpty, isEmpty ? Dispatcher.RequestTime.forImmediateExecution() : requestTime, casMetrics))
                 {
                     // We skip committing accepted updates when they are empty. This is an optimization which works
                     // because we also skip replaying those same empty update in beginAndRepairPaxos (see the longer
@@ -2516,6 +2520,31 @@ public class StorageProxy implements StorageProxyMBean
                         metrics.casReadMetrics,
                         updateProposer,
                         true); // skip guardrail for ANY which is blocked by CNDB
+
+                result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker, Paxos.isLinearizable());
+
+                // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
+                // result is consumed (for short read protection or replica filtering protection). Another update could be
+                // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                if (result == null)
+                {
+                    AtomicReference<PartitionIterator> read = new AtomicReference<>();
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            clientState,
+                            Dispatcher.RequestTime.forImmediateExecution(),
+                            metrics.casReadMetrics,
+                            ballot -> {
+                                PartitionIterator rows = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker);
+                                read.set(PartitionIterators.readFully(rows, command.nowInSec()));
+                                return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                            },
+                            true); // skip guardrail for ANY which is blocked by CNDB
+                    result = read.get();
+                }
             }
             catch (WriteTimeoutException e)
             {
@@ -2525,8 +2554,6 @@ public class StorageProxy implements StorageProxyMBean
             {
                 throw new ReadFailureException(consistencyLevel, e.received, e.blockFor, false, e.failureReasonByEndpoint);
             }
-
-            result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker);
         }
         catch (CasWriteUnknownResultException e)
         {
@@ -2756,6 +2783,19 @@ public class StorageProxy implements StorageProxyMBean
                                                QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        return fetchRows(commands, consistencyLevel, requestTime, readTracker, false);
+    }
+
+    /**
+     * @return the result, or null if {@code onlyIfDigestsMatch} is set and the digests of the replicas don't match
+     */
+    private static PartitionIterator fetchRows(List<SinglePartitionReadCommand> commands,
+                                               ConsistencyLevel consistencyLevel,
+                                               Dispatcher.RequestTime requestTime,
+                                               QueryInfoTracker.ReadTracker readTracker,
+                                               boolean onlyIfDigestsMatch)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
         int cmdCount = commands.size();
 
         AbstractReadExecutor[] reads = new AbstractReadExecutor[cmdCount];
@@ -2793,7 +2833,9 @@ public class StorageProxy implements StorageProxyMBean
         boolean logBlockingRepairAttempts = instance.isLoggingReadRepairs();
         for (int i=0; i<cmdCount; i++)
         {
-            reads[i].awaitResponses(logBlockingRepairAttempts);
+            reads[i].awaitResponses(logBlockingRepairAttempts, !onlyIfDigestsMatch);
+            if (!reads[i].isDone() && onlyIfDigestsMatch)
+                return null;
         }
 
         // read repair - if it looks like we may not receive enough full data responses to meet CL, send
