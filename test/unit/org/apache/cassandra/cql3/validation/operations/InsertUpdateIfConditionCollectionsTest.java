@@ -431,6 +431,22 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
         }
     }
 
+    @Test
+    public void testUDTFieldAddedAfterWrite() throws Throwable
+    {
+        for (boolean frozen : new boolean[] {false, true})
+        {
+            String type = createType("CREATE TYPE %s (a int)");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v " + (frozen ? "frozen<" + type + '>' : type) + ", w int)");
+            execute("INSERT INTO %s (k, v) VALUES (0, {a: 1})");
+            schemaChange("ALTER TYPE " + KEYSPACE + '.' + type + " ADD b int");
+
+            assertRows(execute("UPDATE %s SET w = 1 WHERE k = 0 IF v.b = 1"), row(false, frozen ? userType("a", 1) : userType("a", 1, "b", null)));
+            assertRows(execute("UPDATE %s SET w = 2 WHERE k = 0 IF v.a = 1 AND v.b = null"), row(true));
+            assertRows(execute("SELECT w FROM %s"), row(2));
+        }
+    }
+
     void checkAppliesUDT(String condition, Object value) throws Throwable
     {
         // UPDATE statement
