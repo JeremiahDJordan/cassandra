@@ -35,9 +35,12 @@ import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.NoSpamLogger;
 
+import static org.apache.cassandra.exceptions.RequestFailureReason.INVALID_ROUTING;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
 /**
@@ -102,6 +105,15 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         }
         else if (!StorageProxy.instance.appliesLocally(hint.mutation))
         {
+            // the sender may know a change that made this node a replica, so it has to keep the hint and send it again.
+            // A node before 6.0 sends no epoch
+            if (message.epoch().isAfter(Epoch.FIRST) && message.epoch().isAfter(metadata.epoch))
+            {
+                ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());
+                MessagingService.instance().respondWithFailure(INVALID_ROUTING, message);
+                return;
+            }
+
             // the topology has changed, and we are no longer a replica of the mutation - since we don't know which node(s)
             // it has been handed over to, re-address the hint to all replicas; see CASSANDRA-5902.
             HintsService.instance.writeForAllReplicas(hint);
