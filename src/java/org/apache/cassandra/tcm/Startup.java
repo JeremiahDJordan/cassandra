@@ -585,6 +585,18 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
     }
 
+    /**
+     * Accord needs consecutive epochs, but the epoch of a dump is later than any that the nodes have had.
+     */
+    private static void maybeWarnAboutAccordState(ClusterMetadata metadata)
+    {
+        if (metadata.schema.hasAccordKeyspaces())
+            logger.warn("The cluster has Accord tables. After this start, Accord doesn't follow changes of the schema and the topology " +
+                        "until its state is removed on all nodes, and data can be lost. Don't change the topology or create Accord tables " +
+                        "before that. Keep the state for now, as {} can have the only copy of writes. See \"Recovery of the cluster " +
+                        "metadata\" in the documentation on operating Accord for the steps.", DatabaseDescriptor.getAccordJournalDirectory());
+    }
+
     public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws IOException, StartupException
     {
         ClusterMetadata prev = ClusterMetadata.currentNullable();
@@ -604,6 +616,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
         if (!metadata.isCMSMember())
             throw new IllegalStateException("When reinitializing with cluster metadata, we must be in the CMS");
+
+        maybeWarnAboutAccordState(metadata);
 
         metadata = metadata.forceEpoch(metadata.epoch.nextEpoch());
         ClusterMetadataService.unsetInstance();

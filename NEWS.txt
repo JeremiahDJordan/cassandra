@@ -167,6 +167,13 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
+      -Dcassandra.unsafe_boot_with_clustermetadata), Accord doesn't follow later changes of the schema and the
+      topology until its state is removed on all nodes. Before that, the replacement of a node fails, and after a
+      decommission the new owners can lack rows of these tables. Removing the state too early loses acknowledged
+      writes. nodetool cms dump and the start with a dump warn about it. See "Recovery of the cluster metadata" in the
+      documentation on operating Accord for the steps.
+      (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
