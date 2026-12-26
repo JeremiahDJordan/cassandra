@@ -116,6 +116,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private final ReadCommand command;
     private final ConsistencyLevel consistency;
     private final Dispatcher.RequestTime requestTime;
+    private final Runnable followUpReadCallback; // called before each read of potentially outdated rows
     private final E sources;
     private final TableMetrics tableMetrics;
 
@@ -149,6 +150,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                ReadCommand command,
                                ConsistencyLevel consistency,
                                Dispatcher.RequestTime requestTime,
+                               Runnable followUpReadCallback,
                                E sources,
                                int cachedRowsWarnThreshold,
                                int cachedRowsFailThreshold,
@@ -165,6 +167,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                        || command.limits().isGroupByLimit();
         this.consistency = consistency;
         this.requestTime = requestTime;
+        this.followUpReadCallback = followUpReadCallback;
         this.sources = sources;
         this.originalPartitions = new ArrayList<>(sources.size());
 
@@ -185,6 +188,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
     private UnfilteredPartitionIterator executeReadCommand(ReadCommand cmd, Replica source, ReplicaPlan.Shared<EndpointsForToken, ReplicaPlan.ForTokenRead> replicaPlan)
     {
+        followUpReadCallback.run();
         @SuppressWarnings("unchecked")
         DataResolver<EndpointsForToken, ReplicaPlan.ForTokenRead> resolver =
             new DataResolver<>(cmd,
