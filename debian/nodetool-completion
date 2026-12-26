@@ -99,6 +99,7 @@ _have nodetool && _have cqlsh &&
             getcompactionthroughput
             getconcurrentcompactors
             getconcurrentviewbuilders
+            getindexbuildthroughput
             getinterdcstreamthroughput
             getlogginglevels
             getmaxhintwindow
@@ -177,6 +178,7 @@ _have nodetool && _have cqlsh &&
             setcachekeystosave
             setcompactionthreshold
             setcompactionthroughput
+            setindexbuildthroughput
             setstreamthroughput
             settraceprobability
             snapshot

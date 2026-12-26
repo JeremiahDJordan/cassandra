@@ -126,9 +126,23 @@ New features
     - Grants made before this release have no DESCRIBE on keyspaces: after turning system_keyspaces_filtering on, a
       superuser grants DESCRIBE to the roles that must see a keyspace, its creator included, or they don't see it.
       Clusters upgraded from DSE keep DSE's DESCRIBE grants.
+    - New cassandra.yaml setting index_build_throughput limits the compressed data that all SAI index builds of a node
+      read from existing sstables, in total. The default 0 means no limit. It is separate from compaction_throughput,
+      doesn't apply to legacy indexes or while the node bootstraps, and can be changed while builds run with nodetool
+      setindexbuildthroughput. A low limit also slows down nodetool import if it has to build an index.
 
 Upgrading
 ---------
+    - Index builds on existing sstables (CREATE INDEX, nodetool rebuild_index, nodetool import) use more threads by
+      default. concurrent_index_builders, which was 2, is now the larger of concurrent_compactors and a quarter of the
+      cores, at least 2. SAI builds divide their sstables by it instead of by concurrent_compactors, unless that is
+      higher. On rows of about 1 KB a thread can read 100 MiB/s and more, so builds can slow down reads and compaction
+      on the same disk. Set index_build_throughput to slow them down, or concurrent_index_builders: 2 for the previous
+      number of threads. The builds share segment_write_buffer_size, so more threads write smaller segments, and a large
+      sstable can get more of them to search. A build with a vector index still uses at most 2 threads, unless
+      concurrent_index_builders is set, because each thread already keeps all cores busy and needs a lot of heap.
+      As before, an index can't be queried on a node while nodetool rebuild_index rebuilds it there, so don't rebuild
+      it on all replicas at the same time.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted

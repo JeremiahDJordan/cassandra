@@ -26,13 +26,14 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import org.junit.After;
 import org.junit.Before;
@@ -91,8 +92,6 @@ import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 import org.mockito.Mockito;
-
-import static java.util.Collections.singletonList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1827,66 +1826,32 @@ public class NativeIndexDDLTest extends SAITester
             return reader;
         };
 
-        Function<List<SSTableReader>, List<Long>> toSize = sstables -> sstables.stream().map(SSTableReader::onDiskLength).collect(Collectors.toList());
+        BiFunction<List<SSTableReader>, Integer, List<List<Long>>> groupSizes = (sstables, parallelism) ->
+            StorageAttachedIndex.groupBySize(sstables, parallelism)
+                                .stream()
+                                .map(group -> group.stream().map(SSTableReader::onDiskLength).collect(Collectors.toList()))
+                                .collect(Collectors.toList());
 
-        // total size = 55
         List<SSTableReader> sstables = LongStream.range(1, 11).boxed().map(createMockSSTable).collect(Collectors.toList());
 
-        // avg = 55 == total size
-        List<List<SSTableReader>> groups = StorageAttachedIndex.groupBySize(sstables, 1);
-        Iterator<List<SSTableReader>> iterator = groups.iterator();
-        assertEquals(1, groups.size());
-        assertEquals(Arrays.asList(10L, 9L, 8L, 7L, 6L, 5L, 4L, 3L, 2L, 1L), toSize.apply(iterator.next())); // size = 55
+        assertEquals(List.of(List.of(10L, 9L, 8L, 7L, 6L, 5L, 4L, 3L, 2L, 1L)), groupSizes.apply(sstables, 1));
+        assertEquals(List.of(List.of(10L, 7L, 6L, 3L, 2L), // size = 28
+                             List.of(9L, 8L, 5L, 4L, 1L)), // size = 27
+                     groupSizes.apply(sstables, 2));
+        assertEquals(List.of(List.of(10L, 5L, 4L), // size = 19
+                             List.of(9L, 6L, 3L), // size = 18
+                             List.of(8L, 7L, 2L, 1L)), // size = 18
+                     groupSizes.apply(sstables, 3));
 
-        // avg = 27.5
-        groups = StorageAttachedIndex.groupBySize(sstables, 2);
-        iterator = groups.iterator();
-        assertEquals(2, groups.size());
-        assertEquals(Arrays.asList(10L, 9L, 8L, 7L), toSize.apply(iterator.next())); // size = 34
-        assertEquals(Arrays.asList(6L, 5L, 4L, 3L, 2L, 1L), toSize.apply(iterator.next())); // size = 21
+        // no more groups than sstables
+        List<List<Long>> oneEach = LongStream.range(1, 11).map(i -> 11 - i).mapToObj(List::of).collect(Collectors.toList());
+        assertEquals(oneEach, groupSizes.apply(sstables, 10));
+        assertEquals(oneEach, groupSizes.apply(sstables, 20));
 
-        // avg = 18.333
-        groups = StorageAttachedIndex.groupBySize(sstables, 3);
-        iterator = groups.iterator();
-        assertEquals(3, groups.size());
-        assertEquals(Arrays.asList(10L, 9L), toSize.apply(iterator.next())); // size = 19
-        assertEquals(Arrays.asList(8L, 7L, 6L), toSize.apply(iterator.next())); // size = 21
-        assertEquals(Arrays.asList(5L, 4L, 3L, 2L, 1L), toSize.apply(iterator.next())); // size = 15
-
-        // avg = 11
-        groups = StorageAttachedIndex.groupBySize(sstables, 5);
-        iterator = groups.iterator();
-        assertEquals(4, groups.size());
-        assertEquals(Arrays.asList(10L, 9L), toSize.apply(iterator.next())); // size = 19
-        assertEquals(Arrays.asList(8L, 7L), toSize.apply(iterator.next())); // size = 15
-        assertEquals(Arrays.asList(6L, 5L), toSize.apply(iterator.next())); // size = 11
-        assertEquals(Arrays.asList(4L, 3L, 2L, 1L), toSize.apply(iterator.next())); // size = 11
-
-        // avg = 5.5
-        groups = StorageAttachedIndex.groupBySize(sstables, 10);
-        iterator = groups.iterator();
-        assertEquals(7, groups.size());
-        assertEquals(singletonList(10L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(9L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(8L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(7L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(6L), toSize.apply(iterator.next()));
-        assertEquals(Arrays.asList(5L, 4L), toSize.apply(iterator.next()));
-        assertEquals(Arrays.asList(3L, 2L, 1L), toSize.apply(iterator.next()));
-
-        // avg = 2.75
-        groups = StorageAttachedIndex.groupBySize(sstables, 20);
-        iterator = groups.iterator();
-        assertEquals(9, groups.size());
-        assertEquals(singletonList(10L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(9L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(8L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(7L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(6L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(5L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(4L), toSize.apply(iterator.next()));
-        assertEquals(singletonList(3L), toSize.apply(iterator.next()));
-        assertEquals(Arrays.asList(2L, 1L), toSize.apply(iterator.next()));
+        // sstables of nearly the same size
+        sstables = Stream.of(101L, 100L, 99L, 99L).map(createMockSSTable).collect(Collectors.toList());
+        assertEquals(List.of(List.of(101L), List.of(100L), List.of(99L), List.of(99L)), groupSizes.apply(sstables, 4));
+        assertEquals(List.of(List.of(101L, 99L), List.of(100L, 99L)), groupSizes.apply(sstables, 2));
     }
 
 

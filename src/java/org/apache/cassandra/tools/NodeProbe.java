@@ -1457,6 +1457,16 @@ public class NodeProbe implements AutoCloseable
         return ssProxy.getCurrentCompactionThroughputMebibytesPerSec();
     }
 
+    public void setIndexBuildThroughput(int value)
+    {
+        ssProxy.setIndexBuildThroughputMebibytesPerSec(value);
+    }
+
+    public double getIndexBuildThroughputMebibytesAsDouble()
+    {
+        return ssProxy.getIndexBuildThroughputMebibytesPerSecAsDouble();
+    }
+
     public void setBatchlogReplayThrottle(int value)
     {
         ssProxy.setBatchlogReplayThrottleInKB(value);

@@ -48,6 +48,37 @@ If query performance degrades on large (`sstable_max_size` ~2GB) SAI indexed SST
 The `cassandra.yaml` options `sai_sstable_indexes_per_query_warn_threshold` (default: 32) and `sai_sstable_indexes_per_query_fail_threshold` (default: disabled) determine the number of SSTable indexes a SAI query touches before warning clients and failing queries respectively.
 When enabled, they can provide feedback for clients and protection for the database in the face of sub-optimal read queries.
 
+== Index builds
+
+SAI indexes are built from existing SSTables when an index is created on a table with data, by `nodetool rebuild_index`, and by `nodetool import` for SSTables without index files.
+The settings here don't apply to flushes, compaction and streaming, which write the indexes together with their SSTables.
+A build divides its SSTables among several threads, but never a single SSTable.
+These `cassandra.yaml` options control the builds:
+
+* `concurrent_index_builders` is the number of threads for all index builds of a node.
+It defaults to the larger of `concurrent_compactors` and a quarter of the number of cores, with a minimum of 2.
+* `index_build_throughput` limits how fast all SAI builds of a node together read SSTables, in compressed data.
+It defaults to 0, which means no limit, and is separate from `compaction_throughput`.
+Builds are not limited while the node bootstraps.
+
+On rows of about 1 KB, a thread can read 100 MiB/s and more without a limit, which can slow down reads and compaction on the same disk.
+To slow down builds, also ones that are running, use `nodetool setindexbuildthroughput` with a value in MiB/s.
+A low limit also slows down what waits for a build, such as `nodetool import`.
+
+An index can't be queried on a node while `nodetool rebuild_index` rebuilds it there.
+Don't rebuild an index on all replicas at the same time.
+
+The builds share the memory of `segment_write_buffer_size`, so more threads write smaller index segments.
+A large SSTable can then get more segments, and a query searches each of them.
+
+By default, a build with a vector index uses at most 2 threads, because each thread already keeps all cores busy and needs a lot of heap for its graph.
+An explicit value of `concurrent_index_builders` also applies to vector indexes.
+With the experimental parallel graph writer (`cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled`), each graph also gets writer threads of its own.
+
+Running builds count as pending tasks in the compaction metrics, which `reject_repair_compaction_threshold` compares with its limit.
+
+Legacy secondary indexes (2i) are built by one thread each, and `index_build_throughput` does not apply to them.
+
 == About SAI encryption
 
 With SAI indexes, its on-disk components are simply additional SSTable data.

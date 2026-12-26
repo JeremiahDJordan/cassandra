@@ -2074,6 +2074,21 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         CompactionManager.instance.setConcurrentIndexBuilders(value);
     }
 
+    @Override
+    public double getIndexBuildThroughputMebibytesPerSecAsDouble()
+    {
+        return DatabaseDescriptor.getIndexBuildThroughputMebibytesPerSec();
+    }
+
+    @Override
+    public void setIndexBuildThroughputMebibytesPerSec(int value)
+    {
+        double oldValue = DatabaseDescriptor.getIndexBuildThroughputMebibytesPerSec();
+        DatabaseDescriptor.setIndexBuildThroughputMebibytesPerSec(value);
+        logger.info("setindexbuildthroughput: throttle set to {} mebibytes per second (was {} mebibytes per second)",
+                    value, oldValue);
+    }
+
     public int getConcurrentValidators()
     {
         return DatabaseDescriptor.getConcurrentValidations();

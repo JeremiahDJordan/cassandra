@@ -168,6 +168,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         }
     };
     private static final int ACQUIRE_GRANULARITY = COMPACTION_RATE_LIMIT_GRANULARITY_IN_KB.getInt(128) * 1024;
+    public static final int INDEX_BUILD_ACQUIRE_GRANULARITY = 128 * 1024;
     private static final String CONTROLLER_CONFIG_JSON_SUFFIX = "-controller-config.JSON";
 
     static
@@ -205,6 +206,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     private final AtomicInteger globalCompactionPauseCount = new AtomicInteger(0);
 
     private final RateLimiter compactionRateLimiter = RateLimiter.create(Double.MAX_VALUE);
+    private final RateLimiter indexBuildRateLimiter = RateLimiter.create(Double.MAX_VALUE);
 
     protected static void periodicReports()
     {
@@ -336,12 +338,17 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
      */
     public void setRateInBytes(final double throughputBytesPerSec)
     {
+        setRateInBytes(compactionRateLimiter, throughputBytesPerSec);
+    }
+
+    private static void setRateInBytes(RateLimiter limiter, double throughputBytesPerSec)
+    {
         double throughput = throughputBytesPerSec;
         // if throughput is set to 0, throttling is disabled
         if (throughput == 0 || StorageService.instance.isBootstrapMode())
             throughput = Double.MAX_VALUE;
-        if (compactionRateLimiter.getRate() != throughput)
-            compactionRateLimiter.setRate(throughput);
+        if (limiter.getRate() != throughput)
+            limiter.setRate(throughput);
     }
 
     public Meter getCompactionThroughput()
@@ -1570,6 +1577,30 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             return false;
 
         return actuallyAcquire(limiter, lengthRead);
+    }
+
+    /**
+     * Waits until index_build_throughput allows to read the given compressed length. It has a limiter of its own, so
+     * index builds take no throughput from compaction. The length is acquired in parts that take at most a second, and
+     * no wait is longer than that, to follow a change of the limit and the end of the build.
+     *
+     * @param isAborted tells that the build doesn't need to wait any more
+     */
+    public void throttleIndexBuild(long lengthRead, BooleanSupplier isAborted)
+    {
+        while (lengthRead > 0)
+        {
+            double throughput = DatabaseDescriptor.getIndexBuildThroughputBytesPerSec();
+            if (throughput == 0 || isAborted.getAsBoolean())
+                return;
+
+            setRateInBytes(indexBuildRateLimiter, throughput);
+            int length = (int) Math.min(lengthRead, Math.max(1, Math.min(INDEX_BUILD_ACQUIRE_GRANULARITY, throughput)));
+            if (indexBuildRateLimiter.tryAcquire(length, 1, TimeUnit.SECONDS))
+                lengthRead -= length;
+            else // returns at once if the wait would be longer than the timeout
+                Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+        }
     }
 
     private boolean actuallyAcquire(RateLimiter limiter, long lengthRead)

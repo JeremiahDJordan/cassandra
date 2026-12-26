@@ -50,6 +50,7 @@ import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.assertj.core.api.Assertions;
 import org.mockito.MockedStatic;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.mockito.Mockito;
 
@@ -548,6 +549,42 @@ public class DatabaseDescriptorTest
         assertThatExceptionOfType(ConfigurationException.class)
             .isThrownBy(() -> DatabaseDescriptor.applyMemtableSpace(conf))
             .withMessageContaining("memtable_heap_space must be positive");
+    }
+
+    @Test
+    public void testConcurrentIndexBuilders()
+    {
+        // unset, it is the larger of concurrent_compactors and a quarter of the cores, at least 2
+        assertThat(concurrentIndexBuilders(null, 1, 4)).isEqualTo(2);
+        assertThat(concurrentIndexBuilders(null, 2, 11)).isEqualTo(2);
+        assertThat(concurrentIndexBuilders(null, 2, 32)).isEqualTo(8);
+        assertThat(concurrentIndexBuilders(null, 8, 16)).isEqualTo(8);
+        assertThat(concurrentIndexBuilders(null, 8, 128)).isEqualTo(32);
+
+        assertThat(concurrentIndexBuilders(1, 8, 128)).isEqualTo(1);
+        assertThat(concurrentIndexBuilders(40, 8, 128)).isEqualTo(40);
+
+        assertThatExceptionOfType(ConfigurationException.class)
+            .isThrownBy(() -> concurrentIndexBuilders(0, 8, 128))
+            .withMessageContaining("concurrent_index_builders should be strictly greater than 0, but was 0");
+    }
+
+    private static int concurrentIndexBuilders(Integer explicit, int compactors, int cores)
+    {
+        int availableProcessors = FBUtilities.getAvailableProcessors();
+        try
+        {
+            FBUtilities.setAvailableProcessors(cores);
+            Config conf = new Config();
+            conf.concurrent_index_builders = explicit;
+            conf.concurrent_compactors = compactors;
+            DatabaseDescriptor.applyConcurrentIndexBuilders(conf);
+            return conf.concurrent_index_builders;
+        }
+        finally
+        {
+            FBUtilities.setAvailableProcessors(availableProcessors);
+        }
     }
 
     @Test

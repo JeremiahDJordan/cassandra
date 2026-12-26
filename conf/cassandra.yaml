@@ -1271,6 +1271,20 @@ column_index_cache_size: 2KiB
 # Number of simultaneous materialized view builder tasks to allow.
 concurrent_materialized_view_builders: 1
 
+# Number of threads that build secondary indexes on existing sstables, as after
+# CREATE INDEX, nodetool rebuild_index and nodetool import. Several SAI builds
+# share the threads, and one SAI build divides its sstables among them. An
+# sstable is not divided. Legacy indexes are built by one thread each.
+#
+# concurrent_index_builders defaults to the larger of concurrent_compactors and
+# a quarter of the number of cores, with a minimum of 2. A build with a vector
+# index uses at most 2 of them, unless concurrent_index_builders is set, because
+# each thread already keeps all cores busy and needs a lot of heap.
+#
+# If index builds slow down reads or compaction, set index_build_throughput
+# below, or fewer threads.
+# concurrent_index_builders: 2
+
 # Throttles compaction to the given total throughput across the entire
 # system. The faster you insert data, the faster you need to compact in
 # order to keep the sstable count down, but in general, setting this to
@@ -1279,6 +1293,15 @@ concurrent_materialized_view_builders: 1
 # of compaction, including validation compaction (building Merkle trees
 # for repairs).
 compaction_throughput: 64MiB/s
+
+# Throttles SAI index builds on existing sstables to the given total throughput
+# across the entire system. Like compaction_throughput it counts the compressed
+# data read, but it is a limit of its own, so index builds take nothing from
+# compaction_throughput. The default 0 disables throttling. A low limit also
+# makes nodetool import wait longer if it has to build an index. Legacy indexes
+# are not throttled, nor is any build while the node bootstraps. It can be
+# changed at runtime with nodetool setindexbuildthroughput.
+index_build_throughput: 0MiB/s
 
 # When compacting, the replacement sstable(s) can be opened before they
 # are completely written, and used in place of the prior sstables for

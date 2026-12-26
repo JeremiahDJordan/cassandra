@@ -25,7 +25,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -177,7 +176,7 @@ public class StorageAttachedIndex implements Index
             StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(cfs);
             NavigableMap<SSTableReader, Set<StorageAttachedIndex>> sstables = prepareSSTablesToBuild(indexGroup, indexes, sstablesToRebuild, isFullRebuild);
 
-            List<List<SSTableReader>> groups = groupBySize(new ArrayList<>(sstables.keySet()), DatabaseDescriptor.getConcurrentCompactors());
+            List<List<SSTableReader>> groups = groupBySize(new ArrayList<>(sstables.keySet()), maxParallelBuilds(indexes));
             List<SecondaryIndexBuilder> builders = new ArrayList<>();
 
             for (List<SSTableReader> group : groups)
@@ -521,7 +520,7 @@ public class StorageAttachedIndex implements Index
         }
 
         // split sorted sstables into groups with similar size and build each group in separate compaction thread
-        List<List<SSTableReader>> groups = groupBySize(nonIndexed, DatabaseDescriptor.getConcurrentCompactors());
+        List<List<SSTableReader>> groups = groupBySize(nonIndexed, maxParallelBuilds(Collections.singleton(this)));
         List<Future<?>> futures = new ArrayList<>();
 
         for (List<SSTableReader> group : groups)
@@ -571,7 +570,25 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Splits SSTables into groups of similar overall size.
+     * With fewer concurrent_index_builders than concurrent_compactors, some of the builds wait for a thread. The default
+     * doesn't raise the builds of a vector index, as each of them uses all cores and needs a lot of heap for its graph.
+     */
+    private static int maxParallelBuilds(Set<? extends Index> indexes)
+    {
+        if (!DatabaseDescriptor.isConcurrentIndexBuildersConfiguredExplicitly())
+        {
+            for (Index index : indexes)
+            {
+                if (index instanceof StorageAttachedIndex && ((StorageAttachedIndex) index).getIndexContext().isVector())
+                    return 2;
+            }
+        }
+
+        return Math.max(DatabaseDescriptor.getConcurrentIndexBuilders(), DatabaseDescriptor.getConcurrentCompactors());
+    }
+
+    /**
+     * Splits SSTables into groups of similar overall size, by adding each SSTable, largest first, to the smallest group.
      *
      * @param toRebuild a list of SSTables to split (Note that this list will be sorted in place!)
      * @param parallelism an upper bound on the number of groups
@@ -581,26 +598,24 @@ public class StorageAttachedIndex implements Index
     @VisibleForTesting
     public static List<List<SSTableReader>> groupBySize(List<SSTableReader> toRebuild, int parallelism)
     {
-        List<List<SSTableReader>> groups = new ArrayList<>();
-
         toRebuild.sort(Comparator.comparingLong(SSTableReader::onDiskLength).reversed());
-        Iterator<SSTableReader> sortedSSTables = toRebuild.iterator();
-        double dataPerCompactor = toRebuild.stream().mapToLong(SSTableReader::onDiskLength).sum() * 1.0 / parallelism;
 
-        while (sortedSSTables.hasNext())
+        long[] sizes = new long[Math.min(toRebuild.size(), parallelism)];
+        List<List<SSTableReader>> groups = new ArrayList<>(sizes.length);
+        for (int i = 0; i < sizes.length; i++)
+            groups.add(new ArrayList<>());
+
+        for (SSTableReader sstable : toRebuild)
         {
-            long sum = 0;
-            List<SSTableReader> current = new ArrayList<>();
-
-            while (sortedSSTables.hasNext() && sum < dataPerCompactor)
+            int smallest = 0;
+            for (int i = 1; i < sizes.length; i++)
             {
-                SSTableReader sstable = sortedSSTables.next();
-                sum += sstable.onDiskLength();
-                current.add(sstable);
+                if (sizes[i] < sizes[smallest])
+                    smallest = i;
             }
 
-            assert !current.isEmpty();
-            groups.add(current);
+            sizes[smallest] += sstable.onDiskLength();
+            groups.get(smallest).add(sstable);
         }
 
         return groups;
