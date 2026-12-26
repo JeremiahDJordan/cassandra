@@ -113,6 +113,7 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.journal.Params;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.AccordExecutorMetrics;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
@@ -379,6 +380,42 @@ public class AccordService implements IAccordService, Shutdownable
     public static boolean isStarted()
     {
         return isSetup() && unsafeInstance instanceof AccordService && ((AccordService) unsafeInstance).state == State.STARTED;
+    }
+
+    /**
+     * Sync the journal before a table is truncated.
+     *
+     * @return where the journal ended before, so that a replay can leave out the writes that were truncated. Null if the
+     * table has no transactions, if Accord isn't running, or if the journal can't be synced.
+     */
+    @Nullable
+    public static RecordPointer syncJournalForTruncate(TableMetadata table)
+    {
+        if (!isStarted())
+            return null;
+
+        AccordService service = (AccordService) unsafeInstance;
+        boolean[] hasCommandStore = new boolean[1];
+        service.node.commandStores().forAllUnsafe(store -> hasCommandStore[0] |= ((AccordCommandStore) store).tableId().equals(table.id));
+        if (!hasCommandStore[0])
+            return null;
+
+        try
+        {
+            // the rest of the time is for the truncation
+            return service.journal.syncToCurrentPosition(DatabaseDescriptor.getTruncateRpcTimeout(NANOSECONDS) / 2);
+        }
+        catch (UncheckedInterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn("Can't sync the journal of Accord before truncating {}. If this node crashes, some of its rows can come back " +
+                        "when Accord replays the journal. Truncate it again in that case.", table, t);
+            return null;
+        }
     }
 
     public static IVerbHandler<Void> watermarkHandlerOrNoop()

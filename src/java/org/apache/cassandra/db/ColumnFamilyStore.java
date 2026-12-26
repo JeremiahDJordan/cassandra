@@ -46,6 +46,7 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
 import javax.management.openmbean.CompositeData;
@@ -129,6 +130,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.journal.RecordPointer;
 import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.metrics.Sampler.Sample;
 import org.apache.cassandra.metrics.Sampler.SamplerType;
@@ -151,6 +153,7 @@ import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.TablePaxosRepairHistory;
@@ -2640,6 +2643,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         final long truncatedAt;
         final CommitLogPosition replayAfter;
+        // before the memtable is flushed or dropped, as only writes that are in it by then are truncated
+        // the store of an index has the id of its base table, which isn't truncated
+        final RecordPointer accordPosition = isIndex() ? null : AccordService.syncJournalForTruncate(metadata());
 
         if (!noSnapshot &&
                ((keyspace.getMetadata().params.durableWrites && !memtableWritesAreDurable())  // need to clear dirty regions
@@ -2666,7 +2672,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         Throwable failure = null;
         try
         {
-            Boolean succeeded = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true);
+            Boolean succeeded = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter, accordPosition), OperationType.P0, true, true);
             // null means compactions couldn't be disabled, not failure of the truncate work itself
             if (succeeded == null)
                 failure = new TruncateException("Unable to stop in-progress compactions. Please retry when current compaction tasks have completed or overall system load has decreased.");
@@ -2692,7 +2698,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         logger.info("Truncate of {}.{} is complete", getKeyspaceName(), name);
     }
 
-    private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter)
+    private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter, @Nullable RecordPointer accordPosition)
     {
         logger.info("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
         // since truncation can happen at different times on different nodes, we need to make sure
@@ -2707,7 +2713,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         indexManager.truncateAllIndexesBlocking(truncatedAt);
         viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
+        SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter, accordPosition);
         logger.trace("cleaning out row cache");
         invalidateCaches();
         return true;
