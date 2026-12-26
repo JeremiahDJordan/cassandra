@@ -178,6 +178,23 @@ with `nodetool move`. Moving is both a convenience over and more
 efficient than decommission + bootstrap. After moving a node,
 `nodetool cleanup` should be run to remove any unnecessary data.
 
+If there are tables that use Accord transactions, a move that returns a
+range to a node that lost it shortly before first waits like a
+decommission does. This is the case if several nodes are moved one after
+the other, or after the replication factor was decreased. Every replica of
+these tables has to respond, also one that doesn't replicate the range
+that is returned. If one of them is down, the move fails. Restart the
+replica and run `nodetool move --resume`, or run `nodetool abortmove`. A
+replica that doesn't return can be marked stale with the same limits as
+for a decommission, then the move can be resumed.
+
+If all replicas are up but don't catch up, the wait goes on. To stop it,
+restart the node that moves, then resume or abort the move.
+
+With these tables, every move also fails if Accord hasn't caught up with
+the cluster metadata within `accord.expire_epoch_wait`, or if a node that
+is up doesn't confirm which epochs are retired. It can be resumed then.
+
 == Replacing a dead node
 
 In order to replace a dead node, start cassandra with the JVM startup

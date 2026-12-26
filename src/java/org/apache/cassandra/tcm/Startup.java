@@ -746,7 +746,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 StorageService.instance.markDecommissionFailed();
                 break;
             case MOVING:
-                logger.info("Node is currently moving, resume with nodetool move --resume or abort with nodetool move --abort");
+                logger.info("Node is currently moving, resume with nodetool move --resume or abort with nodetool abortmove");
                 StorageService.instance.markMoveFailed();
                 break;
             default:
