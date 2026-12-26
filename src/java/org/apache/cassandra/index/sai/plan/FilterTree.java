@@ -141,17 +141,11 @@ public class FilterTree
 
     private static boolean isSatisfiedBy(DecoratedKey key, Row row, ColumnMetadata column, Expression filter, int now)
     {
-        // RowFilter would match a static row alone on any regular column
-        if (filter.unindexedMapEntry != null && row != null && row.isStatic() == column.isStatic())
+        if (filter.unindexed != null)
         {
-            return isSatisfiedBy(filter.unindexedMapEntry, filter.context.columnFamilyStore().metadata(), key, row, now);
-        }
-        else if (filter.unindexed != null)
-        {
-            // the row filter expression reads the cells of a purged row, as RowFilter#isSatisfiedBy gives it
-            TableMetadata metadata = filter.context.columnFamilyStore().metadata();
-            Row purged = row == null ? null : row.purge(DeletionPurger.PURGE_ALL, now, metadata.enforceStrictLiveness());
-            return purged != null && filter.unindexed.isSatisfiedBy(metadata, key, purged);
+            return row != null
+                   && row.isStatic() == column.isStatic()
+                   && isSatisfiedBy(filter.unindexed, filter.context.columnFamilyStore().metadata(), key, row, now);
         }
         else if (TypeUtil.isNonFrozenCollection(column.type))
         {
@@ -170,14 +164,14 @@ public class FilterTree
     }
 
     /**
-     * Evaluates the map entry comparison on the live cells of the row, as {@link RowFilter} expects.
+     * Evaluates the row filter expression on the live cells of the row, as {@link RowFilter} expects.
      */
-    private static boolean isSatisfiedBy(RowFilter.MapComparisonExpression mapEntry, TableMetadata metadata, DecoratedKey key, Row row, int now)
+    private static boolean isSatisfiedBy(RowFilter.Expression expression, TableMetadata metadata, DecoratedKey key, Row row, int now)
     {
         Row live = row.purge(DeletionPurger.PURGE_ALL, now, metadata.enforceStrictLiveness());
         if (live == null)
             live = row.isStatic() ? Rows.EMPTY_STATIC_ROW : BTreeRow.emptyRow(row.clustering());
-        return mapEntry.isSatisfiedBy(metadata, key, live);
+        return expression.isSatisfiedBy(metadata, key, live);
     }
 
     /**

@@ -342,15 +342,13 @@ public class ImportTest extends CQLTester
 
     private File moveToBackupDir(Set<SSTableReader> sstables) throws IOException
     {
-        return moveToBackupDir(sstables, KEYSPACE, currentTable());
+        SSTableReader sst = sstables.iterator().next();
+        return moveToBackupDir(sstables, sst.descriptor.directory.parent().name(), sst.descriptor.directory.name());
     }
 
-    private File moveToBackupDir(Set<SSTableReader> sstables, String keyspace, String table) throws IOException
+    private File moveToBackupDir(Set<SSTableReader> sstables, String ksdir, String tabledir) throws IOException
     {
         Path temp = Files.createTempDirectory("importtest");
-        SSTableReader sst = sstables.iterator().next();
-        String tabledir = sst.descriptor.directory.name();
-        String ksdir = sst.descriptor.directory.parent().name();
         Path backupdir = createDirectories(temp.toString(), ksdir, tabledir);
         for (SSTableReader sstable : sstables)
         {
@@ -949,7 +947,7 @@ public class ImportTest extends CQLTester
                 Set<SSTableReader> sstables = cfs.getLiveSSTables();
                 cfs.clearUnsafe();
 
-                File backupDir = moveToBackupDir(sstables, KEYSPACE, table);
+                File backupDir = moveToBackupDir(sstables);
 
                 assertEquals(0, execute(String.format("SELECT * FROM %s.%s", KEYSPACE, table)).size());
 
@@ -996,6 +994,9 @@ public class ImportTest extends CQLTester
             cfs.clearUnsafe();
 
             File backupDir = moveToBackupDir(sstables, "randomdir1", "randomdir2");
+            Descriptor source = Descriptor.fromFilename(backupDir.tryList()[0]);
+            assertEquals("randomdir1", source.ksname);
+            assertEquals("randomdir2", source.cfname);
 
             assertEquals(0, execute(String.format("SELECT * FROM %s.%s", KEYSPACE, table)).size());
 

@@ -159,7 +159,7 @@ public class Coordinator implements ICoordinator
 
             ResultMessage.Rows initialRows = selectStatement.execute(state, initialOptions, nanoTime);
             Iterator<Object[]> iter = new Iterator<Object[]>() {
-                ResultMessage.Rows rows = selectStatement.execute(state, initialOptions, nanoTime);
+                ResultMessage.Rows rows = initialRows;
                 Iterator<Object[]> iter = RowUtil.toIter(rows);
 
                 public boolean hasNext()
@@ -180,7 +180,7 @@ public class Coordinator implements ICoordinator
                                                                    selectStatement.keyspace());
 
                     rows = selectStatement.execute(state, nextOptions, nanoTime);
-                    iter = Iterators.forArray(RowUtil.toObjects(initialRows.result.metadata.names, rows.result.rows));
+                    iter = Iterators.forArray(RowUtil.toObjects(initialRows.result.metadata.requestNames(), rows.result.rows));
 
                     return hasNext();
                 }
@@ -191,7 +191,7 @@ public class Coordinator implements ICoordinator
                 }
             };
 
-            return QueryResults.fromObjectArrayIterator(RowUtil.getColumnNames(initialRows.result.metadata.names), iter);
+            return QueryResults.fromObjectArrayIterator(RowUtil.getColumnNames(initialRows.result.metadata.requestNames()), iter);
         }).call();
     }
 

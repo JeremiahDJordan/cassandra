@@ -237,6 +237,9 @@ Upgrading
       output may need updating.
     - cqlsh supports Python 3.8-3.13 (CASSANDRA-20997). Python 3.6 and 3.7 are deprecated: bin/cqlsh runs cqlsh with
       them and prints "Warning: using deprecated version of Python" (CASSANDRA-19467). Python 2.7 is not supported.
+    - On Python 3.9+, cqlsh displays timestamps in the timezone set in cqlshrc or TZ without the pytz library
+      (CASSANDRA-17433). It looks the timezone up with Python's zoneinfo (the system's time zone database, then the
+      tzdata package) instead of pytz, so a name that only pytz knows is ignored with a warning.
     - Two non-frozen collections are compatible only if their values are serialization-compatible, not only
       value-compatible (CASSANDRA-16905): for example, a non-frozen map<int, varint> is no longer compatible with a
       map<int, bigint>. This applies where the type of a column is checked against an earlier type of the column,
@@ -521,6 +524,8 @@ Upgrading
       its tables stayed empty until a repair. A 4.0 node doesn't get the schema from nodes of another major version, so
       during an upgrade to 5.0 or a rollback a new 4.0 node needs another 4.0 node that is up, and can need one of these
       properties to skip the 5.0 nodes. If no 4.0 node is up, bootstrap or replace with a 5.0 node.
+    - The RPM and Debian packages require Java 11 or 17 (the RPM java-11-headless where it can't express a choice);
+      they accepted Java 8, on which the node can't start.
 
 4.0.20
 ======
