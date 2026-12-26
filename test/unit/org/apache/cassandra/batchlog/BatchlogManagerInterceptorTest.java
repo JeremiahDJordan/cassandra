@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.batchlog;
 
+import java.nio.file.AccessDeniedException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -23,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -32,6 +34,7 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.Util.PartitionerSwitcher;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -56,6 +59,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.TimeUUID.Generator.atUnixMillis;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
@@ -111,6 +115,8 @@ public class BatchlogManagerInterceptorTest
     public static void defineSchema() throws ConfigurationException
     {
         DatabaseDescriptor.daemonInitialization();
+        // a periodic flush can't fail while a test makes the hints directory read-only
+        DatabaseDescriptor.getRawConfig().hints_flush_period = new DurationSpec.IntMillisecondsBound("1h");
         sw = Util.switchPartitioner(Murmur3Partitioner.instance);
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE1,
@@ -415,5 +421,38 @@ public class BatchlogManagerInterceptorTest
         assertEquals(0, BatchlogManager.instance.countBatchesAwaitingInterceptor());
         assertEquals(1, StorageMetrics.hintedBatchlogReplays.getCount() - initialHintedReplays);
         assertEquals(0, StorageMetrics.batchlogReplays.getCount() - initialPlainReplays);
+    }
+
+    /**
+     * If the hints of a batch can't be written to disk, the batch is replayed in full in the next cycle, also if its
+     * callback failed. A retry of the callback alone would delete it without its hints.
+     */
+    @Test
+    public void testBatchWithFailedCallbackAndUnwrittenHintsIsReplayedAgain() throws Exception
+    {
+        registerDownRemoteNode();
+        TableMetadata cfm = Keyspace.open(KEYSPACE2).getColumnFamilyStore(CF_STANDARD1).metadata();
+        storeReplayableBatch(cfm, 3456);
+
+        long initialHints = StorageMetrics.totalHints.getCount();
+        TestInterceptor.failCallbacks = true;
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            assertThatThrownBy(() -> BatchlogManager.instance.startBatchlogReplay().get()).hasRootCauseInstanceOf(AccessDeniedException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertEquals(3, StorageMetrics.totalHints.getCount() - initialHints);
+        assertEquals(1, BatchlogManager.instance.countAllBatches());
+
+        TestInterceptor.failCallbacks = false;
+        BatchlogManager.instance.startBatchlogReplay().get();
+        assertEquals(6, StorageMetrics.totalHints.getCount() - initialHints);
+        assertEquals(0, BatchlogManager.instance.countAllBatches());
     }
 }
