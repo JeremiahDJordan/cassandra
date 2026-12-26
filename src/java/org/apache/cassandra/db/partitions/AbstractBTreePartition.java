@@ -461,13 +461,14 @@ public abstract class AbstractBTreePartition implements Partition, Iterable<Row>
         long maxTimestamp = BTree.<Row>accumulate(holder.tree, (row, maxRowTs) -> {
             return row.accumulate((cd, maxCdTs) -> {
                 return Math.max(cd.maxTimestamp(), maxCdTs);
-            }, Math.max(row.primaryKeyLivenessInfo().timestamp(), maxRowTs));
+            }, Math.max(Math.max(row.primaryKeyLivenessInfo().timestamp(), row.deletion().time().markedForDeleteAt()), maxRowTs));
         }, Math.max(atLeast, holder.deletionInfo.maxTimestamp()));
 
         Row staticRow = holder.staticRow;
         if (staticRow != EMPTY_STATIC_ROW)
         {
             maxTimestamp = Math.max(maxTimestamp, staticRow.primaryKeyLivenessInfo().timestamp());
+            maxTimestamp = Math.max(maxTimestamp, staticRow.deletion().time().markedForDeleteAt());
             maxTimestamp = staticRow.accumulate((cd, maxCdTs) -> Math.max(cd.maxTimestamp(), maxCdTs), maxTimestamp);
         }
         return maxTimestamp;

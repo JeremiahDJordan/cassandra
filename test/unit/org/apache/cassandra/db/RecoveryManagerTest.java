@@ -60,6 +60,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 @RunWith(Parameterized.class)
 public class RecoveryManagerTest
@@ -354,6 +355,32 @@ public class RecoveryManagerTest
         CommitLog.instance.resetUnsafe(false);
 
         assertEquals(6, Util.getAll(Util.cmd(cfs).build()).size());
+    }
+
+    @Test
+    public void testRecoverPITRowDeletion() throws Exception
+    {
+        CommitLog.instance.resetUnsafe(true);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+        // 2112:12:12 12:12:12 is from the commitlog_archiving.properties file for testing
+        long timeInMicroLevel = CommitLogArchiver.getRestorationPointInTimeInMicroseconds("2112:12:12 12:12:12");
+
+        for (String key : new String[]{ "deleted-before", "deleted-after" })
+            new RowUpdateBuilder(cfs.metadata(), timeInMicroLevel - 2000, key)
+                .clustering("cc")
+                .add("val", "val")
+                .build()
+                .apply();
+        RowUpdateBuilder.deleteRow(cfs.metadata(), timeInMicroLevel - 1000, "deleted-before", "cc").apply();
+        RowUpdateBuilder.deleteRow(cfs.metadata(), timeInMicroLevel + 1000, "deleted-after", "cc").apply();
+
+        assertEquals(0, Util.getAll(Util.cmd(cfs).build()).size());
+
+        cfs.clearUnsafe();
+        CommitLog.instance.resetUnsafe(false);
+
+        assertEquals(1, Util.getAll(Util.cmd(cfs).build()).size());
+        assertFalse(Util.getAll(Util.cmd(cfs, "deleted-after").build()).isEmpty());
     }
 
     @Test
