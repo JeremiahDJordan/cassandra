@@ -228,6 +228,9 @@ Upgrading
       minimum and maximum values are 24 bytes long can't be told apart and returns wrong results. HCD 1.x can't read the
       DESC decimal indexes written by this release: rebuild them on the HCD 1.x nodes that receive such SSTables by
       streaming, and after rolling back to HCD 1.x.
+    - nodetool rebuild_index always flushes the table first, so that it also indexes writes still in the memtable that
+      an index missed because its indexer failed. A write that fails this way while the rebuild runs is missed again,
+      and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild can't repair such a write.
     - SAI versions per table:
       - A table with an SAI index that the configured SAI version (cassandra.sai.latest.version or the version
         selector) can't write, such as a vector index with version aa or ba, writes in the newest version of the
