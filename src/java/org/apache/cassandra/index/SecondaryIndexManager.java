@@ -488,20 +488,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
 
         // Optimistically mark the indexes as writable, so we don't miss incoming writes
-        boolean needsFlush = false;
         for (Index index : toRebuild)
         {
             String name = index.getIndexMetadata().name;
             if (writableIndexes.put(name, index) == null)
-            {
                 logger.info("Index [{}] became writable starting recovery.", name);
-                needsFlush = true;
-            }
         }
 
-        // Once we are tracking new writes, flush any memtable contents to not miss them from the sstable-based rebuild
-        if (needsFlush)
-            baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
+        // Once we are tracking new writes, flush any memtable contents to not miss them from the sstable-based rebuild,
+        // also when the indexes were already writable, because an index can miss a write that the memtable applied
+        baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
         // index the sstables
