@@ -4096,6 +4096,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         List<String> failedHooks = runDecommissionHooks();
 
         shutdownClientServers();
+        // before the transfer, which can take long, as a restart would join the ring again without this state
+        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
         transferHintsWrittenAfterLeaving(DatabaseDescriptor.getTransferHintsOnDecommission());
         Gossiper.instance.stop();
         try
@@ -4108,7 +4110,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
 
         Stage.shutdownNow();
-        SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
         transientMode = Optional.of(Mode.DECOMMISSIONED);
         logger.info("{}", Mode.DECOMMISSIONED);
         // let op be responsible for killing the process
