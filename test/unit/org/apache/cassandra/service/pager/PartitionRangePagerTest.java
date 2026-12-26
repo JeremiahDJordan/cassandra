@@ -29,6 +29,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -70,6 +71,18 @@ public class PartitionRangePagerTest extends AbstractPartitionsPagerTest
                   .contains("lastKey=DecoratedKey(00000001, 00000001)")
                   .contains("lastReturnedKey=DecoratedKey(00000001, 00000001)")
                   .contains("exhausted=false");
+    }
+
+    /**
+     * The paging state of a read of one partition has no partition key.
+     */
+    @Test
+    public void pagingStateOfSinglePartitionTest()
+    {
+        PagingState state = new PagingState(null, null, 19, 17);
+        ReadCommand command = rangeSliceQuery(10, 10, PageSize.NONE, cfs(KEYSPACE1, CF_STANDARD), "k0", "k5", "c1", "c8").build();
+        Assertions.assertThatThrownBy(() -> command.getPager(state, ProtocolVersion.CURRENT))
+                  .isInstanceOf(InvalidRequestException.class);
     }
 
     @Override
