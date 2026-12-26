@@ -187,6 +187,9 @@ New features
       cassandra.data_response_in_memory_max_rows_cl_one andcassandra.data_response_in_memory_max_size_cl_one.
       A limit is disabled by setting it to 0, and setting both limits of a tier to 0 disables the in-memory path for that tier.
       Note that the limits are not enforced in the middle of a range tombstone span, so a response may exceed them in that case.
+    - nodetool rebuild prints which tables it leaves out because they use Accord, before it starts. Accord fetches the
+      ranges that a node gains itself. If a node has lost data of such a table, run nodetool repair --full on the table.
+      StorageServiceMBean.getAccordTablesLeftOutOfRebuild lists these tables.
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
     - nodetool accord mark_hard_removed lets Accord continue without a dead node that is being replaced or removed. The
       replacement of a node that has tables with Accord transactions and a replication factor of 2 needs it, and logs
