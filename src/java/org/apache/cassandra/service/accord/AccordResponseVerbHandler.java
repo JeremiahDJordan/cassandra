@@ -26,8 +26,6 @@ import accord.impl.RequestCallbacks;
 import accord.local.Node;
 import accord.messages.Reply;
 
-import org.apache.cassandra.exceptions.RequestFailure;
-import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -68,8 +66,12 @@ class AccordResponseVerbHandler<T extends Reply> implements IVerbHandler<T>
         logger.trace("Receiving {} from {}", message.payload, message.from());
         if (message.isFailureResponse())
         {
-            Tracing.trace("Processing failure response from {}", message.from());
-            callbacks.onFailure(message.id(), from, convertFailureMessage((RequestFailure) message.payload));
+            // to the coordinator this is the same as an expired request, only earlier; the replica reports the reason itself
+            RequestCallbacks.CallbackEntry cbe = callbacks.onFailure(message.id(), from, null);
+            if (cbe == null)
+                Tracing.trace("Callback already removed for {} (from {})", message.id(), message.from());
+            else
+                Tracing.trace("Processing failure response from {}", message.from());
         }
         else
         {
@@ -83,12 +85,4 @@ class AccordResponseVerbHandler<T extends Reply> implements IVerbHandler<T>
             MessagingService.instance().latencySubscribers.add(message.from(), latencyNanos, NANOSECONDS);
         }
     }
-
-    private static Throwable convertFailureMessage(RequestFailure failure)
-    {
-        return failure.reason == RequestFailureReason.TIMEOUT ?
-               null :
-               new RuntimeException(failure.failure);
-    }
-
 }
