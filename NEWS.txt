@@ -111,6 +111,12 @@ New features
       ('index_analyzer', 'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions.
       No index rebuild, new index version or messaging change is needed, except for the zero-byte values of DESC
       clustering columns (see Upgrading).
+    - With the system property cassandra.sai.vector.mmap_quantized_vectors (default false), SAI vector indexes read the
+      quantized (PQ) vectors from their memory mapped files during a search instead of having them on heap, where they
+      take 256 bytes a row with 1,024 dimensions and the default compression. The page cache needs room for them then.
+      They are read into it in the background when a node starts and when an index is built. The property applies to
+      existing indexes after a restart, and their files don't change. The metric QuantizationMappedBytes of an index
+      has the size of its vectors that are read this way.
     - New cassandra.yaml setting system_keyspaces_filtering (default false), as in DataStax Enterprise 6.8 and 6.9: when
       true, a role that is not a superuser sees in system_schema, system and server-side DESCRIBE (cqlsh) only
       system_schema, the system tables DSE shows and the keyspaces it has DESCRIBE on (on the keyspace, or on ALL

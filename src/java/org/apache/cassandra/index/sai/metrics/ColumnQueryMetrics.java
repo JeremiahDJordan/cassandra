@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 
 import com.codahale.metrics.Counter;
+import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Meter;
 import com.codahale.metrics.Timer;
@@ -191,6 +192,8 @@ public abstract class ColumnQueryMetrics extends AbstractMetrics
 
         // While not query metrics, these are vector specific metrics for the column.
         public final LongAdder quantizationMemoryBytes;
+        /** The size of the quantized vectors that are read from memory mapped files instead of being on heap. */
+        public final LongAdder quantizationMappedBytes;
         public final LongAdder ordinalsMapMemoryBytes;
         public final LongAdder onDiskGraphsCount;
         public final LongAdder onDiskGraphVectorsCount;
@@ -211,6 +214,10 @@ public abstract class ColumnQueryMetrics extends AbstractMetrics
             // Initialize Counters for brute-force fallback (if applicable)
             bruteForceNodesVisited = Metrics.counter(createMetricName("BruteForceNodesVisited"));
             bruteForceNodesReranked = Metrics.counter(createMetricName("BruteForceNodesReranked"));
+
+            // Initialize Gauge for the PQ bytes that are read from the mapped files
+            quantizationMappedBytes = new LongAdder();
+            Metrics.register(createMetricName("QuantizationMappedBytes"), (Gauge<Long>) quantizationMappedBytes::sum);
 
             // Initialize Gauge for PQ bytes. Ignoring codahale metrics for now.
             quantizationMemoryBytes = new LongAdder();

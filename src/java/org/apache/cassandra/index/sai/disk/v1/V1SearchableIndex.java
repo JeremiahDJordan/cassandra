@@ -81,11 +81,10 @@ public class V1SearchableIndex implements SearchableIndex
     public V1SearchableIndex(SSTableContext sstableContext, IndexComponents.ForRead perIndexComponents)
     {
         this.indexContext = perIndexComponents.context();
+        List<Segment> opened = new ArrayList<>();
         try
         {
             this.indexFiles = new PerIndexFiles(perIndexComponents);
-
-            ImmutableList.Builder<Segment> segmentsBuilder = ImmutableList.builder();
 
             final MetadataSource source = MetadataSource.loadMetadata(perIndexComponents);
 
@@ -94,12 +93,12 @@ public class V1SearchableIndex implements SearchableIndex
             long termCount = 0;
             for (SegmentMetadata metadata : metadatas)
             {
-                segmentsBuilder.add(new Segment(indexContext, sstableContext, indexFiles, metadata));
+                opened.add(new Segment(indexContext, sstableContext, indexFiles, metadata));
                 termCount += metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT ? 0 : metadata.totalTermCount;
             }
             this.approximateTermCount = termCount;
 
-            segments = segmentsBuilder.build();
+            segments = ImmutableList.copyOf(opened);
             assert !segments.isEmpty();
 
             this.minKey = metadatas.get(0).minKey.partitionKey();
@@ -123,6 +122,7 @@ public class V1SearchableIndex implements SearchableIndex
         }
         catch (Throwable t)
         {
+            FileUtils.closeQuietly(opened);
             FileUtils.closeQuietly(indexFiles);
             FileUtils.closeQuietly(sstableContext);
             throw Throwables.unchecked(t);
