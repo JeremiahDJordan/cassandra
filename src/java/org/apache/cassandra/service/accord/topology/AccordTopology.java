@@ -20,6 +20,7 @@ package org.apache.cassandra.service.accord.topology;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,9 +31,14 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import accord.local.Node;
 import accord.local.Node.Id;
@@ -40,14 +46,20 @@ import accord.primitives.Ranges;
 import accord.topology.EpochReady;
 import accord.topology.Shard;
 import accord.topology.Topology;
+import accord.topology.TopologyRange;
 import accord.utils.Invariants;
 import accord.utils.SortedArrays.SortedArrayList;
 import accord.utils.TinyEnumSet;
 
+import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.TCMMetrics;
+import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.Diff;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -62,21 +74,27 @@ import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Deterministically computes accord topology from a ClusterMetadata instance
  */
 public class AccordTopology
 {
+    private static final Logger logger = LoggerFactory.getLogger(AccordTopology.class);
+
     public static Id tcmIdToAccord(NodeId nodeId)
     {
         return new Id(nodeId.id());
@@ -365,6 +383,158 @@ public class AccordTopology
         }
 
         return false;
+    }
+
+    private static boolean changesAccordReplicas(Keyspaces.KeyspacesDiff keyspacesDiff)
+    {
+        if (hasAccordSchemaChange(keyspacesDiff))
+            return true;
+
+        for (KeyspaceMetadata.KeyspaceDiff diff : keyspacesDiff.altered)
+        {
+            if (!diff.before.params.replication.equals(diff.after.params.replication)
+                && Iterables.any(diff.after.tables, TableMetadata::requiresAccordSupport))
+                return true;
+
+            for (Diff.Altered<TableMetadata> table : diff.tables.altered)
+            {
+                if (table.before.params.transactionalMode != table.after.params.transactionalMode)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Waits until Accord has caught up with the cluster metadata, before the nodes of the cluster or their tokens change.
+     *
+     * @throws IllegalStateException if Accord doesn't catch up in time
+     */
+    public static void awaitCaughtUpForTopologyChange(ClusterMetadata metadata)
+    {
+        if (isAccordEnabledOnThisNode() && metadata.schema.hasAccordKeyspaces())
+        {
+            String behind = awaitCaughtUp();
+            if (behind != null)
+                throw new IllegalStateException("The operation is refused, try again later. " + behind);
+        }
+    }
+
+    /**
+     * Waits until Accord has caught up with the cluster metadata, if the schema change is one that Accord has to follow.
+     *
+     * @throws InvalidRequestException if Accord doesn't catch up in time
+     */
+    public static void awaitCaughtUpForSchemaChange(ClusterMetadata metadata, Keyspaces.KeyspacesDiff keyspacesDiff)
+    {
+        // Accord has no epoch before the first Accord table
+        if (isAccordEnabledOnThisNode() && changesAccordReplicas(keyspacesDiff)
+            && (metadata.schema.hasAccordKeyspaces() || AccordService.unsafeInstance().currentEpoch() > 0))
+        {
+            String behind = awaitCaughtUp();
+            if (behind != null)
+                throw new InvalidRequestException("The schema change is refused, try again later. " + behind);
+        }
+    }
+
+    /**
+     * Says so if Accord doesn't follow a topology change that had to go on without it
+     */
+    public static void warnIfBehind(ClusterMetadata metadata)
+    {
+        if (!isAccordEnabledOnThisNode() || !metadata.schema.hasAccordKeyspaces())
+            return;
+
+        String behind = awaitCaughtUp();
+        if (behind != null)
+            logger.warn("{} The nodes that take over ranges can lack rows of the Accord tables. Run a full repair of these tables once Accord has caught up.", behind);
+    }
+
+    private static boolean isAccordEnabledOnThisNode()
+    {
+        return AccordService.isSetupOrStarting() && AccordService.unsafeInstance().isEnabled();
+    }
+
+    /**
+     * Accord moves the data of its tables when its own topology changes. If it doesn't get a change, the new replicas lack data.
+     *
+     * @return null if Accord has caught up, or what is missing
+     */
+    @Nullable
+    private static String awaitCaughtUp()
+    {
+        if (!AccordService.isStarted())
+            return "Accord isn't running on this node.";
+
+        IAccordService service = AccordService.instance();
+        logger.debug("Waiting for Accord to catch up with the cluster metadata");
+
+        // this node can be behind the CMS, which commits the change at its own epoch
+        // a member that is down, but not known to be, takes a whole request timeout before the next one is asked
+        long deadlineNanos = nanoTime() + DatabaseDescriptor.getCmsAwaitTimeout().to(NANOSECONDS);
+        long epoch;
+        try
+        {
+            Retry retry = Retry.until(deadlineNanos, TCMMetrics.instance.fetchLogRetries);
+            epoch = Stage.INTERNAL_METADATA.submit(() -> ClusterMetadataService.instance().processor().fetchLogAndWait(null, retry))
+                                           .get(deadlineNanos - nanoTime(), NANOSECONDS).epoch.getEpoch();
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+        catch (ExecutionException | TimeoutException e)
+        {
+            logger.warn("Could not fetch the latest cluster metadata", e);
+            return "The latest cluster metadata could not be fetched from the CMS, so it isn't known whether Accord is behind.";
+        }
+
+        long current = service.currentEpoch();
+        if (current >= epoch)
+            return null;
+
+        deadlineNanos = nanoTime() + service.agent().expireEpochWait(NANOSECONDS);
+        try
+        {
+            fetchSkippedEpochs(service, current + 1, epoch, deadlineNanos);
+            service.epochReady(Epoch.create(epoch), EpochReady::active).get(deadlineNanos - nanoTime(), NANOSECONDS);
+            return null;
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+        catch (ExecutionException | TimeoutException e)
+        {
+            current = service.currentEpoch();
+            if (current >= epoch)
+                return null;
+
+            logger.warn("Accord has not caught up with epoch {}", epoch, e);
+            String state = current == 0 ? "Accord doesn't have any epoch yet"
+                                        : "Accord is at epoch " + current + " and waits for epoch " + (current + 1);
+            return state + ", but the cluster metadata is at epoch " + epoch + ". Until Accord has caught up, a change of the topology or of " +
+                   "the Accord tables could leave replicas without data. If the cluster was started with a dump of the cluster " +
+                   "metadata, see \"Recovery of the cluster metadata\" in the documentation on operating Accord.";
+        }
+    }
+
+    /**
+     * A node that has caught up from a snapshot of the cluster metadata has skipped epochs. Accord needs them, but only fetches them when a
+     * message refers to a later one.
+     */
+    private static void fetchSkippedEpochs(IAccordService service, long from, long to, long deadlineNanos) throws InterruptedException, ExecutionException, TimeoutException
+    {
+        List<InetAddressAndPort> peers = new ArrayList<>(ClusterMetadata.current().directory.allJoinedEndpoints());
+        peers.remove(FBUtilities.getBroadcastAddressAndPort());
+        if (peers.isEmpty())
+            return;
+
+        // the first live peer that answers may lack the epochs too, so the next try asks another one
+        Collections.shuffle(peers);
+        TopologyRange range = FetchTopologies.fetch(SharedContext.Global.instance, peers, from, to).get(deadlineNanos - nanoTime(), NANOSECONDS);
+        range.forEach(service.topology()::reportTopology, Math.max(from, range.min), Integer.MAX_VALUE);
     }
 
     /**

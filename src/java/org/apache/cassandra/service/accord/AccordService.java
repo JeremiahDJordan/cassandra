@@ -400,7 +400,10 @@ public class AccordService implements IAccordService, Shutdownable
 
     public static boolean isStarted()
     {
-        return isSetup() && unsafeInstance instanceof AccordService && ((AccordService) unsafeInstance).state == State.STARTED;
+        if (!isSetup())
+            return false;
+        IAccordService service = unsafeInstance;
+        return service instanceof AccordService ? ((AccordService) service).state == State.STARTED : service.isEnabled();
     }
 
     /**
