@@ -108,6 +108,14 @@ public abstract class AutoRepairState
 
     public abstract RepairCoordinator getRepairRunnable(String keyspace, List<String> tables, Set<Range<Token>> ranges, boolean primaryRangeOnly);
 
+    /**
+     * @return whether repairs of this type leave out all of the tables. A repair without tables is one of the keyspace.
+     */
+    protected boolean leavesOutAll(String keyspace, List<String> tables)
+    {
+        return false;
+    }
+
     protected RepairCoordinator getRepairRunnable(String keyspace, RepairOption options)
     {
         return new RepairCoordinator(StorageService.instance, StorageService.nextRepairCommand.incrementAndGet(),
@@ -348,6 +356,12 @@ class IncrementalRepairState extends AutoRepairState
         option.getColumnFamilies().addAll(filterOutUnsafeTables(keyspace, tables));
 
         return getRepairRunnable(keyspace, option);
+    }
+
+    @Override
+    protected boolean leavesOutAll(String keyspace, List<String> tables)
+    {
+        return filterOutUnsafeTables(keyspace, tables).isEmpty();
     }
 
     @VisibleForTesting
