@@ -350,7 +350,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             List<ColumnMetadata> queriedMaskedColumns = table.columns()
                                                              .stream()
                                                              .filter(ColumnMetadata::isMasked)
-                                                             .filter(restrictions::isRestricted)
+                                                             .filter(c -> restrictions.isRestricted(c) || isGroupedByFunctionOf(c))
                                                              .collect(Collectors.toList());
 
             if (!queriedMaskedColumns.isEmpty())
@@ -358,6 +358,17 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                        "cannot query masked columns %s",
                                                        state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
         }
+    }
+
+    /**
+     * The start time of a function such as floor can be used to find the values of the column, as a restriction can.
+     * If masking is disabled, all users see the values anyway.
+     */
+    private boolean isGroupedByFunctionOf(ColumnMetadata column)
+    {
+        return DatabaseDescriptor.getDynamicDataMaskingEnabled()
+               && aggregationSpecFactory != null
+               && aggregationSpecFactory.usesFunctionOf(column);
     }
 
     @Override
