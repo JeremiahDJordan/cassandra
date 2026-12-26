@@ -331,6 +331,7 @@ Merged from 5.0:
  * Fix ThreadLocalReadAheadBuffer#fill() to throw a CorruptBlockException if chunk metadata and file size are out of sync (CASSANDRA-21519)
  * Fix memtable on-heap accounting drift in BTree.update and BTreeRow.merge (CASSANDRA-21472)
 Merged from 4.1:
+ * Refuse a function on several elements of GROUP BY (CASSANDRA-XXXXX)
  * Give each GroupMaker its own selector for a function in GROUP BY (CASSANDRA-XXXXX)
  * Fix expiry of orphaned hints files counting gc_grace_seconds as milliseconds (CASSANDRA-XXXXX)
  * Run compaction threads at a lower priority than request threads again (CASSANDRA-XXXXX)
