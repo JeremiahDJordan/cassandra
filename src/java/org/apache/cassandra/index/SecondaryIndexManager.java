@@ -1505,6 +1505,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         if (!indexes.isEmpty())
         {
+            // the row cache can have the partition from before the sstables were added that the index is built for
+            baseCfs.invalidateCachedPartition(key);
+
             SinglePartitionReadCommand cmd = SinglePartitionReadCommand.create(baseCfs.metadata(),
                                                                                FBUtilities.nowInSeconds(),
                                                                                ColumnFilter.selection(columns),
