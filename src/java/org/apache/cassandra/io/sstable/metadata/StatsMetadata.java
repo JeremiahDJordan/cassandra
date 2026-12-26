@@ -212,6 +212,35 @@ public class StatsMetadata extends MetadataComponent
                                  lastKey);
     }
 
+    public StatsMetadata clearCommitLogIntervals()
+    {
+        return new StatsMetadata(estimatedPartitionSize,
+                                 estimatedCellPerPartitionCount,
+                                 IntervalSet.empty(),
+                                 minTimestamp,
+                                 maxTimestamp,
+                                 minLocalDeletionTime,
+                                 maxLocalDeletionTime,
+                                 minTTL,
+                                 maxTTL,
+                                 compressionRatio,
+                                 estimatedTombstoneDropTime,
+                                 sstableLevel,
+                                 clusteringTypes,
+                                 coveredClustering,
+                                 hasLegacyCounterShards,
+                                 repairedAt,
+                                 totalColumnsSet,
+                                 totalRows,
+                                 tokenSpaceCoverage,
+                                 originatingHostId,
+                                 pendingRepair,
+                                 isTransient,
+                                 hasPartitionLevelDeletions,
+                                 firstKey,
+                                 lastKey);
+    }
+
     public StatsMetadata mutateRepairedMetadata(long newRepairedAt, TimeUUID newPendingRepair, boolean newIsTransient)
     {
         return new StatsMetadata(estimatedPartitionSize,
