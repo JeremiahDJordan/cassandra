@@ -224,6 +224,7 @@ import static org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode.
 import static org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode.RESET;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccord;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordGlobalDurabilityCycle;
+import static org.apache.cassandra.config.DatabaseDescriptor.getAccordJournalDirectory;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityCycle;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityMaxSplits;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityTargetSplits;
@@ -657,25 +658,37 @@ public class AccordService implements IAccordService, Shutdownable
         {
             long startMarker = ReplayMarkers.readStartMarker();
             long stopMarker = ReplayMarkers.readStopMarker();
-            if (stopMarker < startMarker)
+            String incomplete = null;
+            if (startMarker < 0 && (AccordKeyspace.hasStarted() || journal.hasLostSegments()))
+                incomplete = "Accord has run on this node before, but its journal or the journal's start marker is missing from " + getAccordJournalDirectory() + " (is it mounted?)";
+            else if (stopMarker < startMarker)
+                incomplete = "Stop marker is older than start marker (" + stopMarker + '<' + startMarker + ')';
+
+            if (incomplete != null)
             {
                 switch (getAccord().journal.stopMarkerFailurePolicy)
                 {
                     default: throw new UnhandledEnum(getAccord().journal.stopMarkerFailurePolicy);
                     case EXIT:
-                        throw new RuntimeException("Stop marker is older than start marker (" + stopMarker + '<' + startMarker + ") , so cannot assume we have a complete log of our votes in any consensus groups. Exiting.");
+                        throw new RuntimeException(incomplete + ", so cannot assume we have a complete log of our votes in any consensus groups. " +
+                                                   "To rebuild our state from the other replicas, start once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
+                                                   "This waits until enough of them are up. See NEWS.txt if they have lost their journals too. Exiting.");
 
                     case ALLOW_UNSAFE_STARTUP:
                     case UNSAFE_STARTUP:
-                        logger.warn("Stop marker is older than start marker ({}<{}), so cannot assume we have a complete log of our votes in any consensus groups. Continuing to startup as configured.", stopMarker, startMarker);
+                        logger.warn("{}, so cannot assume we have a complete log of our votes in any consensus groups. Continuing to startup as configured.", incomplete);
                         break;
 
                     case REBOOTSTRAP:
-                        logger.info("Stop marker is older than start marker ({}<{}). Rebootstrapping.", stopMarker, startMarker);
+                        logger.info("{}. Rebootstrapping.", incomplete);
                         rebootstrap = LOG_INCOMPLETE;
                 }
             }
         }
+
+        // our journal gets new segments before its start marker, so another start couldn't tell from it that it was lost
+        if (rebootstrap != null)
+            AccordKeyspace.setStarted();
 
         logger.info("Starting background compaction of system_accord");
         // We control this ourselves to ensure it starts when we need it, as especially commands_for_key
@@ -819,6 +832,7 @@ public class AccordService implements IAccordService, Shutdownable
         // even though we have not initialised the request handler we can self deliver
         // and count our self response to any global durability decision
         journal.writeStartMarker();
+        AccordKeyspace.setStarted();
 
         // we set ourselves to STARTED before starting progress logs as this is the condition we use to decide if we
         // start the progress log on command store initialisation (so creates a synchronisation point)
