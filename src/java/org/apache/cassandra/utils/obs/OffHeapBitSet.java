@@ -143,7 +143,6 @@ public class OffHeapBitSet implements IBitSet
         out.write(bytes, 0, bytes.size());
     }
 
-    @VisibleForTesting
     public void serializeOldBfFormat(DataOutputPlus out) throws IOException
     {
         out.writeInt((int) (bytes.size() / 8));

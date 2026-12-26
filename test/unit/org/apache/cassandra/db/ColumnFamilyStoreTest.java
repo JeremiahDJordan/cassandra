@@ -731,6 +731,12 @@ public class ColumnFamilyStoreTest
             }
 
             @Override
+            public int getMinLocalDeletionTime()
+            {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
             public long partitionCount()
             {
                 return 0;

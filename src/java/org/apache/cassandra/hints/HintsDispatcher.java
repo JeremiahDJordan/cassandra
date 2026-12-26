@@ -146,7 +146,7 @@ final class HintsDispatcher implements AutoCloseable
             Callback.Outcome outcome = cb.await();
             if (outcome == Callback.Outcome.SUCCESS) success++;
             else if (outcome == Callback.Outcome.FAILURE) failures++;
-            else if (outcome == Callback.Outcome.TIMEOUT) timeouts++;
+            else if (outcome == Callback.Outcome.TIMEOUT || outcome == Callback.Outcome.INTERRUPTED) timeouts++;
         }
 
         updateMetrics(success, failures, timeouts);

@@ -21,6 +21,7 @@ import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,6 +69,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class HintsServiceTest
 {
@@ -274,6 +276,75 @@ public class HintsServiceTest
         InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
         assertTrue(dispatchOffset != null);
         assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
+    }
+
+    @Test
+    public void testTransferFailsWhenDispatchedHintsAreNotDelivered() throws Exception
+    {
+        // no periodic dispatch, and no response to the hint
+        HintsService.instance.shutdownBlocking();
+        HintsService.instance = new HintsService(e -> isAlive.get());
+        sendHintsAndResponses(1, 0);
+        UUID hostId = StorageService.instance.getLocalHostUUID();
+        HintsStore store = HintsService.instance.getCatalog().get(hostId);
+        HintsDispatchExecutor executor = HintsService.instance.dispatchExecutor;
+
+        // the same hints are dispatched during each attempt of the transfer
+        Future<?> transfer = HintsService.instance.transferHints(() -> {
+            executor.dispatch(store);
+            while (executor.isScheduled(store) && store.hasFiles())
+                Thread.yield();
+            return hostId;
+        });
+        try
+        {
+            transfer.get(1, TimeUnit.MINUTES);
+            fail("The hint was not delivered");
+        }
+        catch (ExecutionException e)
+        {
+            assertTrue(e.getMessage(), e.getMessage().contains("Failed to transfer all hints"));
+        }
+    }
+
+    @Test
+    public void testHintsKeptWhenShutdownInterruptsDispatch() throws InterruptedException, ExecutionException
+    {
+        // no response to the only hint, which the dispatcher waits for
+        MockMessagingSpy spy = sendHintsAndResponses(1, 0);
+        spy.interceptMessageOut(1).get();
+        spy.interceptNoMsg(200, TimeUnit.MILLISECONDS).get();
+
+        HintsService.instance.shutdownBlocking();
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        assertTrue(store.hasFiles());
+        HintsService.instance.deleteAllHints(); // not done for a service that is shut down
+    }
+
+    @Test
+    public void testHintsFileIsNotCorruptWhenReadIsInterrupted() throws InterruptedException, ExecutionException
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsAndResponses(1, -1);
+        HintsService.instance.shutdownBlocking(); // closes the file
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        // the dispatch checks that the host is alive between two reads of the file
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(DatabaseDescriptor.getHintsDirectory(), 1, new AtomicBoolean(), host -> {
+            Thread.currentThread().interrupt();
+            return true;
+        });
+        try
+        {
+            executor.dispatch(store).get();
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            executor.shutdownBlocking();
+            HintsService.instance.deleteAllHints();
+        }
     }
 
     @Test

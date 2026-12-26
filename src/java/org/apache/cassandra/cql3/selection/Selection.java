@@ -153,7 +153,14 @@ public abstract class Selection
         Set<ColumnMetadata> newOrderingColumns = new HashSet<>(orderingColumns);
         all.forEach(newOrderingColumns::remove);
 
-        return new SimpleSelection(table, all, newOrderingColumns, true, isJson, returnStaticContentOnPartitionWithNoRows);
+        // The skipped columns are among the selected ones, but a JSON row only has them if they are added to it
+        return new SimpleSelection(table,
+                                   all,
+                                   isJson ? orderingColumns : newOrderingColumns,
+                                   SelectionColumnMapping.simpleMapping(all),
+                                   ColumnFilterFactory.wildcard(table, newOrderingColumns),
+                                   true,
+                                   isJson);
     }
 
     public static Selection wildcardWithGroupBy(TableMetadata table,

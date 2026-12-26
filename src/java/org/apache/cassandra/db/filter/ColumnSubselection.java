@@ -77,6 +77,8 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
 
     protected abstract CellPath comparisonPath();
 
+    protected abstract CellPath endInclusive();
+
     public int compareTo(ColumnSubselection other)
     {
         assert other.column().name.equals(column().name);
@@ -126,6 +128,11 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
             return from;
         }
 
+        protected CellPath endInclusive()
+        {
+            return to;
+        }
+
         public int compareInclusionOf(CellPath path)
         {
             Comparator<CellPath> cmp = column.cellPathComparator();
@@ -164,6 +171,11 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
         }
 
         public CellPath comparisonPath()
+        {
+            return element;
+        }
+
+        protected CellPath endInclusive()
         {
             return element;
         }

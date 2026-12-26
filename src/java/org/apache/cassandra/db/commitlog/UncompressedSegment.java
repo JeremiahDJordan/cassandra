@@ -17,12 +17,17 @@
  */
 package org.apache.cassandra.db.commitlog;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 
 import com.google.common.base.Preconditions;
 
+import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.SyncUtil;
 
 /**
@@ -40,9 +45,9 @@ public class UncompressedSegment extends FileDirectSegment
     /**
      * Constructs a new segment file.
      */
-    UncompressedSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager)
+    UncompressedSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager, ThrowingFunction<Path, FileChannel, IOException> channelFactory)
     {
-        super(commitLog, manager);
+        super(commitLog, manager, channelFactory);
         Preconditions.checkState(BufferType.OFF_HEAP == manager.getBufferPool().getPreferredReusableBufferType(),
                                  "Invalid BufferType %s, expected OFF_HEAP", manager.getBufferPool().getPreferredReusableBufferType());
     }
@@ -67,12 +72,14 @@ public class UncompressedSegment extends FileDirectSegment
             ByteBuffer inputBuffer = buffer.duplicate();
             inputBuffer.limit(nextMarker).position(startMarker);
 
+            int size = inputBuffer.remaining();
+
             // Only one thread can be here at a given time.
             // Protected by synchronization on CommitLogSegment.sync().
-            manager.addSize(inputBuffer.remaining());
-            channel.write(inputBuffer);
+            // Buffer offsets are file offsets, so a retry after a failed write rewrites the same range.
+            FileUtils.writeFully(channel, inputBuffer, inputBuffer.position());
+            manager.addSize(size);
             lastWrittenPos = nextMarker;
-            assert channel.position() == nextMarker;
             SyncUtil.force(channel, true);
         }
         catch (Exception e)

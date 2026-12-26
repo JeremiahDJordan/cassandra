@@ -108,7 +108,7 @@ public class MigrationCoordinator
     /**
      * Holds the timestamps in ms for last pull request attempts.
      */
-    private final WeakHashMap<InetAddressAndPort, Long> lastPullAttemptTimestamps = new WeakHashMap<>();
+    private final Map<InetAddressAndPort, Long> lastPullAttemptTimestamps = Collections.synchronizedMap(new WeakHashMap<>());
 
     private static ImmutableSet<UUID> getIgnoredVersions()
     {
@@ -487,6 +487,8 @@ public class MigrationCoordinator
         {
             Map.Entry<UUID, VersionInfo> entry = it.next();
             it.remove();
+            // so that a pull in flight isn't retried when it fails
+            entry.getValue().endpoints.clear();
             entry.getValue().waitQueue.signalAll();
         }
     }
@@ -683,6 +685,12 @@ public class MigrationCoordinator
                 }
                 return pullComplete(endpoint, info, true);
             }
+        }
+
+        @Override
+        public boolean invokeOnFailure()
+        {
+            return true;
         }
 
         public boolean isLatencyForSnitch()

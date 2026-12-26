@@ -120,6 +120,7 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
@@ -568,7 +569,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casWriteMetrics.serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
             CostCalculator.populateCostSensors(sensors);
         }
     }
@@ -650,11 +653,9 @@ public class StorageProxy implements StorageProxyMBean
             return;
 
         casMetrics.contention.update(contentions);
-        Keyspace.open(table.keyspace)
-                .getColumnFamilyStore(table.name)
-                .metric
-                .topCasPartitionContention
-                .addSample(key.getKey(), contentions);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(table);
+        if (cfs != null)
+            cfs.metric.topCasPartitionContention.addSample(key.getKey(), contentions);
     }
 
     /**
@@ -1491,10 +1492,20 @@ public class StorageProxy implements StorageProxyMBean
         {
             //We could potentially pass a callback into performWrite. And add callback provision for mutateCounter or mutateAtomically (sendToHintedEndPoints)
             //However, Trade off between write metric per CF accuracy vs performance hit due to callbacks. Similar issue exists with CoordinatorReadLatency metric.
-            mutations.stream()
-                     .flatMap(m -> m.getTableIds().stream().map(tableId -> Keyspace.open(m.getKeyspaceName()).getColumnFamilyStore(tableId)))
-                     .distinct()
-                     .forEach(store -> store.metric.coordinatorWriteLatency.update(latency, TimeUnit.NANOSECONDS));
+            Set<ColumnFamilyStore> uniqueColumnFamilyStores = new HashSet<>();
+            for (IMutation mutation : mutations)
+            {
+                // the keyspace or table may have been dropped during the write
+                Keyspace keyspace = Schema.instance.getKeyspaceInstance(mutation.getKeyspaceName());
+                if (keyspace == null)
+                    continue;
+                for (TableId tableId : mutation.getTableIds())
+                {
+                    ColumnFamilyStore store = keyspace.getIfExists(tableId);
+                    if (store != null && uniqueColumnFamilyStores.add(store))
+                        store.metric.coordinatorWriteLatency.update(latency, TimeUnit.NANOSECONDS);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2275,7 +2286,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
         }
         return result;
     }
@@ -2336,7 +2349,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped during the read
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -2457,7 +2475,7 @@ public class StorageProxy implements StorageProxyMBean
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, boolean trackRepairedStatus)
         {
-            super(Verb.READ_REQ);
+            super(command.verb());
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
@@ -2717,18 +2735,35 @@ public class StorageProxy implements StorageProxyMBean
     throws UnavailableException, TimeoutException, TruncateException
     {
         logger.debug("Starting a blocking truncate operation on keyspace {}, CF {}", keyspace, cfname);
-        if (isAnyStorageHostDown())
+        // read before the token owners, so that a node that finishes joining meanwhile is among those
+        Collection<InetAddressAndPort> joiningEndpoints = StorageService.instance.getTokenMetadata().getBootstrapTokens().valueSet();
+        Set<InetAddressAndPort> liveEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> downEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> unreachableEndpoints = Gossiper.instance.getUnreachableTokenOwners();
+        for (InetAddressAndPort endpoint : StorageService.instance.getTokenMetadata().getAllRingMembers())
         {
-            logger.info("Cannot perform truncate, some hosts are down");
+            // a node that hasn't answered this node's echo yet isn't alive, but may not be unreachable either
+            if (IFailureDetector.instance.isAlive(endpoint) && !unreachableEndpoints.contains(endpoint))
+                liveEndpoints.add(endpoint);
+            else
+                downEndpoints.add(endpoint);
+        }
+
+        if (!downEndpoints.isEmpty())
+        {
+            logger.info("Cannot perform truncate, some hosts are down: {}", downEndpoints);
             // Since the truncate operation is so aggressive and is typically only
             // invoked by an admin, for simplicity we require that all nodes are up
             // to perform the operation.
-            int liveMembers = Gossiper.instance.getLiveMembers().size();
-            throw UnavailableException.create(ConsistencyLevel.ALL, liveMembers + Gossiper.instance.getUnreachableMembers().size(), liveMembers);
+            throw UnavailableException.create(ConsistencyLevel.ALL, liveEndpoints.size() + downEndpoints.size(), liveEndpoints.size());
         }
 
-        Set<InetAddressAndPort> allEndpoints = StorageService.instance.getLiveRingMembers(true);
-        truncateBlocking(allEndpoints, keyspace, cfname);
+        // a joining node doesn't own its tokens yet, but may have streamed data of the table
+        for (InetAddressAndPort endpoint : joiningEndpoints)
+            if (IFailureDetector.instance.isAlive(endpoint))
+                liveEndpoints.add(endpoint);
+
+        truncateBlocking(liveEndpoints, keyspace, cfname);
     }
 
     /**
@@ -2768,15 +2803,6 @@ public class StorageProxy implements StorageProxyMBean
             Tracing.trace("Timed out");
             throw e;
         }
-    }
-
-    /**
-     * Asks the gossiper if there are any nodes that are currently down.
-     * @return true if the gossiper thinks all nodes are up.
-     */
-    private static boolean isAnyStorageHostDown()
-    {
-        return !Gossiper.instance.getUnreachableTokenOwners().isEmpty();
     }
 
     public interface WritePerformer

@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.BufferOverflowException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -435,12 +436,32 @@ public abstract class SSTableWriter extends SSTable implements Transactional
             tmpdesc.fileFor(Component.SUMMARY).tryMove(newdesc.fileFor(Component.SUMMARY));
     }
 
+    /**
+     * The copy can be for another table than the one that the sstable was written for.
+     */
+    private static void clearCommitLogIntervals(Descriptor descriptor)
+    {
+        if (!descriptor.fileFor(Component.STATS).exists())
+            return;
+
+        try
+        {
+            descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
     {
         for (Component component : Sets.difference(components, Sets.newHashSet(Component.DATA, Component.SUMMARY)))
         {
             FileUtils.copyWithConfirm(tmpdesc.fileFor(component), newdesc.fileFor(component));
         }
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.copyWithConfirm(tmpdesc.fileFor(Component.DATA), newdesc.fileFor(Component.DATA));
@@ -456,6 +477,8 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         {
             FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(component), newdesc.fileFor(component));
         }
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(Component.DATA), newdesc.fileFor(Component.DATA));

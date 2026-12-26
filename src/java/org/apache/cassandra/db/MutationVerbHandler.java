@@ -61,6 +61,14 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
         Tracing.trace("Payload application resulted in WriteTimeout, not replying");
     }
 
+    private void failed(Message<Mutation> message, Throwable t)
+    {
+        if (t instanceof WriteTimeoutException)
+            failed();
+        else
+            MessagingService.instance().inboundSink.fail(message.header, t);
+    }
+
     @Override
     public void doVerb(Message<Mutation> message)
     {
@@ -120,7 +128,15 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
         }
 
         long writeStartNanos = System.nanoTime();
-        message.payload.applyFuture(WriteOptions.DEFAULT).thenAccept(o -> {
+        // Mutation#applyFuture would also fail for an error in its sensor sync after the write is applied; the
+        // sensors are synced below
+        Keyspace keyspace = Keyspace.open(message.payload.getKeyspaceName());
+        keyspace.applyFuture(message.payload, WriteOptions.DEFAULT, true).whenComplete((o, t) -> {
+            if (t != null)
+            {
+                failed(message, t);
+                return;
+            }
             long writeElapsedNanos = System.nanoTime() - writeStartNanos;
             for (Context writeContext : writeContexts)
             {
@@ -128,9 +144,6 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
             }
             requestSensors.syncAllSensors();
             respond(requestSensors, message, respondToAddress);
-        }).exceptionally(wto -> {
-            failed();
-            return null;
         });
     }
 

@@ -394,7 +394,8 @@ The following options are supported:
 [source,none]
 ----
 -c, --no-invalidate-caches
-    Don't invalidate the row cache when importing
+    Don't invalidate the row cache when importing. The counter cache is
+    always invalidated
 
 -e, --extended-verify
     Run an extended verify, verifying all values in the new SSTables

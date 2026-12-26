@@ -46,6 +46,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
@@ -77,6 +79,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListenableFutureTask;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -237,6 +240,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     // we use multiple reclaim executors to permit reclaim when a CFS's read order gets blocked
     private static final ThreadPoolExecutor[] reclaimExecutors;
 
+    private static final long NEVER_TRUNCATED = Long.MIN_VALUE;
+
     static
     {
         int count = MEMTABLE_RECLAIM_THREADS.getInt();
@@ -363,6 +368,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * so anyone else who wants to make sure flush doesn't interfere should as well.
      */
     private final Tracker data;
+
+    // held for writing when a truncation starts and ends, and for reading while streamed data is checked and added
+    private final ReadWriteLock truncationLock = new ReentrantReadWriteLock();
+    private final Condition noRunningTruncations = truncationLock.writeLock().newCondition();
+    private int runningTruncations;
+    // the end of the last truncation that succeeded
+    private long lastTruncationNanos = NEVER_TRUNCATED;
 
     /* The read order, used to track accesses to off-heap memtable storage */
     public final OpOrder readOrdering = new OpOrder();
@@ -1390,13 +1402,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
             try
             {
-                boolean first = true;
-                // Flush "data" memtable with non-cf 2i first;
+                // Flush the 2i tables first. Commit log replay skips the data that has been flushed, so if we crash with
+                // only the "data" memtable flushed, its rows have no index entries. Sync the commit log before, as the 2i
+                // tables must not have deletions of entries for writes that a crash can still lose.
+                // If that fails, flush anyway, as sstables keep the data that the commit log may not have.
+                if (!truncate && has2iDataToFlush())
+                    CommitLog.instance.syncAndHandleErrors();
+
                 for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
                 {
-                    flushMemtable(entry.getKey(), entry.getValue(), first);
-                    first = false;
+                    if (entry.getKey() != ColumnFamilyStore.this)
+                        flushMemtable(entry.getKey(), entry.getValue(), false);
                 }
+
+                // Flush "data" memtable with non-cf 2i
+                flushMemtable(ColumnFamilyStore.this, memtables.get(ColumnFamilyStore.this), true);
             }
             catch (Throwable t)
             {
@@ -1419,6 +1439,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                         logger.trace("Flush task task {}@{} finished successfully", hashCode(), name);
                 }
             }
+        }
+
+        private boolean has2iDataToFlush()
+        {
+            for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
+            {
+                if ((entry.getKey() != ColumnFamilyStore.this || isIndex()) && !entry.getValue().isClean())
+                    return true;
+            }
+            return false;
         }
 
         public Collection<SSTableReader> flushMemtable(ColumnFamilyStore cfs, Memtable memtable, boolean flushNonCf2i)
@@ -1676,13 +1706,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
             UpdateTransaction indexer = newUpdateTransaction(update, context, updateIndexes, mt);
 
-            // updateIndexes == false identifies the nested index-table write performed
-            // from within an enclosing mutation (CassandraTableWriteHandler.write via CassandraIndex)
-            long timeDelta = updateIndexes ? mt.put(update, indexer, opGroup)
-                                           : mt.putNested(update, indexer, opGroup);
-
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            long timeDelta;
+            try
+            {
+                // updateIndexes == false identifies the nested index-table write performed
+                // from within an enclosing mutation (CassandraTableWriteHandler.write via CassandraIndex)
+                timeDelta = updateIndexes ? mt.put(update, indexer, opGroup)
+                                          : mt.putNested(update, indexer, opGroup);
+            }
+            finally
+            {
+                // also if the put throws, because an index can fail after the memtable applied the update
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
             int dataSize = update.dataSize();
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
@@ -1853,6 +1890,117 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         data.addSSTables(sstables, operationType);
         CompactionManager.instance.submitBackground(this);
+    }
+
+    /**
+     * Adds streamed sstables unless this table is being truncated or was truncated since the given time.
+     *
+     * @param sinceNanos the {@code nanoTime} at which the stream started
+     * @param beforeAdd run right before the sstables are added, not run if they aren't
+     * @return whether the sstables were added
+     */
+    public boolean addStreamedSSTables(Collection<SSTableReader> sstables, long sinceNanos, Runnable beforeAdd)
+    {
+        boolean added = data.addSSTables(sstables, OperationType.STREAM, add -> runUnlessTruncated(sinceNanos, () -> {
+            beforeAdd.run();
+            add.run();
+        }));
+        if (added)
+            CompactionManager.instance.submitBackground(this);
+        return added;
+    }
+
+    /**
+     * Runs a step that adds streamed data to this table, unless a truncation of the table is running or has ended since
+     * the given time. A truncation that starts while the step runs waits for it, and then removes what it added.
+     *
+     * @return whether the step was run
+     */
+    public boolean runUnlessTruncated(long sinceNanos, Runnable addData)
+    {
+        truncationLock.readLock().lock();
+        try
+        {
+            if (isTruncatedSince(sinceNanos))
+                return false;
+
+            addData.run();
+            return true;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Waits until no truncation of this table is running, but no longer than a client waits for a TRUNCATE.
+     *
+     * @return whether a truncation has succeeded since the given time, and none is running
+     */
+    public boolean awaitTruncation(long sinceNanos)
+    {
+        long deadlineNanos = System.nanoTime() + DatabaseDescriptor.getTruncateRpcTimeout(TimeUnit.NANOSECONDS);
+        truncationLock.writeLock().lock();
+        try
+        {
+            while (runningTruncations > 0)
+            {
+                if (!Uninterruptibles.awaitUninterruptibly(noRunningTruncations, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS))
+                    return false;
+            }
+            return isTruncatedSince(sinceNanos);
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * @return whether a truncation of this table is running, or one that succeeded has ended since the given time
+     */
+    public boolean isTruncatedSince(long sinceNanos)
+    {
+        truncationLock.readLock().lock();
+        try
+        {
+            return runningTruncations > 0 || lastTruncationNanos != NEVER_TRUNCATED && lastTruncationNanos - sinceNanos >= 0;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
+    }
+
+    private void truncationStarted()
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations++;
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    private void truncationEnded(boolean succeeded)
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations--;
+            if (succeeded)
+                lastTruncationNanos = System.nanoTime();
+            if (runningTruncations == 0)
+                noRunningTruncations.signalAll();
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
     }
 
     /**
@@ -2118,10 +2266,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         //   2) or we can ensure than any data the filter selects is in the cached partition
 
         // We can guarantee that a partition is fully cached if the number of rows it contains is less than
-        // what we're caching. Wen doing that, we should be careful about expiring cells: we should count
-        // something expired that wasn't when the partition was cached, or we could decide that the whole
-        // partition is cached when it's not. This is why we use CachedPartition#cachedLiveRows.
-        if (cached.cachedLiveRows() < metadata().params.caching.rowsPerPartitionToCache())
+        // what we were caching when it was cached. When doing that, we should be careful about expiring cells: we
+        // should count something expired that wasn't when the partition was cached, or we could decide that the whole
+        // partition is cached when it's not. This is why we use CachedPartition#isFullyCached.
+        if (cached.isFullyCached())
             return true;
 
         // If the whole partition isn't cached, then we must guarantee that the filter cannot select data that
@@ -2850,6 +2998,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void truncateBlocking(boolean noSnapshot)
     {
+        List<ColumnFamilyStore> truncated = Lists.newArrayList(viewManager.allViewsCfs());
+        truncated.add(this);
+
+        // first of all, so that streamed data is either added before and truncated below, or not added
+        for (ColumnFamilyStore cfs : truncated)
+            cfs.truncationStarted();
+
+        boolean succeeded = false;
+        try
+        {
+            truncate(noSnapshot);
+            succeeded = true;
+        }
+        finally
+        {
+            for (ColumnFamilyStore cfs : truncated)
+                cfs.truncationEnded(succeeded);
+        }
+    }
+
+    private void truncate(boolean noSnapshot)
+    {
         // We have two goals here:
         // - truncate should delete everything written before truncate was invoked
         // - but not delete anything that isn't part of the snapshot we create.
@@ -2953,14 +3123,23 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!noSnapshot && DatabaseDescriptor.isAutoSnapshot())
             snapshot(Keyspace.getTimestampedSnapshotNameWithPrefix(name, SNAPSHOT_TRUNCATE_PREFIX));
 
-        discardSSTables(truncatedAt);
+        try
+        {
+            discardSSTables(truncatedAt);
 
-        indexManager.truncateAllIndexesBlocking(truncatedAt);
-        viewManager.truncateBlocking(replayAfter, truncatedAt);
+            indexManager.truncateAllIndexesBlocking(truncatedAt);
+            viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        Nodes.local().saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
-        logger.trace("cleaning out row cache");
-        invalidateCaches();
+            Nodes.local().saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
+        }
+        finally
+        {
+            // also if the truncate fails, because the sstables can be discarded by then
+            logger.trace("cleaning out row cache");
+            invalidateCaches();
+            for (ColumnFamilyStore viewCfs : viewManager.allViewsCfs())
+                viewCfs.invalidateCaches();
+        }
         return true;
     }
 
@@ -3242,6 +3421,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     public boolean onlyPurgeRepairedTombstones()
     {
+        // index sstables are never repaired
+        if (isIndex())
+            return false;
+
         // Here we need to ask the CSM for the parameters in case they were changed over JMX without changing the schema,
         // for now the CSM has the up-to-date copy of the params
         CompactionParams params = strategyContainer.getCompactionParams();

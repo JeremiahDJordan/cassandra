@@ -45,12 +45,15 @@ public final class BloomFilterSerializer implements IFilterSerializer, IFilterDe
     }
 
     @Override
-    public void serialize(IFilter filter, DataOutputPlus out) throws IOException
+    public void serialize(IFilter filter, DataOutputPlus out, boolean oldBfFormat) throws IOException
     {
         Preconditions.checkArgument(filter instanceof BloomFilter);
         BloomFilter bf = (BloomFilter) filter;
         out.writeInt(bf.hashCount);
-        bf.bitset.serialize(out);
+        if (oldBfFormat)
+            bf.bitset.serializeOldBfFormat(out);
+        else
+            bf.bitset.serialize(out);
     }
 
     @SuppressWarnings("resource")
