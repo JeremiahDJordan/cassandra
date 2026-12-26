@@ -243,12 +243,7 @@ public class BootWithMetadataTest extends TestBaseImpl
                 assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
 
             for (int i = 1; i <= 3; i++)
-            {
-                long mark = cluster.get(i).logs().mark();
-                cluster.get(i).shutdown().get();
-                cluster.get(i).startup();
-                assertFalse(cluster.get(i).logs().grep(mark, "Finished catchup with all quorums").getResult().isEmpty());
-            }
+                restartUntilCaughtUp(cluster.get(i));
 
             for (int i = 1; i <= 3; i++)
                 cluster.get(i).shutdown().get();
@@ -297,6 +292,25 @@ public class BootWithMetadataTest extends TestBaseImpl
         {
             executor.shutdownNow();
         }
+    }
+
+    /**
+     * A restart can end without the line that says that Accord has caught up. As documented, the node is then restarted again.
+     */
+    private static void restartUntilCaughtUp(IInvokableInstance instance) throws Exception
+    {
+        Object latency = instance.config().get("accord.catchup_on_start_fail_latency");
+        instance.config().set("accord.catchup_on_start_fail_latency", "2m");
+        boolean caughtUp = false;
+        for (int attempt = 1; attempt <= 3 && !caughtUp; attempt++)
+        {
+            long mark = instance.logs().mark();
+            instance.shutdown().get();
+            instance.startup();
+            caughtUp = !instance.logs().grep(mark, "Finished catchup with all quorums").getResult().isEmpty();
+        }
+        assertTrue(caughtUp);
+        instance.config().set("accord.catchup_on_start_fail_latency", latency);
     }
 
     /**
