@@ -350,6 +350,15 @@ public abstract class ReadCommand extends AbstractReadQuery
         return indexQueryPlan;
     }
 
+    /**
+     * Whether replicas may return rows that don't match the row filter, because the values that match can be on different
+     * replicas (see {@link RowFilter#isStrict()}). The coordinator has to filter the reconciled rows of all replicas then.
+     */
+    public boolean returnsCandidateRows()
+    {
+        return indexQueryPlan != null && !rowFilter().isStrict();
+    }
+
     @Override
     public boolean isTopK()
     {
