@@ -64,6 +64,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.discovery.Discovery;
 import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
@@ -677,6 +678,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         {
             case REGISTERED:
             case LEFT:
+                AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+                metadata = ClusterMetadata.current();
                 if (isReplacing)
                     ReconfigureCMS.maybeReconfigureCMS(metadata, DatabaseDescriptor.getReplaceAddress());
 
