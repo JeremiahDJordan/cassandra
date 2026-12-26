@@ -1544,7 +1544,7 @@ public class AccordService implements IAccordService, Shutdownable
             else if (save.cause() != null)
                 logger.error("Failed to write some safe replay markers", save.cause());
             else if (!save.getNow())
-                logger.error("Failed to write some safe replay markers");
+                logger.warn("Did not write all safe replay markers, the next start replays more of the journal");
             else
                 logger.info("Written safe replay markers");
         }

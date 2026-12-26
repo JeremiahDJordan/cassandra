@@ -18,7 +18,12 @@
 
 package org.apache.cassandra.service.accord;
 
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.junit.Assert;
 import org.junit.Before;
@@ -28,14 +33,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.api.Key;
+import accord.api.LocalListeners;
+import accord.api.ProgressLog;
 import accord.api.Result.PersistableResult;
+import accord.api.RoutingKey;
+import accord.impl.DefaultLocalListeners;
+import accord.local.CheckedCommands;
 import accord.local.Command;
 import accord.local.ExecutionContext;
+import accord.local.Node;
+import accord.local.SafeCommand;
+import accord.local.SafeCommandStore;
 import accord.local.StoreParticipants;
 import accord.local.cfk.CommandsForKey;
 import accord.primitives.Ballot;
+import accord.primitives.FullRoute;
 import accord.primitives.PartialDeps;
 import accord.primitives.PartialTxn;
+import accord.primitives.Participants;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
@@ -50,9 +65,12 @@ import accord.utils.ImmutableBitSet;
 import accord.utils.LargeBitSet;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -60,10 +78,14 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordKeyspace.CommandsForKeyAccessor;
+import org.apache.cassandra.service.accord.api.AccordAgent;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.api.TokenKey;
+import org.apache.cassandra.service.accord.execution.ExclusiveExecutor;
 import org.apache.cassandra.service.accord.execution.SaferCommand;
 import org.apache.cassandra.service.accord.execution.SaferCommandsForKey;
+import org.apache.cassandra.service.accord.execution.Unstoppable;
+import org.apache.cassandra.service.accord.journal.ReplayMarkers;
 import org.apache.cassandra.service.accord.serializers.CommandsForKeySerializerTest.TestSafeCommandStore;
 import org.apache.cassandra.service.accord.txn.TxnDataResult;
 import org.apache.cassandra.service.accord.txn.TxnUpdate;
@@ -78,10 +100,15 @@ import static org.apache.cassandra.service.accord.AccordTestUtils.Commands.preac
 import static org.apache.cassandra.service.accord.AccordTestUtils.ballot;
 import static org.apache.cassandra.service.accord.AccordTestUtils.createAccordCommandStore;
 import static org.apache.cassandra.service.accord.AccordTestUtils.createPartialTxn;
+import static org.apache.cassandra.service.accord.AccordTestUtils.createTxn;
+import static org.apache.cassandra.service.accord.AccordTestUtils.fullRange;
 import static org.apache.cassandra.service.accord.AccordTestUtils.timestamp;
 import static org.apache.cassandra.service.accord.AccordTestUtils.txnId;
 import static org.apache.cassandra.service.accord.execution.AccordExecutionTestUtils.loaded;
 import static org.apache.cassandra.service.accord.execution.AccordExecutionTestUtils.preExecute;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class AccordCommandStoreTest
 {
@@ -181,5 +208,119 @@ public class AccordCommandStoreTest
         logger.info("A: {}", actual);
 
         Assert.assertEquals(cfk.current(), actual);
+    }
+
+    /**
+     * A stable transaction depends on one that the store doesn't know, and the store stops before it has looked for it
+     */
+    @Test
+    public void asksForMissingDependencyWhileStopping()
+    {
+        AtomicLong clock = new AtomicLong(0);
+        Set<TxnId> askedFor = ConcurrentHashMap.newKeySet();
+        ProgressLog progressLog = new ProgressLog.NoOpProgressLog()
+        {
+            @Override
+            public void waiting(BlockedUntil blockedUntil, SafeCommandStore safeStore, SafeCommand blockedBy, Route<?> blockedOnRoute, Participants<?> blockedOnParticipants, StoreParticipants participants)
+            {
+                askedFor.add(blockedBy.txnId());
+            }
+        };
+        AccordAgent agent = new AccordAgent();
+        agent.setup(Node.Id.NONE);
+        AccordCommandStore commandStore = createAccordCommandStore(clock::incrementAndGet, "ks", "tbl", agent, ignore -> progressLog);
+
+        TxnId missing = txnId(1, clock.incrementAndGet(), 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range);
+        TxnId txnId = txnId(1, clock.incrementAndGet(), 1);
+        PartialTxn txn = createPartialTxn(0);
+        RoutingKey key = ((Key) txn.keys().get(0)).toUnseekable();
+        FullRoute<?> route = txn.keys().toRoute(key);
+
+        stableThenStop(commandStore, ExecutionContext.unsequencedReadWrite(txnId, route, "Test"), txnId, txn, route, dependsOn(txn, key, missing), ExclusiveExecutor::stop);
+
+        assertTrue(askedFor.contains(missing));
+        List<LocalListeners.TxnListener> saved = getBlocking(commandStore.chain((Unstoppable) () -> "Test", (Function<SafeCommandStore, List<LocalListeners.TxnListener>>)
+                                                                                safeStore -> ((DefaultLocalListeners) commandStore.unsafeGetListeners()).snapshot()));
+        assertTrue(saved.stream().anyMatch(listener -> listener.waitingOn.equals(missing) && listener.waiter.equals(txnId)));
+    }
+
+    /**
+     * A stable sync point waits for writes to more keys than it registers with at once, and the store stops before it has done so
+     */
+    @Test
+    public void registersSyncPointWithKeysWhileStopping()
+    {
+        AtomicLong clock = new AtomicLong(0);
+        AccordCommandStore commandStore = createAccordCommandStore(clock::incrementAndGet, "ks", "tbl");
+
+        TxnId write = txnId(1, clock.incrementAndGet(), 1);
+        TxnId syncId = txnId(1, clock.incrementAndGet(), 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range);
+        RoutingKey[] keys = new RoutingKey[100];
+        for (int i = 0; i < keys.length; i++)
+            keys[i] = ((Key) createPartialTxn(i).keys().get(0)).toUnseekable();
+        RoutingKeys waitsFor = RoutingKeys.of(keys);
+        Ranges ranges = fullRange(createPartialTxn(0));
+        PartialTxn txn = createTxn(Txn.Kind.ExclusiveSyncPoint, ranges).slice(ranges, true);
+        FullRoute<?> route = ranges.toRoute(ranges.get(0).end());
+        PartialDeps deps;
+        try (PartialDeps.Builder builder = PartialDeps.builder(ranges, true))
+        {
+            for (RoutingKey key : waitsFor)
+                builder.add(key, write);
+            deps = builder.build();
+        }
+
+        stableThenStop(commandStore, ExecutionContext.unsequenced(syncId, "Test"), syncId, txn, route, deps, ExclusiveExecutor::stop);
+
+        ExecutionContext context = ExecutionContext.unstoppable(ExecutionContext.unsequencedReadWrite(waitsFor, "Test"));
+        int registered = getBlocking(commandStore.chain(context, (Function<SafeCommandStore, Integer>) safeStore -> {
+            int count = 0;
+            for (RoutingKey key : waitsFor)
+                count += safeStore.get(key).current().unmanagedCount();
+            return count;
+        }));
+        assertEquals(keys.length, registered);
+    }
+
+    /**
+     * The store has terminated before the transaction is registered with its dependency
+     */
+    @Test
+    public void doesNotSaveStateWithoutRegistration()
+    {
+        AtomicLong clock = new AtomicLong(0);
+        AccordCommandStore commandStore = createAccordCommandStore(clock::incrementAndGet, "ks", "tbl");
+
+        TxnId missing = txnId(1, clock.incrementAndGet(), 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range);
+        TxnId txnId = txnId(1, clock.incrementAndGet(), 1);
+        PartialTxn txn = createPartialTxn(0);
+        RoutingKey key = ((Key) txn.keys().get(0)).toUnseekable();
+        FullRoute<?> route = txn.keys().toRoute(key);
+
+        stableThenStop(commandStore, ExecutionContext.unsequencedReadWrite(txnId, route, "Test"), txnId, txn, route, dependsOn(txn, key, missing), ExclusiveExecutor::fullStop);
+
+        File earlierSavePoint = new File(ReplayMarkers.saveDirectory(), String.format("%s_%d/1", commandStore.tableId().toShortString(""), commandStore.id()));
+        assertTrue(earlierSavePoint.tryCreateDirectories());
+        assertFalse(getBlocking(commandStore.saveState(Descriptor.fromFile(new File(DatabaseDescriptor.getAccordJournalDirectory(), "log-2-1-1-1.data")))));
+        assertFalse(earlierSavePoint.exists());
+    }
+
+    private static PartialDeps dependsOn(PartialTxn txn, RoutingKey key, TxnId rangeTxnId)
+    {
+        try (PartialDeps.Builder builder = PartialDeps.builder(fullRange(txn), true))
+        {
+            builder.add(key.asRange(), rangeTxnId);
+            return builder.build();
+        }
+    }
+
+    private static void stableThenStop(AccordCommandStore commandStore, ExecutionContext context, TxnId txnId, PartialTxn txn, FullRoute<?> route, PartialDeps deps, Consumer<ExclusiveExecutor> stop)
+    {
+        getBlocking(commandStore.chain(context, (Consumer<SafeCommandStore>) safeStore -> {
+            CheckedCommands.preaccept(safeStore, txnId, txn, route);
+            CheckedCommands.commit(safeStore, SaveStatus.Stable, Ballot.ZERO, txnId, route, txn, txnId, deps);
+            stop.accept(commandStore.exclusiveExecutor());
+        }));
+        commandStore.executor().waitForQuiescence();
     }
 }
