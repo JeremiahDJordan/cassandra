@@ -133,7 +133,9 @@ public class ScheduledThreadPoolExecutorPlus extends ScheduledThreadPoolExecutor
 
     private <T extends Runnable> T addTask(T task)
     {
-        super.execute(task);
+        // if it is rejected, only the task that wraps it here is cancelled
+        if (schedule(task, 0, NANOSECONDS).isCancelled() && task instanceof java.util.concurrent.Future)
+            ((java.util.concurrent.Future<?>) task).cancel(false);
         return task;
     }
 
