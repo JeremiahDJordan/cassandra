@@ -51,6 +51,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -646,6 +647,61 @@ public class ImportTest extends CQLTester
         for (File f : sstableToCorrupt.descriptor.directory.listFiles()) // clean up the corrupt files which truncate does not handle
             f.delete();
 
+    }
+
+    @Test
+    public void testImportOtherPartitioner() throws Throwable
+    {
+        testImportOtherPartitioner(true);
+    }
+
+    @Test
+    public void testImportOtherPartitionerWithoutVerification() throws Throwable
+    {
+        testImportOtherPartitioner(false);
+    }
+
+    @Test
+    public void testRefreshOtherPartitioner() throws Throwable
+    {
+        File indexDir = createIndexSSTable();
+
+        createTable("CREATE TABLE %s (id int, c int, PRIMARY KEY (id, c))");
+        copyFiles(indexDir, getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables().toPath());
+        assertThatThrownBy(() -> getCurrentColumnFamilyStore().loadNewSSTables()).hasStackTraceContaining("is not the partitioner");
+        assertEmpty(execute("SELECT * FROM %s"));
+    }
+
+    /**
+     * An sstable with another partitioner than the table, here one of a legacy index, isn't imported.
+     */
+    private void testImportOtherPartitioner(boolean verify) throws Throwable
+    {
+        File indexDir = createIndexSSTable();
+        Path source = createDirectories(Files.createTempDirectory("importtest").toString(), "ks", "t");
+        copyFiles(indexDir, source);
+
+        createTable("CREATE TABLE %s (id int, c int, PRIMARY KEY (id, c))");
+        SSTableImporter.Options options = SSTableImporter.Options.options(source.toString()).verifySSTables(verify).verifyTokens(verify).build();
+        List<String> failedDirectories = new SSTableImporter(getCurrentColumnFamilyStore()).importNewSSTables(options);
+        assertEquals(Collections.singletonList(source.toString()), failedDirectories);
+        assertEmpty(execute("SELECT * FROM %s"));
+    }
+
+    private File createIndexSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d)");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        return indexCfs.getLiveSSTables().iterator().next().descriptor.directory;
+    }
+
+    private static void copyFiles(File from, Path to) throws IOException
+    {
+        for (File file : from.listFiles())
+            Files.copy(file.toPath(), to.resolve(file.toPath().getFileName()));
     }
 
     /**
