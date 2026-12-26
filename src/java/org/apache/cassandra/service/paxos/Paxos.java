@@ -655,6 +655,7 @@ public class Paxos
         consistencyForConsensus.validateForCas();
         consistencyForCommit.validateForCasCommit(Keyspace.open(metadata.keyspace).getReplicationStrategy());
 
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(start);
         Ballot minimumBallot = null;
         int failedAttemptsDueToContention = 0;
         try (PaxosOperationLock lock = PaxosState.lock(partitionKey, metadata, proposeDeadline, consistencyForConsensus, true))
@@ -665,7 +666,7 @@ public class Paxos
                 // read the current values and check they validate the conditions
                 Tracing.trace("Reading existing values for CAS precondition");
 
-                BeginResult begin = begin(proposeDeadline, readCommand, consistencyForConsensus,
+                BeginResult begin = begin(requestTime, proposeDeadline, readCommand, consistencyForConsensus,
                         true, minimumBallot, failedAttemptsDueToContention);
                 Ballot ballot = begin.ballot;
                 Participants participants = begin.participants;
@@ -840,7 +841,7 @@ public class Paxos
             while (true)
             {
                 // does the work of applying in-progress writes; throws UAE or timeout if it can't
-                final BeginResult begin = begin(deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
+                final BeginResult begin = begin(requestTime, deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
 
                 switch (PAXOS_VARIANT)
@@ -954,7 +955,8 @@ public class Paxos
      * nodes have seen the mostRecentCommit.  Otherwise, return null.
      */
     @SuppressWarnings("resource")
-    private static BeginResult begin(long deadline,
+    private static BeginResult begin(Dispatcher.RequestTime requestTime,
+                                     long deadline,
                                      SinglePartitionReadCommand query,
                                      ConsistencyLevel consistencyForConsensus,
                                      final boolean isWrite,
@@ -1036,7 +1038,7 @@ public class Paxos
                     // round's proposal (if any).
                     PaxosPrepare.Success success = prepare.success();
 
-                    DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, new Dispatcher.RequestTime(query.creationTimeNanos()));
+                    DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, requestTime);
                     for (int i = 0 ; i < success.responses.size() ; ++i)
                         resolver.preprocess(success.responses.get(i));
 
