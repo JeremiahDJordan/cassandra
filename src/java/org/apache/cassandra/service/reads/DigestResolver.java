@@ -78,6 +78,18 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
     {
         Collection<Message<ReadResponse>> responses = this.responses.snapshot();
 
+        // rows that don't match the filter have to be removed even if all replicas have returned the same ones
+        if (command.returnsCandidateRows())
+        {
+            DataResolver<E, P> dataResolver
+                    = new DataResolver<>(coordinator, command, replicaPlan, NoopReadRepair.instance, requestTime);
+
+            for (Message<ReadResponse> response : responses)
+                dataResolver.preprocess(response);
+
+            return dataResolver.resolve();
+        }
+
         if (!hasTransientResponse(responses))
         {
             return UnfilteredPartitionIterators.filter(dataResponse.payload.makeIterator(command), command.nowInSec());

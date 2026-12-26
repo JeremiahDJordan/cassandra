@@ -317,7 +317,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         SelectStatement select = namedSelect.select;
         // We reject reads from both LET and SELECT that do not specify a single row.
         @SuppressWarnings("unchecked")
-        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQuery(options, 0);
+        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQueryForTransaction(options);
 
         if (selectQuery.queries.size() != 1)
             throw invalidRequest("Within a transaction, SELECT statements must select a single partition; found " + selectQuery.queries.size() + " partitions");
@@ -331,7 +331,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         SelectStatement select = namedSelect.select;
         // We reject reads from both LET and SELECT that do not specify a single row.
         @SuppressWarnings("unchecked")
-        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQuery(options, 0);
+        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQueryForTransaction(options);
 
         if (selectQuery.queries.size() == 1)
             return Collections.singletonList(new TxnNamedRead(namedSelect.name, keyCollector.collect(select.table, selectQuery.queries.get(0).partitionKey()), selectQuery.queries.get(0), keyCollector.tables));
@@ -740,7 +740,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         if (returningSelect != null)
         {
             @SuppressWarnings("unchecked")
-            SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) returningSelect.select.getQuery(options, 0);
+            SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) returningSelect.select.getQueryForTransaction(options);
             Selection.Selectors selectors = returningSelect.select.getSelection().newSelectors(options);
             long atMicros = data.atMicros;
             FunctionContext context = new FunctionContext.MicrosFunctionContext(atMicros)
@@ -986,7 +986,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
          */
         private static void checkAtMostOnePartitionSpecified(SelectStatement select, String name)
         {
-            checkTrue(select.getRestrictions().hasPartitionKeyRestrictions(), INCOMPLETE_PARTITION_KEY_SELECT_MESSAGE, name, select.source);
+            checkFalse(select.getRestrictions().isKeyRange(), INCOMPLETE_PARTITION_KEY_SELECT_MESSAGE, name, select.source);
         }
 
         /**
