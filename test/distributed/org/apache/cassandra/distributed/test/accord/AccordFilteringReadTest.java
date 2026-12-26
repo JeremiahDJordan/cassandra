@@ -19,6 +19,9 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -83,6 +86,45 @@ public class AccordFilteringReadTest extends TestBaseImpl
 
         // the limit per partition applies to the parts together
         assertRows(cluster.coordinator(1).execute(select + " PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING", SERIAL), row(2), row(3));
+    }
+
+    /**
+     * The row 1 has a value that has expired on two replicas, and an older one on the other replica. The row 2 has expired.
+     */
+    @Test
+    public void testExpiredData()
+    {
+        String table = KEYSPACE + ".expired";
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (1, 1, 1)", ALL);
+        migrateKey("expired");
+        for (int node : new int[]{ 2, 3 })
+            cluster.get(node).executeInternal("UPDATE " + table + " USING TTL 1 SET v = 1 WHERE k = 1 AND c = 1");
+        for (int node = 1; node <= 3; node++)
+            cluster.get(node).executeInternal("INSERT INTO " + table + " (k, c, v) VALUES (1, 2, 1) USING TTL 1");
+        Uninterruptibles.sleepUninterruptibly(3, TimeUnit.SECONDS);
+
+        String select = "SELECT c FROM " + table + " WHERE k = 1";
+        assertRows(cluster.coordinator(1).execute(select, SERIAL), row(1));
+        assertRows(executeTransaction(select, SERIAL), row(1));
+        String filteringSelect = select + " AND v = 1 ALLOW FILTERING";
+        assertRows(cluster.coordinator(1).execute(filteringSelect, SERIAL));
+        assertRows(executeTransaction(filteringSelect, SERIAL));
+    }
+
+    /**
+     * Only a test mode reads a range from several replicas.
+     */
+    @Test
+    public void testExpiredRowInRange()
+    {
+        String table = KEYSPACE + ".expired_range";
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH transactional_mode = 'test_interop_read'");
+        for (int node = 1; node <= 3; node++)
+            cluster.get(node).executeInternal("INSERT INTO " + table + " (k, c, v) VALUES (1, 1, 1) USING TTL 1");
+        Uninterruptibles.sleepUninterruptibly(3, TimeUnit.SECONDS);
+
+        assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table, ConsistencyLevel.QUORUM));
     }
 
     /**
