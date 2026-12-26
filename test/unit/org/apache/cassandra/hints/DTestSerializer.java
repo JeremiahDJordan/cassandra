@@ -26,6 +26,7 @@ import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 // Fake serializer for dtests. Located in hints package to avoid publishing package-private fields.
@@ -51,7 +52,7 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
 
         long hintSize = in.readUnsignedVInt();
         if (hintSize == 0)
-            return new HintMessage(hostId, TableId.deserialize(in));
+            return new HintMessage(hostId, TableId.deserialize(in), ClusterMetadata.current().epoch);
 
         return HintMessage.Serializer.deserializeHint(hostId, hintSize, in, version);
     }
