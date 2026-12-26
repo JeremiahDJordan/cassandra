@@ -2243,7 +2243,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return cached == null || cached instanceof RowCacheSentinel ? null : (CachedPartition)cached;
     }
 
-    private void invalidateCaches()
+    public void invalidateCaches()
     {
         CacheService.instance.invalidateKeyCacheForCf(metadata());
         CacheService.instance.invalidateRowCacheForCf(metadata());
