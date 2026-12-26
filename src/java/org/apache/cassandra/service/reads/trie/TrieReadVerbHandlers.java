@@ -16,10 +16,10 @@
 
 package org.apache.cassandra.service.reads.trie;
 
-import java.nio.ByteBuffer;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
@@ -54,7 +54,6 @@ import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tracing.Tracing;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.NoSpamLogger;
 
@@ -127,8 +126,7 @@ public final class TrieReadVerbHandlers
         {
             try (ReadExecutionController controller = command.executionController(false))
             {
-                response = message.payload.isProjected ? TrieLocalReadExecutor.executeProjected(command, cfs, controller)
-                                                       : TrieLocalReadExecutor.execute(command, cfs, controller);
+                response = TrieLocalReadExecutor.execute(command, cfs, controller, message.payload.responseUse, message.payload.schemaVersion);
             }
         }
         catch (RejectException e)
@@ -240,20 +238,16 @@ public final class TrieReadVerbHandlers
     private static TrieReadResponse emptyResponse(ReadCommand command, TableMetadata metadata)
     {
         if (command.isDigestQuery())
-            return new TrieReadResponse.TrieDigestResponse(TrieSummaryMode.EXACT, false, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+            return new TrieReadResponse.TrieDigestResponse(TrieSummaryMode.EXACT, false, new HashValue128(0L, 0L));
         int flags = TrieReadResponse.FLAG_SUMMARY_IS_EXACT;
         if (command.isSinglePartitionRead())
             flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
         if (command.isReversed())
             flags |= TrieReadResponse.FLAG_REVERSED;
-        ByteBuffer singlePk = command.isSinglePartitionRead()
-                              ? ((SinglePartitionReadCommand) command).partitionKey().getKey()
-                              : null;
         return TrieReadResponse.TrieDataResponse.builder()
                                                 .flags(flags)
                                                 .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(metadata))
                                                 .generations(TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN, 0L)
-                                                .singlePartitionKey(singlePk)
                                                 .build();
     }
 

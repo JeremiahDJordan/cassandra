@@ -17,7 +17,6 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -30,12 +29,15 @@ import javax.annotation.Nullable;
 
 import com.dynatrace.hash4j.hashing.ByteAccess;
 import com.dynatrace.hash4j.hashing.HashStream128;
+import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hashing;
 import com.google.common.base.Predicates;
+import org.agrona.collections.Int2IntHashMap;
 
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
-import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
@@ -57,9 +59,7 @@ import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
-import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
-import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.SharedMessagePayload;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -77,9 +77,14 @@ public abstract class TrieReadResponse implements SharedMessagePayload
     public static final int FLAG_REVERSED = 1 << 1;
     public static final int FLAG_HAS_MORE_DATA = 1 << 2;
     public static final int FLAG_SUMMARY_IS_EXACT = 1 << 3;
-    /// Data responses to SAI `ORDER BY` reads carry one `(score, scoreTimestamp)` pair per CQL result row.
+    /// Data responses to SAI `ORDER BY` reads carry one score per CQL result row.
     public static final int FLAG_HAS_ROW_SCORES = 1 << 4;
-    public static final int KNOWN_FLAGS_MASK = 0x1F;
+    /// The live trie has the static row of a partition.
+    public static final int FLAG_HAS_STATIC_ROW = 1 << 5;
+    /// The replica has the schema that the coordinator sent the version of, so the response doesn't describe its columns. Each
+    /// has the index that it has in the table.
+    public static final int FLAG_SCHEMA_MATCHED = 1 << 6;
+    public static final int KNOWN_FLAGS_MASK = 0x7F;
 
     public static final byte OMITTED_CELL_TOMBSTONE = 0;
     public static final byte OMITTED_EXPIRED_CELL = 1;
@@ -99,7 +104,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
     public abstract boolean hasMoreData();
 
-    public abstract ByteBuffer digest();
+    public abstract HashValue128 digest();
 
     @Override
     public void retain()
@@ -115,9 +120,9 @@ public abstract class TrieReadResponse implements SharedMessagePayload
     {
         public final TrieSummaryMode summaryMode;
         public final boolean hasMoreData;
-        public final ByteBuffer digest;
+        public final HashValue128 digest;
 
-        public TrieDigestResponse(TrieSummaryMode summaryMode, boolean hasMoreData, ByteBuffer digest)
+        public TrieDigestResponse(TrieSummaryMode summaryMode, boolean hasMoreData, HashValue128 digest)
         {
             this.summaryMode = summaryMode;
             this.hasMoreData = hasMoreData;
@@ -143,9 +148,9 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         }
 
         @Override
-        public ByteBuffer digest()
+        public HashValue128 digest()
         {
-            return digest.duplicate();
+            return digest;
         }
     }
 
@@ -214,6 +219,19 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 ByteBufferUtil.writeWithVIntLength(valueBytes != null ? valueBytes : ByteBufferUtil.EMPTY_BYTE_BUFFER, out);
         }
 
+        private long serializedSize(EncodingStats stats)
+        {
+            long size = Serializer.byteArraySize(keyPath)
+                        + 1
+                        + VIntCoding.computeUnsignedVIntSize(timestamp - stats.minTimestamp)
+                        + VIntCoding.computeUnsignedVIntSize(localDeletionTime - stats.minLocalDeletionTime);
+            if (hasTtl())
+                size += VIntCoding.computeUnsignedVIntSize(ttl - stats.minTTL);
+            if (kind == OMITTED_EXPIRED_CELL)
+                size += ByteBufferUtil.serializedSizeWithVIntLength(valueBytes != null ? valueBytes : ByteBufferUtil.EMPTY_BYTE_BUFFER);
+            return size;
+        }
+
         private static OmittedLiveEntry deserialize(EncodingStats stats, DataInputPlus in) throws IOException
         {
             byte[] path = Serializer.readByteArray(in);
@@ -273,6 +291,15 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             Serializer.writeByteArray(path, out);
             if (rangeEnd != null)
                 Serializer.writeByteArray(rangeEnd, out);
+        }
+
+        private long serializedSize(EncodingStats stats)
+        {
+            return 1
+                   + VIntCoding.computeUnsignedVIntSize(deletion.markedForDeleteAt() - stats.minTimestamp)
+                   + VIntCoding.computeUnsignedVIntSize(deletion.localDeletionTime() - stats.minLocalDeletionTime)
+                   + Serializer.byteArraySize(path)
+                   + (rangeEnd != null ? Serializer.byteArraySize(rangeEnd) : 0);
         }
 
         private static ExactDeletion deserialize(EncodingStats stats, DataInputPlus in) throws IOException
@@ -360,9 +387,9 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         public final List<ExactDeletion> exactDeletions;
         public final List<OmittedLiveEntry> exactOmittedEntries;
         public final List<PotentiallyDeletedSpan> spans;
-        /// The serialized form of an exact summary.
+        /// What the times of an exact summary are serialized against.
         @Nullable
-        private volatile byte[] encoded;
+        private volatile EncodingStats encodingStats;
 
         private DeletionSummary(TrieSummaryMode mode,
                                 List<ExactDeletion> exactDeletions,
@@ -394,24 +421,11 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             return exactDeletions.isEmpty() && exactOmittedEntries.isEmpty() && spans.isEmpty();
         }
 
-        private byte[] encoded()
+        private EncodingStats encodingStats()
         {
-            assert mode == TrieSummaryMode.EXACT;
-            byte[] bytes = encoded;
-            if (bytes != null)
-                return bytes;
-            try
-            {
-                return encoded = isEmpty() ? EMPTY_BYTES : encode();
-            }
-            catch (IOException e)
-            {
-                throw new UncheckedIOException(e);
-            }
-        }
-
-        private byte[] encode() throws IOException
-        {
+            EncodingStats stats = encodingStats;
+            if (stats != null)
+                return stats;
             EncodingStats.Collector collector = new EncodingStats.Collector();
             for (int i = 0; i < exactDeletions.size(); i++)
                 collector.update(exactDeletions.get(i).deletion);
@@ -423,70 +437,128 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 if (e.hasTtl())
                     collector.updateTTL(e.ttl);
             }
-            EncodingStats stats = collector.get();
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                EncodingStats.serializer.serialize(stats, out);
-                out.writeUnsignedVInt32(exactDeletions.size());
-                for (int i = 0; i < exactDeletions.size(); i++)
-                    exactDeletions.get(i).serialize(stats, out);
-                out.writeUnsignedVInt32(exactOmittedEntries.size());
-                for (int i = 0; i < exactOmittedEntries.size(); i++)
-                    exactOmittedEntries.get(i).serialize(stats, out);
-                return out.toByteArray();
-            }
+            return encodingStats = collector.get();
         }
 
-        private static DeletionSummary decode(byte[] encoded) throws IOException
+        private void serialize(DataOutputPlus out) throws IOException
         {
-            if (encoded.length == 0)
-                return NONE;
-            try (DataInputBuffer in = new DataInputBuffer(encoded))
+            if (mode == TrieSummaryMode.SUMMARIZED)
             {
-                EncodingStats stats = EncodingStats.serializer.deserialize(in);
-                int deletionCount = in.readUnsignedVInt32();
-                List<ExactDeletion> deletions = new ArrayList<>();
-                for (int i = 0; i < deletionCount; i++)
-                    deletions.add(ExactDeletion.deserialize(stats, in));
-                int omittedCount = in.readUnsignedVInt32();
-                List<OmittedLiveEntry> omitted = new ArrayList<>();
-                for (int i = 0; i < omittedCount; i++)
-                    omitted.add(OmittedLiveEntry.deserialize(stats, in));
-                return exact(deletions, omitted);
+                out.writeUnsignedVInt32(spans.size());
+                for (int i = 0; i < spans.size(); i++)
+                {
+                    PotentiallyDeletedSpan span = spans.get(i);
+                    Serializer.writeByteArray(span.startKey, out);
+                    Serializer.writeByteArray(span.endKey, out);
+                    out.writeVInt(span.maxDeletionOrExpiringTs);
+                    out.writeByte(span.spanFlags);
+                }
+                return;
             }
+
+            out.writeUnsignedVInt32(exactDeletions.size());
+            out.writeUnsignedVInt32(exactOmittedEntries.size());
+            if (isEmpty())
+                return;
+            EncodingStats stats = encodingStats();
+            EncodingStats.serializer.serialize(stats, out);
+            for (int i = 0; i < exactDeletions.size(); i++)
+                exactDeletions.get(i).serialize(stats, out);
+            for (int i = 0; i < exactOmittedEntries.size(); i++)
+                exactOmittedEntries.get(i).serialize(stats, out);
+        }
+
+        private static DeletionSummary deserialize(DataInputPlus in, TrieSummaryMode mode) throws IOException
+        {
+            if (mode == TrieSummaryMode.SUMMARIZED)
+            {
+                int spanCount = in.readUnsignedVInt32();
+                List<PotentiallyDeletedSpan> spans = spanCount == 0 ? Collections.emptyList() : new ArrayList<>();
+                for (int i = 0; i < spanCount; i++)
+                {
+                    byte[] start = Serializer.readByteArray(in);
+                    byte[] end = Serializer.readByteArray(in);
+                    long maxTs = in.readVInt();
+                    byte spanFlags = in.readByte();
+                    spans.add(new PotentiallyDeletedSpan(start, end, maxTs, spanFlags));
+                }
+                return summarized(spans);
+            }
+
+            int deletionCount = in.readUnsignedVInt32();
+            int omittedCount = in.readUnsignedVInt32();
+            if (deletionCount == 0 && omittedCount == 0)
+                return NONE;
+            EncodingStats stats = EncodingStats.serializer.deserialize(in);
+            List<ExactDeletion> deletions = new ArrayList<>();
+            for (int i = 0; i < deletionCount; i++)
+                deletions.add(ExactDeletion.deserialize(stats, in));
+            List<OmittedLiveEntry> omitted = new ArrayList<>();
+            for (int i = 0; i < omittedCount; i++)
+                omitted.add(OmittedLiveEntry.deserialize(stats, in));
+            return exact(deletions, omitted);
+        }
+
+        private long serializedSize()
+        {
+            if (mode == TrieSummaryMode.SUMMARIZED)
+            {
+                long size = VIntCoding.computeUnsignedVIntSize(spans.size());
+                for (int i = 0; i < spans.size(); i++)
+                {
+                    PotentiallyDeletedSpan span = spans.get(i);
+                    size += Serializer.byteArraySize(span.startKey)
+                            + Serializer.byteArraySize(span.endKey)
+                            + TypeSizes.sizeofVInt(span.maxDeletionOrExpiringTs)
+                            + 1;
+                }
+                return size;
+            }
+
+            long size = VIntCoding.computeUnsignedVIntSize(exactDeletions.size()) + VIntCoding.computeUnsignedVIntSize(exactOmittedEntries.size());
+            if (isEmpty())
+                return size;
+            EncodingStats stats = encodingStats();
+            size += EncodingStats.serializer.serializedSize(stats);
+            for (int i = 0; i < exactDeletions.size(); i++)
+                size += exactDeletions.get(i).serializedSize(stats);
+            for (int i = 0; i < exactOmittedEntries.size(); i++)
+                size += exactOmittedEntries.get(i).serializedSize(stats);
+            return size;
         }
     }
 
     public static final class TrieDataResponse extends TrieReadResponse
     {
         public final int flags;
-        public final UUID tableSchemaVersion;
+        /// Null for a response from another node with [#FLAG_SCHEMA_MATCHED].
+        @Nullable
+        private final UUID tableSchemaVersion;
         public final long viewGeneration;
         public final long truncateGeneration;
         public final int rowCount;
         public final long logicalLiveDataSize;
+        /// The key of the partition of a response to a read of one, which is not sent with the response.
         @Nullable
-        public final ByteBuffer singlePartitionKey;
+        private volatile ByteBuffer singlePartitionKey;
         @Nullable
         public final ByteBuffer lastPartitionKey;
         @Nullable
         public final byte[] lastClusteringPath;
         public final List<TruncatedPartition> truncatedPartitions;
         public final EncodingStats liveEncodingStats;
-        public final ByteBuffer[] staticColumnNames;
-        public final int[] staticColumnIndexes;
-        public final ByteBuffer[] regularColumnNames;
-        public final int[] regularColumnIndexes;
+        /// The columns of the live trie and their indexes in it, which are empty with [#FLAG_SCHEMA_MATCHED].
+        private final ByteBuffer[] staticColumnNames;
+        private final int[] staticColumnIndexes;
+        private final ByteBuffer[] regularColumnNames;
+        private final int[] regularColumnIndexes;
         private final RefCountedTrieBuffer liveTrieBuffer;
         public final long liveTrieRootPos;
         public final DeletionSummary deletionSummary;
         /// Exact ordering score of each CQL result row in trie order, set iff [#FLAG_HAS_ROW_SCORES] is set.
         @Nullable
         public final float[] rowScores;
-        /// Write timestamp of the cell each entry of [#rowScores] was computed from.
-        @Nullable
-        public final long[] rowScoreTimestamps;
-        private volatile ByteBuffer cachedDigest;
+        private volatile HashValue128 cachedDigest;
         /// The table, which is not sent with the response.
         @Nullable
         private volatile TableMetadata metadata;
@@ -494,8 +566,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         private TrieDataResponse(Builder b)
         {
             assert ((b.flags & FLAG_HAS_ROW_SCORES) != 0) == (b.rowScores != null);
-            assert (b.rowScores == null) == (b.rowScoreTimestamps == null);
-            assert b.rowScores == null || (b.rowScores.length == b.rowCount && b.rowScoreTimestamps.length == b.rowCount);
+            assert b.rowScores == null || b.rowScores.length == b.rowCount;
             this.flags = b.flags;
             this.tableSchemaVersion = b.tableSchemaVersion;
             this.viewGeneration = b.viewGeneration;
@@ -515,7 +586,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             this.liveTrieRootPos = b.liveTrieRootPos;
             this.deletionSummary = b.deletionSummary;
             this.rowScores = b.rowScores;
-            this.rowScoreTimestamps = b.rowScoreTimestamps;
         }
 
         public static Builder builder()
@@ -523,18 +593,116 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             return new Builder();
         }
 
-        /// Sets the table that the response is of, which must be known to use the live trie if that has [PackedCells].
+        /// Sets the table that the response is of.
         public TrieDataResponse withMetadata(TableMetadata metadata)
         {
             this.metadata = metadata;
             return this;
         }
 
+        /// Sets what is known from the read that this responds to.
+        TrieDataResponse withCommand(ReadCommand command)
+        {
+            if (isSinglePartition())
+                singlePartitionKey = ((SinglePartitionReadCommand) command).partitionKey().getKey();
+            return withMetadata(command.metadata());
+        }
+
+        private TableMetadata metadata()
+        {
+            TableMetadata table = metadata;
+            if (table == null)
+                throw new IllegalStateException("The table of a trie read response is not known");
+            return table;
+        }
+
+        @Nullable
+        public ByteBuffer singlePartitionKey()
+        {
+            return singlePartitionKey;
+        }
+
+        public boolean isSchemaMatched()
+        {
+            return (flags & FLAG_SCHEMA_MATCHED) != 0;
+        }
+
+        /// Whether the live trie can have static rows.
+        public boolean hasStaticRow()
+        {
+            return (flags & FLAG_HAS_STATIC_ROW) != 0;
+        }
+
+        public UUID tableSchemaVersion()
+        {
+            return tableSchemaVersion != null ? tableSchemaVersion : TrieReadMergeResolver.tableSchemaVersion(metadata());
+        }
+
+        /// Whether the replica knows the same columns as `table`.
+        boolean hasSchemaOf(TableMetadata table)
+        {
+            return (isSchemaMatched() && metadata == table) || tableSchemaVersion().equals(TrieReadMergeResolver.tableSchemaVersion(table));
+        }
+
+        /// The index of `column` in the live trie, or -1 if that doesn't have it.
+        int columnIndex(ColumnMetadata column)
+        {
+            if (isSchemaMatched())
+            {
+                RegularAndStaticColumns columns = metadata().regularAndStaticColumns();
+                return Math.max(-1, (column.isStatic() ? columns.statics : columns.regulars).simpleIdx(column));
+            }
+            ByteBuffer[] names = column.isStatic() ? staticColumnNames : regularColumnNames;
+            for (int i = 0; i < names.length; i++)
+            {
+                if (names[i].equals(column.name.bytes))
+                    return (column.isStatic() ? staticColumnIndexes : regularColumnIndexes)[i];
+            }
+            return -1;
+        }
+
+        /// The indexes of the described columns.
+        int[] columnIndexes(boolean isStatic)
+        {
+            return isStatic ? staticColumnIndexes : regularColumnIndexes;
+        }
+
+        /// The index in `table` of the column with the given index in the live trie, or -1 if that has none or `table` doesn't have
+        /// it. Returns null if each has the index that it has in `table`.
+        @Nullable
+        Int2IntHashMap columnIndexRemap(TableMetadata table, boolean isStatic)
+        {
+            if (isSchemaMatched())
+                return null;
+            return isStatic
+                   ? TrieReadMergeResolver.buildColumnIndexRemap(staticColumnNames, staticColumnIndexes, table.regularAndStaticColumns().statics)
+                   : TrieReadMergeResolver.buildColumnIndexRemap(regularColumnNames, regularColumnIndexes, table.regularAndStaticColumns().regulars);
+        }
+
         private ColumnsByIndex columnsByIndex()
         {
-            if (metadata == null)
-                throw new IllegalStateException("The table of a trie read response with packed cells is not known");
-            return ColumnsByIndex.of(metadata, staticColumnNames, staticColumnIndexes, regularColumnNames, regularColumnIndexes);
+            return isSchemaMatched()
+                   ? ColumnsByIndex.of(metadata().regularAndStaticColumns())
+                   : ColumnsByIndex.of(metadata(), staticColumnNames, staticColumnIndexes, regularColumnNames, regularColumnIndexes);
+        }
+
+        /// A builder of a response with the same table and columns.
+        Builder toBuilder()
+        {
+            return builder().flags(flags)
+                            .tableSchemaVersion(tableSchemaVersion)
+                            .generations(viewGeneration, truncateGeneration)
+                            .rowCount(rowCount)
+                            .logicalLiveDataSize(logicalLiveDataSize)
+                            .singlePartitionKey(singlePartitionKey)
+                            .lastRow(lastPartitionKey, lastClusteringPath)
+                            .truncatedPartitions(truncatedPartitions)
+                            .liveEncodingStats(liveEncodingStats)
+                            .staticColumns(staticColumnNames, staticColumnIndexes)
+                            .regularColumns(regularColumnNames, regularColumnIndexes)
+                            .deletionSummary(deletionSummary)
+                            .rowScores(rowScores)
+                            .metadata(metadata);
         }
 
         public static final class Builder
@@ -563,7 +731,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             @Nullable
             private float[] rowScores;
             @Nullable
-            private long[] rowScoreTimestamps;
+            private TableMetadata metadata;
 
             private Builder()
             {
@@ -575,7 +743,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 return this;
             }
 
-            public Builder tableSchemaVersion(UUID tableSchemaVersion)
+            public Builder tableSchemaVersion(@Nullable UUID tableSchemaVersion)
             {
                 this.tableSchemaVersion = tableSchemaVersion;
                 return this;
@@ -659,16 +827,21 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 return this;
             }
 
-            public Builder rowScores(@Nullable float[] rowScores, @Nullable long[] rowScoreTimestamps)
+            public Builder rowScores(@Nullable float[] rowScores)
             {
                 this.rowScores = rowScores;
-                this.rowScoreTimestamps = rowScoreTimestamps;
+                return this;
+            }
+
+            public Builder metadata(@Nullable TableMetadata metadata)
+            {
+                this.metadata = metadata;
                 return this;
             }
 
             public TrieDataResponse build()
             {
-                return new TrieDataResponse(this);
+                return new TrieDataResponse(this).withMetadata(metadata);
             }
         }
 
@@ -763,57 +936,28 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         }
 
         @Override
-        public ByteBuffer digest()
+        public HashValue128 digest()
         {
-            ByteBuffer d = cachedDigest;
+            HashValue128 d = cachedDigest;
             if (d == null)
             {
                 d = computeCanonicalDigest();
                 cachedDigest = d;
             }
-            return d.duplicate();
-        }
-
-        /// Reconstructs a [SerializationHeader] against `metadata` for deserializing [liveTrieBytes].
-        public SerializationHeader liveHeaderFor(TableMetadata metadata)
-        {
-            RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
-            for (int i = 0; i < staticColumnNames.length; i++)
-            {
-                ColumnMetadata col = metadata.getColumn(staticColumnNames[i]);
-                if (col != null && col.isStatic())
-                    builder.add(col);
-            }
-            for (int i = 0; i < regularColumnNames.length; i++)
-            {
-                ColumnMetadata col = metadata.getColumn(regularColumnNames[i]);
-                if (col != null && col.isRegular())
-                    builder.add(col);
-            }
-            return new SerializationHeader(true,
-                                           metadata,
-                                           builder.build(),
-                                           liveEncodingStats);
+            return d;
         }
 
         /// Computes the canonical XXH3-128 digest: the logical live entries, in key order, with absolute timestamps and
         /// TTLs (see [LiveDigestAccumulator]), then the response metadata and, in `EXACT` mode, the logical deletion
         /// markers and omitted live entries. Nothing in it depends on the encoding of [#liveTrieBuffer()], so replicas
         /// holding the same data in different sstables or memtables give the same digest.
-        public ByteBuffer computeCanonicalDigest()
+        public HashValue128 computeCanonicalDigest()
         {
             ByteBuffer buf = liveTrieBuffer();
             LiveDigestAccumulator acc = new LiveDigestAccumulator();
             if (buf.remaining() > 0 && liveTrieRootPos > 0)
                 acc.addAll(buf.duplicate(), liveTrieRootPos, liveEncodingStats, this::columnsByIndex);
-            return acc.finish(tableSchemaVersion,
-                              hasMoreData(),
-                              rowCount,
-                              staticColumnNames,
-                              staticColumnIndexes,
-                              regularColumnNames,
-                              regularColumnIndexes,
-                              deletionSummary);
+            return acc.finish(tableSchemaVersion(), hasMoreData(), rowCount, deletionSummary);
         }
 
         public TrieDigestResponse toDigestResponse()
@@ -995,14 +1139,8 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         }
 
         /// Completes the digest with the response metadata and deletion summary. The accumulator cannot be used after.
-        public ByteBuffer finish(UUID tableSchemaVersion,
-                                 boolean hasMoreData,
-                                 int rowCount,
-                                 ByteBuffer[] staticColumnNames,
-                                 int[] staticColumnIndexes,
-                                 ByteBuffer[] regularColumnNames,
-                                 int[] regularColumnIndexes,
-                                 DeletionSummary deletionSummary)
+        /// The version of the schema stands for the columns and their indexes.
+        public HashValue128 finish(UUID tableSchemaVersion, boolean hasMoreData, int rowCount, DeletionSummary deletionSummary)
         {
             h.putByte((byte) 0xFF);
             h.putLong(tableSchemaVersion.getMostSignificantBits());
@@ -1010,11 +1148,9 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             h.putByte(deletionSummary.mode.code);
             h.putByte((byte) (hasMoreData ? 1 : 0));
             h.putInt(rowCount);
-            updateColumnsDigest(h, staticColumnNames, staticColumnIndexes);
-            updateColumnsDigest(h, regularColumnNames, regularColumnIndexes);
             if (deletionSummary.mode == TrieSummaryMode.EXACT)
                 updateExactDeletionDigest(h, deletionSummary);
-            return ByteBuffer.wrap(h.get().toByteArray());
+            return h.get();
         }
 
         static void putBufferWithLength(HashStream128 h, ByteBuffer buf)
@@ -1023,16 +1159,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             h.putInt(len);
             if (len > 0)
                 h.putBytes(buf, buf.position(), len, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
-        }
-    }
-
-    private static void updateColumnsDigest(HashStream128 h, ByteBuffer[] names, int[] indexes)
-    {
-        h.putInt(names.length);
-        for (int i = 0; i < names.length; i++)
-        {
-            LiveDigestAccumulator.putBufferWithLength(h, names[i]);
-            h.putInt(indexes[i]);
         }
     }
 
@@ -1057,21 +1183,21 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 out.writeByte(1);
                 out.writeByte(d.summaryMode.code);
                 out.writeByte(d.hasMoreData ? 1 : 0);
-                ByteBufferUtil.writeWithVIntLength(d.digest, out);
+                out.writeLong(d.digest.getMostSignificantBits());
+                out.writeLong(d.digest.getLeastSignificantBits());
                 return;
             }
 
             TrieDataResponse data = (TrieDataResponse) response;
             out.writeByte(0);
             out.writeByte(data.flags);
-            UUIDSerializer.serializer.serialize(data.tableSchemaVersion, out, version);
+            if (!data.isSchemaMatched())
+                UUIDSerializer.serializer.serialize(data.tableSchemaVersion, out, version);
             out.writeVInt(data.viewGeneration);
             out.writeVInt(data.truncateGeneration);
             out.writeUnsignedVInt32(data.rowCount);
             out.writeUnsignedVInt(data.logicalLiveDataSize);
 
-            if (data.isSinglePartition())
-                ByteBufferUtil.writeWithVIntLength(data.singlePartitionKey, out);
             if (data.rowCount > 0)
             {
                 if (!data.isSinglePartition())
@@ -1088,8 +1214,11 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             }
 
             EncodingStats.serializer.serialize(data.liveEncodingStats, out);
-            writeColumnList(data.staticColumnNames, data.staticColumnIndexes, out);
-            writeColumnList(data.regularColumnNames, data.regularColumnIndexes, out);
+            if (!data.isSchemaMatched())
+            {
+                writeColumnList(data.staticColumnNames, data.staticColumnIndexes, out);
+                writeColumnList(data.regularColumnNames, data.regularColumnIndexes, out);
+            }
             ByteBuffer liveBuf = data.liveTrieBuffer();
             int liveLen = liveBuf.remaining();
             out.writeUnsignedVInt32(liveLen);
@@ -1099,31 +1228,11 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 out.writeUnsignedVInt(data.liveTrieRootPos);
             }
 
-            DeletionSummary ds = data.deletionSummary;
-            if (ds.mode == TrieSummaryMode.EXACT)
-            {
-                writeByteArray(ds.encoded(), out);
-            }
-            else
-            {
-                out.writeUnsignedVInt32(ds.spans.size());
-                for (int i = 0; i < ds.spans.size(); i++)
-                {
-                    PotentiallyDeletedSpan span = ds.spans.get(i);
-                    writeByteArray(span.startKey, out);
-                    writeByteArray(span.endKey, out);
-                    out.writeVInt(span.maxDeletionOrExpiringTs);
-                    out.writeByte(span.spanFlags);
-                }
-            }
-
+            data.deletionSummary.serialize(out);
             if (data.hasRowScores())
             {
                 for (int i = 0; i < data.rowCount; i++)
-                {
                     out.writeFloat(data.rowScores[i]);
-                    out.writeLong(data.rowScoreTimestamps[i]);
-                }
             }
         }
 
@@ -1135,14 +1244,16 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             {
                 TrieSummaryMode mode = TrieSummaryMode.fromCode(in.readByte());
                 boolean hasMore = in.readByte() != 0;
-                ByteBuffer digest = ByteBufferUtil.readWithVIntLength(in);
-                return new TrieDigestResponse(mode, hasMore, digest);
+                long high = in.readLong();
+                long low = in.readLong();
+                return new TrieDigestResponse(mode, hasMore, new HashValue128(high, low));
             }
 
             int flags = in.readByte() & 0xFF;
             if ((flags & ~KNOWN_FLAGS_MASK) != 0)
                 throw new IOException(String.format("Unknown trie read response flags 0x%02x", flags));
-            UUID schemaVersion = UUIDSerializer.serializer.deserialize(in, version);
+            boolean isSchemaMatched = (flags & FLAG_SCHEMA_MATCHED) != 0;
+            UUID schemaVersion = isSchemaMatched ? null : UUIDSerializer.serializer.deserialize(in, version);
             long viewGen = in.readVInt();
             long truncateGen = in.readVInt();
             int rowCount = in.readUnsignedVInt32();
@@ -1151,7 +1262,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             long logicalLiveDataSize = in.readUnsignedVInt();
 
             boolean singlePart = (flags & FLAG_SINGLE_PARTITION) != 0;
-            ByteBuffer singlePk = singlePart ? ByteBufferUtil.readWithVIntLength(in) : null;
             ByteBuffer lastPk = null;
             byte[] lastCk = null;
             if (rowCount > 0)
@@ -1171,7 +1281,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             }
 
             EncodingStats liveStats = EncodingStats.serializer.deserialize(in);
-            int staticCount = in.readUnsignedVInt32();
+            int staticCount = isSchemaMatched ? 0 : in.readUnsignedVInt32();
             ByteBuffer[] staticNames = new ByteBuffer[staticCount];
             int[] staticIndexes = new int[staticCount];
             for (int i = 0; i < staticCount; i++)
@@ -1179,7 +1289,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 staticNames[i] = ByteBufferUtil.readWithVIntLength(in);
                 staticIndexes[i] = in.readVInt32();
             }
-            int regularCount = in.readUnsignedVInt32();
+            int regularCount = isSchemaMatched ? 0 : in.readUnsignedVInt32();
             ByteBuffer[] regularNames = new ByteBuffer[regularCount];
             int[] regularIndexes = new int[regularCount];
             for (int i = 0; i < regularCount; i++)
@@ -1195,39 +1305,16 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             {
                 long liveTrieRootPos = liveLen > 0 ? in.readUnsignedVInt() : 0L;
 
-                DeletionSummary ds;
-                if ((flags & FLAG_SUMMARY_IS_EXACT) != 0)
-                {
-                    ds = DeletionSummary.decode(readByteArray(in));
-                }
-                else
-                {
-                    int spanCount = in.readUnsignedVInt32();
-                    List<PotentiallyDeletedSpan> spans = spanCount == 0 ? Collections.emptyList() : new ArrayList<>(spanCount);
-                    for (int i = 0; i < spanCount; i++)
-                    {
-                        byte[] start = readByteArray(in);
-                        byte[] end = readByteArray(in);
-                        long maxTs = in.readVInt();
-                        byte spanFlags = in.readByte();
-                        spans.add(new PotentiallyDeletedSpan(start, end, maxTs, spanFlags));
-                    }
-                    ds = DeletionSummary.summarized(spans);
-                }
+                DeletionSummary ds = DeletionSummary.deserialize(in, (flags & FLAG_SUMMARY_IS_EXACT) != 0 ? TrieSummaryMode.EXACT : TrieSummaryMode.SUMMARIZED);
 
                 float[] scores = null;
-                long[] scoreTimestamps = null;
                 if ((flags & FLAG_HAS_ROW_SCORES) != 0)
                 {
                     if (rowCount > liveLen)
                         throw new IOException("Trie read response row count " + rowCount + " exceeds live trie length " + liveLen);
                     scores = new float[rowCount];
-                    scoreTimestamps = new long[rowCount];
                     for (int i = 0; i < rowCount; i++)
-                    {
                         scores[i] = in.readFloat();
-                        scoreTimestamps[i] = in.readLong();
-                    }
                 }
 
                 TrieDataResponse rsp = TrieDataResponse.builder()
@@ -1236,7 +1323,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                                                        .generations(viewGen, truncateGen)
                                                        .rowCount(rowCount)
                                                        .logicalLiveDataSize(logicalLiveDataSize)
-                                                       .singlePartitionKey(singlePk)
                                                        .lastRow(lastPk, lastCk)
                                                        .truncatedPartitions(truncParts)
                                                        .liveEncodingStats(liveStats)
@@ -1244,7 +1330,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                                                        .regularColumns(regularNames, regularIndexes)
                                                        .liveTrie(liveTrieBuf, liveTrieRootPos)
                                                        .deletionSummary(ds)
-                                                       .rowScores(scores, scoreTimestamps)
+                                                       .rowScores(scores)
                                                        .build();
                 built = true;
                 return rsp;
@@ -1261,20 +1347,17 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         {
             if (response.isDigestResponse())
             {
-                TrieDigestResponse d = (TrieDigestResponse) response;
-                return 3L + ByteBufferUtil.serializedSizeWithVIntLength(d.digest);
+                return 3L + 2 * TypeSizes.LONG_SIZE;
             }
 
             TrieDataResponse data = (TrieDataResponse) response;
             long size = 2L
-                        + UUIDSerializer.serializer.serializedSize(data.tableSchemaVersion, version)
+                        + (data.isSchemaMatched() ? 0 : UUIDSerializer.serializer.serializedSize(data.tableSchemaVersion, version))
                         + TypeSizes.sizeofVInt(data.viewGeneration)
                         + TypeSizes.sizeofVInt(data.truncateGeneration)
                         + VIntCoding.computeUnsignedVIntSize(data.rowCount)
                         + VIntCoding.computeUnsignedVIntSize(data.logicalLiveDataSize);
 
-            if (data.isSinglePartition())
-                size += ByteBufferUtil.serializedSizeWithVIntLength(data.singlePartitionKey);
             if (data.rowCount > 0)
             {
                 if (!data.isSinglePartition())
@@ -1291,32 +1374,19 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             }
 
             size += EncodingStats.serializer.serializedSize(data.liveEncodingStats);
-            size += columnListSize(data.staticColumnNames, data.staticColumnIndexes);
-            size += columnListSize(data.regularColumnNames, data.regularColumnIndexes);
+            if (!data.isSchemaMatched())
+            {
+                size += columnListSize(data.staticColumnNames, data.staticColumnIndexes);
+                size += columnListSize(data.regularColumnNames, data.regularColumnIndexes);
+            }
             int liveLen = data.liveTrieLength();
             size += VIntCoding.computeUnsignedVIntSize(liveLen) + liveLen;
             if (liveLen > 0)
                 size += VIntCoding.computeUnsignedVIntSize(data.liveTrieRootPos);
 
-            DeletionSummary ds = data.deletionSummary;
-            if (ds.mode == TrieSummaryMode.EXACT)
-            {
-                size += byteArraySize(ds.encoded());
-            }
-            else
-            {
-                size += VIntCoding.computeUnsignedVIntSize(ds.spans.size());
-                for (int i = 0; i < ds.spans.size(); i++)
-                {
-                    PotentiallyDeletedSpan span = ds.spans.get(i);
-                    size += byteArraySize(span.startKey);
-                    size += byteArraySize(span.endKey);
-                    size += TypeSizes.sizeofVInt(span.maxDeletionOrExpiringTs);
-                    size += 1L;
-                }
-            }
+            size += data.deletionSummary.serializedSize();
             if (data.hasRowScores())
-                size += (long) data.rowCount * (TypeSizes.FLOAT_SIZE + TypeSizes.LONG_SIZE);
+                size += (long) data.rowCount * TypeSizes.FLOAT_SIZE;
             return size;
         }
 

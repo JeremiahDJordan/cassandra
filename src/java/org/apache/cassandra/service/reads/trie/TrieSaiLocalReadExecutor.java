@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
@@ -78,7 +79,8 @@ final class TrieSaiLocalReadExecutor
                            ColumnFamilyStore cfs,
                            ReadExecutionController controller,
                            ColumnFamilyStore.ViewFragment view,
-                           Iterable<ColumnMetadata> inspectedColumns)
+                           Iterable<ColumnMetadata> inspectedColumns,
+                           UUID schemaVersion)
         {
             this.command = command;
             this.metadata = cfs.metadata();
@@ -88,7 +90,7 @@ final class TrieSaiLocalReadExecutor
             this.ctx = new TrieLocalReadExecutor.ExecutionContext(command, cfs, controller, metadata,
                                                                   TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
                                                                   cfs.getTrieTruncateGeneration(),
-                                                                  singlePartition, key, null, view, null, false, false, TrieReadRequest.ResponseUse.MERGED);
+                                                                  singlePartition, key, null, view, null, false, false, TrieReadCommand.ResponseUse.MERGED, schemaVersion);
             this.inspectedStatics = new boolean[ctx.staticByIdx.length];
             this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
             for (ColumnMetadata column : inspectedColumns)
@@ -167,7 +169,6 @@ final class TrieSaiLocalReadExecutor
         }
 
         TrieReadResponse.TrieDataResponse buildResponse(@Nullable float[] rowScores,
-                                                        @Nullable long[] rowScoreTimestamps,
                                                         boolean complete,
                                                         @Nullable DecoratedKey lastKey,
                                                         @Nullable byte[] lastClustering)
@@ -190,7 +191,7 @@ final class TrieSaiLocalReadExecutor
                         }
                     }
                 }
-                return ctx.buildDataResponse(rowScores, rowScoreTimestamps);
+                return ctx.buildDataResponse(rowScores);
             }
             finally
             {

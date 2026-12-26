@@ -568,18 +568,15 @@ public final class TrieReadPlan
         }
     }
 
-    /// Plans the read of a page of a partition whose rows are counted for `SELECT count(*)`, or returns null if native reads
-    /// cannot count them.
-    ///
-    /// @param paging what the count of the previous page returned to continue with, or null for the first page
+    /// Plans the read of a partition whose rows are counted for `SELECT count(*)`, or returns null if native reads cannot count
+    /// them. The plan has the read of the first page (see [#planCountAfter]).
     @Nullable
-    static NativePlan planCount(TableMetadata table,
-                                Selection selection,
-                                StatementRestrictions restrictions,
-                                ReadQuery query,
-                                QueryState state,
-                                QueryOptions options,
-                                @Nullable PagingState paging)
+    public static NativePlan planCount(TableMetadata table,
+                                       Selection selection,
+                                       StatementRestrictions restrictions,
+                                       ReadQuery query,
+                                       QueryState state,
+                                       QueryOptions options)
     {
         ConsistencyLevel cl = options.getConsistency();
         if (!DatabaseDescriptor.isTrieReadPathEnabled() || cl.isSerialConsistency() || options.getPagingState() != null)
@@ -600,12 +597,39 @@ public final class TrieReadPlan
         try
         {
             List<SinglePartitionPlan> plans = planNativeSinglePartitionGroup(group, table, query.limits(), limits, pageSize, DataLimits.NO_LIMIT,
-                                                                             DataLimits.NO_LIMIT, paging, cl);
+                                                                             DataLimits.NO_LIMIT, null, cl);
             if (plans == null)
                 return null;
             return new NativePlan(NativeMode.COUNT, table, selection, restrictions, query, state, options, cl, null, false,
-                                  true, true, pageSize, paging, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT,
+                                  true, true, pageSize, null, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT,
                                   query.limits(), limits, null, null, List.of(plans.get(0).countingRows()), null, null);
+        }
+        catch (UnavailableException e)
+        {
+            return null;
+        }
+    }
+
+    /// Plans the read of the page of a count that comes after the row with the given clustering, or returns null if native reads
+    /// cannot count it.
+    @Nullable
+    static SinglePartitionPlan planCountAfter(NativePlan plan, Clustering<?> last)
+    {
+        SinglePartitionReadCommand command = ((SinglePartitionReadCommand.Group) plan.query).queries.get(0);
+        DataLimits limits = plan.query.limits().forPaging(plan.pageSize, command.partitionKey().getKey(), DataLimits.NO_LIMIT);
+        SinglePartitionReadCommand page = SinglePartitionReadCommand.create(plan.table,
+                                                                            command.nowInSec(),
+                                                                            command.columnFilter(),
+                                                                            command.rowFilter(),
+                                                                            limits,
+                                                                            command.partitionKey(),
+                                                                            command.clusteringIndexFilter().forPaging(plan.table.comparator, last, false));
+        if (command.isTrackingWarnings())
+            page.trackWarnings();
+        try
+        {
+            SinglePartitionPlan next = planSinglePartition(page, plan.consistencyLevel);
+            return next == null ? null : next.countingRows();
         }
         catch (UnavailableException e)
         {

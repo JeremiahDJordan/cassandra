@@ -33,6 +33,7 @@ import java.util.Random;
 import java.util.TreeSet;
 import java.util.UUID;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -106,7 +107,7 @@ import org.apache.cassandra.metrics.LatencyMetrics;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -303,7 +304,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
         long viewGen = step1Rsp.viewGeneration;
         long truncGen = step1Rsp.truncateGeneration;
-        UUID schemaVer = step1Rsp.tableSchemaVersion;
+        UUID schemaVer = step1Rsp.tableSchemaVersion();
 
         ByteBuffer pkBuf = Int32Type.instance.decompose(1);
         byte[] ck15 = clusteringBytes(meta, 15);
@@ -518,7 +519,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         int vIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().regulars).getValue(vCol.name);
         TrieDeletionCheckRequest req = new TrieDeletionCheckRequest(
             meta.id,
-            rsp.tableSchemaVersion,
+            rsp.tableSchemaVersion(),
             rsp.viewGeneration,
             rsp.truncateGeneration,
             now,
@@ -740,7 +741,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         };
 
         // All in the memtable.
-        ByteBuffer[] expected = new ByteBuffer[commands.length];
+        HashValue128[] expected = new HashValue128[commands.length];
         for (int i = 0; i < commands.length; i++)
             expected[i] = checkedDigest(commands[i], cfs);
 
@@ -786,7 +787,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         // The same live entries encoded against other stats.
         EncodingStats otherStats = new EncodingStats(1, 1, 0);
         OnDiskTrie<Object> live = OnDiskTrie.open(rsp.liveTrieBuffer(),
-                                                  new TrieTableSerDe.ContentSerDe(rsp.liveHeaderFor(meta)),
+                                                  new TrieTableSerDe.ContentSerDe(new SerializationHeader(false, meta, meta.regularAndStaticColumns(), rsp.liveEncodingStats)),
                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                   false,
                                                   rsp.liveTrieRootPos);
@@ -800,21 +801,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
         assertFalse(Arrays.equals(rsp.liveTrieBytesCopy(), otherBytes));
 
-        TrieReadResponse.TrieDataResponse other = TrieReadResponse.TrieDataResponse.builder()
-            .flags(rsp.flags)
-            .tableSchemaVersion(rsp.tableSchemaVersion)
-            .generations(rsp.viewGeneration, rsp.truncateGeneration)
-            .rowCount(rsp.rowCount)
-            .logicalLiveDataSize(rsp.logicalLiveDataSize)
-            .singlePartitionKey(rsp.singlePartitionKey)
-            .lastRow(rsp.lastPartitionKey, rsp.lastClusteringPath)
-            .truncatedPartitions(rsp.truncatedPartitions)
-            .liveEncodingStats(otherStats)
-            .staticColumns(rsp.staticColumnNames, rsp.staticColumnIndexes)
-            .regularColumns(rsp.regularColumnNames, rsp.regularColumnIndexes)
-            .liveTrie(otherBytes, otherRoot)
-            .deletionSummary(rsp.deletionSummary)
-            .build();
+        TrieReadResponse.TrieDataResponse other = rsp.toBuilder().liveEncodingStats(otherStats).liveTrie(otherBytes, otherRoot).build();
         assertEquals(rsp.digest(), other.digest());
     }
 
@@ -1229,24 +1216,23 @@ public class TrieLocalReadExecutorTest extends CQLTester
     {
         try (ReadExecutionController controller = cmd.executionController(false))
         {
-            switch (use)
-            {
-                case SINGLE:
-                    return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller);
-                case COMPARED:
-                    return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeProjected(cmd, cfs, controller);
-                default:
-                    return TrieLocalReadExecutor.executeData(cmd, cfs, controller);
-            }
+            if (use == ResponseUse.MERGED)
+                return TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+            return (TrieReadResponse.TrieDataResponse) execute(cmd, cfs, controller, use);
         }
     }
 
-    private static ByteBuffer projectedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
+    private static TrieReadResponse execute(ReadCommand cmd, ColumnFamilyStore cfs, ReadExecutionController controller, ResponseUse use)
+    {
+        return TrieLocalReadExecutor.execute(cmd, cfs, controller, use, TrieReadMergeResolver.tableSchemaVersion(cmd.metadata()));
+    }
+
+    private static HashValue128 projectedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
     {
         ReadCommand digestCmd = cmd.copyAsDigestQuery(ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()));
         try (ReadExecutionController controller = digestCmd.executionController(false))
         {
-            TrieReadResponse response = TrieLocalReadExecutor.executeProjected(digestCmd, cfs, controller);
+            TrieReadResponse response = execute(digestCmd, cfs, controller, ResponseUse.COMPARED);
             assertTrue(response.isDigestResponse());
             return response.digest();
         }
@@ -1371,7 +1357,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                         new ClusteringIndexSliceFilter(Slices.ALL, false),
                                                         new ClusteringIndexSliceFilter(Slices.ALL, true)))
             {
-                ByteBuffer[] digests = new ByteBuffer[2];
+                HashValue128[] digests = new HashValue128[2];
                 for (int pk = 0; pk < 2; pk++)
                     digests[pk] = projectedDigest(SinglePartitionReadCommand.create(meta, nowInSec + secondsLater, columns, RowFilter.none(), DataLimits.NONE,
                                                                                     meta.partitioner.decorateKey(ByteBufferUtil.bytes(pk)), filter), cfs);
@@ -1760,7 +1746,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                                                    new ClusteringIndexSliceFilter(Slices.ALL, false));
             try (ReadExecutionController controller = command.executionController(false))
             {
-                TrieReadResponse.TrieDataResponse response = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForCount(command, cfs, controller);
+                TrieReadResponse.TrieDataResponse response = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, ResponseUse.COUNT);
                 assertEquals(0, response.liveTrieLength());
                 if (response.hasMoreData())
                     assertTrue("" + response.rowCount, bytesLimit == 1024 && response.rowCount >= 5 && response.rowCount <= 10);
@@ -1775,7 +1761,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         TrieReadResponse.TrieDataResponse response;
         try (ReadExecutionController controller = command.executionController(false))
         {
-            response = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(command, cfs, controller);
+            response = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, ResponseUse.SINGLE);
         }
         List<String> rows = new ArrayList<>();
         try (PartitionIterator partitions = TrieReadResult.single(command, cfs.metadata(), response).toPartitionIterator();
@@ -2203,7 +2189,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             byte[] lastClustering = rsp.lastClusteringPath != null
                                     ? rsp.lastClusteringPath
                                     : rsp.readLastClusteringPath(cfs.getPartitioner());
-            rows.add("rows=" + rsp.rowCount + " more=" + rsp.hasMoreData() + " digest=" + ByteBufferUtil.bytesToHex(rsp.digest())
+            rows.add("rows=" + rsp.rowCount + " more=" + rsp.hasMoreData() + " digest=" + rsp.digest()
                      + " last=" + Arrays.toString(lastClustering));
             try (PartitionIterator pi = TrieReadResult.single(cmd, cfs.metadata(), rsp).toPartitionIterator())
             {
@@ -2339,7 +2325,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                              "SELECT s1, b FROM %s WHERE pk = 1 ORDER BY ck DESC LIMIT 3",
                              "SELECT * FROM %s" };
         ReadCommand[] commands = new ReadCommand[queries.length];
-        ByteBuffer[] digests = new ByteBuffer[queries.length];
+        HashValue128[] digests = new HashValue128[queries.length];
         List<List<String>> rows = new ArrayList<>();
         for (int i = 0; i < queries.length; i++)
         {
@@ -2358,14 +2344,14 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
-    private static void assertDigests(ReadCommand[] commands, ColumnFamilyStore cfs, ByteBuffer[] expected)
+    private static void assertDigests(ReadCommand[] commands, ColumnFamilyStore cfs, HashValue128[] expected)
     {
         for (int i = 0; i < commands.length; i++)
             assertEquals("Digest of command " + i, expected[i], checkedDigest(commands[i], cfs));
     }
 
     /// Returns the digest of the data response to `cmd`, checking that a digest query gets the same.
-    private static ByteBuffer checkedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
+    private static HashValue128 checkedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
     {
         TrieReadResponse.TrieDataResponse data;
         try (ReadExecutionController controller = cmd.executionController(false))
@@ -2511,7 +2497,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                             new ClusteringIndexSliceFilter(Slices.ALL, false));
 
         long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
-        ByteBuffer firstDigest = null;
+        HashValue128 firstDigest = null;
         for (int i = 0; i < 20; i++)
         {
             TrieReadResponse.TrieDataResponse rsp;
@@ -2523,8 +2509,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             {
                 assertTrue(rsp.liveTrieBuffer().isDirect());
                 assertEquals(40, rsp.rowCount);
-                ByteBuffer d = rsp.digest();
-                assertEquals(16, d.remaining());
+                HashValue128 d = rsp.digest();
                 if (firstDigest == null)
                     firstDigest = d;
                 else

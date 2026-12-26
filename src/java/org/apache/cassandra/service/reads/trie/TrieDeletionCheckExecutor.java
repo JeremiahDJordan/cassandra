@@ -97,9 +97,9 @@ public final class TrieDeletionCheckExecutor
         if (request.candidates.isEmpty())
             return TrieDeletionCheckResponse.ok(new ArrayList<>(0));
 
-        Int2IntHashMap staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
+        Int2IntHashMap staticMap = request.isSchemaMatched() ? null : TrieReadMergeResolver.buildColumnIndexRemap(
             request.staticColumnNames, request.staticColumnIndexes, currentMeta.regularAndStaticColumns().statics);
-        Int2IntHashMap regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
+        Int2IntHashMap regularMap = request.isSchemaMatched() ? null : TrieReadMergeResolver.buildColumnIndexRemap(
             request.regularColumnNames, request.regularColumnIndexes, currentMeta.regularAndStaticColumns().regulars);
 
         List<TrieDeletionCheckResponse.Result> results = new ArrayList<>();

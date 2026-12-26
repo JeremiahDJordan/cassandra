@@ -36,7 +36,6 @@ import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
-import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
@@ -66,6 +65,7 @@ import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.thresholds.WarningContext;
 import org.apache.cassandra.service.reads.thresholds.WarningsSnapshot;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
@@ -87,19 +87,6 @@ final class TrieReadRequest
         Collections.singletonList(MessageFlag.CALL_BACK_ON_FAILURE);
     private static final List<MessageFlag> READ_FLAGS_WITH_WARNINGS =
         Collections.unmodifiableList(Arrays.asList(MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_WARNINGS));
-
-    /// What the responses are used for.
-    enum ResponseUse
-    {
-        /// They are merged, or compared and then merged if they differ.
-        MERGED,
-        /// They are only compared, so they are projected (see [TrieReadCommand#isProjected]). If they differ, others are read.
-        COMPARED,
-        /// The first one is used as it is.
-        SINGLE,
-        /// Like `SINGLE`, but only the number of rows is used and what a further read needs to continue after them.
-        COUNT
-    }
 
     enum SpeculationMode
     {
@@ -494,9 +481,8 @@ final class TrieReadRequest
         }
 
         List<MessageFlag> flags = cmd.isTrackingWarnings() ? READ_FLAGS_WITH_WARNINGS : READ_FLAGS_BASE;
-        boolean isProjected = isProjected()
-                              || (responseUse != ResponseUse.MERGED && TrieReadEligibility.isProjected(baseCommand));
-        Message<TrieReadCommand> msg = Message.outWithFlags(verb, new TrieReadCommand(cmd, isProjected), requestTime, flags);
+        TrieReadCommand request = new TrieReadCommand(cmd, responseUse, TrieReadMergeResolver.tableSchemaVersion(baseCommand.metadata()));
+        Message<TrieReadCommand> msg = Message.outWithFlags(verb, request, requestTime, flags);
         if (cmd instanceof PartitionRangeReadCommand)
             msg = ((PartitionRangeReadCommand) cmd).addReplicatedRanges(msg);
         MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new ReadRequestCallback<TrieReadResponse>()
@@ -629,7 +615,10 @@ final class TrieReadRequest
         results[slot] = rsp;
         received++;
         if (!rsp.isDigestResponse())
+        {
+            ((TrieReadResponse.TrieDataResponse) rsp).withCommand(baseCommand);
             dataReceived++;
+        }
         notifyAll();
         return true;
     }
@@ -674,20 +663,7 @@ final class TrieReadRequest
         {
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                switch (responseUse)
-                {
-                    case COUNT:
-                        response = TrieLocalReadExecutor.executeForCount((SinglePartitionReadCommand) cmd, cfs, controller);
-                        break;
-                    case SINGLE:
-                        response = TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller);
-                        break;
-                    case COMPARED:
-                        response = TrieLocalReadExecutor.executeProjected(cmd, cfs, controller);
-                        break;
-                    default:
-                        response = TrieLocalReadExecutor.execute(cmd, cfs, controller);
-                }
+                response = TrieLocalReadExecutor.execute(cmd, cfs, controller, responseUse, TrieReadMergeResolver.tableSchemaVersion(cmd.metadata()));
             }
             return response;
         }

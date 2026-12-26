@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Function;
@@ -86,7 +87,8 @@ public final class TrieSaiReadExecutor
 
     public static TrieReadResponse.TrieDataResponse executeData(ReadCommand command,
                                                                 ColumnFamilyStore cfs,
-                                                                ReadExecutionController executionController)
+                                                                ReadExecutionController executionController,
+                                                                UUID schemaVersion)
     {
         StorageAttachedIndexQueryPlan indexQueryPlan = (StorageAttachedIndexQueryPlan) command.indexQueryPlan();
         cfs.indexManager.checkQueryability(indexQueryPlan);
@@ -96,9 +98,9 @@ public final class TrieSaiReadExecutor
         try
         {
             if (query.ordering() != null)
-                response = new OrderedRead(query, cfs, executionController).execute();
+                response = new OrderedRead(query, cfs, executionController, schemaVersion).execute();
             else
-                response = new FilteredRead(query, cfs, executionController).execute();
+                response = new FilteredRead(query, cfs, executionController, schemaVersion).execute();
             query.queryContext().addRowsReturned(response.rowCount);
             finished = true;
             query.finish();
@@ -142,19 +144,21 @@ public final class TrieSaiReadExecutor
         final ColumnFamilyStore cfs;
         final TableMetadata metadata;
         final ReadExecutionController executionController;
+        final UUID schemaVersion;
         final QueryContext queryContext;
         final FilterTree filterTree;
         final long nowInSec;
         @Nullable
         final ColumnMetadata orderOnlySortColumn;
 
-        Read(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
+        Read(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, UUID schemaVersion)
         {
             this.query = query;
             this.command = query.command();
             this.cfs = cfs;
             this.metadata = cfs.metadata();
             this.executionController = executionController;
+            this.schemaVersion = schemaVersion;
             this.queryContext = query.queryContext();
             this.filterTree = query.filterTree();
             this.nowInSec = command.nowInSec();
@@ -215,9 +219,9 @@ public final class TrieSaiReadExecutor
         @Nullable
         private PrimaryKey lastKey;
 
-        FilteredRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
+        FilteredRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, UUID schemaVersion)
         {
-            super(query, cfs, executionController);
+            super(query, cfs, executionController, schemaVersion);
             this.keys = query.keys();
             this.keyRanges = query.keyRanges();
         }
@@ -233,7 +237,7 @@ public final class TrieSaiReadExecutor
             {
                 try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(select);
                      TrieSaiLocalReadExecutor.IndexedReadSession session =
-                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command)))
+                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command), schemaVersion))
                 {
                     if (command.isTopK())
                     {
@@ -250,7 +254,7 @@ public final class TrieSaiReadExecutor
                         readPartition(session, partitionKeys);
                         queryContext.checkpoint();
                     }
-                    response = session.buildResponse(null, null, false, null, null);
+                    response = session.buildResponse(null, false, null, null);
                     return response;
                 }
             }
@@ -424,7 +428,7 @@ public final class TrieSaiReadExecutor
                         }
                         ByteBuffer value = cell.buffer();
                         float score = orderer.isANN() ? orderer.score(value) : 0f;
-                        Scored candidate = new Scored(key, clustering, value, score, cell.timestamp());
+                        Scored candidate = new Scored(key, clustering, value, score);
                         if (limit <= 0)
                             continue;
                         if (topK.size() < limit)
@@ -464,7 +468,7 @@ public final class TrieSaiReadExecutor
                 {
                     if (partition.emit(rowFilter) > 0)
                     {
-                        scores.add(session, s.score, s.timestamp);
+                        scores.add(session, s.score);
                         if (returnedPartitions.add(s.key))
                             queryContext.addPartitionsReturned(1);
                     }
@@ -480,15 +484,13 @@ public final class TrieSaiReadExecutor
         final Clustering<?> clustering;
         final ByteBuffer value;
         final float score;
-        final long timestamp;
 
-        Scored(DecoratedKey key, Clustering<?> clustering, ByteBuffer value, float score, long timestamp)
+        Scored(DecoratedKey key, Clustering<?> clustering, ByteBuffer value, float score)
         {
             this.key = key;
             this.clustering = clustering;
             this.value = value;
             this.score = score;
-            this.timestamp = timestamp;
         }
     }
 
@@ -504,9 +506,9 @@ public final class TrieSaiReadExecutor
         private final HashSet<DecoratedKey> returnedPartitions = new HashSet<>();
         private final int limit;
 
-        OrderedRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
+        OrderedRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, UUID schemaVersion)
         {
-            super(query, cfs, executionController);
+            super(query, cfs, executionController, schemaVersion);
             this.orderer = query.ordering();
             this.sortColumn = orderer.context.getDefinition();
             if (!sortColumn.isRegular())
@@ -526,7 +528,7 @@ public final class TrieSaiReadExecutor
             try
             {
                 try (TrieSaiLocalReadExecutor.IndexedReadSession session =
-                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected))
+                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected, schemaVersion))
                 {
                     ScoreCollector scores = new ScoreCollector(orderer.isANN() || orderer.isBM25());
                     int matched = 0;
@@ -753,7 +755,7 @@ public final class TrieSaiReadExecutor
                 processedKeys.add(key);
                 if (partition.emitCollectedOrFallback(row, namesFilter(metadata, row.clustering, false)) > 0)
                 {
-                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                    scores.add(session, exactScore(validKey, cell));
                     if (returnedPartitions.add(partitionKey))
                         queryContext.addPartitionsReturned(1);
                     return 1;
@@ -792,7 +794,7 @@ public final class TrieSaiReadExecutor
                 processedKeys.add(rowKey);
                 if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
                 {
-                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                    scores.add(session, exactScore(validKey, cell));
                     if (returnedPartitions.add(partitionKey))
                         queryContext.addPartitionsReturned(1);
                     emittedCount++;
@@ -856,7 +858,7 @@ public final class TrieSaiReadExecutor
     private static final class ScoreCollector
     {
         private final boolean hasScores;
-        private final TreeMap<byte[], long[]> byPath = new TreeMap<>(UNSIGNED);
+        private final TreeMap<byte[], Float> byPath = new TreeMap<>(UNSIGNED);
         @Nullable
         private DecoratedKey lastKey;
         @Nullable
@@ -875,12 +877,12 @@ public final class TrieSaiReadExecutor
             return size;
         }
 
-        void add(TrieSaiLocalReadExecutor.IndexedReadSession session, float score, long timestamp)
+        void add(TrieSaiLocalReadExecutor.IndexedReadSession session, float score)
         {
             size++;
             byte[] path = session.lastEmittedPath();
             if (hasScores)
-                byPath.put(path, new long[]{ Float.floatToRawIntBits(score), timestamp });
+                byPath.put(path, score);
             if (lastPath == null || UNSIGNED.compare(path, lastPath) > 0)
             {
                 lastPath = path;
@@ -892,21 +894,15 @@ public final class TrieSaiReadExecutor
         TrieReadResponse.TrieDataResponse buildResponse(TrieSaiLocalReadExecutor.IndexedReadSession session)
         {
             float[] scores = null;
-            long[] timestamps = null;
             if (hasScores)
             {
                 scores = new float[byPath.size()];
-                timestamps = new long[byPath.size()];
                 int i = 0;
-                for (long[] entry : byPath.values())
-                {
-                    scores[i] = Float.intBitsToFloat((int) entry[0]);
-                    timestamps[i] = entry[1];
-                    i++;
-                }
+                for (float score : byPath.values())
+                    scores[i++] = score;
                 assert i == session.rowCount() : "Scored " + i + " rows but emitted " + session.rowCount() + " for " + Arrays.toString(scores);
             }
-            return session.buildResponse(scores, timestamps, true, lastKey, lastClustering);
+            return session.buildResponse(scores, true, lastKey, lastClustering);
         }
     }
 }

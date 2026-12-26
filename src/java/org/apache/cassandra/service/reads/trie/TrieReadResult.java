@@ -264,13 +264,13 @@ public final class TrieReadResult implements AutoCloseable
             Columns regularColumns = metadata.regularAndStaticColumns().regulars;
             this.statics = new RowDecoder(metadata,
                                           staticColumns,
-                                          TrieReadMergeResolver.buildColumnIndexRemap(segment.staticColumnNames, segment.staticColumnIndexes, staticColumns),
+                                          segment.columnIndexRemap(metadata, true),
                                           false);
             this.regulars = new RowDecoder(metadata,
                                            regularColumns,
-                                           TrieReadMergeResolver.buildColumnIndexRemap(segment.regularColumnNames, segment.regularColumnIndexes, regularColumns),
+                                           segment.columnIndexRemap(metadata, false),
                                            reversed);
-            this.singleKey = segment.isSinglePartition() ? metadata.partitioner.decorateKey(segment.singlePartitionKey) : null;
+            this.singleKey = segment.isSinglePartition() ? metadata.partitioner.decorateKey(segment.singlePartitionKey()) : null;
             this.partitions = singleKey == null ? new Walk(trie.cursor(Direction.FORWARD)) : null;
         }
 

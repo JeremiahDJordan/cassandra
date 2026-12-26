@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -35,7 +34,6 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
-import org.apache.cassandra.cql3.selection.Selection;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -50,10 +48,6 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.OnDiskCursor;
-import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
@@ -76,7 +70,6 @@ import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
-import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
@@ -161,8 +154,20 @@ public final class TrieNativeReadExecutor
                     rowOrder = topK == null ? null : topK.rowOrder();
                     break;
                 }
-                case SINGLE_PARTITION_GROUP:
                 case COUNT:
+                {
+                    long count = countRows(plan, requestTime, readTracker);
+                    if (count < 0)
+                    {
+                        fellBack = true;
+                        return null;
+                    }
+                    recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+                    ResultSet result = new ResultSet(plan.selection.getResultMetadata().copy());
+                    result.addRow(Collections.singletonList(LongType.instance.decompose(count)));
+                    return new ResultMessage.Rows(result);
+                }
+                case SINGLE_PARTITION_GROUP:
                     rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
                     break;
                 case RANGE:
@@ -179,23 +184,16 @@ public final class TrieNativeReadExecutor
             }
 
             // Guard against lagging-replica pre-drop cells when coordinator has dropped columns: require schema match.
-            UUID coordSchemaVer = TrieReadMergeResolver.tableSchemaVersion(table);
             if (!table.droppedColumns.isEmpty())
             {
                 for (int i = 0; i < rawSegments.size(); i++)
                 {
-                    if (!coordSchemaVer.equals(rawSegments.get(i).tableSchemaVersion))
+                    if (!rawSegments.get(i).hasSchemaOf(table))
                     {
                         fellBack = true;
                         return null;
                     }
                 }
-            }
-
-            if (plan.mode == TrieReadPlan.NativeMode.COUNT)
-            {
-                recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
-                return countResult(plan, rawSegments.get(0));
             }
 
             if (readTracker != QueryInfoTracker.ReadTracker.NOOP)
@@ -372,54 +370,50 @@ public final class TrieNativeReadExecutor
         }
     }
 
-    /// Counts the rows of the partition that `query` reads, in pages like [AggregationQueryPager]. The replicas don't return the
-    /// rows if a single one is read. Returns null if the query has to be executed in another way.
-    @Nullable
-    public static ResultMessage.Rows executeCount(TableMetadata table,
-                                                  Selection selection,
-                                                  StatementRestrictions restrictions,
-                                                  ReadQuery query,
-                                                  QueryState state,
-                                                  QueryOptions options,
-                                                  Dispatcher.RequestTime requestTime)
+    /// Counts the rows of a partition in pages like [AggregationQueryPager]. The replicas don't return the rows if a single one is
+    /// read. Returns -1 if the query has to be executed in another way.
+    private static long countRows(TrieReadPlan.NativePlan plan,
+                                  Dispatcher.RequestTime requestTime,
+                                  QueryInfoTracker.ReadTracker readTracker)
     {
         long timeoutNanos = DatabaseDescriptor.getAggregationRpcTimeout(TimeUnit.NANOSECONDS);
+        TrieReadPlan.SinglePartitionPlan page = plan.singlePartitionPlans.get(0);
         long count = 0;
-        PagingState paging = null;
-        do
+        while (page != null)
         {
-            AggregationQueryPager.checkTimeout(requestTime.baseTimeNanos(), timeoutNanos, options.getConsistency());
-            TrieReadPlan.NativePlan plan = TrieReadPlan.planCount(table, selection, restrictions, query, state, options, paging);
-            ResultMessage.Rows page = plan == null ? null : (ResultMessage.Rows) execute(plan, Dispatcher.RequestTime.forImmediateExecution());
-            if (page == null)
-                return null;
-            count += LongType.instance.compose(page.result.rows.get(0).get(0));
-            paging = page.result.metadata.getPagingState();
+            AggregationQueryPager.checkTimeout(requestTime.baseTimeNanos(), timeoutNanos, plan.consistencyLevel);
+            TrieReadResult result = TrieCoordinatorExecutor.executeSinglePartition(page, Dispatcher.RequestTime.forImmediateExecution(), readTracker);
+            if (result == null)
+                return -1;
+            try
+            {
+                TrieReadResponse.TrieDataResponse rsp = result.segments().get(0);
+                if (!plan.table.droppedColumns.isEmpty() && !rsp.hasSchemaOf(plan.table))
+                    return -1;
+                count += rsp.rowCount;
+                Clustering<?> last = rsp.hasMoreData() ? lastClustering(plan.table, rsp) : null;
+                page = last == null || plan.table.comparator.size() == 0 ? null : TrieReadPlan.planCountAfter(plan, last);
+                if (page == null && last != null && plan.table.comparator.size() > 0)
+                    return -1;
+            }
+            finally
+            {
+                result.release();
+            }
         }
-        while (paging != null);
-        return new ResultMessage.Rows(countResultSet(selection, count));
+        return count;
     }
 
-    /// The number of rows in the response, with the paging state to continue after them if there are more.
-    private static ResultMessage.Rows countResult(TrieReadPlan.NativePlan plan, TrieReadResponse.TrieDataResponse rsp)
+    /// The clustering of the last row, or null if there is none or it is the static one.
+    @Nullable
+    private static Clustering<?> lastClustering(TableMetadata table, TrieReadResponse.TrieDataResponse rsp)
     {
-        ResultSet result = countResultSet(plan.selection, rsp.rowCount);
-        if (rsp.hasMoreData())
-            result.metadata.setHasMorePages(buildNextPagingState(plan.table,
-                                                                 plan.query,
-                                                                 rsp,
-                                                                 DataLimits.NO_LIMIT,
-                                                                 DataLimits.NO_LIMIT,
-                                                                 plan.incomingPaging,
-                                                                 plan.options.getProtocolVersion()));
-        return new ResultMessage.Rows(result);
-    }
-
-    private static ResultSet countResultSet(Selection selection, long count)
-    {
-        ResultSet result = new ResultSet(selection.getResultMetadata().copy());
-        result.addRow(Collections.singletonList(LongType.instance.decompose(count)));
-        return result;
+        byte[] path = rsp.lastClusteringPath != null ? rsp.lastClusteringPath : rsp.readLastClusteringPath(table.partitioner);
+        if (path == null || TrieBackedPartition.isStaticClusteringPath(path, 0, path.length))
+            return null;
+        return table.comparator.clusteringFromByteComparable(ByteBufferAccessor.instance,
+                                                             v -> ByteSource.preencoded(path, 0, path.length),
+                                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION);
     }
 
     @Nullable
@@ -780,34 +774,6 @@ public final class TrieNativeReadExecutor
         return maxDup;
     }
 
-    static int findTrieColId(ByteBuffer colName, int hintIdx, ByteBuffer[] names, int[] indexes)
-    {
-        if (hintIdx >= 0 && hintIdx < names.length && colName.equals(names[hintIdx]))
-            return indexes[hintIdx];
-        for (int i = 0; i < names.length; i++)
-        {
-            if (colName.equals(names[i]))
-                return indexes[i];
-        }
-        return -1;
-    }
-
-    private static boolean hasStaticRootEntry(TrieReadResponse.TrieDataResponse rsp)
-    {
-        if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
-            return false;
-        OnDiskTrie<Object> trie = OnDiskTrie.open(rsp.liveTrieBuffer(),
-                                                  OnDiskCursor.DataDeserializer.compact((in, len) -> null),
-                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                  false,
-                                                  rsp.liveTrieRootPos);
-        try (Cursor<Object> cursor = trie.makeCursor(Direction.FORWARD))
-        {
-            long pos = cursor.advance();
-            return !Cursor.isExhausted(pos) && Cursor.incomingTransition(pos) == TrieBackedPartition.STATIC_CLUSTERING_BYTE;
-        }
-    }
-
     private static ResultMessage.TrieRows.Segment buildWireSegment(List<ColumnMetadata> projectedColumns,
                                                                    TrieReadResponse.TrieDataResponse rsp,
                                                                    @Nullable int[] rowOrder)
@@ -829,7 +795,7 @@ public final class TrieNativeReadExecutor
             if (col.isStatic())
             {
                 int ordinal = sProjectedOrdinal++;
-                int trieId = findTrieColId(col.name.bytes, ordinal, rsp.staticColumnNames, rsp.staticColumnIndexes);
+                int trieId = rsp.columnIndex(col);
                 if (trieId >= 0)
                 {
                     sTrieTmp[sCount] = trieId;
@@ -846,7 +812,7 @@ public final class TrieNativeReadExecutor
             else if (col.isRegular())
             {
                 int ordinal = rProjectedOrdinal++;
-                int trieId = findTrieColId(col.name.bytes, ordinal, rsp.regularColumnNames, rsp.regularColumnIndexes);
+                int trieId = rsp.columnIndex(col);
                 if (trieId >= 0)
                 {
                     rTrieTmp[rCount] = trieId;
@@ -867,7 +833,7 @@ public final class TrieNativeReadExecutor
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION;
         if (rsp.isReversed())
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED;
-        if (sCount > 0 && (!rsp.isSinglePartition() || hasStaticRootEntry(rsp)))
+        if (sCount > 0 && (!rsp.isSinglePartition() || rsp.hasStaticRow()))
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW;
         if (rowOrder != null)
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
@@ -877,7 +843,7 @@ public final class TrieNativeReadExecutor
         ResultMessage.TrieRows.Segment.Builder builder = ResultMessage.TrieRows.Segment.builder()
                                                                                        .flags(segFlags)
                                                                                        .rowCount(rsp.rowCount)
-                                                                                       .singlePartitionKey(rsp.singlePartitionKey)
+                                                                                       .singlePartitionKey(rsp.singlePartitionKey())
                                                                                        .liveTrie(rsp.retainLiveTrieBuffer())
                                                                                        .rowOrder(rowOrder);
         if (!isIdentity)
@@ -989,23 +955,12 @@ public final class TrieNativeReadExecutor
                                                     @Nullable PagingState prevPaging,
                                                     ProtocolVersion protocolVersion)
     {
-        ByteBuffer pk = lastSeg.isSinglePartition() ? lastSeg.singlePartitionKey : lastSeg.lastPartitionKey;
+        ByteBuffer pk = lastSeg.isSinglePartition() ? lastSeg.singlePartitionKey() : lastSeg.lastPartitionKey;
         if (pk == null)
             return null;
 
-        PagingState.RowMark rowMark = null;
-        byte[] lastClusteringPath = lastSeg.lastClusteringPath != null
-                                    ? lastSeg.lastClusteringPath
-                                    : lastSeg.readLastClusteringPath(table.partitioner);
-        if (lastClusteringPath != null
-            && !TrieBackedPartition.isStaticClusteringPath(lastClusteringPath, 0, lastClusteringPath.length))
-        {
-            Clustering<?> ck = table.comparator.clusteringFromByteComparable(
-                ByteBufferAccessor.instance,
-                v -> ByteSource.preencoded(lastClusteringPath, 0, lastClusteringPath.length),
-                TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            rowMark = PagingState.RowMark.create(table, ck, protocolVersion);
-        }
+        Clustering<?> last = lastClustering(table, lastSeg);
+        PagingState.RowMark rowMark = last == null ? null : PagingState.RowMark.create(table, last, protocolVersion);
 
         boolean singlePartitionQuery = query instanceof SinglePartitionReadCommand.Group
                                        && ((SinglePartitionReadCommand.Group) query).queries.size() == 1;

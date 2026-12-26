@@ -65,7 +65,7 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -539,9 +539,7 @@ public class TrieReadModelParityTest extends CQLTester
         List<List<Object>> actual = new ArrayList<>();
         try (ReadExecutionController controller = cmd.executionController(false);
              PartitionIterator partitions = TrieReadResult.single(cmd, meta, (TrieReadResponse.TrieDataResponse)
-                                                                             (use == ResponseUse.SINGLE ? TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
-                                                                              : use == ResponseUse.COMPARED ? TrieLocalReadExecutor.executeProjected(cmd, cfs, controller)
-                                                                              : TrieLocalReadExecutor.execute(cmd, cfs, controller))).toPartitionIterator())
+                                                                             TrieLocalReadExecutor.execute(cmd, cfs, controller, use, TrieReadMergeResolver.tableSchemaVersion(meta))).toPartitionIterator())
         {
             while (partitions.hasNext())
             {

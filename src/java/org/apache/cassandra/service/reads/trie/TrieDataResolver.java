@@ -95,6 +95,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 public final class TrieDataResolver
 {
     static final byte[] EMPTY_BYTES = new byte[0];
+    private static final ByteBuffer[] NO_NAMES = new ByteBuffer[0];
+    private static final int[] NO_INDEXES = new int[0];
     static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
 
     private static final Comparator<CellMerge> BY_CELL_PATH = (a, b) -> compareUnsigned(a.relCellPath, b.relCellPath);
@@ -215,7 +217,7 @@ public final class TrieDataResolver
     /// The column index of a response that maps to the coordinator column `dstColIdx`, or -1.
     static int sourceColumnIndex(ReplicaChunk chunk, Int2IntHashMap map, boolean isStatic, int dstColIdx)
     {
-        int[] srcIndexes = isStatic ? chunk.response.staticColumnIndexes : chunk.response.regularColumnIndexes;
+        int[] srcIndexes = chunk.response.columnIndexes(isStatic);
         for (int i = 0; i < srcIndexes.length; i++)
         {
             if (map.get(srcIndexes[i]) == dstColIdx)
@@ -251,6 +253,23 @@ public final class TrieDataResolver
         ColumnMetadata[] byIdx(boolean isStatic)
         {
             return isStatic ? staticByIdx : regularByIdx;
+        }
+
+        ByteBuffer[] names(boolean isStatic)
+        {
+            ColumnMetadata[] byIdx = byIdx(isStatic);
+            ByteBuffer[] names = new ByteBuffer[byIdx.length];
+            for (int i = 0; i < names.length; i++)
+                names[i] = byIdx[i].name.bytes;
+            return names;
+        }
+
+        int[] indexes(boolean isStatic)
+        {
+            int[] indexes = new int[byIdx(isStatic).length];
+            for (int i = 0; i < indexes.length; i++)
+                indexes[i] = i;
+            return indexes;
         }
 
         private static ColumnMetadata[] toArray(Columns cols)
@@ -695,13 +714,11 @@ public final class TrieDataResolver
             this.owner = owner;
             this.response = response;
             this.followUp = followUp;
-            this.staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                response.staticColumnNames, response.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
-            this.regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                response.regularColumnNames, response.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
+            this.staticMap = response.columnIndexRemap(metadata, true);
+            this.regularMap = response.columnIndexRemap(metadata, false);
             if (response.isSinglePartition())
             {
-                singleKey = metadata.partitioner.decorateKey(response.singlePartitionKey);
+                singleKey = metadata.partitioner.decorateKey(response.singlePartitionKey());
                 singlePkOss50 = TrieReadMergeResolver.toOss50Bytes(singleKey);
             }
             else
@@ -931,11 +948,6 @@ public final class TrieDataResolver
         final boolean readRepairEnabled;
         final CoordinatorColumns columns;
 
-        final ByteBuffer[] coordStaticNames;
-        final int[] coordStaticIndexes;
-        final ByteBuffer[] coordRegularNames;
-        final int[] coordRegularIndexes;
-
         final List<ReplicaState> replicaStates;
         /// The responses that list what is deleted, and those that only tell where deletions may be.
         final List<ReplicaChunk> chunksWithExactDeletions = new ArrayList<>();
@@ -961,21 +973,6 @@ public final class TrieDataResolver
             this.bytesLimit = command.limits().bytes();
             this.readRepairEnabled = allowReadRepair && metadata.params.readRepair != ReadRepairStrategy.NONE;
             this.columns = new CoordinatorColumns(metadata);
-
-            this.coordStaticNames = new ByteBuffer[columns.staticByIdx.length];
-            this.coordStaticIndexes = new int[columns.staticByIdx.length];
-            for (int i = 0; i < columns.staticByIdx.length; i++)
-            {
-                coordStaticNames[i] = columns.staticByIdx[i].name.bytes;
-                coordStaticIndexes[i] = i;
-            }
-            this.coordRegularNames = new ByteBuffer[columns.regularByIdx.length];
-            this.coordRegularIndexes = new int[columns.regularByIdx.length];
-            for (int i = 0; i < columns.regularByIdx.length; i++)
-            {
-                coordRegularNames[i] = columns.regularByIdx[i].name.bytes;
-                coordRegularIndexes[i] = i;
-            }
 
             this.replicaStates = new ArrayList<>(initialResponses.size());
             for (int i = 0; i < initialResponses.size(); i++)
@@ -1063,7 +1060,7 @@ public final class TrieDataResolver
                 if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
                 {
                     DecoratedKey lastPk = rsp.isSinglePartition()
-                                          ? metadata.partitioner.decorateKey(rsp.singlePartitionKey)
+                                          ? metadata.partitioner.decorateKey(rsp.singlePartitionKey())
                                           : metadata.partitioner.decorateKey(rsp.lastPartitionKey);
                     rs.globalHasMoreData = true;
                     rs.globalEffectiveEnd = new Frontier(lastPk, rsp.lastClusteringPath, reversed);
@@ -1461,20 +1458,23 @@ public final class TrieDataResolver
                     reqFlags |= TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION;
                 if (readRepairEnabled)
                     reqFlags |= TrieDeletionCheckRequest.FLAG_INCLUDE_REPAIR_DATA;
+                boolean describesColumns = !rsp.hasSchemaOf(metadata);
+                if (!describesColumns)
+                    reqFlags |= TrieDeletionCheckRequest.FLAG_SCHEMA_MATCHED;
 
                 TrieDeletionCheckRequest req = new TrieDeletionCheckRequest(
                     metadata.id,
-                    rsp.tableSchemaVersion,
+                    rsp.tableSchemaVersion(),
                     rsp.viewGeneration,
                     rsp.truncateGeneration,
                     command.nowInSec(),
                     (int) Math.min(Integer.MAX_VALUE, remMs),
                     reqFlags,
-                    rsp.singlePartitionKey,
-                    coordStaticNames,
-                    coordStaticIndexes,
-                    coordRegularNames,
-                    coordRegularIndexes,
+                    rsp.singlePartitionKey(),
+                    describesColumns ? columns.names(true) : NO_NAMES,
+                    describesColumns ? columns.indexes(true) : NO_INDEXES,
+                    describesColumns ? columns.names(false) : NO_NAMES,
+                    describesColumns ? columns.indexes(false) : NO_INDEXES,
                     cands);
 
                 Replica replica = dispatch.chunk.owner.replica;
@@ -1881,6 +1881,7 @@ public final class TrieDataResolver
 
             @Nullable
             private TrieLiveSink.StreamingSink sink;
+            private boolean hasStaticRow;
             private byte[] keyBuffer = new byte[64];
 
             MergePass(SafeWindow window)
@@ -2060,7 +2061,10 @@ public final class TrieDataResolver
                 headerWritten = true;
                 add(setKey(outputPrefix, EMPTY_BYTES), TrieBackedPartition.PARTITION_MARKER);
                 if (staticRow != null)
+                {
                     writeRow(staticRow);
+                    hasStaticRow = true;
+                }
             }
 
             private void writeRow(RowMerge row)
@@ -2131,7 +2135,9 @@ public final class TrieDataResolver
                         liveStats = finished.encodingStats;
                     }
 
-                    int flags = 0;
+                    int flags = TrieReadResponse.FLAG_SCHEMA_MATCHED;
+                    if (hasStaticRow)
+                        flags |= TrieReadResponse.FLAG_HAS_STATIC_ROW;
                     if (singlePartition)
                         flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
                     if (reversed)
@@ -2151,10 +2157,9 @@ public final class TrieDataResolver
                                                          .lastRow(!singlePartition && lastPk != null ? lastPk.getKey() : null, lastClustering)
                                                          .truncatedPartitions(truncatedPartitions)
                                                          .liveEncodingStats(liveStats)
-                                                         .staticColumns(coordStaticNames, coordStaticIndexes)
-                                                         .regularColumns(coordRegularNames, coordRegularIndexes)
                                                          .liveTrie(liveTrieBuf, liveRoot)
                                                          .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()))
+                                                         .metadata(metadata)
                                                          .build();
                     return new ResolvedRead(response, pendingRepair);
                 }

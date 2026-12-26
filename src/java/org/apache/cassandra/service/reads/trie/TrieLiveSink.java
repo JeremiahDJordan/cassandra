@@ -26,6 +26,8 @@ import java.util.Map;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
+
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SerializationHeader;
@@ -156,14 +158,7 @@ abstract class TrieLiveSink implements AutoCloseable
 
     abstract FinishedTrie finishData();
 
-    abstract ByteBuffer finishDigest(UUID schemaVersion,
-                                     boolean hasMoreData,
-                                     int rowCount,
-                                     ByteBuffer[] staticColNames,
-                                     int[] staticColIndexes,
-                                     ByteBuffer[] regularColNames,
-                                     int[] regularColIndexes,
-                                     TrieReadResponse.DeletionSummary summary);
+    abstract HashValue128 finishDigest(UUID schemaVersion, boolean hasMoreData, int rowCount, TrieReadResponse.DeletionSummary summary);
 
     @Override
     public void close()
@@ -218,14 +213,7 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        ByteBuffer finishDigest(UUID schemaVersion,
-                                boolean hasMoreData,
-                                int rowCount,
-                                ByteBuffer[] staticColNames,
-                                int[] staticColIndexes,
-                                ByteBuffer[] regularColNames,
-                                int[] regularColIndexes,
-                                TrieReadResponse.DeletionSummary summary)
+        HashValue128 finishDigest(UUID schemaVersion, boolean hasMoreData, int rowCount, TrieReadResponse.DeletionSummary summary)
         {
             throw new IllegalStateException("EmptySink cannot build a digest");
         }
@@ -257,18 +245,9 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        ByteBuffer finishDigest(UUID schemaVersion,
-                                boolean hasMoreData,
-                                int rowCount,
-                                ByteBuffer[] staticColNames,
-                                int[] staticColIndexes,
-                                ByteBuffer[] regularColNames,
-                                int[] regularColIndexes,
-                                TrieReadResponse.DeletionSummary summary)
+        HashValue128 finishDigest(UUID schemaVersion, boolean hasMoreData, int rowCount, TrieReadResponse.DeletionSummary summary)
         {
-            return digest.finish(schemaVersion, hasMoreData, rowCount,
-                                 staticColNames, staticColIndexes,
-                                 regularColNames, regularColIndexes, summary);
+            return digest.finish(schemaVersion, hasMoreData, rowCount, summary);
         }
     }
 
@@ -562,14 +541,7 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        ByteBuffer finishDigest(UUID schemaVersion,
-                                boolean hasMoreData,
-                                int rowCount,
-                                ByteBuffer[] staticColNames,
-                                int[] staticColIndexes,
-                                ByteBuffer[] regularColNames,
-                                int[] regularColIndexes,
-                                TrieReadResponse.DeletionSummary summary)
+        HashValue128 finishDigest(UUID schemaVersion, boolean hasMoreData, int rowCount, TrieReadResponse.DeletionSummary summary)
         {
             throw new IllegalStateException("StreamingSink is for data responses");
         }
@@ -709,14 +681,7 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
-        ByteBuffer finishDigest(UUID schemaVersion,
-                                boolean hasMoreData,
-                                int rowCount,
-                                ByteBuffer[] staticColNames,
-                                int[] staticColIndexes,
-                                ByteBuffer[] regularColNames,
-                                int[] regularColIndexes,
-                                TrieReadResponse.DeletionSummary summary)
+        HashValue128 finishDigest(UUID schemaVersion, boolean hasMoreData, int rowCount, TrieReadResponse.DeletionSummary summary)
         {
             TrieReadResponse.LiveDigestAccumulator digest = new TrieReadResponse.LiveDigestAccumulator();
             if (hasAnyOutput && !entries.isEmpty())
@@ -728,9 +693,7 @@ abstract class TrieLiveSink implements AutoCloseable
                     digest.add(null, e.key, e.key.length, e.value);
                 }
             }
-            return digest.finish(schemaVersion, hasMoreData, rowCount,
-                                 staticColNames, staticColIndexes,
-                                 regularColNames, regularColIndexes, summary);
+            return digest.finish(schemaVersion, hasMoreData, rowCount, summary);
         }
     }
 }

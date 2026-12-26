@@ -31,6 +31,7 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
@@ -40,6 +41,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
@@ -365,9 +367,10 @@ public class TrieReadMessagesTest
         int version = MessagingService.VERSION_DS_23;
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
         ReadCommand read = SinglePartitionReadCommand.fullPartitionRead(table, 1000, table.partitioner.decorateKey(ByteBufferUtil.bytes("key")));
-        for (boolean isProjected : new boolean[]{ false, true })
+        UUID schemaVersion = TrieReadMergeResolver.tableSchemaVersion(table);
+        for (TrieReadCommand.ResponseUse use : TrieReadCommand.ResponseUse.values())
         {
-            TrieReadCommand command = new TrieReadCommand(read, isProjected);
+            TrieReadCommand command = new TrieReadCommand(read, use, schemaVersion);
             byte[] bytes;
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
@@ -378,7 +381,8 @@ public class TrieReadMessagesTest
             try (DataInputBuffer in = new DataInputBuffer(bytes))
             {
                 TrieReadCommand decoded = TrieReadCommand.serializer.deserialize(in, version);
-                assertEquals(isProjected, decoded.isProjected);
+                assertEquals(use, decoded.responseUse);
+                assertEquals(schemaVersion, decoded.schemaVersion);
                 assertEquals(read.toCQLString(Redaction.NONE), decoded.command.toCQLString(Redaction.NONE));
             }
 
@@ -387,6 +391,39 @@ public class TrieReadMessagesTest
             {
                 assertThrows(IOException.class, () -> TrieReadCommand.serializer.deserialize(in, version));
             }
+        }
+    }
+
+    @Test
+    public void testResponseWithoutColumnsRoundTrip() throws Exception
+    {
+        TableMetadata table = TableMetadata.builder("ks", "t")
+                                           .addPartitionKeyColumn("pk", Int32Type.instance)
+                                           .addClusteringColumn("ck", Int32Type.instance)
+                                           .addStaticColumn("s", Int32Type.instance)
+                                           .addRegularColumn("a", Int32Type.instance)
+                                           .addRegularColumn("b", Int32Type.instance)
+                                           .build();
+        TrieReadResponse.TrieDataResponse rsp = TrieReadResponse.TrieDataResponse.builder()
+            .flags(TrieReadResponse.FLAG_SCHEMA_MATCHED | TrieReadResponse.FLAG_SUMMARY_IS_EXACT)
+            .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(table))
+            .rowCount(1)
+            .lastRow(ByteBufferUtil.bytes("pk"), new byte[]{ 0x40 })
+            .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+            .build();
+        TrieReadResponse.TrieDataResponse decoded = (TrieReadResponse.TrieDataResponse) roundTrip(rsp, MessagingService.VERSION_DS_23);
+        try
+        {
+            decoded.withMetadata(table);
+            assertTrue(decoded.hasSchemaOf(table));
+            assertEquals(rsp.digest(), decoded.digest());
+            assertEquals(0, decoded.columnIndex(table.getColumn(ByteBufferUtil.bytes("s"))));
+            assertEquals(1, decoded.columnIndex(table.getColumn(ByteBufferUtil.bytes("b"))));
+            assertEquals(-1, decoded.columnIndex(ColumnMetadata.regularColumn("ks", "t", "c", Int32Type.instance)));
+        }
+        finally
+        {
+            decoded.release();
         }
     }
 

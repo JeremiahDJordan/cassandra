@@ -549,7 +549,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (forClient && externalQuery == null && aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING
             && userOffset == NO_OFFSET && selection.isRowCount())
         {
-            ResultMessage.Rows count = TrieNativeReadExecutor.executeCount(table, selection, restrictions, query, state, options, requestTime);
+            TrieReadPlan.NativePlan countPlan = TrieReadPlan.planCount(table, selection, restrictions, query, state, options);
+            ResultMessage.Rows count = countPlan == null ? null : (ResultMessage.Rows) TrieNativeReadExecutor.execute(countPlan, requestTime);
             if (count != null)
             {
                 addSensors(count, options);

@@ -456,18 +456,36 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
                                                        int[] sourceIndexes,
                                                        Columns targetColumns)
     {
-        boolean identity = true;
+        if (haveSameIndexes(sourceNames, sourceIndexes, targetColumns))
+            return null;
         Int2IntHashMap map = new Int2IntHashMap(UNMAPPED_COLUMN);
         for (int i = 0; i < sourceNames.length; i++)
         {
-            int srcIdx = sourceIndexes[i];
             int dstIdx = findColumnIndexByBytes(targetColumns, sourceNames[i]);
             if (dstIdx != UNMAPPED_COLUMN)
-                map.put(srcIdx, dstIdx);
-            if (dstIdx != srcIdx)
-                identity = false;
+                map.put(sourceIndexes[i], dstIdx);
         }
-        return identity ? null : map;
+        return map;
+    }
+
+    /// Whether each source column, which are in the order of their indexes, has the same index in `targetColumns`.
+    private static boolean haveSameIndexes(ByteBuffer[] sourceNames, int[] sourceIndexes, Columns targetColumns)
+    {
+        int matched = 0;
+        int index = 0;
+        for (ColumnMetadata column : targetColumns)
+        {
+            if (matched == sourceNames.length)
+                break;
+            if (sourceIndexes[matched] == index)
+            {
+                if (!column.name.bytes.equals(sourceNames[matched]))
+                    return false;
+                ++matched;
+            }
+            ++index;
+        }
+        return matched == sourceNames.length;
     }
 
     /// Sentinel view token indicating a concurrent memtable write was in flight while capturing the snapshot.

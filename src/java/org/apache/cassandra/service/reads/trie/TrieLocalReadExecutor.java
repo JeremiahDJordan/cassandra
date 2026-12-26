@@ -27,6 +27,8 @@ import java.util.PriorityQueue;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -78,7 +80,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -101,44 +103,27 @@ public final class TrieLocalReadExecutor
     {
     }
 
-    /// Executes `command`, answering a digest query with a [TrieReadResponse.TrieDigestResponse] computed on the fly.
-    /// Returned data responses own a pooled off-heap [RefCountedTrieBuffer] and must be released by the caller.
+    /// Executes `command` for a response that is merged, as a coordinator does that has the schema of the command.
+    @VisibleForTesting
     public static TrieReadResponse execute(ReadCommand command,
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, command.isDigestQuery(), ResponseUse.MERGED);
+        return execute(command, cfs, controller, ResponseUse.MERGED, TrieReadMergeResolver.tableSchemaVersion(command.metadata()));
     }
 
-    /// Like [#execute], for a response that is only compared with those of other replicas. It leaves out the cells and
-    /// deletions that are not queried, except for the first live cell of a row that has no live liveness and no queried cell
-    /// before it, as that tells that the row exists.
+    /// Executes `command`, answering a digest query with a [TrieReadResponse.TrieDigestResponse] computed on the fly.
+    /// Returned data responses own a pooled off-heap [RefCountedTrieBuffer] and must be released by the caller.
     ///
-    /// If such responses are equal, each has what merging all of the replicas gives, as whatever is live in the merged data is
-    /// live in the replica that it is from, and what all replicas return as live is not deleted in any of them. If they
-    /// differ, they do not tell what is missing, so full responses have to be merged.
-    static TrieReadResponse executeProjected(ReadCommand command,
-                                             ColumnFamilyStore cfs,
-                                             ReadExecutionController controller)
+    /// @param schemaVersion the version of the schema that the coordinator reads the response with
+    static TrieReadResponse execute(ReadCommand command,
+                                    ColumnFamilyStore cfs,
+                                    ReadExecutionController controller,
+                                    ResponseUse use,
+                                    UUID schemaVersion)
     {
-        return execute(command, cfs, controller, command.isDigestQuery(), ResponseUse.COMPARED);
-    }
-
-    /// Like [#execute], for a response that is not compared or merged with others. It does not tell what is deleted.
-    static TrieReadResponse executeForSingleResponse(ReadCommand command,
-                                                     ColumnFamilyStore cfs,
-                                                     ReadExecutionController controller)
-    {
-        return execute(command, cfs, controller, false, ResponseUse.SINGLE);
-    }
-
-    /// Like [#executeForSingleResponse], for a response of which only the number of rows and the last one are used. It has
-    /// no data.
-    static TrieReadResponse executeForCount(SinglePartitionReadCommand command,
-                                            ColumnFamilyStore cfs,
-                                            ReadExecutionController controller)
-    {
-        return execute(command, cfs, controller, false, ResponseUse.COUNT);
+        boolean digestOnly = command.isDigestQuery() && (use == ResponseUse.MERGED || use == ResponseUse.COMPARED);
+        return execute(command, cfs, controller, digestOnly, use, schemaVersion);
     }
 
     /// Test convenience returning an unpooled heap-backed data response that requires no release.
@@ -146,27 +131,11 @@ public final class TrieLocalReadExecutor
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
-        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, ResponseUse.MERGED);
+        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(
+            command, cfs, controller, false, ResponseUse.MERGED, TrieReadMergeResolver.tableSchemaVersion(command.metadata()));
         try
         {
-            byte[] copy = pooled.liveTrieBytesCopy();
-            return TrieReadResponse.TrieDataResponse.builder()
-                                                    .flags(pooled.flags)
-                                                    .tableSchemaVersion(pooled.tableSchemaVersion)
-                                                    .generations(pooled.viewGeneration, pooled.truncateGeneration)
-                                                    .rowCount(pooled.rowCount)
-                                                    .logicalLiveDataSize(pooled.logicalLiveDataSize)
-                                                    .singlePartitionKey(pooled.singlePartitionKey)
-                                                    .lastRow(pooled.lastPartitionKey, pooled.lastClusteringPath)
-                                                    .truncatedPartitions(pooled.truncatedPartitions)
-                                                    .liveEncodingStats(pooled.liveEncodingStats)
-                                                    .staticColumns(pooled.staticColumnNames, pooled.staticColumnIndexes)
-                                                    .regularColumns(pooled.regularColumnNames, pooled.regularColumnIndexes)
-                                                    .liveTrie(copy, pooled.liveTrieRootPos)
-                                                    .deletionSummary(pooled.deletionSummary)
-                                                    .rowScores(pooled.rowScores, pooled.rowScoreTimestamps)
-                                                    .build()
-                                                    .withMetadata(cfs.metadata());
+            return pooled.toBuilder().liveTrie(pooled.liveTrieBytesCopy(), pooled.liveTrieRootPos).build();
         }
         finally
         {
@@ -178,7 +147,8 @@ public final class TrieLocalReadExecutor
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller,
                                             boolean digestOnly,
-                                            ResponseUse use)
+                                            ResponseUse use,
+                                            UUID schemaVersion)
     {
         assert controller != null;
         boolean isSinglePartition = command instanceof SinglePartitionReadCommand;
@@ -186,7 +156,7 @@ public final class TrieLocalReadExecutor
         long startNanos = Clock.Global.nanoTime();
         try
         {
-            return executeUnrecorded(command, cfs, controller, digestOnly, use, startNanos);
+            return executeUnrecorded(command, cfs, controller, digestOnly, use, schemaVersion, startNanos);
         }
         finally
         {
@@ -199,11 +169,12 @@ public final class TrieLocalReadExecutor
                                                       ReadExecutionController controller,
                                                       boolean digestOnly,
                                                       ResponseUse use,
+                                                      UUID schemaVersion,
                                                       long startNanos)
     {
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
         {
-            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller);
+            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller, schemaVersion);
             if (!digestOnly)
                 return rsp;
             try
@@ -216,9 +187,9 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, use, startNanos);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, use, schemaVersion, startNanos);
         if (command instanceof PartitionRangeReadCommand)
-            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, use);
+            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, use, schemaVersion);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
     }
 
@@ -227,6 +198,7 @@ public final class TrieLocalReadExecutor
                                                            ReadExecutionController controller,
                                                            boolean digestOnly,
                                                            ResponseUse use,
+                                                           UUID schemaVersion,
                                                            long startNanos)
     {
         DecoratedKey key = command.partitionKey();
@@ -241,7 +213,7 @@ public final class TrieLocalReadExecutor
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, requestedRows, view, sources, digestOnly, true, use))
+                                                             true, key, requestedRows, view, sources, digestOnly, true, use, schemaVersion))
             {
                 try
                 {
@@ -289,7 +261,8 @@ public final class TrieLocalReadExecutor
                                                  ColumnFamilyStore cfs,
                                                  ReadExecutionController controller,
                                                  boolean digestOnly,
-                                                 ResponseUse use)
+                                                 ResponseUse use,
+                                                 UUID schemaVersion)
     {
         DataRange dataRange = command.dataRange();
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
@@ -300,7 +273,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = viewToken(cfs, view, null, use);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, null, view, null, digestOnly, true, use))
+                                                             false, null, null, view, null, digestOnly, true, use, schemaVersion))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
                 cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
@@ -471,10 +444,10 @@ public final class TrieLocalReadExecutor
         @Nullable
         private final QueriedPaths queriedRegulars;
 
-        final ByteBuffer[] staticColNames;
-        final int[] staticColIndexes;
-        final ByteBuffer[] regularColNames;
-        final int[] regularColIndexes;
+        /// Whether the coordinator has the schema of this node.
+        private final boolean isSchemaMatched;
+        /// Whether the live trie has a static row.
+        private boolean hasStaticRow;
 
         final TrieReadLimitTracker limitTracker;
         final TrieLiveSink sink;
@@ -503,7 +476,8 @@ public final class TrieLocalReadExecutor
                          @Nullable List<TrieSourceCollector.PartitionSource> singlePartitionSources,
                          boolean digestOnly,
                          boolean allowStreaming,
-                         ResponseUse use)
+                         ResponseUse use,
+                         UUID schemaVersion)
         {
             this.command = command;
             this.cfs = cfs;
@@ -561,32 +535,7 @@ public final class TrieLocalReadExecutor
             this.allFetchedQueriedAndWholeColumns = allQueried && allWhole;
             this.skipsValuesOfComplexColumns = !allComplexQueried;
 
-            this.staticColNames = new ByteBuffer[countFetched(fetchedStaticIdx)];
-            this.staticColIndexes = new int[staticColNames.length];
-            int outS = 0;
-            for (int i = 0; i < staticByIdx.length; i++)
-            {
-                if (fetchedStaticIdx[i])
-                {
-                    staticColNames[outS] = staticByIdx[i].name.bytes;
-                    staticColIndexes[outS] = i;
-                    outS++;
-                }
-            }
-
-            this.regularColNames = new ByteBuffer[countFetched(fetchedRegularIdx)];
-            this.regularColIndexes = new int[regularColNames.length];
-            int outR = 0;
-            for (int i = 0; i < regularByIdx.length; i++)
-            {
-                if (fetchedRegularIdx[i])
-                {
-                    regularColNames[outR] = regularByIdx[i].name.bytes;
-                    regularColIndexes[outR] = i;
-                    outR++;
-                }
-            }
-
+            this.isSchemaMatched = schemaVersion.equals(TrieReadMergeResolver.tableSchemaVersion(currentMeta));
             this.limitTracker = new TrieReadLimitTracker(command, cfs, currentMeta, singlePartition);
             EncodingStats streamStats = allowStreaming && !digestOnly
                                         ? TrieSourceCollector.streamingStatsLowerBound(view, singlePartitionSources)
@@ -621,17 +570,6 @@ public final class TrieLocalReadExecutor
         void markViewTokenUnstable()
         {
             this.viewGen = TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
-        }
-
-        private static int countFetched(boolean[] fetched)
-        {
-            int c = 0;
-            for (int i = 0; i < fetched.length; i++)
-            {
-                if (fetched[i])
-                    c++;
-            }
-            return c;
         }
 
         /// The average size of the rows in the sstables, or 0 if there are none.
@@ -840,6 +778,7 @@ public final class TrieLocalReadExecutor
                         staticRowLogicalBytes = bytesAcc[0];
                         if (emitStaticLive)
                         {
+                            hasStaticRow |= !sink.suppressed;
                             if (deferStaticForReverse)
                             {
                                 deferredReverseStaticCells = staticCells;
@@ -1169,6 +1108,7 @@ public final class TrieLocalReadExecutor
             }
             if (limitTracker.trackLocalReadSize)
                 limitTracker.addLocalReadSize(ObjectSizes.sizeOnHeapOf(dk.getKey()));
+            hasStaticRow |= source.liveSummary.hasStaticRow;
             limitTracker.addWholePartition(dk, source.liveSummary);
             if (source.liveSummary.hasExpiring())
                 recordDeletions(pkPrefix, slices, sources);
@@ -1298,6 +1238,7 @@ public final class TrieLocalReadExecutor
                                                 }
                                                 sink.putRaw(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, staticRowPayload, false);
                                                 emittedStaticHeader = true;
+                                                hasStaticRow |= !sink.suppressed;
                                             }
                                             if (colEndScratch[0] < path.keyPos && colIdx != staticLastComplexColIdx)
                                             {
@@ -1652,6 +1593,7 @@ public final class TrieLocalReadExecutor
                                                 }
                                                 sink.put(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, LivenessInfo.EMPTY, false);
                                                 emittedStaticHeader = true;
+                                                hasStaticRow |= !sink.suppressed;
                                             }
                                             if (toEmit instanceof CellData && cellFilter.lastCol.isComplex() && cellFilter.lastColIdx != staticLastComplexColIdx)
                                             {
@@ -2120,20 +2062,16 @@ public final class TrieLocalReadExecutor
             {
                 limitTracker.recordMetricsAndWarnings();
                 TrieReadResponse.DeletionSummary summary = deletionSummaryBuilder.build();
-                ByteBuffer digestBytes = sink.finishDigest(TrieReadMergeResolver.tableSchemaVersion(currentMeta),
-                                                           limitTracker.hasMoreData,
-                                                           limitTracker.rowCount,
-                                                           staticColNames,
-                                                           staticColIndexes,
-                                                           regularColNames,
-                                                           regularColIndexes,
-                                                           summary);
-                return new TrieReadResponse.TrieDigestResponse(summary.mode, limitTracker.hasMoreData, digestBytes);
+                HashValue128 digest = sink.finishDigest(TrieReadMergeResolver.tableSchemaVersion(currentMeta),
+                                                        limitTracker.hasMoreData,
+                                                        limitTracker.rowCount,
+                                                        summary);
+                return new TrieReadResponse.TrieDigestResponse(summary.mode, limitTracker.hasMoreData, digest);
             }
-            return buildDataResponse(null, null);
+            return buildDataResponse(null);
         }
 
-        TrieReadResponse.TrieDataResponse buildDataResponse(@Nullable float[] rowScores, @Nullable long[] rowScoreTimestamps)
+        TrieReadResponse.TrieDataResponse buildDataResponse(@Nullable float[] rowScores)
         {
             limitTracker.recordMetricsAndWarnings();
             TrieLiveSink.FinishedTrie finished = sink.finishData();
@@ -2151,32 +2089,63 @@ public final class TrieLocalReadExecutor
                     flags |= TrieReadResponse.FLAG_SUMMARY_IS_EXACT;
                 if (rowScores != null)
                     flags |= TrieReadResponse.FLAG_HAS_ROW_SCORES;
+                if (hasStaticRow)
+                    flags |= TrieReadResponse.FLAG_HAS_STATIC_ROW;
 
-                UUID schemaVersion = TrieReadMergeResolver.tableSchemaVersion(currentMeta);
-                return TrieReadResponse.TrieDataResponse.builder()
-                                                        .flags(flags)
-                                                        .tableSchemaVersion(schemaVersion)
-                                                        .generations(viewGen, truncGen)
-                                                        .rowCount(limitTracker.rowCount)
-                                                        .logicalLiveDataSize(limitTracker.logicalLiveDataSize)
-                                                        .singlePartitionKey(singlePartition && singlePartitionKey != null ? singlePartitionKey.getKey() : null)
-                                                        .lastRow(!singlePartition && limitTracker.rowCount > 0 && limitTracker.lastPartitionKey != null ? limitTracker.lastPartitionKey.getKey() : null,
-                                                                 limitTracker.lastClusteringPath())
-                                                        .truncatedPartitions(limitTracker.truncatedPartitions)
-                                                        .liveEncodingStats(finished.encodingStats)
-                                                        .staticColumns(staticColNames, staticColIndexes)
-                                                        .regularColumns(regularColNames, regularColIndexes)
-                                                        .liveTrie(finished.buffer, finished.rootPos)
-                                                        .deletionSummary(summary)
-                                                        .rowScores(rowScores, rowScoreTimestamps)
-                                                        .build()
-                                                        .withMetadata(currentMeta);
+                TrieReadResponse.TrieDataResponse.Builder builder = TrieReadResponse.TrieDataResponse.builder();
+                if (isSchemaMatched)
+                    flags |= TrieReadResponse.FLAG_SCHEMA_MATCHED;
+                else
+                    describeColumns(builder);
+                return builder.flags(flags)
+                              .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(currentMeta))
+                              .generations(viewGen, truncGen)
+                              .rowCount(limitTracker.rowCount)
+                              .logicalLiveDataSize(limitTracker.logicalLiveDataSize)
+                              .singlePartitionKey(singlePartition && singlePartitionKey != null ? singlePartitionKey.getKey() : null)
+                              .lastRow(!singlePartition && limitTracker.rowCount > 0 && limitTracker.lastPartitionKey != null ? limitTracker.lastPartitionKey.getKey() : null,
+                                       limitTracker.lastClusteringPath())
+                              .truncatedPartitions(limitTracker.truncatedPartitions)
+                              .liveEncodingStats(finished.encodingStats)
+                              .liveTrie(finished.buffer, finished.rootPos)
+                              .deletionSummary(summary)
+                              .rowScores(rowScores)
+                              .metadata(currentMeta)
+                              .build();
             }
             catch (Throwable t)
             {
                 finished.buffer.release();
                 throw t;
             }
+        }
+
+        private void describeColumns(TrieReadResponse.TrieDataResponse.Builder builder)
+        {
+            int[] staticIndexes = indexesOf(fetchedStaticIdx);
+            int[] regularIndexes = indexesOf(fetchedRegularIdx);
+            builder.staticColumns(namesOf(staticByIdx, staticIndexes), staticIndexes)
+                   .regularColumns(namesOf(regularByIdx, regularIndexes), regularIndexes);
+        }
+
+        private static int[] indexesOf(boolean[] fetched)
+        {
+            int count = 0;
+            int[] indexes = new int[fetched.length];
+            for (int i = 0; i < fetched.length; i++)
+            {
+                if (fetched[i])
+                    indexes[count++] = i;
+            }
+            return Arrays.copyOf(indexes, count);
+        }
+
+        private static ByteBuffer[] namesOf(ColumnMetadata[] columns, int[] indexes)
+        {
+            ByteBuffer[] names = new ByteBuffer[indexes.length];
+            for (int i = 0; i < indexes.length; i++)
+                names[i] = columns[indexes[i]].name.bytes;
+            return names;
         }
     }
 

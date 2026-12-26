@@ -191,7 +191,7 @@ public final class TrieTopKResolver
             return new TrieReadResult(command, metadata, Collections.singletonList(rsp), rowOrder);
         }
 
-        int sortIdx = columnIndexIn(rsp, sortColumn);
+        int sortIdx = rsp.columnIndex(sortColumn);
         if (sortIdx < 0)
             throw new FallbackException("Response is missing sort column " + sortColumn.name);
         List<ResultRow> rows = readRows(rsp, sortIdx);
@@ -276,7 +276,7 @@ public final class TrieTopKResolver
         while (scored && first.size() == count && end > 0 && rsp.rowScores[end - 1] < first.peek().score)
             --end;
         Comparator<ResultRow> comparator = rankComparator();
-        int sortIdx = scored ? -1 : columnIndexIn(rsp, sortColumn);
+        int sortIdx = scored ? -1 : rsp.columnIndex(sortColumn);
         try (RowWalk walk = new RowWalk(rsp))
         {
             int index = -1;
@@ -300,7 +300,7 @@ public final class TrieTopKResolver
                     continue;
                 ResultRow row = new ResultRow(index, walk.copyRowPath());
                 if (scored)
-                    row.setScore(rsp.rowScores[index], rsp.rowScoreTimestamps[index]);
+                    row.score = rsp.rowScores[index];
                 else
                     row.setRawValue(value, 0);
                 if (last != null)
@@ -336,12 +336,17 @@ public final class TrieTopKResolver
                 TrieReadResponse.TrieDataResponse rsp = responses.get(i).response;
                 if (rsp.rowCount == 0)
                     continue;
-                List<ResultRow> rows = readRows(rsp, -1);
+                int sortIdx = rsp.columnIndex(sortColumn);
+                if (sortIdx < 0)
+                    throw new FallbackException("Response is missing sort column " + sortColumn.name);
+                List<ResultRow> rows = readRows(rsp, sortIdx);
                 if (rows.size() != rsp.rowCount)
                     throw new FallbackException("Response has " + rsp.rowCount + " rows but " + rows.size() + " were found");
                 for (int r = 0; r < rows.size(); r++)
                 {
-                    long[] candidate = { rsp.rowScoreTimestamps[r], Float.floatToRawIntBits(rsp.rowScores[r]) };
+                    if (!rows.get(r).hasValue())
+                        throw new FallbackException("Response has a score for a row without a sort cell");
+                    long[] candidate = { rows.get(r).sortTimestamp, Float.floatToRawIntBits(rsp.rowScores[r]) };
                     long[] existing = scores.get(rows.get(r).path);
                     if (existing == null || candidate[0] > existing[0])
                         scores.put(rows.get(r).path, candidate);
@@ -360,7 +365,7 @@ public final class TrieTopKResolver
 
         try
         {
-            int sortIdx = columnIndexIn(merged, sortColumn);
+            int sortIdx = merged.columnIndex(sortColumn);
             if (sortIdx < 0 && merged.rowCount > 0)
                 throw new FallbackException("Merged response is missing sort column " + sortColumn.name);
             List<ResultRow> rows = readRows(merged, sortIdx);
@@ -380,7 +385,7 @@ public final class TrieTopKResolver
                         continue;
                     if (row.sortTimestamp != score[0])
                         throw new FallbackException("Reconciled sort cell timestamp does not match scored replica timestamp");
-                    row.setScore(Float.intBitsToFloat((int) score[1]), score[0]);
+                    row.score = Float.intBitsToFloat((int) score[1]);
                 }
                 candidates.add(row);
             }
@@ -433,7 +438,7 @@ public final class TrieTopKResolver
         long root = 0;
         int rowCount = 0;
         float[] scores = rsp.hasRowScores() ? new float[paths.length] : null;
-        long[] scoreTimestamps = rsp.hasRowScores() ? new long[paths.length] : null;
+        boolean hasStaticRow = false;
         if (paths.length > 0 && rsp.rowCount > 0)
         {
             int size = (int) Math.min(rsp.liveTrieLength(), 256 + 2L * rsp.liveTrieLength() * paths.length / rsp.rowCount);
@@ -460,7 +465,6 @@ public final class TrieTopKResolver
                             if (index >= rsp.rowCount)
                                 throw new FallbackException("Response has more than " + rsp.rowCount + " rows");
                             scores[rowCount] = rsp.rowScores[index];
-                            scoreTimestamps[rowCount] = rsp.rowScoreTimestamps[index];
                         }
                         ++rowCount;
                         walk.copyRow(writer);
@@ -475,6 +479,7 @@ public final class TrieTopKResolver
                         else
                         {
                             walk.copyRow(writer);
+                            hasStaticRow = true;
                         }
                     }
                     else if (walk.isPartition() && (scores == null || hasOneRowPerPartition()))
@@ -492,34 +497,17 @@ public final class TrieTopKResolver
                 throw new IllegalStateException("Failed to serialize top-k trie response", e);
             }
         }
-        return TrieReadResponse.TrieDataResponse.builder()
-                                                .flags(rsp.flags)
-                                                .tableSchemaVersion(rsp.tableSchemaVersion)
-                                                .generations(rsp.viewGeneration, rsp.truncateGeneration)
-                                                .rowCount(rowCount)
-                                                .logicalLiveDataSize(rsp.rowCount == 0 ? 0 : rsp.logicalLiveDataSize * rowCount / rsp.rowCount)
-                                                .singlePartitionKey(rsp.singlePartitionKey)
-                                                .liveEncodingStats(rsp.liveEncodingStats)
-                                                .staticColumns(rsp.staticColumnNames, rsp.staticColumnIndexes)
-                                                .regularColumns(rsp.regularColumnNames, rsp.regularColumnIndexes)
-                                                .liveTrie(liveTrie, root)
-                                                .deletionSummary(deletionSummary)
-                                                .rowScores(scores == null ? null : Arrays.copyOf(scores, rowCount),
-                                                           scoreTimestamps == null ? null : Arrays.copyOf(scoreTimestamps, rowCount))
-                                                .build();
-    }
-
-    /// Returns the trie column index of `column` in `rsp`, or -1 if the response does not carry it.
-    private static int columnIndexIn(TrieReadResponse.TrieDataResponse rsp, ColumnMetadata column)
-    {
-        ByteBuffer[] names = column.isStatic() ? rsp.staticColumnNames : rsp.regularColumnNames;
-        int[] indexes = column.isStatic() ? rsp.staticColumnIndexes : rsp.regularColumnIndexes;
-        for (int i = 0; i < names.length; i++)
-        {
-            if (names[i].equals(column.name.bytes))
-                return indexes[i];
-        }
-        return -1;
+        int flags = rsp.flags & ~TrieReadResponse.FLAG_HAS_STATIC_ROW;
+        return rsp.toBuilder()
+                  .flags(hasStaticRow ? flags | TrieReadResponse.FLAG_HAS_STATIC_ROW : flags)
+                  .rowCount(rowCount)
+                  .logicalLiveDataSize(rsp.rowCount == 0 ? 0 : rsp.logicalLiveDataSize * rowCount / rsp.rowCount)
+                  .lastRow(null, null)
+                  .truncatedPartitions(Collections.emptyList())
+                  .liveTrie(liveTrie, root)
+                  .deletionSummary(deletionSummary)
+                  .rowScores(scores == null ? null : Arrays.copyOf(scores, rowCount))
+                  .build();
     }
 
     /// Lists the CQL rows of `rsp` in key order, with zero-copy value slice and timestamp of regular column
@@ -833,7 +821,6 @@ public final class TrieTopKResolver
         ByteBuffer valueSlice;
         long sortTimestamp;
         float score;
-        long scoreTimestamp;
 
         ResultRow(int index, byte[] path)
         {
@@ -857,12 +844,6 @@ public final class TrieTopKResolver
             this.hasSortValue = true;
             this.valueSlice = valueSlice;
             this.sortTimestamp = timestamp;
-        }
-
-        void setScore(float score, long scoreTimestamp)
-        {
-            this.score = score;
-            this.scoreTimestamp = scoreTimestamp;
         }
     }
 }

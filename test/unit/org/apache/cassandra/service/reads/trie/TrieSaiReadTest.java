@@ -375,7 +375,6 @@ public class TrieSaiReadTest extends SAITester
     public void testScoreSidecarSerialization() throws IOException
     {
         float[] scores = { 0.5f, Float.NaN, -0.0f };
-        long[] timestamps = { 10L, Long.MIN_VALUE, 30L };
         TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
             .flags(TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES)
             .tableSchemaVersion(UUID.randomUUID())
@@ -384,7 +383,7 @@ public class TrieSaiReadTest extends SAITester
             .logicalLiveDataSize(10L)
             .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
             .liveTrie(new byte[]{ 1, 2, 3 }, 0L)
-            .rowScores(scores, timestamps)
+            .rowScores(scores)
             .build();
 
         byte[] bytes;
@@ -405,7 +404,6 @@ public class TrieSaiReadTest extends SAITester
             assertTrue(decoded.hasRowScores());
             assertArrayEquals(scores, decoded.rowScores, 0f);
             assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(decoded.rowScores[2]));
-            assertArrayEquals(timestamps, decoded.rowScoreTimestamps);
         }
         finally
         {
@@ -413,7 +411,7 @@ public class TrieSaiReadTest extends SAITester
         }
 
         byte[] unknownFlag = bytes.clone();
-        unknownFlag[1] |= 1 << 5;
+        unknownFlag[1] |= 1 << 7;
         try (DataInputBuffer in = new DataInputBuffer(unknownFlag))
         {
             TrieReadResponse.serializer.deserialize(in, MessagingService.current_version);
@@ -432,7 +430,7 @@ public class TrieSaiReadTest extends SAITester
             .rowCount(2)
             .logicalLiveDataSize(10L)
             .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
-            .rowScores(new float[]{ 1.0f, 0.5f }, new long[]{ 10L, 20L })
+            .rowScores(new float[]{ 1.0f, 0.5f })
             .build();
         byte[] oversized;
         try (DataOutputBuffer out = new DataOutputBuffer())

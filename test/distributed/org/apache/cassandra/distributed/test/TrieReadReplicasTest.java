@@ -490,6 +490,45 @@ public class TrieReadReplicasTest extends TestBaseImpl
     }
 
     @Test
+    public void testResponsesOfSingleReplicaHaveOnlyWhatIsUsed()
+    {
+        cluster.schemaChange("CREATE KEYSPACE single_replica WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.schemaChange("CREATE TABLE single_replica.t (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+        String value = "v".repeat(100);
+        for (int pk = 0; pk < 10; pk++)
+        {
+            for (int ck = 0; ck < 100; ck++)
+                cluster.coordinator(1).execute("INSERT INTO single_replica.t (pk, ck, v) VALUES (?, ?, ?)", ConsistencyLevel.ONE, pk, ck, value);
+            for (int ck = 1; ck < 50; ck++)
+                cluster.coordinator(1).execute("DELETE FROM single_replica.t WHERE pk = ? AND ck = ?", ConsistencyLevel.ONE, pk, ck);
+        }
+
+        // node 1 has none of the partitions that others respond with
+        AtomicInteger largest = new AtomicInteger();
+        cluster.filters().inbound().to(1).verbs(Verb.TRIE_READ_RSP.id).messagesMatching((from, to, message) -> {
+            largest.accumulateAndGet(message.bytes().length, Math::max);
+            return false;
+        }).drop();
+        try
+        {
+            for (int pk = 0; pk < 10; pk++)
+            {
+                String count = "SELECT count(*) FROM single_replica.t WHERE pk = " + pk;
+                assertEquals(51L, (long) cluster.get(1).callOnInstance(() -> LongType.instance.compose(((ResultMessage.Rows) execute(count, "ONE", true)).result.rows.get(0).get(0))));
+            }
+            assertTrue(largest.toString(), largest.get() > 0 && largest.get() < 1000);
+            largest.set(0);
+            for (int pk = 0; pk < 10; pk++)
+                assertRows(cluster.coordinator(1).execute("SELECT ck FROM single_replica.t WHERE pk = ? AND ck < 50", ConsistencyLevel.ONE, pk), row(0));
+            assertTrue(largest.toString(), largest.get() > 0 && largest.get() < 500);
+        }
+        finally
+        {
+            cluster.filters().reset();
+        }
+    }
+
+    @Test
     public void testSensors()
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_sensors (pk int, ck int, v text, PRIMARY KEY (pk, ck))"));

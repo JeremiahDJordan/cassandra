@@ -39,6 +39,8 @@ public final class TrieDeletionCheckRequest
 {
     public static final int FLAG_SINGLE_PARTITION = 1 << 0;
     public static final int FLAG_INCLUDE_REPAIR_DATA = 1 << 1;
+    /// The coordinator has the expected schema, so the request doesn't describe its columns.
+    public static final int FLAG_SCHEMA_MATCHED = 1 << 2;
 
     public static final byte ENTRY_KIND_LIVENESS = 0;
     public static final byte ENTRY_KIND_CELL = 1;
@@ -94,6 +96,11 @@ public final class TrieDeletionCheckRequest
         return (flags & FLAG_SINGLE_PARTITION) != 0;
     }
 
+    public boolean isSchemaMatched()
+    {
+        return (flags & FLAG_SCHEMA_MATCHED) != 0;
+    }
+
     public boolean includeRepairData()
     {
         return (flags & FLAG_INCLUDE_REPAIR_DATA) != 0;
@@ -127,8 +134,11 @@ public final class TrieDeletionCheckRequest
             out.writeByte(req.flags);
             if (req.isSinglePartition())
                 ByteBufferUtil.writeWithVIntLength(req.singlePartitionKey, out);
-            writeColumns(req.staticColumnNames, req.staticColumnIndexes, out);
-            writeColumns(req.regularColumnNames, req.regularColumnIndexes, out);
+            if (!req.isSchemaMatched())
+            {
+                writeColumns(req.staticColumnNames, req.staticColumnIndexes, out);
+                writeColumns(req.regularColumnNames, req.regularColumnIndexes, out);
+            }
             out.writeUnsignedVInt32(req.candidates.size());
             for (int i = 0; i < req.candidates.size(); i++)
             {
@@ -154,7 +164,8 @@ public final class TrieDeletionCheckRequest
                                   ? ByteBufferUtil.readWithVIntLength(in)
                                   : null;
 
-            int staticCount = in.readUnsignedVInt32();
+            boolean isSchemaMatched = (flags & FLAG_SCHEMA_MATCHED) != 0;
+            int staticCount = isSchemaMatched ? 0 : in.readUnsignedVInt32();
             ByteBuffer[] staticNames = new ByteBuffer[staticCount];
             int[] staticIndexes = new int[staticCount];
             for (int i = 0; i < staticCount; i++)
@@ -163,7 +174,7 @@ public final class TrieDeletionCheckRequest
                 staticIndexes[i] = in.readVInt32();
             }
 
-            int regCount = in.readUnsignedVInt32();
+            int regCount = isSchemaMatched ? 0 : in.readUnsignedVInt32();
             ByteBuffer[] regNames = new ByteBuffer[regCount];
             int[] regIndexes = new int[regCount];
             for (int i = 0; i < regCount; i++)
@@ -210,8 +221,11 @@ public final class TrieDeletionCheckRequest
                         + 1L;
             if (req.isSinglePartition())
                 size += ByteBufferUtil.serializedSizeWithVIntLength(req.singlePartitionKey);
-            size += columnsSize(req.staticColumnNames, req.staticColumnIndexes);
-            size += columnsSize(req.regularColumnNames, req.regularColumnIndexes);
+            if (!req.isSchemaMatched())
+            {
+                size += columnsSize(req.staticColumnNames, req.staticColumnIndexes);
+                size += columnsSize(req.regularColumnNames, req.regularColumnIndexes);
+            }
             size += VIntCoding.computeUnsignedVIntSize(req.candidates.size());
             for (int i = 0; i < req.candidates.size(); i++)
             {

@@ -149,8 +149,8 @@ final class TrieRowsEncoder
     private void addRows(TrieReadResponse.TrieDataResponse response)
     {
         trie = response.liveTrieBuffer();
-        statics = new Cells(columns, true, response.staticColumnNames, response.staticColumnIndexes);
-        regulars = new Cells(columns, false, response.regularColumnNames, response.regularColumnIndexes);
+        statics = new Cells(columns, true, response);
+        regulars = new Cells(columns, false, response);
         boolean isReversed = response.isReversed();
         if (buffer.length == 0)
             buffer = new byte[(int) Math.min(MAX_BUFFER_SIZE, response.liveTrieLength() + 8L * columns.length * response.rowCount)];
@@ -161,7 +161,7 @@ final class TrieRowsEncoder
         Trie<Content> partitions = OnDiskTrie.open(trie, content, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, response.liveTrieRootPos);
         if (isSinglePartition)
         {
-            startPartition(response.singlePartitionKey);
+            startPartition(response.singlePartitionKey());
             if (isReversed)
                 readStaticRow(partitions.tailTrie(TrieBackedPartition.STATIC_CLUSTERING_PATH), content);
         }
@@ -419,18 +419,17 @@ final class TrieRowsEncoder
         private final int[] columnEnd = new int[1];
 
         @SuppressWarnings("unchecked")
-        Cells(ColumnMetadata[] columns, boolean isStatic, ByteBuffer[] names, int[] trieIndexes)
+        Cells(ColumnMetadata[] columns, boolean isStatic, TrieReadResponse.TrieDataResponse response)
         {
             this.columns = columns;
             this.indexes = new int[columns.length];
-            int next = 0;
             int end = 0;
             for (int i = 0; i < columns.length; i++)
             {
                 indexes[i] = -1;
                 if (isStatic ? !columns[i].isStatic() : !columns[i].isRegular())
                     continue;
-                indexes[i] = TrieNativeReadExecutor.findTrieColId(columns[i].name.bytes, next++, names, trieIndexes);
+                indexes[i] = response.columnIndex(columns[i]);
                 end = Math.max(end, indexes[i] + 1);
             }
             this.byIndex = new ColumnMetadata[end];

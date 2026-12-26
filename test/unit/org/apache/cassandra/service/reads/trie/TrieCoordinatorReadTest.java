@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.codahale.metrics.Timer;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -52,6 +53,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.service.CacheService;
@@ -239,18 +241,25 @@ public class TrieCoordinatorReadTest extends CQLTester
         String value = String.join("", Collections.nCopies(100, "v"));
         for (int ck = 0; ck < 100; ck++)
             execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, value);
+        execute("INSERT INTO %s (pk, s) VALUES (1, 1)");
         execute("INSERT INTO %s (pk, s) VALUES (2, 2)");
 
         PageSize subPageSize = DatabaseDescriptor.getAggregationSubPageSize();
-        DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(1024));
         DatabaseDescriptor.setTrieReadPathEnabled(true);
         try
         {
+            Timer requests = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).readMetrics.executionTimeMetrics.latency;
             beforeAndAfterFlush(() -> {
-                assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1"), row(100L));
-                assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1 AND ck >= 50"), row(50L));
-                assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 2"), row(1L));
-                assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 3"), row(0L));
+                for (PageSize size : new PageSize[]{ PageSize.inBytes(1024), PageSize.inBytes(4096), subPageSize })
+                {
+                    DatabaseDescriptor.setAggregationSubPageSize(size);
+                    long requestsBefore = requests.getCount();
+                    assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1"), row(100L));
+                    assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1 AND ck >= 50"), row(50L));
+                    assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 2"), row(1L));
+                    assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 3"), row(0L));
+                    assertEquals(4, requests.getCount() - requestsBefore);
+                }
             });
 
             // The sstable has the number of rows of a partition that is all live.

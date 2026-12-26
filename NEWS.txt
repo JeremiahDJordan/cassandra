@@ -451,8 +451,8 @@ New features
       repaired. Differences in columns or elements that are not queried are not detected. A read of a single replica
       skips them too, and its response is used as it is. The tombstones of those that are skipped do not count towards
       `tombstone_warn_threshold` and `tombstone_failure_threshold`. Pages limited in bytes do not skip anything, and
-      neither do reads of several or of remote replicas with `read_thresholds_enabled: true`, so that all counts towards
-      `local_read_size_warn_threshold` and `local_read_size_fail_threshold`.
+      neither do reads of several replicas with `read_thresholds_enabled: true`, or of a single one that then has a
+      `local_read_size_warn_threshold` or `local_read_size_fail_threshold`, so that all counts towards those.
       SAI queries on tables using trie memtables or `trie` SSTables also run on the trie read path: vector `ANN`, `BM25`
       and `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a single replica (for example at
       `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, and filtering queries read

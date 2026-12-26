@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.service.reads.trie;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -41,6 +40,7 @@ import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
@@ -391,7 +391,7 @@ public final class TrieCoordinatorExecutor
         int blockFor = plan.replicaPlan.readQuorum();
         TrieReadRequest.SpeculationMode specMode = TrieReadRequest.SpeculationMode.of(plan.retryPolicy, plan.replicaPlan, plan.consistencyLevel);
 
-        TrieReadRequest.ResponseUse singleUse = plan.countsRows ? TrieReadRequest.ResponseUse.COUNT : TrieReadRequest.ResponseUse.SINGLE;
+        ResponseUse singleUse = plan.countsRows ? ResponseUse.COUNT : ResponseUse.SINGLE;
 
         // Filtered reads never merge responses of several replicas (see TrieReadEligibility#isEligible).
         if (blockFor == 1 && (plan.command.indexQueryPlan() != null || specMode == TrieReadRequest.SpeculationMode.NONE))
@@ -443,9 +443,9 @@ public final class TrieCoordinatorExecutor
     }
 
     /// Projected responses are read first if that saves something, and the full ones only if those differ.
-    private static TrieReadRequest.ResponseUse useOfSeveral(ReadCommand command)
+    private static ResponseUse useOfSeveral(ReadCommand command)
     {
-        return TrieReadEligibility.isProjected(command) ? TrieReadRequest.ResponseUse.COMPARED : TrieReadRequest.ResponseUse.MERGED;
+        return TrieReadEligibility.isProjected(command) ? ResponseUse.COMPARED : ResponseUse.MERGED;
     }
 
     private static TrieDataResolver.ResolvedRead resolveSinglePartitionRequest(TrieReadPlan.SinglePartitionPlan plan,
@@ -521,7 +521,7 @@ public final class TrieCoordinatorExecutor
                                                                  Verb.TRIE_READ_REQ,
                                                                  plan.consistencyLevel,
                                                                  needDataReplicas.size(),
-                                                                 TrieReadRequest.ResponseUse.MERGED,
+                                                                 ResponseUse.MERGED,
                                                                  plan.command,
                                                                  requestTime,
                                                                  deadlineNanos);
@@ -570,11 +570,12 @@ public final class TrieCoordinatorExecutor
     /// the cell that it has for a row can be of a column that was dropped.
     private static boolean hasSchemaOf(ReadCommand command, TrieReadResponse.TrieDataResponse data)
     {
-        return data.tableSchemaVersion.equals(TrieReadMergeResolver.tableSchemaVersion(command.metadata()));
+        return data.hasSchemaOf(command.metadata());
     }
 
     /// Whether all responses have the digest of `data`, which is one of them, so that it can be used. Projected ones cannot if
-    /// they only have a summary of the deletions, as that is not in the digest. Releases them if it fails.
+    /// they only have a summary of the deletions, as that is not in the digest, and one of them can delete something that is not
+    /// queried in another replica. Releases them if it fails.
     private static boolean areEqual(TrieReadRequest request, TrieReadResponse.TrieDataResponse data, List<TrieReadResponse> responses, ReadCommand command)
     {
         try
@@ -586,13 +587,9 @@ public final class TrieCoordinatorExecutor
                 if (!responses.get(i).isDigestResponse() && !hasSchemaOf(command, (TrieReadResponse.TrieDataResponse) responses.get(i)))
                     return false;
             }
-            ByteBuffer expectedDigest = data.withMetadata(command.metadata()).digest();
             for (int i = 0; i < responses.size(); i++)
             {
-                TrieReadResponse response = responses.get(i);
-                if (!response.isDigestResponse())
-                    ((TrieReadResponse.TrieDataResponse) response).withMetadata(command.metadata());
-                if (!expectedDigest.equals(response.digest()))
+                if (responses.get(i) != data && !data.digest().equals(responses.get(i).digest()))
                     return false;
             }
             return true;
@@ -622,13 +619,13 @@ public final class TrieCoordinatorExecutor
         ConsistencyLevel cl = plan.replicaPlan.consistencyLevel();
         int blockFor = plan.replicaPlan.readQuorum();
 
-        TrieReadRequest.ResponseUse use = contacts.size() == 1 ? TrieReadRequest.ResponseUse.SINGLE : useOfSeveral(plan.command);
+        ResponseUse use = contacts.size() == 1 ? ResponseUse.SINGLE : useOfSeveral(plan.command);
         List<Replica> queried = new ArrayList<>(contacts.size());
         List<ReadCommand> cmds = new ArrayList<>(contacts.size());
         for (int i = 0; i < contacts.size(); i++)
         {
             queried.add(contacts.get(i));
-            cmds.add(i > 0 && use == TrieReadRequest.ResponseUse.COMPARED ? plan.command.copyAsDigestQuery(contacts.get(i)) : plan.command);
+            cmds.add(i > 0 && use == ResponseUse.COMPARED ? plan.command.copyAsDigestQuery(contacts.get(i)) : plan.command);
         }
 
         TrieReadRequest req = TrieReadRequest.simple(queried, cmds, Verb.TRIE_RANGE_REQ, cl,
@@ -678,7 +675,7 @@ public final class TrieCoordinatorExecutor
             releaseAllBut(null, projected);
 
             TrieReadRequest fullReq = TrieReadRequest.simple(replicas, commands, Verb.TRIE_RANGE_REQ, plan.replicaPlan.consistencyLevel(),
-                                                             replicas.size(), TrieReadRequest.ResponseUse.MERGED,
+                                                             replicas.size(), ResponseUse.MERGED,
                                                              plan.command, requestTime, deadlineNanos);
             fullReq.start(true);
             result = fullReq.await();
@@ -740,7 +737,7 @@ public final class TrieCoordinatorExecutor
                                               Dispatcher.RequestTime requestTime,
                                               long deadlineNanos)
     {
-        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, TrieReadRequest.ResponseUse.MERGED, command, requestTime, deadlineNanos);
+        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, ResponseUse.MERGED, command, requestTime, deadlineNanos);
         req.start(true);
         TrieReadRequest.ParallelReadResult result = req.await();
         List<TrieDataResolver.ReplicaResponse> responses = new ArrayList<>(result.responses.length);
@@ -763,7 +760,7 @@ public final class TrieCoordinatorExecutor
     {
         TrieReadRequest req = TrieReadRequest.simple(Collections.singletonList(target),
                                                      Collections.singletonList(command),
-                                                     verb, cl, blockFor, TrieReadRequest.ResponseUse.MERGED, command, requestTime, deadlineNanos);
+                                                     verb, cl, blockFor, ResponseUse.MERGED, command, requestTime, deadlineNanos);
         req.start(true);
         return (TrieReadResponse.TrieDataResponse) req.await().responses[0];
     }
