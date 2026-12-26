@@ -85,6 +85,14 @@ public class TxnReferenceOperations
         return regulars.isEmpty() && statics.isEmpty();
     }
 
+    /**
+     * Reads as much of the serialized operations as it takes to know whether there are any
+     */
+    static boolean deserializeIsEmpty(DataInputPlus in) throws IOException
+    {
+        return !in.readBoolean();
+    }
+
     static final ParameterisedVersionedSerializer<TxnReferenceOperations, TableMetadatas, Version> serializer = new ParameterisedVersionedSerializer<>()
     {
         @Override
@@ -105,7 +113,7 @@ public class TxnReferenceOperations
         @Override
         public TxnReferenceOperations deserialize(TableMetadatas tables, DataInputPlus in, Version version) throws IOException
         {
-            if (!in.readBoolean())
+            if (deserializeIsEmpty(in))
                 return TxnReferenceOperations.empty();
 
             TableMetadata metadata = tables.deserialize(in);
