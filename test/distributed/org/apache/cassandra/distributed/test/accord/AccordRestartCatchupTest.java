@@ -1,0 +1,179 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test.accord;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.Test;
+
+import accord.messages.PreAccept.PreAcceptOk;
+
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.impl.Instance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.net.Verb.ACCORD_BEGIN_RECOVER_RSP;
+import static org.apache.cassandra.net.Verb.ACCORD_PRE_ACCEPT_RSP;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+public class AccordRestartCatchupTest extends TestBaseImpl
+{
+    private static final int KEYS = 20;
+
+    @Test
+    public void testRestartOfOnlyReplica() throws Throwable
+    {
+        testRestart(1, 1);
+    }
+
+    @Test
+    public void testRestartWithTwoReplicas() throws Throwable
+    {
+        testRestart(2, 2);
+    }
+
+    @Test
+    public void testRestartOfAllReplicas() throws Throwable
+    {
+        testRestart(3, 1, 2, 3);
+    }
+
+    /**
+     * With several replicas, the nodes that start have to recover a transaction that none of them has decided
+     */
+    private static void testRestart(int replicas, int... restarted) throws Throwable
+    {
+        try (Cluster cluster = startCluster(replicas))
+        {
+            createTable(cluster);
+            write(cluster, 1);
+            if (replicas > 1)
+                writeWithoutDecision(cluster, 2);
+
+            restart(cluster, restarted);
+            assertSameValues(cluster);
+
+            write(cluster, 3);
+            for (int i = 1; i <= replicas; i++)
+                assertEquals(Collections.nCopies(KEYS, 3), read(cluster, i));
+        }
+    }
+
+    private static Cluster startCluster(int replicas) throws IOException
+    {
+        return init(Cluster.build(replicas)
+                           .withoutVNodes()
+                           .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                             .set("accord.recover_syncpoint", "5s")
+                                             .set("accord.catchup_on_start_fail_latency", "90s"))
+                           .start());
+    }
+
+    private static void restart(Cluster cluster, int... nodes) throws Exception
+    {
+        for (int i : nodes)
+            ClusterUtils.stopUnchecked(cluster.get(i));
+        cluster.filters().reset();
+
+        List<Future<?>> starts = new ArrayList<>();
+        for (int i : nodes)
+            starts.add(startAsync(cluster.get(i)));
+        for (Future<?> start : starts)
+            start.get(5, TimeUnit.MINUTES);
+
+        for (int i : nodes)
+            assertFalse("Node " + i, cluster.get(i).logs().grep("Finished catchup with all quorums").getResult().isEmpty());
+    }
+
+    private static void writeWithoutDecision(Cluster cluster, int v) throws InterruptedException
+    {
+        CountDownLatch witnessed = new CountDownLatch(cluster.size() - 1);
+        cluster.filters().verbs(ACCORD_PRE_ACCEPT_RSP.id).to(1).messagesMatching((from, to, message) -> {
+            if (!cluster.get(to).callOnInstance(() -> ((PreAcceptOk) Instance.deserializeMessage(message).payload).txnId.isWrite()))
+                return false;
+            witnessed.countDown();
+            return true;
+        }).drop();
+        cluster.filters().verbs(ACCORD_BEGIN_RECOVER_RSP.id).drop();
+        cluster.coordinator(1).asyncExecuteWithResult(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (0, ?)"), ConsistencyLevel.QUORUM, v);
+        assertTrue(witnessed.await(1, TimeUnit.MINUTES));
+    }
+
+    /**
+     * The transaction without a decision may have been executed or invalidated
+     */
+    private static void assertSameValues(Cluster cluster)
+    {
+        List<Integer> values = read(cluster, 1);
+        assertTrue(values.toString(), values.get(0) == 1 || values.get(0) == 2);
+        assertEquals(Collections.nCopies(KEYS - 1, 1), values.subList(1, KEYS));
+        for (int i = 2; i <= cluster.size(); i++)
+            assertEquals(values, read(cluster, i));
+    }
+
+    private static List<Integer> read(Cluster cluster, int node)
+    {
+        List<Integer> values = new ArrayList<>();
+        for (int k = 0; k < KEYS; k++)
+            values.add((Integer) cluster.coordinator(node).execute(withKeyspace("SELECT v FROM %s.tbl WHERE k = ?"), ConsistencyLevel.SERIAL, k)[0][0]);
+        return values;
+    }
+
+    private static Future<?> startAsync(IInvokableInstance node)
+    {
+        AsyncPromise<Void> promise = new AsyncPromise<>();
+        new Thread(() -> {
+            try
+            {
+                node.startup();
+                promise.setSuccess(null);
+            }
+            catch (Throwable t)
+            {
+                promise.setFailure(t);
+            }
+        }, "start-" + node.config().num()).start();
+        return promise;
+    }
+
+    private static void createTable(Cluster cluster)
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
+    }
+
+    private static void write(Cluster cluster, int v)
+    {
+        for (int k = 0; k < KEYS; k++)
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, v);
+    }
+}
