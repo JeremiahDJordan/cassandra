@@ -612,6 +612,14 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
         return Replay.replay(this, mode, commandStores.all(), param);
     }
 
+    /**
+     * @return whether to go on after the error, by the failure policy of the journal
+     */
+    public boolean handleError(String message, Throwable t)
+    {
+        return segments.handleError(message, t);
+    }
+
     @Override
     public RangeSearcher rangeSearcher()
     {

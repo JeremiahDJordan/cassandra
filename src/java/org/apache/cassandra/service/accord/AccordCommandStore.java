@@ -39,6 +39,7 @@ import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -78,6 +79,7 @@ import accord.primitives.RangeRoute;
 import accord.primitives.Ranges;
 import accord.primitives.Route;
 import accord.primitives.SaveStatus;
+import accord.primitives.Seekable;
 import accord.primitives.Status;
 import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
@@ -117,6 +119,7 @@ import org.apache.cassandra.service.accord.execution.Unterminatable;
 import org.apache.cassandra.service.accord.journal.AccordJournal;
 import org.apache.cassandra.service.accord.journal.JournalRangeIndex;
 import org.apache.cassandra.service.accord.txn.TxnRead;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
 
@@ -242,6 +245,8 @@ public class AccordCommandStore extends CommandStore
     volatile Termination terminated;
     // transactions that we failed to apply since the node started, and that haven't been applied since
     private final Set<TxnId> failedApplies = ConcurrentHashMap.newKeySet();
+    // transactions that the journal has as applied, but whose write failed when it was replayed
+    private final Set<TxnId> failedReplays = ConcurrentHashMap.newKeySet();
 
     private SaferCommandStore current;
     public LogLinearDecayingHistograms.Buffer metricsBuffer;
@@ -876,11 +881,60 @@ public class AccordCommandStore extends CommandStore
     }
 
     /**
-     * A transaction that is saved as applying, but that nothing tries to apply again while the node runs, or null
+     * The schema can also lack the table because it is behind the journal, if the metadata log couldn't be written
+     */
+    public boolean isTableDroppedSince(TxnId txnId)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (metadata.epoch.getEpoch() < txnId.epoch() || metadata.schema.getTableMetadata(tableId) != null)
+            return false;
+
+        noSpamLogger.getStatement("dropped " + tableId, "{} leaves out the writes of the journal to its table, which has been dropped").warn(this);
+        return true;
+    }
+
+    /**
+     * The journal has the transaction as applied, so if its write fails in a replay, only the next replay can try it again
+     */
+    public <T> AsyncChain<T> reportFailedReplay(TxnId txnId, Seekable key, AsyncChain<T> apply)
+    {
+        return apply.invoke((success, failure) -> {
+            if (failure == null)
+                return;
+
+            boolean isFirst = failedReplays.isEmpty();
+            failedReplays.add(txnId);
+            TableMetadata metadata = tableMetadata();
+            if (journal instanceof AccordJournal)
+                ((AccordJournal) journal).handleError(String.format("Could not apply the write of transaction %s to %s of table %s. If it fails in each start, " +
+                                                                    "accord.journal.failure_policy: ALLOW_UNSAFE_STARTUP starts the node without it, and " +
+                                                                    "accord.journal.replay: REBOOTSTRAP_INCOMPLETE fetches the data from the other replicas",
+                                                                    txnId, key, metadata == null ? tableId : metadata), failure);
+            if (isFirst)
+                logger.warn("{} keeps all of its journal from here on, as {} failed to apply in the replay. The journal grows until a start has applied it.", this, txnId);
+        });
+    }
+
+    /**
+     * Whether a write is missing that only the next replay can apply. The replay skips what is durable, so nothing may be
+     * reported as durable to the data store until then.
+     */
+    boolean hasFailedReplay()
+    {
+        return !failedReplays.isEmpty();
+    }
+
+    /**
+     * A transaction whose write failed, in a replay or while it is saved as applying, and that nothing tries to apply
+     * again while the node runs, or null
      */
     @VisibleForTesting
     public TxnId findStuckApply()
     {
+        TxnId failedReplay = Iterables.getFirst(failedReplays, null);
+        if (failedReplay != null)
+            return failedReplay;
+
         for (TxnId txnId : failedApplies)
         {
             Command command = loadCommand(txnId);
@@ -899,7 +953,7 @@ public class AccordCommandStore extends CommandStore
             {
                 logger.warn("{} not saving state, because {} failed to apply. The next start replays the journal from the " +
                             "last save point, or all of it if there is none, and takes longer.", this, stuck);
-                return true;
+                return false;
             }
 
             File storeDir = storeSaveDir();

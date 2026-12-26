@@ -141,7 +141,8 @@ public class Replay
                             return null;
                         }).begin((success, fail) -> {
                             commandParallelism.release(1);
-                            if (fail != null && !journal.segments.handleError("Could not replay command " + txnId, fail))
+                            if (fail != null && !journal.segments.handleError("Could not replay command " + txnId + ". If the node starts without it, " +
+                                                                              "a write of it can be missing on this node until the table is repaired", fail))
                                 abort.set(true);
                         });
 

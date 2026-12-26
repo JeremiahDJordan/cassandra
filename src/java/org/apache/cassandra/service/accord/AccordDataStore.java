@@ -88,6 +88,9 @@ public class AccordDataStore implements DataStore
 
     private void ensureDurableInternal(CommandStore commandStore, RedundantBefore redundantBefore, int flags)
     {
+        if (((AccordCommandStore) commandStore).hasFailedReplay())
+            redundantBefore = RedundantBefore.EMPTY;
+
         ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(((AccordCommandStore)commandStore).tableId());
         AccordDurableOnFlush.notifyOnDurable(cfs, commandStore, ReportDurable.of(redundantBefore, flags));
     }

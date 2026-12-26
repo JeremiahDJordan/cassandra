@@ -81,6 +81,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.SimpleBitSetSerializers;
 
+import static accord.primitives.Status.Applied;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static org.apache.cassandra.db.SerializationHeader.StableHeaderSerializer.STABLE;
@@ -580,7 +581,15 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
     public AsyncChain<Void> apply(SafeCommandStore safeStore, Seekable key, TxnId txnId, Timestamp executeAt, PartialTxn txn)
     {
         AccordCommandStore commandStore = (AccordCommandStore) safeStore.commandStore();
-        return commandStore.recordFailedApply(txnId, applyDirect(commandStore, key, txnId, executeAt, txn));
+        // after a crash, the last topology of the journal can still have a table that has been dropped
+        if (commandStore.node().isReplaying() && commandStore.isTableDroppedSince(txnId))
+            return AsyncChains.success(null);
+
+        AsyncChain<Void> apply = applyDirect(commandStore, key, txnId, executeAt, txn);
+        // the journal has it as applied, so nothing but this replay applies its write
+        if (commandStore.node().isReplaying() && safeStore.unsafeGet(txnId).current().hasBeen(Applied))
+            apply = commandStore.reportFailedReplay(txnId, key, apply);
+        return commandStore.recordFailedApply(txnId, apply);
     }
 
     @Override
