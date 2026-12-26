@@ -1077,10 +1077,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 
             try
             {
-                // Flush "data" memtable with non-cf 2i first;
-                flushMemtable(memtables.get(0), true);
+                // Flush the 2i tables first. Commit log replay skips the data that has been flushed, so if we crash with
+                // only the "data" memtable flushed, its rows have no index entries. Sync the commit log before, as the 2i
+                // tables must not have deletions of entries for writes that a crash can still lose.
+                // If that fails, flush anyway, as sstables keep the data that the commit log may not have.
+                if (!truncate && has2iDataToFlush())
+                    CommitLog.instance.syncAndHandleErrors();
+
                 for (int i = 1; i < memtables.size(); i++)
                     flushMemtable(memtables.get(i), false);
+
+                // Flush "data" memtable with non-cf 2i
+                flushMemtable(memtables.get(0), true);
             }
             catch (Throwable t)
             {
@@ -1096,6 +1104,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 
             if (logger.isTraceEnabled())
                 logger.trace("Flush task task {}@{} finished", hashCode(), name);
+        }
+
+        private boolean has2iDataToFlush()
+        {
+            for (int i = 1; i < memtables.size(); i++)
+            {
+                if (!memtables.get(i).isClean())
+                    return true;
+            }
+            return false;
         }
 
         public Collection<SSTableReader> flushMemtable(Memtable memtable, boolean flushNonCf2i)
