@@ -118,6 +118,10 @@ Upgrading
       every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in formats that read
       them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline tools run as in
       NONE in every mode and accept them.
+    - ANN queries on SAI dot_product vector indexes with unit-length vectors no longer miss whole segments whose vectors
+      were compressed to zero by a codebook reused from another segment. Segments whose codebook can do that select
+      candidates by dot product, and can return fewer of the nearest rows. It takes a codebook made for vectors of which
+      many have only zeros in the same places.
     - ANN results on existing SAI dot_product vector indexes can change. Compressed segments written by SAI versions ca
       through eb select candidates with dot product unless the index's source_model declares unit-length vectors.
       Compaction checks whether the vectors it writes are unit length; compact again or rebuild the index to replace

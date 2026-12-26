@@ -203,6 +203,43 @@ public class VectorDotProductWithLengthTest extends VectorTester
         assertRows(execute("SELECT c FROM %s ORDER BY v ANN OF [1.1, 0.0] LIMIT 1"), row(c + 1));
     }
 
+    // The codebook of the first segment has a centroid at or near zero in each dimension, which is the nearest one to all
+    // components of the vectors in the second segment.
+    @Test
+    public void testUnitVectorsCompressedToZero()
+    {
+        setMaxBruteForceRows(0);
+        for (float zero : new float[]{ 0, 1e-24f })
+        {
+            createTable("CREATE TABLE %s (pk int, v vector<float, 4>, PRIMARY KEY(pk))");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'dot_product'}");
+            disableCompaction();
+            for (int i = 0; i < CassandraOnHeapGraph.MIN_PQ_ROWS; i++)
+            {
+                double angle = 0.4 + 0.7 * i / CassandraOnHeapGraph.MIN_PQ_ROWS;
+                float x = (float) Math.cos(angle);
+                float y = (float) Math.sin(angle);
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, i % 2 == 0 ? vector(x, y, zero, zero) : vector(zero, zero, x, y));
+            }
+            flush();
+            int firstPk = 100_000;
+            for (int i = 0; i < 50; i++)
+            {
+                double angle = 0.01 * i;
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", firstPk + i, vector((float) -Math.cos(angle), 0f, (float) -Math.sin(angle), 0f));
+            }
+            flush();
+
+            // the dot products with the first segment are negative
+            String query = "SELECT pk FROM %s ORDER BY v ANN OF [-1.0, -0.1, -0.1, -0.1] LIMIT 1 WITH ann_options = {'rerank_k': ";
+            assertRows(execute(query + "100}"), row(firstPk + 10));
+            assertTrue(execute(query + "0}").one().getInt("pk") >= firstPk);
+            // up to 0.45 with the first segment, and at least 0.52 with the second
+            query = "SELECT pk FROM %s ORDER BY v ANN OF [-0.6, 0.8, 0.0, 0.0] LIMIT 1 WITH ann_options = {'rerank_k': ";
+            assertTrue(execute(query + "100}").one().getInt("pk") >= firstPk);
+        }
+    }
+
     private void insertUnitVectors(int firstPk, double fromDegrees, double toDegrees)
     {
         for (int i = 0; i < CassandraOnHeapGraph.MIN_PQ_ROWS; i++)
