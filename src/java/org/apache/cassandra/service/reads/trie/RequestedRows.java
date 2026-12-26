@@ -230,12 +230,12 @@ final class RequestedRows
     /// The rows before this one are known to be newer than the last timestamp asked for.
     private int next;
 
-    private RequestedRows(SinglePartitionReadCommand command, NavigableSet<Clustering<?>> clusterings, TableMetadata metadata, boolean needsAllColumns)
+    RequestedRows(NavigableSet<Clustering<?>> clusterings, ColumnFilter columnFilter, long nowInSec, TableMetadata metadata, boolean needsAllColumns)
     {
         this.metadata = metadata;
         this.clusterings = clusterings;
-        this.columnFilter = command.columnFilter();
-        this.nowInSec = command.nowInSec();
+        this.columnFilter = columnFilter;
+        this.nowInSec = nowInSec;
         this.needsAllColumns = needsAllColumns;
     }
 
@@ -246,7 +246,7 @@ final class RequestedRows
         if (!(command.clusteringIndexFilter() instanceof ClusteringIndexNamesFilter) || metadata.isCounter())
             return null;
         NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) command.clusteringIndexFilter()).requestedRows();
-        return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, needsAllColumns);
+        return clusterings.isEmpty() ? null : new RequestedRows(clusterings, command.columnFilter(), command.nowInSec(), metadata, needsAllColumns);
     }
 
     /// The paths of the rows without the static one, or null if the only row is all of the partition.

@@ -32,6 +32,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -71,7 +72,7 @@ public final class TrieTopKResolver
     private final ColumnMetadata sortColumn;
     private final boolean scored;
     private final boolean descending;
-    private final TrieCellByteComparator valueComparator;
+    private final AbstractType<?> valueType;
     private final int limit;
 
     private TrieTopKResolver(ReadCommand command, Orderer orderer)
@@ -81,7 +82,7 @@ public final class TrieTopKResolver
         this.sortColumn = orderer.context.getDefinition();
         this.scored = orderer.isANN() || orderer.isBM25();
         this.descending = !orderer.isAscending();
-        this.valueComparator = new TrieCellByteComparator(orderer.context.getValidator());
+        this.valueType = orderer.context.getValidator();
         this.limit = command.limits().count();
     }
 
@@ -175,17 +176,7 @@ public final class TrieTopKResolver
         {
             if (!rsp.hasRowScores() || rsp.rowScores.length != rsp.rowCount)
                 throw new FallbackException("Response to an ANN or BM25 read has no row scores");
-            Integer[] order = new Integer[rsp.rowCount];
-            for (int i = 0; i < rsp.rowCount; i++)
-                order[i] = i;
-            Arrays.sort(order, (a, b) -> {
-                int c = Float.compare(rsp.rowScores[b], rsp.rowScores[a]);
-                return c != 0 ? c : Integer.compare(a, b);
-            });
-            int[] rowOrder = new int[rsp.rowCount];
-            for (int i = 0; i < rsp.rowCount; i++)
-                rowOrder[i] = order[i];
-            return new TrieReadResult(command, metadata, Collections.singletonList(rsp), rowOrder);
+            return new TrieReadResult(command, metadata, Collections.singletonList(rsp), orderByScore(rsp.rowScores));
         }
 
         int sortIdx = rsp.columnIndex(sortColumn);
@@ -200,6 +191,25 @@ public final class TrieTopKResolver
         for (int i = 0; i < sorted.size(); i++)
             rowOrder[i] = sorted.get(i).index;
         return new TrieReadResult(command, metadata, Collections.singletonList(rsp), rowOrder);
+    }
+
+    /// The indexes of the given scores from the highest score to the lowest, as [Float#compare] has them, and those of equal ones in
+    /// ascending order.
+    static int[] orderByScore(float[] scores)
+    {
+        long[] keys = new long[scores.length];
+        for (int i = 0; i < scores.length; i++)
+        {
+            int bits = Float.floatToIntBits(scores[i]);
+            // As integers, negative floats are in the opposite order.
+            int ascending = bits ^ (bits >> 31 & Integer.MAX_VALUE);
+            keys[i] = (long) ~ascending << 32 | i;
+        }
+        Arrays.sort(keys);
+        int[] order = new int[keys.length];
+        for (int i = 0; i < keys.length; i++)
+            order[i] = (int) keys[i];
+        return order;
     }
 
     private TrieReadResult mergeAndSelect(ConsistencyLevel consistencyLevel,
@@ -391,13 +401,18 @@ public final class TrieTopKResolver
                 return null;
             List<ResultRow> selected = candidates.size() > limit ? candidates.subList(0, limit) : candidates;
 
+            // The copied rows are in the order of their keys, which is that of their indexes.
+            List<ResultRow> inKeyOrder = new ArrayList<>(selected);
+            inKeyOrder.sort((a, b) -> Integer.compare(a.index, b.index));
             byte[][] paths = new byte[selected.size()][];
             for (int i = 0; i < paths.length; i++)
-                paths[i] = selected.get(i).path;
-            Arrays.sort(paths, UNSIGNED);
+            {
+                paths[i] = inKeyOrder.get(i).path;
+                inKeyOrder.get(i).copiedIndex = i;
+            }
             int[] rowOrder = new int[paths.length];
             for (int i = 0; i < paths.length; i++)
-                rowOrder[i] = Arrays.binarySearch(paths, selected.get(i).path, UNSIGNED);
+                rowOrder[i] = selected.get(i).copiedIndex;
             return new TrieReadResult(command, metadata, Collections.singletonList(copyRows(merged, paths, TrieReadResponse.DeletionSummary.NONE)), rowOrder);
         }
         finally
@@ -421,7 +436,7 @@ public final class TrieTopKResolver
     {
         if (scored)
             return Float.compare(scoreB, scoreA);
-        int c = valueComparator.compare(valueA, valueB);
+        int c = valueType.compare(valueA, valueB);
         return descending ? -c : c;
     }
 
@@ -621,6 +636,8 @@ public final class TrieTopKResolver
         /// Position of the row in the key order of its response.
         final int index;
         final byte[] path;
+        /// The position among the rows that are copied to the result.
+        int copiedIndex;
         boolean live;
         boolean hasSortValue;
         @Nullable

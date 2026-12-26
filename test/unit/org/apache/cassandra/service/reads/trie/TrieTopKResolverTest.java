@@ -38,6 +38,8 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.junit.Assert.assertArrayEquals;
+
 public class TrieTopKResolverTest extends CQLTester
 {
     private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
@@ -85,6 +87,13 @@ public class TrieTopKResolverTest extends CQLTester
         addResponse("INSERT INTO %s (pk, ck, s, b) VALUES (1, 2, 'new', 2) USING TIMESTAMP 2");
         addResponse("INSERT INTO %s (pk, ck, s, b) VALUES (2, 1, 'other', 3) USING TIMESTAMP 1");
         assertRows(resolve(), row(1, 1, "new", 1));
+    }
+
+    @Test
+    public void testOrderByScore()
+    {
+        float[] scores = { 0.5f, Float.NaN, -1f, 0.5f, 0f, -0f, Float.POSITIVE_INFINITY, -2f, Float.NEGATIVE_INFINITY };
+        assertArrayEquals(new int[]{ 1, 6, 0, 3, 4, 5, 2, 7, 8 }, TrieTopKResolver.orderByScore(scores));
     }
 
     private void startRead(String query)

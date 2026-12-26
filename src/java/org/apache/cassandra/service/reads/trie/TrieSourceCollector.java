@@ -30,7 +30,6 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RejectException;
-import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -101,7 +100,7 @@ final class TrieSourceCollector
     static List<PartitionSource> collectPartitionSources(DecoratedKey key,
                                                          Slices slices,
                                                          ColumnFilter columnFilter,
-                                                         @Nullable SinglePartitionReadCommand commandForIntersection,
+                                                         @Nullable ReadCommand commandForIntersection,
                                                          @Nullable RequestedRows requestedRows,
                                                          ColumnFamilyStore.ViewFragment view,
                                                          TableMetadata currentMeta,
@@ -150,7 +149,7 @@ final class TrieSourceCollector
                     TrieTableReader ttr = (TrieTableReader) sstable;
                     if (!ttr.mayContain(key))
                         continue;
-                    if (commandForIntersection != null && !sstableIntersectsCommand(ttr, slices, commandForIntersection))
+                    if (commandForIntersection != null && !sstableIntersectsCommand(ttr, slices, columnFilter))
                         continue;
                     if (newer != null && newer.shadow(ttr))
                         break;
@@ -167,7 +166,7 @@ final class TrieSourceCollector
                 }
                 else
                 {
-                    if (commandForIntersection != null && !sstableIntersectsCommand(sstable, slices, commandForIntersection))
+                    if (commandForIntersection != null && !sstableIntersectsCommand(sstable, slices, columnFilter))
                         continue;
                     if (newer != null && newer.shadow(sstable))
                         break;
@@ -303,7 +302,7 @@ final class TrieSourceCollector
                 if (sstable instanceof TrieTableReader)
                 {
                     TrieTableReader ttr = (TrieTableReader) sstable;
-                    if (!sstableIntersectsCommand(ttr, requestedSlices, command))
+                    if (!sstableIntersectsCommand(ttr, requestedSlices, command.columnFilter()))
                         continue;
                     boolean zeroCopySlices = !command.isReversed() && !ttr.needsSchemaNormalization(currentMeta);
                     READ_COUNTER.onScanningStarted(ttr);
@@ -311,7 +310,7 @@ final class TrieSourceCollector
                 }
                 else
                 {
-                    if (!sstableIntersectsCommand(sstable, requestedSlices, command))
+                    if (!sstableIntersectsCommand(sstable, requestedSlices, command.columnFilter()))
                         continue;
                     UnfilteredPartitionIterator it = sstable.partitionIterator(command.columnFilter(), forwardRange, READ_COUNTER);
                     cursors.add(new LegacyRangeCursor(it, false, sstable.getMaxTimestamp(), currentMeta));
@@ -336,11 +335,11 @@ final class TrieSourceCollector
         }
     }
 
-    static boolean sstableIntersectsCommand(SSTableReader sstable, Slices slices, ReadCommand command)
+    static boolean sstableIntersectsCommand(SSTableReader sstable, Slices slices, ColumnFilter columnFilter)
     {
         if (sstable.getSSTableMetadata().hasPartitionLevelDeletions)
             return true;
-        if (!command.columnFilter().fetchedColumns().statics.isEmpty() && !sstable.header.columns().statics.isEmpty())
+        if (!columnFilter.fetchedColumns().statics.isEmpty() && !sstable.header.columns().statics.isEmpty())
             return true;
         return slices.intersects(sstable.getSSTableMetadata().coveredClustering);
     }

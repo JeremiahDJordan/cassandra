@@ -63,7 +63,9 @@ public class FloatType extends NumberType<Float>
 
     public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
     {
-        return compareComposed(left, accessorL, right, accessorR, this);
+        if (accessorL.isEmpty(left) || accessorR.isEmpty(right))
+            return Boolean.compare(accessorR.isEmpty(right), accessorL.isEmpty(left));
+        return Float.compare(accessorL.toFloat(left), accessorR.toFloat(right));
     }
 
     @Override

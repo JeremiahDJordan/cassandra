@@ -153,10 +153,12 @@ public final class TrieReadEligibility
             return false;
         if (command.limits().bytes() != DataLimits.NO_LIMIT)
             return false;
+        if (command.isReversed())
+            return false;
         // Replicas return candidate rows for a filter that isn't strict, which only the legacy path filters again.
         if (!command.isTopK())
             return command.rowFilter().isStrict();
-        if (command.isReversed() || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
+        if (command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
             return false;
         int orderings = 0;
         for (RowFilter.Expression expression : command.rowFilter().expressions())

@@ -25,9 +25,12 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.UUID;
+import javax.management.ObjectName;
 
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import com.datastax.driver.core.SimpleStatement;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -120,9 +123,11 @@ public class TrieSaiReadTest extends SAITester
     private final List<Message.Response> responsesToRelease = new ArrayList<>();
 
     @BeforeClass
-    public static void setupNetwork()
+    public static void setupNetwork() throws Exception
     {
         requireNetwork();
+        startJMXServer();
+        createMBeanServerConnection();
     }
 
     @AfterClass
@@ -337,14 +342,37 @@ public class TrieSaiReadTest extends SAITester
         DatabaseDescriptor.setTrieReadPathEnabled(false);
     }
 
+    /// A read that reached its limit does not go through the other keys that the index has for the partition.
+    @Test
+    public void testLimitedFilteredReadOfWidePartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        for (int ck = 0; ck < 3000; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, 'a')", ck);
+        flush();
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        ObjectName decodes = objectName("PostingDecodes", KEYSPACE, currentTable(), index, "Postings");
+        for (String query : Arrays.asList("SELECT ck FROM %s WHERE v = 'a' LIMIT 3", "SELECT ck FROM %s WHERE pk = 1 AND v = 'a' LIMIT 3"))
+        {
+            long before = (long) getMetricValue(decodes);
+            assertRowsNet(executeNet(query), row(0), row(1), row(2));
+            // The index has more than 20 blocks of postings.
+            long read = (long) getMetricValue(decodes) - before;
+            assertTrue(query + " decoded " + read + " blocks", read > 0 && read < 5);
+        }
+    }
+
     @Test
     public void testNegationWithOnlyStaticRow() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, s set<int> static, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createTable("CREATE TABLE %s (pk int, ck int, s set<int> static, t int static, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
         createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");
         execute("INSERT INTO %s (pk, s) VALUES (1, {1})");
         execute("INSERT INTO %s (pk, s) VALUES (2, {2})");
+        execute("INSERT INTO %s (pk, t) VALUES (5, 1)");
         execute("INSERT INTO %s (pk, s, ck, l) VALUES (3, {1}, 1, [1])");
         execute("INSERT INTO %s (pk, s, ck, l) VALUES (4, {1}, 1, [2])");
 
@@ -361,6 +389,113 @@ public class TrieSaiReadTest extends SAITester
             }
             flush();
         }
+    }
+
+    @Test
+    public void testReadsOfRandomDataMatchLegacyPath() throws Throwable
+    {
+        SSTableFormat<?, ?> savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : new SSTableFormat<?, ?>[]{ savedFormat, TrieTableFormat.getInstance() })
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, s int static, ss set<int> static, a int, b text, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                for (String target : new String[]{ "s", "ss", "a", "KEYS(m)" })
+                    createIndex("CREATE CUSTOM INDEX ON %s(" + target + ") USING 'StorageAttachedIndex'");
+                Random random = new Random(1);
+                for (int i = 0; i < 300; i++)
+                {
+                    writeAtRandom(random, i);
+                    if (i % 100 == 60)
+                        flush();
+                    if (i % 100 == 99)
+                        assertReadsMatchLegacyPath(random, i);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+        }
+    }
+
+    private void writeAtRandom(Random random, int i) throws Throwable
+    {
+        int pk = random.nextInt(8);
+        int ck = random.nextInt(12);
+        switch (random.nextInt(12))
+        {
+            case 0:
+                execute("UPDATE %s SET s = ?, ss = ss + ? WHERE pk = ?", random.nextInt(3), set(random.nextInt(3)), pk);
+                break;
+            case 1:
+                execute("UPDATE %s SET ss = ss - ? WHERE pk = ?", set(random.nextInt(3)), pk);
+                break;
+            case 2:
+                execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+                break;
+            case 3:
+                execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", pk, ck, ck + 2);
+                break;
+            case 4:
+                execute("DELETE a, m[1] FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+                break;
+            case 5:
+                if (random.nextInt(4) == 0)
+                    execute("DELETE FROM %s WHERE pk = ?", pk);
+                break;
+            case 6:
+                execute("UPDATE %s USING TTL 100000 SET m[?] = ? WHERE pk = ? AND ck = ?", random.nextInt(3), i, pk, ck);
+                break;
+            default:
+                // no two rows have the same value of the column to order by
+                execute("INSERT INTO %s (pk, ck, a, b, m) VALUES (?, ?, ?, ?, ?)", pk, ck, i * 7919 % 1000, "b" + i % 3, map(random.nextInt(3), i, 5, i));
+        }
+    }
+
+    private void assertReadsMatchLegacyPath(Random random, int i) throws Throwable
+    {
+        int a = random.nextInt(1000);
+        List<String> queries = new ArrayList<>();
+        for (String selected : new String[]{ "*", "pk, ck", "ck, m[1], s" })
+        {
+            for (String restriction : new String[]{ "a >= " + a,
+                                                    "a >= " + a + " AND b = 'b1'",
+                                                    "s = 1",
+                                                    "ss CONTAINS 1",
+                                                    "ss CONTAINS 1 AND a < " + a,
+                                                    "ss NOT CONTAINS 1 OR a < " + a,
+                                                    "m CONTAINS KEY 1",
+                                                    "pk = " + i % 8 + " AND a >= 0",
+                                                    "pk = " + i % 7 + " AND ck > 3 AND a >= 0",
+                                                    "pk = " + i % 7 + " AND ck IN (1, 5, 7) AND a >= 0",
+                                                    "pk = " + i % 6 + " AND ss NOT CONTAINS 1" })
+            {
+                for (String limit : new String[]{ "", " LIMIT 1", " LIMIT 7", " PER PARTITION LIMIT 2" })
+                    queries.add("SELECT " + selected + " FROM %s WHERE " + restriction + limit + " ALLOW FILTERING");
+            }
+            queries.add("SELECT " + selected + " FROM %s ORDER BY a LIMIT 10");
+            queries.add("SELECT " + selected + " FROM %s WHERE m CONTAINS KEY 1 ORDER BY a DESC LIMIT 5 ALLOW FILTERING");
+            queries.add("SELECT " + selected + " FROM %s WHERE pk = " + i % 8 + " AND s = 1 ORDER BY a LIMIT 3 ALLOW FILTERING");
+        }
+        for (String query : queries)
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+            List<String> expected = netRows(query, 1000);
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            for (int pageSize : new int[]{ 1000, 1, 3 })
+                assertEquals(query, expected, netRows(query, pageSize));
+        }
+    }
+
+    private List<String> netRows(String query, int pageSize)
+    {
+        List<String> rows = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : sessionNet().execute(new SimpleStatement(formatQuery(query)).setFetchSize(pageSize)))
+            rows.add(row.toString());
+        return rows;
     }
 
     private List<Integer> partitionKeys(String query) throws Throwable

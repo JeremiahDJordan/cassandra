@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -36,6 +37,8 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
@@ -56,6 +59,11 @@ public class TrieSaiTopKDistributedTest extends TestBaseImpl
 {
     private Cluster buildCluster(int rf) throws Exception
     {
+        return buildCluster(rf, TrieTableFormat.NAME);
+    }
+
+    private Cluster buildCluster(int rf, String sstableFormat) throws Exception
+    {
         return init(Cluster.build(2)
                            .withDataDirCount(1) // vector memtable flush requires a single data directory
                            .withConfig(cfg -> cfg.with(Feature.NETWORK, Feature.GOSSIP)
@@ -63,7 +71,7 @@ public class TrieSaiTopKDistributedTest extends TestBaseImpl
                                                                          Map.of("default",
                                                                                 Map.of("class_name", "TrieMemtable"))))
                                                  .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name())
-                                                 .set("sstable.selected_format", TrieTableFormat.NAME)
+                                                 .set("sstable.selected_format", sstableFormat)
                                                  .set("trie_read_path_enabled", true))
                            .start(),
                     rf);
@@ -154,6 +162,38 @@ public class TrieSaiTopKDistributedTest extends TestBaseImpl
             {
                 assertFalse(pair.equals(Arrays.asList(0, 0)));
                 assertFalse(pair.equals(Arrays.asList(1, 1)));
+            }
+        }
+    }
+
+    /// The keys of an index in version aa only have the partition, so they don't tell which of its rows are deleted. The replica
+    /// that has such an index only has the deletion of the row. A coordinator that has one refuses the query.
+    @Test
+    public void testRowDeletedInPartitionOfPartitionAwareIndex() throws Throwable
+    {
+        try (Cluster cluster = buildCluster(2, BtiFormat.NAME))
+        {
+            cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.AA));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_aa (pk int, ck int, n int, m int, PRIMARY KEY (pk, ck))"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t_aa(n) USING 'StorageAttachedIndex'"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t_aa(m) USING 'StorageAttachedIndex'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+
+            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.t_aa (pk, ck, n, m) VALUES (0, 0, 0, 1) USING TIMESTAMP 100"));
+            for (int i = 1; i < 4; i++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_aa (pk, ck, n, m) VALUES (?, ?, ?, 1) USING TIMESTAMP 100"),
+                                               ConsistencyLevel.ALL, i / 2, i, i * 10);
+            cluster.forEach(node -> node.flush(KEYSPACE));
+            cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.t_aa USING TIMESTAMP 200 WHERE pk = 0 AND ck = 0"));
+
+            for (int i = 0; i < 2; i++)
+            {
+                assertEquals(Arrays.asList(Arrays.asList(0, 1), Arrays.asList(1, 2)),
+                             executeTopKAtAll(cluster, withKeyspace("SELECT pk, ck, n FROM %s.t_aa ORDER BY n ASC LIMIT 2")));
+                // The index returns the keys of a single value in their own order.
+                assertEquals(Set.of(Arrays.asList(0, 1), Arrays.asList(1, 2), Arrays.asList(1, 3)),
+                             Set.copyOf(executeTopKAtAll(cluster, withKeyspace("SELECT pk, ck, m FROM %s.t_aa WHERE m = 1 ORDER BY m ASC LIMIT 4"))));
+                cluster.get(2).flush(KEYSPACE);
             }
         }
     }

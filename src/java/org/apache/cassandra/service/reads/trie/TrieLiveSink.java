@@ -76,7 +76,6 @@ abstract class TrieLiveSink implements AutoCloseable
 
     private static final int INITIAL_BUFFER_CAPACITY = 4096;
 
-    boolean suppressed;
     boolean hasAnyOutput;
 
     static TrieLiveSink create(ReadCommand command,
@@ -228,8 +227,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
-            if (suppressed)
-                return;
             hasAnyOutput = true;
             digest.add(prefix, keyBytes, keyLen, value);
         }
@@ -237,8 +234,7 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void putPackedCells(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, PackedCells cells, ColumnMetadata column)
         {
-            if (!suppressed)
-                digest.addPackedCells(prefix, keyBytes, keyLen, cells, column);
+            digest.addPackedCells(prefix, keyBytes, keyLen, cells, column);
         }
 
         @Override
@@ -311,7 +307,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void copyPartition(byte[] pkPrefix, ByteBuffer root, LivePartitionCopy copy) throws IOException
         {
-            assert !suppressed;
             hasAnyOutput = true;
             // The payload of the root is followed by its length and the type of the node.
             long length = copy.length() + root.remaining() + 2;
@@ -347,8 +342,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
-            if (suppressed)
-                return;
             hasAnyOutput = true;
             if (fallback != null)
             {
@@ -389,8 +382,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void putRaw(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, ByteBuffer raw, boolean isLeaf)
         {
-            if (suppressed)
-                return;
             hasAnyOutput = true;
             assert fallback == null;
             byte[] key = combineKey(prefix, keyBytes, keyLen);
@@ -411,7 +402,7 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
         {
-            assert fallback == null && !suppressed;
+            assert fallback == null;
             if (cursor.isAtLeafWithPath())
             {
                 // a row without cells
@@ -607,8 +598,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
-            if (suppressed)
-                return;
             hasAnyOutput = true;
             byte[] fullKey;
             if (prefix == null || prefix.length == 0)

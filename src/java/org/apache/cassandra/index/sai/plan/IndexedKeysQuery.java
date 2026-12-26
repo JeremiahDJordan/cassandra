@@ -170,9 +170,16 @@ public final class IndexedKeysQuery
         return out;
     }
 
-    public PrimaryKey firstPrimaryKey()
+    /// The key to skip to before reading the first one of [#keys()].
+    public PrimaryKey firstSkipTarget()
     {
-        return controller.firstPrimaryKey();
+        return StorageAttachedIndexSearcher.firstSkipTarget(controller, command);
+    }
+
+    /// The most keys of a partition to read the rows of at a time.
+    public int partitionRowBatchSize()
+    {
+        return Math.min(StorageAttachedIndexSearcher.PARTITION_ROW_BATCH_SIZE, command.limits().count());
     }
 
     public PrimaryKey.Factory primaryKeyFactory()
