@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.internal;
 
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -33,6 +34,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CQLTester;
@@ -51,6 +53,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -666,6 +669,44 @@ public class CassandraIndexTest extends CQLTester
 
         assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
                      .anyMatch(segment -> segment.getDirtyTableIds().contains(baseCfs.metadata.id)));
+    }
+
+    @Test
+    public void testIndexTableIsNotFlushedAlone() throws Throwable
+    {
+        testIndexTableIsNotFlushedAlone("WITH memtable_flush_period_in_ms = 500");
+    }
+
+    @Test
+    public void testIndexTableIsNotFlushedAloneWithGlobalPeriod() throws Throwable
+    {
+        CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.setInt(500);
+        try
+        {
+            testIndexTableIsNotFlushedAlone("");
+        }
+        finally
+        {
+            CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.reset();
+        }
+    }
+
+    private void testIndexTableIsNotFlushedAlone(String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) " + options);
+        createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+        execute("INSERT INTO %s (k, v) VALUES (0, 1)");
+        flush();
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        Set<SSTableReader> sstables = indexCfs.getLiveSSTables();
+
+        // the read deletes the stale entry, which only writes to the table of the index
+        assertEmpty(execute("SELECT * FROM %s WHERE v = 0"));
+        assertFalse(indexCfs.getTracker().getView().getCurrentMemtable().isClean());
+        Thread.sleep(2000);
+        assertEquals(sstables, indexCfs.getLiveSSTables());
     }
 
     @Test
