@@ -2032,6 +2032,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             Selector.Factory selectorFactory = null;
             for (Selectable.Raw raw : parameters.groups)
             {
+                checkNull(selectorFactory, "Functions are only supported on the last element of the GROUP BY clause");
+
                 Selectable selectable = raw.prepare(metadata);
                 ColumnMetadata def = null;
 
@@ -2056,7 +2058,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                     def = (ColumnMetadata) selectable;
                     checkTrue(def.isPartitionKey() || def.isClusteringColumn(),
                               "Group by is currently only supported on the columns of the PRIMARY KEY, got %s", def.name);
-                    checkNull(selectorFactory, "Functions are only supported on the last element of the GROUP BY clause");
                 }
 
                 while (true)
