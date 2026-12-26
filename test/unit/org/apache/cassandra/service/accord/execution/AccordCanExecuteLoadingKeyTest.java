@@ -111,7 +111,7 @@ public class AccordCanExecuteLoadingKeyTest
     @Before
     public void before()
     {
-        executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, new TestAgent());
+        executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 3, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, new TestAgent());
         executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, key) -> {
             if (slow.equals(key))
             {
@@ -222,16 +222,69 @@ public class AccordCanExecuteLoadingKeyTest
                 });
             // the load fails before the update is submitted, which happens at the end of this task
             releaseLoad.signal();
-            Util.spinAssertEquals(true, () -> {
-                AtomicBoolean failed = new AtomicBoolean();
-                executor.executeDirectlyWithLock(() -> failed.set(store.cachesUnsafe().commandsForKeys().getUnsafe(slow).is(FAILED_TO_LOAD)));
-                return failed.get();
-            }, TIMEOUT_SECONDS);
+            Util.spinAssertEquals(true, () -> isFailedToLoad(slow), TIMEOUT_SECONDS);
         }, (success, fail) -> {});
         assertTrue(updateDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
         // the failure is reported before the other key is updated
         Util.spinAssertEquals(Set.of(other), () -> updated, TIMEOUT_SECONDS);
         assertTrue(String.valueOf(updateFailure.get()), updateFailure.get().getMessage().startsWith("Failed to load"));
+    }
+
+    /**
+     * Another task keeps the key in the cache after its load has failed, so the update finds it when it is submitted
+     */
+    @Test
+    public void testUpdateOfKeyThatFailedToLoadForAnotherTask() throws InterruptedException
+    {
+        failLoad = true;
+        RoutingKey failing = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(2)));
+        RoutingKey other = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(3)));
+        Condition otherTaskStarted = Condition.newOneTimeCondition();
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, key) -> {
+            if (slow.equals(key))
+                releaseLoad.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            else if (failing.equals(key) && failLoad)
+            {
+                // the other task only keeps the key if it has started
+                otherTaskStarted.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                throw new RuntimeException("can't load the key");
+            }
+            return null;
+        }));
+        Condition otherTaskDone = Condition.newOneTimeCondition();
+        store.execute(update(RoutingKeys.of(ready, slow, failing)), (Consumer<? super SafeCommandStore>) ignore -> otherTaskStarted.signal(), (success, fail) -> otherTaskDone.signal());
+        Util.spinAssertEquals(true, () -> isFailedToLoad(failing), TIMEOUT_SECONDS);
+
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+        Set<RoutingKey> updated = ConcurrentHashMap.newKeySet();
+        store.execute(ExecutionContext.contextFor(txnId, null, RoutingKeys.EMPTY, LoadKeys.NONE, FindKeys.DECLARED, "parent"), (Consumer<? super SafeCommandStore>) parentStore ->
+            parentStore.commandStore().executeContinuation(update(txnId, RoutingKeys.of(failing, other)), (Consumer<? super SafeCommandStore>) safeStore ->
+                safeStore.context().keys().forEach(key -> updated.add((RoutingKey) key)), (success, fail) -> {}), (success, fail) -> {});
+        Util.spinAssertEquals(Set.of(other), () -> updated, TIMEOUT_SECONDS);
+
+        // the key can be loaded again, but it still lacks the update
+        failLoad = false;
+        releaseLoad.signal();
+        assertTrue(otherTaskDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        AtomicReference<Throwable> laterFailure = new AtomicReference<>();
+        Condition laterDone = Condition.newOneTimeCondition();
+        store.execute(ExecutionContext.contextFor(null, null, RoutingKeys.of(failing), LoadKeys.SYNC, FindKeys.CONFLICTS, "later"), (Consumer<? super SafeCommandStore>) ignore -> {},
+                      (success, fail) -> {
+                          laterFailure.set(fail);
+                          laterDone.signal();
+                      });
+        assertTrue(laterDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertTrue(String.valueOf(laterFailure.get()), laterFailure.get() instanceof InconsistentEntryException);
+    }
+
+    private boolean isFailedToLoad(RoutingKey key)
+    {
+        AtomicBoolean failed = new AtomicBoolean();
+        executor.executeDirectlyWithLock(() -> {
+            AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(key);
+            failed.set(entry != null && entry.is(FAILED_TO_LOAD));
+        });
+        return failed.get();
     }
 
     private static ExecutionContext update(RoutingKeys keys)
