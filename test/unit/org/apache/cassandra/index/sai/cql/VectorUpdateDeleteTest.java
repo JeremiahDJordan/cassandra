@@ -980,4 +980,24 @@ public class VectorUpdateDeleteTest extends VectorTester
             assertRows(execute("SELECT ck FROM %s ORDER BY val ANN OF [1,0] LIMIT 2"), row(1), row(2));
         });
     }
+
+    @Test
+    public void testPartitionRestrictedSearchOfRowWithVectorFromUpdate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        // written without a vector, with its vector deleted, and deleted
+        execute("INSERT INTO %s (pk, ck) VALUES (0, 0)");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, 1, [1.0, 1.0])");
+        execute("UPDATE %s SET val = null WHERE pk = 0 AND ck = 1");
+        execute("DELETE FROM %s WHERE pk = 0 AND ck = 2");
+
+        for (int ck = 0; ck < 3; ck++)
+            execute("UPDATE %s SET val = ? WHERE pk = 0 AND ck = ?", vector(2.0f, (float) ck), ck);
+        execute("INSERT INTO %s (pk, ck, val) VALUES (1, 0, [2.0, 0.0])");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT ck FROM %s WHERE pk = 0 ORDER BY val ANN OF [2.0, 0.0] LIMIT 10"),
+                                             row(0), row(1), row(2)));
+    }
 }
