@@ -19,26 +19,42 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import org.awaitility.Awaitility;
 import org.junit.Test;
 
+import accord.local.RedundantBefore;
+import accord.primitives.Ranges;
+import accord.primitives.TxnId;
+
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.journal.AccordJournal;
 
+import static accord.local.durability.DurabilityService.SyncLocal.Self;
+import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
+import static accord.local.durability.DurabilityService.SyncRemote.All;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.service.accord.AccordService.getBlocking;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 
 public class AccordLostJournalTest extends TestBaseImpl
 {
@@ -52,21 +68,71 @@ public class AccordLostJournalTest extends TestBaseImpl
             node.startup();
             assertRead(cluster, 1);
 
+            awaitShardBounds(node);
             // only nodes 2 and 3 have the second write
             int[] verbs = Stream.of(Verb.values()).filter(verb -> verb.name().startsWith("ACCORD_")).mapToInt(verb -> verb.id).toArray();
             cluster.filters().verbs(verbs).from(1).drop();
             cluster.filters().verbs(verbs).to(1).drop();
             write(cluster, 2);
+            compactJournal(node);
             stopAndRemoveJournal(node);
             cluster.filters().reset();
             node.config().set("accord.journal.replay", "REBOOTSTRAP_INCOMPLETE");
             node.startup();
+            assertEquals(0, node.executeInternal("SELECT * FROM system_accord.journal").length);
             ClusterUtils.stopUnchecked(cluster.get(3));
             assertRead(cluster, 2);
 
             stopAndRemoveJournal(node);
             node.config().set("accord.journal.replay", "PART_NON_DURABLE");
             assertStartIsRefused(node);
+        }
+    }
+
+    @Test
+    public void testUnsafeStartWithoutJournal() throws IOException
+    {
+        testUnsafeStart(false);
+    }
+
+    @Test
+    public void testUnsafeStartWithCompactedJournal() throws IOException
+    {
+        testUnsafeStart(true);
+    }
+
+    private static void testUnsafeStart(boolean compactJournal) throws IOException
+    {
+        try (Cluster cluster = startCluster())
+        {
+            IInvokableInstance node = cluster.get(2);
+            awaitShardBounds(node);
+            write(cluster, 2);
+            if (compactJournal)
+                compactJournal(node);
+            stopAndRemoveJournal(node);
+            node.config().set("accord.journal.stop_marker_failure_policy", "ALLOW_UNSAFE_STARTUP");
+            node.startup();
+            assertEquals(compactJournal ? 1 : 0, node.executeInternal("SELECT * FROM system_accord.commands_for_key").length);
+            assertRead(cluster, 2);
+            write(cluster, 3);
+            assertRead(cluster, 3);
+        }
+    }
+
+    @Test
+    public void testRebootstrapWithEmptyStartMarker() throws IOException
+    {
+        try (Cluster cluster = startCluster())
+        {
+            IInvokableInstance node = cluster.get(2);
+            ClusterUtils.stopUnchecked(node);
+            File marker = new File(ClusterUtils.getJournalDirectory(node), "started");
+            marker.delete();
+            marker.createFileIfNotExists();
+            node.config().set("accord.journal.replay", "REBOOTSTRAP_INCOMPLETE");
+            node.startup();
+            assertRead(cluster, 1);
         }
     }
 
@@ -79,20 +145,10 @@ public class AccordLostJournalTest extends TestBaseImpl
         try (Cluster cluster = startCluster())
         {
             IInvokableInstance node = cluster.get(2);
-            node.runOnInstance(() -> {
-                AccordJournal journal = ((AccordService) AccordService.instance()).journal();
-                journal.closeCurrentSegmentForTestingIfNonEmpty();
-                journal.runCompactorForTesting();
-            });
-            stopAndRemoveJournal(node);
-            node.config().set("accord.journal.stop_marker_failure_policy", "REBOOTSTRAP");
-            node.startup();
-            assertRead(cluster, 1);
-
+            compactJournal(node);
             node.runOnInstance(() -> executeInternal("DELETE FROM system_accord.node_state WHERE key = 'local'"));
             node.flush("system_accord");
             stopAndRemoveJournal(node);
-            node.config().set("accord.journal.stop_marker_failure_policy", "EXIT");
             assertStartIsRefused(node);
         }
     }
@@ -115,6 +171,33 @@ public class AccordLostJournalTest extends TestBaseImpl
         assertThatThrownBy(node::startup).hasMessageContaining("Accord has run on this node before");
         // the failed start leaves its port in use
         node.runOnInstance(() -> MessagingService.instance().shutdown());
+    }
+
+    /**
+     * What is saved for the key from here on depends on bounds that are only in the journal
+     */
+    private static void awaitShardBounds(IInvokableInstance node)
+    {
+        node.runOnInstance(() -> {
+            AccordService accord = (AccordService) AccordService.instance();
+            ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl");
+            TableMetadata table = cfs.metadata();
+            Ranges ranges = Ranges.single(TokenRange.fullRange(table.id, table.partitioner));
+            getBlocking(accord.sync(null, TxnId.NONE, ranges, null, null, Self, All, UnknownReadable, 1L, TimeUnit.MINUTES));
+            // the bounds wait for a flush of the table
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            Awaitility.await().until(() -> Stream.of(accord.node().commandStores().all())
+                                                 .allMatch(store -> store.unsafeGetRedundantBefore().min(ranges, RedundantBefore.Bounds::cleanCfkBefore).hlc() > 0));
+        });
+    }
+
+    private static void compactJournal(IInvokableInstance node)
+    {
+        node.runOnInstance(() -> {
+            AccordJournal journal = ((AccordService) AccordService.instance()).journal();
+            journal.closeCurrentSegmentForTestingIfNonEmpty();
+            journal.runCompactorForTesting();
+        });
     }
 
     private static void write(Cluster cluster, int value)
