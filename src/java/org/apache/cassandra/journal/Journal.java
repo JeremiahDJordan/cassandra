@@ -75,6 +75,7 @@ import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe
 import static org.apache.cassandra.concurrent.Interruptible.State.NORMAL;
 import static org.apache.cassandra.journal.Params.RecoverableCrcFailurePolicy.FAIL;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 import static org.apache.cassandra.utils.Simulate.With.MONITORS;
 import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
 
@@ -331,6 +332,12 @@ public class Journal<K, V>
      */
     public void fsync()
     {
+        fsync(Long.MAX_VALUE);
+    }
+
+    public void fsync(long timeoutNanos)
+    {
+        long startedAt = preciseTime.now();
         ActiveSegment<K, V> active = currentSegment;
         int position = active.updateWrittenTo();
         flusher.requestExtraFlush();
@@ -338,9 +345,18 @@ public class Journal<K, V>
         {
             // the journal may have just switched to a new segment
             if (segment.isActive() && segment != active)
-                flusher.awaitFsync(segment.asActive(), segment.asActive().updateWrittenTo());
+                flusher.awaitFsync(segment.asActive(), segment.asActive().updateWrittenTo(), startedAt, timeoutNanos);
         }
-        flusher.awaitFsync(active, position);
+        flusher.awaitFsync(active, position, startedAt, timeoutNanos);
+    }
+
+    /**
+     * The end of the journal. All records that were written before this method was called start before it.
+     */
+    public RecordPointer currentPosition()
+    {
+        ActiveSegment<K, V> active = currentSegment;
+        return new RecordPointer(active.descriptor.timestamp, active.updateWrittenTo());
     }
 
     // return the last segment that was written to
@@ -802,7 +818,7 @@ public class Journal<K, V>
 
             ActiveSegment<K, V> oldestActive = oldestActiveSegment();
             oldestActive.discardUnusedTail();
-            flusher.awaitFsync(oldestActive, oldestActive.writtenToAtLeast());
+            flusher.awaitFsync(oldestActive, oldestActive.writtenToAtLeast(), preciseTime.now(), Long.MAX_VALUE);
             if (oldestActive == currentSegment)
                 break;
         }
