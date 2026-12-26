@@ -99,10 +99,14 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
     public PartitionIterator resolve()
     {
-        return resolve(null);
+        return resolve(() -> {});
     }
 
-    public PartitionIterator resolve(@Nullable Runnable runOnShortRead)
+    /**
+     * @param followUpReadCallback called before each read that asks a replica for more data (for short read protection or
+     * replica filtering protection), while the returned iterator is consumed
+     */
+    public PartitionIterator resolve(Runnable followUpReadCallback)
     {
         // We could get more responses while this method runs, which is ok (we're happy to ignore any response not here
         // at the beginning of this method), so grab the response count once and use that through the method.
@@ -131,12 +135,12 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         {
             ResolveContext context = new ResolveContext(replicas);
             return resolveWithReadRepair(context,
-                                         i -> shortReadProtectedResponse(i, context, runOnShortRead),
+                                         i -> shortReadProtectedResponse(i, context, followUpReadCallback),
                                          UnaryOperator.identity(),
                                          repairedDataTracker);
         }
 
-        return resolveWithReplicaFilteringProtection(replicas, repairedDataTracker);
+        return resolveWithReplicaFilteringProtection(replicas, repairedDataTracker, followUpReadCallback);
     }
 
     private boolean needsReplicaFilteringProtection()
@@ -213,7 +217,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         UnfilteredPartitionIterator getResponse(int i);
     }
 
-    protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, ResolveContext context, @Nullable Runnable onShortRead)
+    protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, ResolveContext context, Runnable followUpReadCallback)
     {
         UnfilteredPartitionIterator originalResponse = responses.get(i).payload.makeIterator(command);
 
@@ -225,7 +229,8 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                                               new ShortReadPartitionsProtection(command,
                                                                                 context.replicas.get(i),
                                                                                 originalResponse,
-                                                                                () -> { responses.clearUnsafe(i); if (onShortRead != null) onShortRead.run(); },
+                                                                                () -> responses.clearUnsafe(i),
+                                                                                followUpReadCallback,
                                                                                 singleResultCounter,
                                                                                 context.mergedResultCounter(),
                                                                                 requestTime),
@@ -249,7 +254,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         return resolveInternal(context, listener, responseProvider, preCountFilter, readTracker);
     }
 
-    private PartitionIterator resolveWithReplicaFilteringProtection(E replicas, RepairedDataTracker repairedDataTracker)
+    private PartitionIterator resolveWithReplicaFilteringProtection(E replicas, RepairedDataTracker repairedDataTracker, Runnable followUpReadCallback)
     {
         // Protecting against inconsistent replica filtering (some replica returning a row that is outdated but that
         // wouldn't be removed by normal reconciliation because up-to-date replica have filtered the up-to-date version
@@ -279,6 +284,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                                                                              command,
                                                                              replicaPlan().consistencyLevel(),
                                                                              requestTime,
+                                                                             followUpReadCallback,
                                                                              replicas,
                                                                              filter,
                                                                              DatabaseDescriptor.getCachedReplicaRowsWarnThreshold(),
@@ -287,7 +293,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
         PartitionIterator firstPhasePartitions = resolveInternal(firstPhaseContext,
                                                                  rfp.mergeController(),
-                                                                 i -> shortReadProtectedResponse(i, firstPhaseContext, null),
+                                                                 i -> shortReadProtectedResponse(i, firstPhaseContext, followUpReadCallback),
                                                                  null,
                                                                  QueryInfoTracker.ReadTracker.NOOP);
 

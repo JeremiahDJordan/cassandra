@@ -33,6 +33,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.AbstractIterator;
 
 import org.apache.cassandra.db.SinglePartitionReadQuery;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.utils.NoSpamLogger;
 
@@ -99,6 +101,29 @@ public abstract class PartitionIterators
     public static PartitionIterator singletonIterator(RowIterator iterator)
     {
         return new SingletonPartitionIterator(iterator);
+    }
+
+    /**
+     * Reads the whole result into memory, so that the returned iterator doesn't ask replicas for more data.
+     */
+    public static PartitionIterator readFully(PartitionIterator result, long nowInSec)
+    {
+        // replica filtering protection can return a partition in several parts
+        List<PartitionIterator> parts = new ArrayList<>();
+        try (PartitionIterator partitions = result)
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    UnfilteredRowIterator copy = FilteredPartition.create(rows).unfilteredIterator(ColumnFilter.all(rows.metadata()),
+                                                                                                   Slices.ALL,
+                                                                                                   rows.isReverseOrder());
+                    parts.add(singletonIterator(UnfilteredRowIterators.filter(copy, nowInSec)));
+                }
+            }
+        }
+        return concat(parts);
     }
 
     public static void consume(PartitionIterator iterator)
