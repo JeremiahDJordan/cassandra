@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Sync the commit log also if the table of a legacy secondary index is flushed alone (CASSANDRA-XXXXX)
  * Go on with the commit failure policy if gossip can't be stopped (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
