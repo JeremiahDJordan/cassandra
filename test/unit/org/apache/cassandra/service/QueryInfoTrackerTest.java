@@ -33,6 +33,7 @@ import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.exceptions.NoHostAvailableException;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
@@ -285,6 +287,36 @@ public class QueryInfoTrackerTest extends CQLTester
         assertEquals(1, tracker.errorReads.get());
         assertEquals(0, tracker.reads.get());
         assertEquals(0, tracker.readRows.get());
+    }
+
+    @Test
+    @BMRule(name = "Simulate cas read failure with Paxos v2",
+    targetClass = "org.apache.cassandra.service.paxos.Paxos",
+    targetMethod = "read",
+    targetLocation = "AT ENTRY",
+    action = "throw new org.apache.cassandra.exceptions.UnavailableException(\"msg\", org.apache.cassandra.db.ConsistencyLevel.SERIAL, 3, 1)")
+    public void testCasReadFailureCountPaxosV2()
+    {
+        String table = KEYSPACE + ".qit_cas_read_failure_v2";
+        session.execute("CREATE TABLE " + table + "(k int, c int, v int, PRIMARY KEY (k, c))");
+        PreparedStatement statement = session.prepare("SELECT * FROM " + table + " WHERE k = ?")
+                                             .setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.SERIAL);
+
+        Config.PaxosVariant variant = Paxos.getPaxosVariant();
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+        try
+        {
+            session.execute(statement.bind(0));
+        }
+        catch (NoHostAvailableException ex)
+        { /* NOOP */ }
+        finally
+        {
+            Paxos.setPaxosVariant(variant);
+        }
+
+        assertEquals(1, tracker.errorReads.get());
+        assertEquals(0, tracker.reads.get());
     }
 
     @Test
