@@ -372,16 +372,49 @@ final class HintsStore
     {
         if (hintsWriter != null)
         {
-            hintsWriter.close();
-            offerLast(hintsWriter.descriptor());
-            hintsWriter = null;
-            SyncUtil.trySyncDir(hintsDirectory);
+            try
+            {
+                hintsWriter.close();
+                SyncUtil.trySyncDir(hintsDirectory);
+            }
+            finally
+            {
+                // a writer that fails to close can't be used again
+                offerLast(hintsWriter.descriptor());
+                hintsWriter = null;
+            }
+        }
+    }
+
+    /**
+     * Closes the writer after a failure that makes its file unusable for more hints.
+     */
+    void abandonWriter(Throwable failure)
+    {
+        try
+        {
+            closeWriter();
+        }
+        catch (Throwable t)
+        {
+            failure.addSuppressed(t);
         }
     }
 
     void fsyncWriter()
     {
-        if (hintsWriter != null)
+        if (hintsWriter == null)
+            return;
+
+        try
+        {
             hintsWriter.fsync();
+        }
+        catch (Throwable t)
+        {
+            // the next sync of the file can succeed although a part of it is lost
+            abandonWriter(t);
+            throw t;
+        }
     }
 }

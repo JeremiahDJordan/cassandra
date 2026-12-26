@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Don't write to a hints file any more after a write, sync or close has failed (CASSANDRA-XXXXX)
  * Fix streams failing for tables that use Accord and have a materialized view or CDC (CASSANDRA-XXXXX)
  * Sync system table files that are moved to another disk (CASSANDRA-XXXXX)
  * Fail a Paxos cleanup session when the node at work dies (CASSANDRA-XXXXX)
