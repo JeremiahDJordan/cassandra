@@ -22,12 +22,9 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
-import accord.topology.EpochReady;
-
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.service.accord.AccordService;
-import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.Util.spinUntilTrue;
 import static org.junit.Assert.assertFalse;
@@ -66,11 +63,6 @@ public class AccordDecommissionTest extends AccordDecommissionTestBase
                 spinUntilTrue(cluster.get(node).callsOnInstance(AccordDecommissionTest::isReady)::call, WAIT_SECONDS);
             assertReadsAndWrites(cluster, 3, 0);
         }
-    }
-
-    private static boolean isReady()
-    {
-        return AccordService.instance().epochReadyFor(ClusterMetadata.current(), EpochReady::reads).isDone();
     }
 
     private static void testTwoDecommissions(int nodes, int rf) throws Throwable
