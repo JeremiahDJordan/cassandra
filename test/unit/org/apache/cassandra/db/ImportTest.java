@@ -47,8 +47,10 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.sstable.Component;
@@ -990,6 +992,119 @@ public class ImportTest extends CQLTester
         {
             execute(String.format("DROP TABLE IF EXISTS %s.%s", KEYSPACE, "sai_test"));
         }
+    }
+
+    @Test
+    public void testVerifiedCopyOfSSTableWithoutFilterKeepsSource() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        onlyFile(backupDir, "-Filter.db").delete();
+        Map<String, String> files = contents(backupDir);
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).copyData(true).verifySSTables(true).failOnMissingIndex(true).build();
+        assertTrue(importSSTables(options, 10).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    @Test
+    public void testVerifiedImportWithoutIndexFiles() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        File backupDir = moveNewSSTableToBackupDir();
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).failOnMissingIndex(true).build(), 0).isEmpty());
+
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build(), 10).isEmpty());
+        assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+    }
+
+    @Test
+    public void testVerifiedImportWithWrongIndexChecksum() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+        File backupDir = moveNewSSTableToBackupDir();
+        breakIndexChecksum(backupDir, "+KDTree.db");
+
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).validateIndexChecksum(false).build(), 10).isEmpty());
+        assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+    }
+
+    @Test
+    public void testVerifiedImportWithDamagedIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+        File backupDir = moveNewSSTableToBackupDir();
+        breakIndexChecksum(backupDir, "+KDTree.db");
+        Map<String, String> files = contents(backupDir);
+
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build(), 0).isEmpty());
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifyTokens(true).build(), 0).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    /**
+     * The checksum of these files is compared whenever the index is opened.
+     */
+    @Test
+    public void testVerifiedImportWithDamagedIndexMetadata() throws Throwable
+    {
+        for (String component : new String[]{ "+GroupMeta.db", "+Meta.db" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+            createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+            File backupDir = moveNewSSTableToBackupDir();
+            breakIndexChecksum(backupDir, component);
+
+            assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).validateIndexChecksum(false).build(), 0).isEmpty());
+        }
+    }
+
+    @Test
+    public void testRequiredIndexFilesAreMissingInSecondImport() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+        File backupDir = moveNewSSTableToBackupDir();
+        breakIndexChecksum(backupDir, "+KDTree.db");
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).failOnMissingIndex(true).build();
+
+        assertFalse(importSSTables(options, 0).isEmpty());
+        for (File file : backupDir.tryList(f -> f.name().contains("SAI")))
+            file.delete();
+        assertFalse(importSSTables(options, 0).isEmpty());
+    }
+
+    @Test
+    public void testVerifiedImportWithVersionThatCannotHoldVectors() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int, v vector<float, 2>)");
+        File backupDir;
+        SAIUtil.setCurrentVersion(Version.BA);
+        try
+        {
+            createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+            backupDir = moveNewSSTableToBackupDir();
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
+        createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+        Map<String, String> files = contents(backupDir);
+
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build(), 0).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    private static void breakIndexChecksum(File directory, String component) throws IOException
+    {
+        File[] files = directory.tryList(f -> f.name().endsWith(component));
+        assertEquals(1, files.length);
+        byte[] bytes = Files.readAllBytes(files[0].toPath());
+        bytes[bytes.length - 1] ^= 1;
+        Files.write(files[0].toPath(), bytes);
     }
 
     @Test
