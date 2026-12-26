@@ -84,6 +84,27 @@ public class CompressionDictionaryOrphanedTest extends CQLTester
         assertNoOrphaned();
     }
 
+    @Test
+    public void testDictionaryOfView()
+    {
+        String viewName = "myview";
+        createDictTable();
+        schemaChange(format("CREATE MATERIALIZED VIEW %1$s.%2$s AS SELECT * FROM %1$s.%3$s WHERE data IS NOT NULL AND id IS NOT NULL" +
+                            " PRIMARY KEY (data, id) WITH compression = {'class': 'ZstdDictionaryCompressor'}",
+                            keyspace(), viewName, tableName));
+        createSSTables();
+        flush(keyspace(), viewName);
+        invokeNodetool("compressiondictionary", "train", "--force", keyspace(), viewName).assertOnCleanExit();
+
+        assertEquals(1, SystemDistributedKeyspace.retrieveLightweightCompressionDictionaries().size());
+        assertNoOrphaned();
+
+        schemaChange(format("DROP MATERIALIZED VIEW %s.%s", keyspace(), viewName));
+        cleanupOrphaned();
+        assertEquals(0, SystemDistributedKeyspace.retrieveLightweightCompressionDictionaries().size());
+        dropDictTable();
+    }
+
     private String getTableId()
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(keyspace(), tableName);
