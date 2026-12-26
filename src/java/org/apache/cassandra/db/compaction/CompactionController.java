@@ -39,6 +39,7 @@ import org.apache.cassandra.db.AbstractCompactionController;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -65,8 +66,10 @@ public class CompactionController extends AbstractCompactionController
     // good thing so that noone starts using them and thinks that if overlappingSSTables is empty, there
     // is no overlap.
     private Refs<SSTableReader> overlappingSSTables;
+    // the live sstables before the overlaps were last refreshed
+    private Set<SSTableReader> refreshedLiveSSTables;
     private OverlapIterator<PartitionPosition, SSTableReader> overlapIterator;
-    private final Iterable<SSTableReader> compacting;
+    private final Set<SSTableReader> compacting;
     private final RateLimiter limiter;
     private final long minTimestamp;
     final Map<SSTableReader, FileDataInput> openDataFiles = new HashMap<>();
@@ -124,6 +127,7 @@ public class CompactionController extends AbstractCompactionController
         if (this.overlappingSSTables != null)
             close();
 
+        refreshedLiveSSTables = cfs.getTracker().getView().liveSSTables();
         if (compacting == null)
             overlappingSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
         else
@@ -133,10 +137,15 @@ public class CompactionController extends AbstractCompactionController
 
     public Set<SSTableReader> getFullyExpiredSSTables()
     {
+        // Data that is flushed after this is in one of the memtables, and data that was flushed before is in the overlaps
+        View view = cfs.getTracker().getView();
+        if (view.liveSSTables() != refreshedLiveSSTables)
+            refreshOverlaps();
         return getFullyExpiredSSTables(cfs,
                                        compacting,
                                        x -> overlappingSSTables != null ? overlappingSSTables
                                                                         : Collections.emptyList(),
+                                       view.getAllMemtables(),
                                        gcBefore,
                                        ignoreOverlaps());
     }
@@ -163,6 +172,16 @@ public class CompactionController extends AbstractCompactionController
                                                              UnaryOperator<Iterable<SSTableReader>> overlappingSupplier,
                                                              long gcBefore,
                                                              boolean ignoreOverlaps)
+    {
+        return getFullyExpiredSSTables(cfStore, compacting, overlappingSupplier, cfStore.getTracker().getView().getAllMemtables(), gcBefore, ignoreOverlaps);
+    }
+
+    private static Set<SSTableReader> getFullyExpiredSSTables(ColumnFamilyStore cfStore,
+                                                              Iterable<SSTableReader> compacting,
+                                                              UnaryOperator<Iterable<SSTableReader>> overlappingSupplier,
+                                                              Iterable<Memtable> memtables,
+                                                              long gcBefore,
+                                                              boolean ignoreOverlaps)
     {
         logger.trace("Checking droppable sstables in {}", cfStore);
 
@@ -207,7 +226,7 @@ public class CompactionController extends AbstractCompactionController
                 minTimestamp = Math.min(minTimestamp, candidate.getMinTimestamp());
         }
 
-        for (Memtable memtable : cfStore.getTracker().getView().getAllMemtables())
+        for (Memtable memtable : memtables)
         {
             if (memtable.getMinTimestamp() != Memtable.NO_MIN_TIMESTAMP)
                 minTimestamp = Math.min(minTimestamp, memtable.getMinTimestamp());
@@ -258,14 +277,39 @@ public class CompactionController extends AbstractCompactionController
             return time -> false;
 
         overlapIterator.update(key);
-        Set<SSTableReader> filteredSSTables = overlapIterator.overlaps();
         long minTimestampSeen = Long.MAX_VALUE;
         boolean hasTimestamp = false;
 
         // a flush releases a memtable after a barrier on the read ordering, so start it before taking the memtables
         try (OpOrder.Group readGroup = cfs.readOrdering.start())
         {
-            for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
+            // The memtables and the sstables have to be those of one view, or data that is flushed in between is in neither
+            View view;
+            Refs<SSTableReader> newSSTables;
+            do
+            {
+                view = cfs.getTracker().getView();
+                newSSTables = tryRefSSTablesSinceRefresh(view, key);
+            }
+            while (newSSTables == null);
+
+            try
+            {
+                for (SSTableReader sstable : Iterables.concat(overlapIterator.overlaps(), newSSTables))
+                {
+                    if (sstable.mayContainAssumingKeyIsInRange(key))
+                    {
+                        minTimestampSeen = Math.min(minTimestampSeen, sstable.getMinTimestamp());
+                        hasTimestamp = true;
+                    }
+                }
+            }
+            finally
+            {
+                newSSTables.release();
+            }
+
+            for (Memtable memtable : view.getAllMemtables())
             {
                 if (memtable.getMinTimestamp() != Memtable.NO_MIN_TIMESTAMP)
                 {
@@ -278,15 +322,6 @@ public class CompactionController extends AbstractCompactionController
             }
         }
 
-        for (SSTableReader sstable: filteredSSTables)
-        {
-            if (sstable.mayContainAssumingKeyIsInRange(key))
-            {
-                minTimestampSeen = Math.min(minTimestampSeen, sstable.getMinTimestamp());
-                hasTimestamp = true;
-            }
-        }
-
         if (!hasTimestamp)
             return time -> true;
         else
@@ -294,6 +329,19 @@ public class CompactionController extends AbstractCompactionController
             final long finalTimestamp = minTimestampSeen;
             return time -> time < finalTimestamp;
         }
+    }
+
+    /**
+     * @return the sstables with the key that were flushed or streamed since the overlaps were refreshed, or null if one of
+     * them isn't live any more
+     */
+    private Refs<SSTableReader> tryRefSSTablesSinceRefresh(View view, DecoratedKey key)
+    {
+        if (compacting == null || view.liveSSTables() == refreshedLiveSSTables)
+            return Refs.tryRef(Collections.<SSTableReader>emptyList());
+
+        return Refs.tryRef(Iterables.filter(view.liveSSTablesInBounds(key, key),
+                                            sstable -> !compacting.contains(sstable) && overlappingSSTables.get(sstable) == null));
     }
 
     public void close()
