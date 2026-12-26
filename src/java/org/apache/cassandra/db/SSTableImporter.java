@@ -189,20 +189,26 @@ public class SSTableImporter
 
         try (Refs<SSTableReader> refs = Refs.ref(newSSTables))
         {
-            cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
-            for (SSTableReader reader : newSSTables)
+            try
             {
-                try
+                cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
+            }
+            finally
+            {
+                // also if the build of an index fails, because the sstables are live then
+                for (SSTableReader reader : newSSTables)
                 {
-                    if (options.invalidateCaches && cfs.isRowCacheEnabled())
-                        invalidateCachesForSSTable(reader);
-                }
-                catch (IOException ex)
-                {
-                    throw new RuntimeException(ex);
+                    try
+                    {
+                        if (options.invalidateCaches && cfs.isRowCacheEnabled())
+                            invalidateCachesForSSTable(reader);
+                    }
+                    catch (IOException ex)
+                    {
+                        throw new RuntimeException(ex);
+                    }
                 }
             }
-
         }
 
         logger.info("Done loading load new SSTables for {}/{}", cfs.keyspace.getName(), cfs.getTableName());
