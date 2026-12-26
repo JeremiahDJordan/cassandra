@@ -403,6 +403,11 @@ Upgrading
       Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too many
       groups if the function returns the same for several of the values, and the right ones otherwise.
       GROUP BY k, c1, floor(c2, 1h) returns the same groups as before. (CASSANDRA-XXXXX)
+    - If dynamic data masking is enabled, a SELECT that groups by a function of a masked column, such as
+      GROUP BY k, floor(time, 1h), requires the UNMASK or SELECT_MASKED permission, as a restriction of the column in
+      WHERE does. The rows are grouped by the real values, as if the column had no mask. Before, such queries failed.
+      In 5.0 they returned wrong groups. Until all nodes are upgraded, they can fail or return wrong or incomplete
+      results. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

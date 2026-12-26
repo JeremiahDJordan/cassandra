@@ -184,6 +184,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Group by the real values in a function of a masked column (CASSANDRA-XXXXX)
  * Repair all tables when auto-repair uses more than one repair thread (CASSANDRA-XXXXX)
  * Leave rows of ranges that a node doesn't replicate out of ANN queries (CASSANDRA-XXXXX)
  * Fix startup with transparent data encryption and no commit log compression (CASSANDRA-XXXXX)
