@@ -20,21 +20,31 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
+import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 @RunWith(Parameterized.class)
 public class VectorDotProductWithLengthTest extends VectorTester
@@ -45,16 +55,19 @@ public class VectorDotProductWithLengthTest extends VectorTester
     @Parameterized.Parameter
     public Version version;
 
-    @Parameterized.Parameters(name = "{0}")
+    @Parameterized.Parameter(1)
+    public boolean fused;
+
+    @Parameterized.Parameters(name = "{0} fused={1}")
     public static Collection<Object[]> data()
     {
         // we are testing unit vector detection which was introduced in jvector format 4; EB is the last version
-        // without it. FA is excluded: it always has FusedPQ on and is superseded by FB.
+        // without it. FA always has FusedPQ on.
         return Version.ALL.stream()
                           .filter(v -> v.onOrAfter(Version.JVECTOR_EARLIEST))
-                          .filter(v -> !v.equals(Version.FA))
                           .filter(v -> v.onDiskFormat().jvectorFileFormatVersion() >= 4 || v.equals(Version.EB))
-                          .map(v -> new Object[]{ v})
+                          .flatMap(v -> Stream.of(false, true).map(fused -> new Object[]{ v, fused }))
+                          .filter(p -> (boolean) p[1] ? JVectorVersionUtil.versionSupportsFused((Version) p[0]) : !p[0].equals(Version.FA))
                           .collect(Collectors.toList());
     }
 
@@ -62,6 +75,13 @@ public class VectorDotProductWithLengthTest extends VectorTester
     public void setVersion()
     {
         SAIUtil.setCurrentVersion(version);
+        SAIUtil.setEnableFused(fused);
+    }
+
+    @After
+    public void resetFused()
+    {
+        SAIUtil.setEnableFused(false);
     }
 
     // This tests our detection of unit-length vectors used with dot product and PQ.
@@ -238,6 +258,68 @@ public class VectorDotProductWithLengthTest extends VectorTester
             query = "SELECT pk FROM %s ORDER BY v ANN OF [-0.6, 0.8, 0.0, 0.0] LIMIT 1 WITH ann_options = {'rerank_k': ";
             assertTrue(execute(query + "100}").one().getInt("pk") >= firstPk);
         }
+    }
+
+    // Compression changes the length of unit vectors, so among many near the query the order by dot product of the
+    // compressed vectors is wrong.
+    @Test
+    public void testManyUnitVectorsNearTheQuery()
+    {
+        // earlier versions don't record that the vectors are of unit length
+        assumeTrue(version.onOrAfter(Version.EC));
+        assertManyUnitVectorsNearTheQuery(false);
+        // the nodes of the upper layers are compared in another way
+        if (fused)
+            assertManyUnitVectorsNearTheQuery(true);
+    }
+
+    private void assertManyUnitVectorsNearTheQuery(boolean hasHierarchy)
+    {
+        createTable("CREATE TABLE %s (pk int, v vector<float, 32>, PRIMARY KEY(pk))");
+        String index = createVectorIndex("%s", "v", Map.of("similarity_function", "dot_product", "source_model", "cohere_v3"), hasHierarchy);
+        disableCompaction();
+        float[] topic = unitVectorNear(new float[32]);
+        var vectors = new ArrayList<float[]>();
+        for (int i = 0; i < 3000; i++)
+        {
+            vectors.add(unitVectorNear(topic));
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, vector(vectors.get(i)));
+        }
+        flush();
+        for (var sstable : getIndexContext(index).getView().getIndexes())
+        {
+            var graph = ((V2VectorIndexSearcher) sstable.getSegments().get(0).getIndexSearcher()).graph;
+            assertEquals(VectorCompression.CompressionType.PRODUCT_QUANTIZATION, graph.getCompression().type);
+            // they are in the graph if they are fused
+            assertEquals(fused, graph.getCompressedVectors() == null);
+        }
+
+        assertRecall(vectors, topic, "", 0.9);
+        assertRecall(vectors, topic, " WITH ann_options = {'rerank_k': 0}", 0.6);
+    }
+
+    private void assertRecall(List<float[]> vectors, float[] topic, String options, double expected)
+    {
+        double recall = 0;
+        int queries = 50;
+        for (int i = 0; i < queries; i++)
+        {
+            float[] query = unitVectorNear(topic);
+            UntypedResultSet rows = execute("SELECT pk FROM %s ORDER BY v ANN OF ? LIMIT 100" + options, vector(query));
+            assertRowCount(rows, 100);
+            var ann = rows.stream().map(row -> vectors.get(row.getInt("pk"))).collect(Collectors.toList());
+            recall += computeRecall(vectors, query, ann, VectorSimilarityFunction.DOT_PRODUCT);
+        }
+        assertTrue("Recall is " + recall / queries + options, recall / queries >= expected);
+    }
+
+    private static float[] unitVectorNear(float[] center)
+    {
+        float[] vector = new float[center.length];
+        for (int i = 0; i < vector.length; i++)
+            vector[i] = (float) (center[i] + 0.3 * getRandom().getRandom().nextGaussian() / Math.sqrt(vector.length));
+        normalize(vector);
+        return vector;
     }
 
     private void insertUnitVectors(int firstPk, double fromDegrees, double toDegrees)

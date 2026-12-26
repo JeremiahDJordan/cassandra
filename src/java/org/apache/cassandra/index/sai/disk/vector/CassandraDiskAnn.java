@@ -249,9 +249,11 @@ public class CassandraDiskAnn
             boolean switchedToCosine = false;
             if (features.contains(FeatureId.FUSED_PQ))
             {
-                var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
+                VectorSimilarityFunction sf = approximateSimilarityFunction(queryVector);
+                var asf = view.approximateScoreFunctionFor(queryVector, sf);
                 var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
                 ssp = new DefaultSearchScoreProvider(asf, rr);
+                switchedToCosine = sf != similarityFunction;
             }
             else if (compressedVectors == null)
             {
