@@ -320,6 +320,7 @@ public class BatchlogManager implements BatchlogManagerMBean
     private void processBatchlogEntries(UntypedResultSet batches, int pageSize, RateLimiter rateLimiter)
     {
         int positionInPage = 0;
+        long failedDiskWrites = HintsService.instance.failedDiskWrites();
         ArrayList<ReplayingBatch> unfinishedBatches = new ArrayList<>(pageSize);
 
         Set<UUID> hintedNodes = new HashSet<>();
@@ -363,7 +364,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             logger.warn(String.format("Encountered %d unexpected exceptions while sending out batches", skipped), caughtException);
 
         // to preserve batch guarantees, we must ensure that hints (if any) have made it to disk, before deleting the batches
-        HintsService.instance.flushAndFsyncBlockingly(hintedNodes);
+        HintsService.instance.flushAndFsyncBlockingly(hintedNodes, failedDiskWrites);
 
         // once all generated hints are fsynced, actually delete the batches
         replayedBatches.forEach(BatchlogManager::remove);

@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.hints;
 
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
@@ -41,6 +42,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.awaitility.Awaitility;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -58,6 +60,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.diag.DiagnosticEventService;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
@@ -79,6 +82,7 @@ import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.MockFailureDetector;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -89,6 +93,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPA
 import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDifferentSystemUUID;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -198,6 +203,62 @@ public class HintsServiceTest
             spy.interceptNoMsg(200, TimeUnit.MILLISECONDS)
             ).get();
         }
+    }
+
+    /**
+     * The first flush takes the hints of all callers out of the buffer, so all of them have to see that it failed.
+     */
+    @Test
+    public void testFlushAndFsyncFailsIfTheHintsCannotBeWritten()
+    {
+        long now = Clock.Global.currentTimeMillis();
+        Mutation mutation = new RowUpdateBuilder(metadata, now, "key").clustering("column0").add("val", "value0").build();
+        UUID hostId = UUID.randomUUID();
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        long failedDiskWrites = HintsService.instance.failedDiskWrites();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            HintsService.instance.write(hostId, Hint.create(mutation, now));
+            assertFlushAndFsyncFails(hostId, failedDiskWrites);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertFlushAndFsyncFails(hostId, failedDiskWrites);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId), HintsService.instance.failedDiskWrites());
+    }
+
+    @Test
+    public void testFlushAndFsyncFailsIfAnEarlierCloseFailed()
+    {
+        long now = Clock.Global.currentTimeMillis();
+        Mutation mutation = new RowUpdateBuilder(metadata, now, "key").clustering("column0").add("val", "value0").build();
+        UUID hostId = UUID.randomUUID();
+        long failedDiskWrites = HintsService.instance.failedDiskWrites();
+        // the dispatch closes files too
+        HintsService.instance.pauseDispatch();
+        HintsService.instance.write(hostId, Hint.create(mutation, now));
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId), failedDiskWrites);
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            assertThatThrownBy(() -> HintsService.instance.excise(hostId)).hasRootCauseInstanceOf(AccessDeniedException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertFlushAndFsyncFails(hostId, failedDiskWrites);
+    }
+
+    private static void assertFlushAndFsyncFails(UUID hostId, long failedDiskWrites)
+    {
+        assertThatThrownBy(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId), failedDiskWrites)).isInstanceOf(RuntimeException.class);
     }
 
     @Test
@@ -327,7 +388,7 @@ public class HintsServiceTest
     {
         HintsService.instance.pauseDispatch();
         sendHintsWithRetryDifferentSystemUUID(metadata);
-        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID), HintsService.instance.failedDiskWrites());
         assertEquals(1, countHintsFilesForDifferentSystem());
     }
 
@@ -346,7 +407,7 @@ public class HintsServiceTest
     {
         HintsService.instance.pauseDispatch();
         sendHintsWithRetryDifferentSystemUUID(metadata);
-        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID), HintsService.instance.failedDiskWrites());
         assertEquals(1, countHintsFilesForDifferentSystem());
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
         Thread.sleep(1); // the truncation is later than the hints
