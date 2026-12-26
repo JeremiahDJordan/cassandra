@@ -2872,6 +2872,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                     // also if the truncate fails, because the sstables can be discarded by then
                     logger.trace("cleaning out row cache");
                     invalidateCaches();
+                    for (ColumnFamilyStore viewCfs : viewManager.allViewsCfs())
+                        viewCfs.invalidateCaches();
                 }
             }
         };
