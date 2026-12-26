@@ -296,7 +296,7 @@ public interface IndexComponents
             {
                 invalidate(sstable, tracker);
                 if (rethrow)
-                    throw new UncheckedIOException(new CorruptIndexException("Invalid SAI components for " + descriptor(), descriptor().toString()));
+                    throw new UncheckedIOException(new CorruptIndexException("Invalid SAI components of " + (context() == null ? "all indexes" : "index " + context().getIndexName()), descriptor().toString()));
             }
             return isValid;
         }
