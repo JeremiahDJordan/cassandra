@@ -1,4 +1,7 @@
 6.0-alpha3
+ * Repair the Paxos state of the keys that a transaction reads while their table migrates to Accord (CASSANDRA-XXXXX)
+ * Read from a quorum in transactions that write while a table migrates to Accord (CASSANDRA-XXXXX)
+ * Use one thread for all reads of a transaction whose reads Cassandra executes (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)
