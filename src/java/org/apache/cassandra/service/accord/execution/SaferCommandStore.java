@@ -237,7 +237,7 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
                 {
                     return Routables.foldl(keys, keysOrRanges, (self, f, key, v, index) -> {
                         SafeCommandsForKey safeCfk = (SafeCommandsForKey) self.task.refs.get(key);
-                        if (safeCfk == null || safeCfk.isUninitialised())
+                        if (safeCfk == null || !safeCfk.isSafe())
                             return v;
                         return f.test(safeCfk.current());
                     }, this, forEach, Boolean.TRUE, cont -> !cont);
@@ -252,7 +252,7 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
                         continue;
 
                     SafeCommandsForKey safeCfk = (SafeCommandsForKey) safeState;
-                    if (safeCfk.isUninitialised() || (skip != null && skip.contains(safeCfk.key())))
+                    if (!safeCfk.isSafe() || (skip != null && skip.contains(safeCfk.key())))
                         continue;
 
                     if (!forEach.test(safeCfk.current()))
