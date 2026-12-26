@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.IOError;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -25,6 +26,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -59,6 +61,7 @@ import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.lucene.index.CorruptIndexException;
 
@@ -151,6 +154,8 @@ public class SSTableImporter
         }
 
         Set<SSTableReader> newSSTables = new HashSet<>();
+        // without those that were in the data directory already
+        Set<MovedSSTable> allMovedSSTables = new HashSet<>();
         for (Pair<Directories.SSTableLister, String> listerPair : listers)
         {
             Directories.SSTableLister lister = listerPair.left;
@@ -186,14 +191,7 @@ public class SSTableImporter
                     {
                         logger.error("[{}] Failed importing sstables in directory {}", importID, dir, t);
                         failedDirectories.add(dir);
-                        if (options.copyData)
-                        {
-                            removeCopiedSSTables(movedSSTables);
-                        }
-                        else
-                        {
-                            moveSSTablesBack(movedSSTables);
-                        }
+                        undoMove(importID, movedSSTables, options);
                         movedSSTables.clear();
                         newSSTablesPerDirectory.clear();
                         break;
@@ -206,6 +204,8 @@ public class SSTableImporter
                 }
             }
             newSSTables.addAll(newSSTablesPerDirectory);
+            if (dir != null)
+                allMovedSSTables.addAll(movedSSTables);
         }
 
         if (newSSTables.isEmpty())
@@ -218,14 +218,20 @@ public class SSTableImporter
         if (logger.isTraceEnabled())
             logLeveling(importID, newSSTables);
 
+        boolean isBuilding = false;
+        boolean areAdded = false;
         try (Refs<SSTableReader> refs = Refs.ref(newSSTables))
         {
             abortIfDraining();
 
             // Validate existing SSTable-attached indexes, and then build any that are missing:
             if (!cfs.indexManager.validateSSTableAttachedIndexes(newSSTables, false, options.validateIndexChecksum))
+            {
+                isBuilding = true;
                 cfs.indexManager.buildSSTableAttachedIndexesBlocking(newSSTables);
+            }
 
+            areAdded = true;
             cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
             for (SSTableReader reader : newSSTables)
             {
@@ -236,11 +242,105 @@ public class SSTableImporter
         catch (Throwable t)
         {
             logger.error("[{}] Failed adding SSTables", importID, t);
-            throw new RuntimeException("Failed adding SSTables", t);
+            // they can be in use
+            if (areAdded)
+                throw new RuntimeException("Failed adding SSTables", t);
+
+            // files can't be read by an interrupted thread
+            boolean isInterrupted = Thread.interrupted();
+            try
+            {
+                release(newSSTables, t);
+                if (!isBuilding)
+                {
+                    undoMove(importID, allMovedSSTables, options);
+                    throw new RuntimeException("Failed adding SSTables", t);
+                }
+                deleteUnlistedIndexFiles(importID, newSSTables);
+                String table = cfs.getKeyspaceName() + ' ' + cfs.getTableName();
+                String message = String.format("Failed to build the indexes of the new SSTables of %s.%s. Their files are in %s and not in use. " +
+                                               "When the cause is gone, nodetool refresh %s adds them",
+                                               cfs.getKeyspaceName(), cfs.getTableName(), directories(newSSTables), table);
+                String indexes = indexNames();
+                if (!indexes.isEmpty())
+                    message += String.format(", and then nodetool rebuild_index %s %s is needed for queries by the indexes", table, indexes);
+                logger.error("[{}] {}", importID, message);
+                throw new RuntimeException(message, t);
+            }
+            finally
+            {
+                if (isInterrupted)
+                    Thread.currentThread().interrupt();
+            }
         }
 
         logger.info("[{}] Done loading load new SSTables for {}/{}", importID, cfs.getKeyspaceName(), cfs.getTableName());
         return failedDirectories;
+    }
+
+    /**
+     * Closes SSTables that aren't in the table. The storage-attached indexes know those that were checked or whose
+     * index was built.
+     */
+    private void release(Set<SSTableReader> sstables, Throwable failure)
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        if (group != null)
+            Throwables.perform(failure, () -> group.onSSTableChanged(sstables, Collections.emptySet(), group.getIndexes(), false));
+        Refs.release(Refs.selfRefs(sstables), failure);
+    }
+
+    /**
+     * Deletes the files of storage-attached indexes that a failed build has left and that no TOC lists, as the next
+     * build would write to them.
+     */
+    private void deleteUnlistedIndexFiles(UUID importID, Set<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+        {
+            Descriptor descriptor = sstable.descriptor;
+            try
+            {
+                Set<String> listed = new HashSet<>();
+                for (Component component : TOCComponent.loadTOC(descriptor, false))
+                    listed.add(component.name);
+
+                String prefix = descriptor.filenamePart() + Component.SEPARATOR;
+                for (File file : descriptor.directory.tryList(file -> file.name().startsWith(prefix)))
+                {
+                    String name = file.name().substring(prefix.length());
+                    if (Version.tryParseFileName(name).isPresent() && !listed.contains(name))
+                        file.delete();
+                }
+            }
+            catch (IOException | RuntimeException | IOError e)
+            {
+                logger.error("[{}] Failed deleting the index files of {} that aren't complete", importID, descriptor, e);
+            }
+        }
+    }
+
+    /**
+     * @return the names of the storage-attached indexes, none if they were dropped
+     */
+    private String indexNames()
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        Set<String> names = new TreeSet<>();
+        if (group != null)
+        {
+            for (StorageAttachedIndex index : group.getIndexes())
+                names.add(index.getIndexMetadata().name);
+        }
+        return String.join(" ", names);
+    }
+
+    private static Set<File> directories(Set<SSTableReader> sstables)
+    {
+        Set<File> directories = new TreeSet<>();
+        for (SSTableReader sstable : sstables)
+            directories.add(sstable.descriptor.directory);
+        return directories;
     }
 
     /**
@@ -359,38 +459,61 @@ public class SSTableImporter
 
     /**
      * If we fail when opening the sstable (if for example the user passes in --no-verify and there are corrupt sstables)
-     * we might have started copying sstables to the data directory, these need to be moved back to the original name/directory
+     * or when checking its indexes, we might have started moving or copying sstables to the data directory. These need to
+     * be moved back to the original name/directory, or the copies need to be deleted.
      */
-    private void moveSSTablesBack(Set<MovedSSTable> movedSSTables)
+    private void undoMove(UUID importID, Set<MovedSSTable> movedSSTables, Options options)
     {
         for (MovedSSTable movedSSTable : movedSSTables)
         {
-            if (movedSSTable.newDescriptor.fileFor(Components.DATA).exists())
+            try
             {
-                logger.debug("Moving sstable {} back to {}", movedSSTable.newDescriptor.fileFor(Components.DATA)
-                                                          , movedSSTable.oldDescriptor.fileFor(Components.DATA));
-                SSTable.rename(movedSSTable.newDescriptor, movedSSTable.oldDescriptor, movedSSTable.components);
+                if (options.copyData)
+                    removeCopiedSSTable(movedSSTable);
+                else
+                    moveSSTableBack(movedSSTable);
+            }
+            catch (RuntimeException | IOError e)
+            {
+                logger.error("[{}] Failed undoing the import of SSTable {}, files of it are left at {}", importID, movedSSTable.oldDescriptor, movedSSTable.newDescriptor, e);
             }
         }
     }
 
-    /**
-     * Similarly for moving case, we need to delete all SSTables which were copied already but the
-     * copying as a whole has failed so we do not leave any traces behind such failed import.
-     *
-     * @param movedSSTables tables we have moved already (by copying) which need to be removed
-     */
-    private void removeCopiedSSTables(Set<MovedSSTable> movedSSTables)
+    private void moveSSTableBack(MovedSSTable movedSSTable)
     {
-        logger.debug("Removing copied SSTables which were left in data directories after failed SSTable import.");
-        for (MovedSSTable movedSSTable : movedSSTables)
+        // the move has failed before the data file, which is the last one
+        if (!movedSSTable.newDescriptor.fileFor(Components.DATA).exists())
         {
-            // no logging here as for moveSSTablesBack case above as logging is done in delete method
-            movedSSTable.newDescriptor.getFormat().delete(movedSSTable.newDescriptor);
-            // which leaves those of storage-attached indexes
             for (Component component : movedSSTable.components)
-                movedSSTable.newDescriptor.fileFor(component).deleteIfExists();
+            {
+                File moved = movedSSTable.newDescriptor.fileFor(component);
+                if (moved.exists())
+                    moved.move(movedSSTable.oldDescriptor.fileFor(component));
+            }
+            return;
         }
+
+        logger.debug("Moving sstable {} back to {}", movedSSTable.newDescriptor.fileFor(Components.DATA)
+                                                  , movedSSTable.oldDescriptor.fileFor(Components.DATA));
+        // the check of the indexes deletes the files of a damaged one
+        Set<Component> components = new HashSet<>(movedSSTable.components);
+        components.removeIf(component -> isIndexComponent(component) && !movedSSTable.newDescriptor.fileFor(component).exists());
+        SSTable.rename(movedSSTable.newDescriptor, movedSSTable.oldDescriptor, components);
+
+        // these were made when it was opened, if the source didn't have them
+        movedSSTable.newDescriptor.fileFor(Components.TOC).deleteIfExists();
+        for (Component component : movedSSTable.newDescriptor.getFormat().generatedOnLoadComponents())
+            movedSSTable.newDescriptor.fileFor(component).deleteIfExists();
+    }
+
+    private void removeCopiedSSTable(MovedSSTable movedSSTable)
+    {
+        // no logging here as for moveSSTableBack case above as logging is done in delete method
+        movedSSTable.newDescriptor.getFormat().delete(movedSSTable.newDescriptor);
+        // which leaves those of storage-attached indexes
+        for (Component component : movedSSTable.components)
+            movedSSTable.newDescriptor.fileFor(component).deleteIfExists();
     }
 
     /**
