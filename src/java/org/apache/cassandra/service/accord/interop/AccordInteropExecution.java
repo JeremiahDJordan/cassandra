@@ -58,6 +58,7 @@ import accord.utils.async.AsyncChains;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -73,6 +74,7 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.AccordClientRequestMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.RequestCallback;
@@ -188,7 +190,7 @@ public class AccordInteropExecution implements ReadCoordinator
     }
 
     @Override
-    public EndpointsForToken forNonLocalStrategyTokenRead(ClusterMetadata doNotUse, KeyspaceMetadata keyspace, TableId tableId, Token token)
+    public EndpointsForToken forNonLocalStrategyTokenRead(ClusterMetadata metadata, KeyspaceMetadata keyspace, TableId tableId, Token token)
     {
         TokenKey key = new TokenKey(tableId, token);
         Shard shard = executeTopology.forKey(key);
@@ -204,7 +206,11 @@ public class AccordInteropExecution implements ReadCoordinator
             replicas[i] = new Replica(endpoint, range, true);
         }
 
-        return EndpointsForToken.of(token, replicas);
+        // joining replicas can't serve reads yet, so they are only used if there aren't enough others
+        EndpointsForToken all = EndpointsForToken.of(token, replicas);
+        Set<InetAddressAndPort> readable = ReplicaLayout.forNonLocalStrategyTokenRead(metadata, keyspace, token).endpoints();
+        EndpointsForToken readReplicas = all.keep(readable);
+        return readReplicas.size() >= consistencyLevel.blockFor(Keyspace.open(keyspace.name).getReplicationStrategy()) ? readReplicas : all;
     }
 
     @Override

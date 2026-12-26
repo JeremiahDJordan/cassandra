@@ -53,6 +53,7 @@ import org.apache.cassandra.service.accord.serializers.IVersionedSerializer;
 import org.apache.cassandra.service.accord.serializers.KeySerializers;
 import org.apache.cassandra.service.accord.serializers.ReadDataSerializer;
 import org.apache.cassandra.service.accord.serializers.Version;
+import org.apache.cassandra.service.reads.repair.BlockingPartitionRepair;
 
 /**
  * Applies a read repair mutation from inside the context of a CommandStore via AbstractExecute
@@ -103,6 +104,20 @@ public class AccordInteropReadRepair extends ReadData
         Object convertResponse(ReadOk ok)
         {
             return NoPayload.noPayload;
+        }
+
+        @Override
+        boolean isUnavailable(Ranges unavailable)
+        {
+            return !unavailable.isEmpty();
+        }
+
+        @Override
+        void onUnavailable(RequestCallback<Object> wrapped, InetAddressAndPort endpoint)
+        {
+            if (wrapped instanceof BlockingPartitionRepair && ((BlockingPartitionRepair) wrapped).onPendingUnavailable(endpoint))
+                return;
+            super.onUnavailable(wrapped, endpoint);
         }
     }
 
