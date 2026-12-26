@@ -21,9 +21,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -43,6 +45,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.reads.DigestResolver;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.ReadCallback;
@@ -59,6 +62,12 @@ public class ConsensusMigrationRangeReadTest extends CQLTester
     private static final List<Range<Token>> MIGRATED = Arrays.asList(range(0, 10), range(20, 30));
     private static final List<Range<Token>> START_MIGRATED = Collections.singletonList(new Range<>(Murmur3Partitioner.MINIMUM, new LongToken(10)));
     private static final Range<Token> RING = new Range<>(Murmur3Partitioner.MINIMUM, Murmur3Partitioner.MINIMUM);
+
+    @BeforeClass
+    public static void usePaxosV2()
+    {
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+    }
 
     @Test
     public void testRangeReadsWhileMigratingToAccord()
