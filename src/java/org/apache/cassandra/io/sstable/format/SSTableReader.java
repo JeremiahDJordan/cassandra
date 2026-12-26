@@ -2122,6 +2122,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public static SSTableReader moveAndOpenSSTable(ColumnFamilyStore cfs, Descriptor oldDescriptor, Descriptor newDescriptor, Set<Component> components, boolean copyData)
     {
+        return moveAndOpenSSTable(cfs, oldDescriptor, newDescriptor, components, copyData, () -> {});
+    }
+
+    /**
+     * @param beforeCopyOfData runs if the sstable is copied, before its data file and the files that opening can make
+     */
+    public static SSTableReader moveAndOpenSSTable(ColumnFamilyStore cfs, Descriptor oldDescriptor, Descriptor newDescriptor, Set<Component> components, boolean copyData, Runnable beforeCopyOfData)
+    {
         if (!oldDescriptor.isCompatible())
             throw new RuntimeException(String.format("Can't open incompatible SSTable! Current version %s, found file: %s",
                                                      oldDescriptor.getFormat().getLatestVersion(),
@@ -2147,12 +2155,12 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             try
             {
                 logger.info("Hardlinking new SSTable {} to {}", oldDescriptor, newDescriptor);
-                hardlink(oldDescriptor, newDescriptor, components);
+                hardlink(oldDescriptor, newDescriptor, components, beforeCopyOfData);
             }
             catch (FSWriteError ex)
             {
                 logger.warn("Unable to hardlink new SSTable {} to {}, falling back to copying", oldDescriptor, newDescriptor, ex);
-                copy(oldDescriptor, newDescriptor, components);
+                copy(oldDescriptor, newDescriptor, components, beforeCopyOfData);
             }
         }
         else
