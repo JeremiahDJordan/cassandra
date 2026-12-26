@@ -837,10 +837,18 @@ public final class TxnUpdate extends AccordUpdate
     public String toString()
     {
         StringBuilder sb = new StringBuilder("TxnUpdate{blocks=[");
-        for (int i = 0; i < blocks.size(); i++)
+        try
         {
-            if (i > 0) sb.append(", ");
-            blocks.get(i).toString(sb, tables);
+            for (int i = 0; i < blocks.size(); i++)
+            {
+                if (i > 0) sb.append(", ");
+                blocks.get(i).toString(sb, tables);
+            }
+        }
+        catch (RuntimeException e)
+        {
+            // a table that the transaction read or wrote can have been dropped since
+            return "TxnUpdate{keys=" + keys + ", " + e + '}';
         }
         sb.append("]}");
         return sb.toString();
@@ -1032,10 +1040,7 @@ public final class TxnUpdate extends AccordUpdate
                     if (conditionalBlock.id > matchingId)
                         break;
 
-                    List<Fragment> fragments = deserialize(tables, block, conditionalBlock.fragmentIds, headerSerializer);
-                    for (Fragment fragment : fragments)
-                        if (fragment.isComplete() && fragment.key.equals(key))
-                            writes.add(fragment.baseUpdate);
+                    collectCompleteUpdates(writes, block, conditionalBlock.fragmentIds, key, tables, headerSerializer);
                 }
             }
         }
@@ -1092,12 +1097,38 @@ public final class TxnUpdate extends AccordUpdate
         }
     };
 
-    private static List<Fragment> deserialize(TableMetadatas tables, Block block, int[] includeFragmentIds)
+    /**
+     * The other fragments of the key are in the {@link TxnWrite}, with the values they refer to. Their references aren't
+     * deserialized, as the tables of these values can have been dropped since the transaction executed.
+     */
+    private static void collectCompleteUpdates(List<PartitionUpdate> updates, Block block, int[] includeFragmentIds, RoutableKey key, TableMetadatas tables, SerializationHeader.AbstractStableHeaderSerializer headerSerializer)
     {
-        return deserialize(tables, block, includeFragmentIds, STABLE);
+        int i = 0;
+        for (int fragmentId : includeFragmentIds)
+        {
+            while (block.fragments[i].id < fragmentId)
+                ++i;
+
+            Invariants.require(block.fragments[i].id == fragmentId);
+            BlockFragment fragment = block.fragments[i];
+            if (!fragment.key.equals(key))
+                continue;
+
+            try (DataInputBuffer in = new DataInputBuffer(fragment.bytes, true))
+            {
+                Version version = Version.fromVersion(in.readUnsignedVInt32());
+                PartitionUpdate update = Fragment.serializer.deserializeUpdateIfComplete(fragment.key, tables, in, version, headerSerializer);
+                if (update != null)
+                    updates.add(update);
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
     }
 
-    private static List<Fragment> deserialize(TableMetadatas tables, Block block, int[] includeFragmentIds, SerializationHeader.AbstractStableHeaderSerializer headerSerializer)
+    private static List<Fragment> deserialize(TableMetadatas tables, Block block, int[] includeFragmentIds)
     {
         List<Fragment> result = new ArrayList<>(includeFragmentIds.length);
         int i = 0;
@@ -1111,7 +1142,7 @@ public final class TxnUpdate extends AccordUpdate
             try (DataInputBuffer in = new DataInputBuffer(fragment.bytes, true))
             {
                 Version version = Version.fromVersion(in.readUnsignedVInt32());
-                result.add(Fragment.serializer.deserialize(fragment.key, tables, in, version, headerSerializer));
+                result.add(Fragment.serializer.deserialize(fragment.key, tables, in, version));
             }
             catch (IOException e)
             {

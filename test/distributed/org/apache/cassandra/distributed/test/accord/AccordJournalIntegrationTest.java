@@ -41,6 +41,8 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.CassandraKeyspaceWriteHandler;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -416,6 +418,43 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
             ClusterUtils.stopUnchecked(cluster.get(1));
             cluster.get(1).startup();
             assertRows(cluster.coordinator(1).execute("SELECT v FROM " + TABLE + " WHERE k = 1", ConsistencyLevel.SERIAL), row(1));
+        }
+    }
+
+    /**
+     * The write of a transaction took its value from a table that is gone when the journal is replayed
+     */
+    @Test
+    public void restartAfterDropOfReadTable() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false")
+                                                                       .set("accord.shard_durability_cycle", "1h")
+                                                                       .set("accord.journal.replay_save_point", "NO"))
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".dropped (k int, c int, v int, primary key (k, c)) WITH transactional_mode='full'");
+            cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".dropped (k, c, v) VALUES (1, 1, 5)", ConsistencyLevel.QUORUM);
+            cluster.coordinator(1).execute("BEGIN TRANSACTION\n" +
+                                           "LET r = (SELECT v FROM " + KEYSPACE + ".dropped WHERE k = 1 AND c = 1);\n" +
+                                           "INSERT INTO " + TABLE + " (k, c, v) VALUES (1, 1, r.v);\n" +
+                                           "INSERT INTO " + TABLE + " (k, c, v) VALUES (1, 2, 6);\n" +
+                                           "COMMIT TRANSACTION", ConsistencyLevel.QUORUM);
+            Object[][] rows = { row(5), row(6) };
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + TABLE + " WHERE k = 1", ConsistencyLevel.SERIAL), rows);
+            cluster.schemaChange("DROP TABLE " + KEYSPACE + ".dropped");
+
+            // only the replay can bring the rows back
+            cluster.get(1).runOnInstance(() -> {
+                ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("test_table");
+                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+                cfs.discardSSTables(Long.MAX_VALUE);
+            });
+            ClusterUtils.stopUnchecked(cluster.get(1));
+            cluster.get(1).startup();
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + TABLE + " WHERE k = 1", ConsistencyLevel.SERIAL), rows);
         }
     }
 
