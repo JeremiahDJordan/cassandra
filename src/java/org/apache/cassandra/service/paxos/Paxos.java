@@ -931,7 +931,7 @@ public class Paxos
                                                  ClientRequestsMetrics metrics)
     {
         if (!waitForContention(deadline, failedAttemptsDueToContention, metadata, partitionKey, consistencyForConsensus, type))
-            throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+            throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(type == WRITE, consistencyForConsensus, failedAttemptsDueToContention, metrics);
     }
 
     /**
@@ -1097,14 +1097,14 @@ public class Paxos
                                 // our proposal.  We yield our uncertainty to the caller via timeout exception.
                                 // TODO: should return more useful result to client, and should also avoid this situation where possible
                                 throw new MaybeFailure(false, begin.participants.sizeOfPoll(), begin.participants.sizeOfConsensusQuorum, 0, emptyMap())
-                                      .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+                                      .markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                             case NO:
                                 minimumBallot = propose.superseded().by;
                                 // We have been superseded without our proposal being accepted by anyone, so we can safely retry
                                 Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
                                 if (!waitForContention(deadline, ++failedAttemptsDueToContention, group.metadata(), group.queries.get(0).partitionKey(), consistencyForConsensus, READ))
-                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention, metrics);
                         }
                 }
             }
@@ -1269,11 +1269,11 @@ public class Paxos
                 case PROMISED: isPromised = true;
                 case READ_PERMITTED:
                 {
-                    BeginResult result = resolveBeginRead(requestTime, prepare.success(), query, isPromised, failedAttemptsDueToContention);
+                    BeginResult result = resolveBeginRead(requestTime, prepare.success(), query, isWrite, isPromised, failedAttemptsDueToContention);
                     if (result == null)
                     {
-                        // we need to propose an empty update to linearize our short read, but only had read success
-                        // since we may continue to perform short reads, we ask our prepare not to accept an early
+                        // we need to propose an empty update to linearize our follow-up read, but only had read success
+                        // since we may continue to perform follow-up reads, we ask our prepare not to accept an early
                         // read permission, when a promise may yet be obtained
                         // TODO: increase read size each time this happens?
                         acceptEarlyReadPermission = false;
@@ -1362,14 +1362,15 @@ public class Paxos
 
     /**
      * Resolves the read responses attached to a successful prepare into the {@link BeginResult}, or returns
-     * null when the read came up short and only a read permission (not a promise) was obtained: the caller
+     * null when the read asked a replica for more data and only a read permission (not a promise) was obtained: the caller
      * must then retry the prepare without accepting an early read permission, so that the empty update
-     * linearizing the short read can be proposed.
+     * linearizing the follow-up read can be proposed.
      */
     @Nullable
     private static BeginResult resolveBeginRead(Dispatcher.RequestTime requestTime,
                                                 PaxosPrepare.Success success,
                                                 SinglePartitionReadCommand query,
+                                                boolean isWrite,
                                                 boolean isPromised,
                                                 int failedAttemptsDueToContention)
     {
@@ -1380,13 +1381,19 @@ public class Paxos
             resolver.preprocess(success.responses.get(i));
 
         class WasRun implements Runnable { boolean v; public void run() { v = true; } }
-        WasRun hadShortRead = new WasRun();
-        PartitionIterator result = resolver.resolve(hadShortRead);
+        WasRun hadFollowUpRead = new WasRun();
+        PartitionIterator result = resolver.resolve(hadFollowUpRead);
+        // the follow-up reads are done while the result is consumed, so we have to do that before the check
+        if (!query.limits().isUnlimited() || !query.rowFilter().isEmpty())
+            result = PartitionIterators.readFully(result, query.nowInSec());
 
-        if (!isPromised && hadShortRead.v)
+        // the variants without linearizable reads don't propose after a read, so another attempt wouldn't help them
+        boolean needsLinearization = hadFollowUpRead.v && (isWrite || getPaxosVariant() == Config.PaxosVariant.v2);
+
+        if (!isPromised && needsLinearization)
             return null;
 
-        return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !hadShortRead.v && success.isReadSafe, isPromised, success.supersededBy);
+        return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !needsLinearization && success.isReadSafe, isPromised, success.supersededBy);
     }
 
     public static boolean isInRangeAndShouldProcess(InetAddressAndPort from, DecoratedKey key, TableMetadata table, boolean includesRead)
