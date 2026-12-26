@@ -52,6 +52,7 @@ import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -568,6 +569,37 @@ public class ImportTest extends CQLTester
             assertTrue(allCachedKeys.contains(rck));
             assertFalse(keysToInvalidate.contains(rck));
         }
+    }
+
+    @Test
+    public void testImportCacheInvalidationIfIndexFails() throws Throwable
+    {
+        createTable("create table %s (pk int, ck int, v int, primary key (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + RowCacheCQLTest.FailingIndex.class.getName() + '\'');
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        execute("insert into %s (pk, ck, v) values (0, 0, 0)");
+        flush();
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        getCurrentColumnFamilyStore().clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        execute("insert into %s (pk, ck, v) values (0, 1, 1)");
+        assertRows(execute("select ck from %s where pk = 0"), row(1));
+
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(true).build();
+        SSTableImporter importer = new SSTableImporter(getCurrentColumnFamilyStore());
+        RowCacheCQLTest.FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(() -> importer.importNewSSTables(options)).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            RowCacheCQLTest.FailingIndex.shouldFail = false;
+        }
+
+        assertRows(execute("select ck from %s where pk = 0"), row(0), row(1));
+        CacheService.instance.invalidateRowCache();
     }
 
     @Test
