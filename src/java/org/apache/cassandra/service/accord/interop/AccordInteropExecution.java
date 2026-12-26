@@ -20,6 +20,7 @@ package org.apache.cassandra.service.accord.interop;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,9 +65,11 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand.Group;
+import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.transform.MoreRows;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -283,14 +286,21 @@ public class AccordInteropExecution implements ReadCoordinator
                                  // documents the requirement here
                                  try (PartitionIterator iterator = StorageProxy.maybeEnforceLimits(StorageProxy.fetchRows(group.queries, consistencyLevel, this, requestTime), group))
                                  {
-                                     if (iterator.hasNext())
+                                     // replica filtering protection can return the partition in several parts
+                                     List<TxnDataKeyValue> parts = new ArrayList<>(1);
+                                     while (iterator.hasNext())
                                      {
-                                         try (RowIterator partition = iterator.next())
+                                         try (RowIterator part = iterator.next())
                                          {
-                                             TxnDataKeyValue value = new TxnDataKeyValue(partition);
-                                             if (value.hasRows() || command.selectsFullPartition())
-                                                 result.put(fragment.txnDataName(), value);
+                                             parts.add(new TxnDataKeyValue(part));
                                          }
+                                     }
+
+                                     if (!parts.isEmpty())
+                                     {
+                                         TxnDataKeyValue value = parts.size() == 1 ? parts.get(0) : join(parts, command);
+                                         if (value.hasRows() || command.selectsFullPartition())
+                                             result.put(fragment.txnDataName(), value);
                                      }
                                  }
                                  return result;
@@ -299,6 +309,20 @@ public class AccordInteropExecution implements ReadCoordinator
 
                      });
         return results;
+    }
+
+    /**
+     * Joins the parts of a partition, each of which has been limited by itself
+     */
+    private static TxnDataKeyValue join(List<TxnDataKeyValue> parts, SinglePartitionReadCommand command)
+    {
+        Iterator<TxnDataKeyValue> remaining = parts.iterator();
+        MoreRows<RowIterator> nextPart = () -> remaining.hasNext() ? remaining.next().rowIterator(command.isReversed()) : null;
+        DataLimits.Counter counter = command.limits().newCounter(command.nowInSec(), true, command.selectsFullPartition(), command.metadata().enforceStrictLiveness());
+        try (RowIterator partition = counter.applyTo(MoreRows.extend(nextPart.moreContents(), nextPart)))
+        {
+            return new TxnDataKeyValue(partition);
+        }
     }
 
     private List<AsyncChain<Data>> rangeReadChains(Txn.InMemory txn, Dispatcher.RequestTime requestTime)
