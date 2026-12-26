@@ -978,13 +978,13 @@ public class DseTransactionLogsTest
 
     /**
      * A major compaction committed in {@code writeMode} whose input's deletion never ran, as a stop that drops the tidy
-     * leaves it, the input's stats file written 5 s after its other files before the transaction (as a level change
-     * does), then the start of this software, in {@code startMode}, on the table directory. Before the start, when
-     * {@code change} is {@link #STATS_WRITTEN_AGAIN}, the stats file is written again 5 s later still; when it is
-     * {@link #OTHER_FILES_RESTORED}, the other files of the input are 10 s newer than the record; when it is
-     * {@link #TEMPORARY_FILE_NEWER}, a temporary stats file 15 s newer than the record is left next to the input; when
-     * it is {@link #STATS_OLDER}, the stats file is put back 3 s older than the record. If {@code completes}, the start
-     * deletes the input and the log, and keeps the output; otherwise it refuses the log and keeps them all.
+     * leaves it, the input's TOC written 2 s and its stats file 5 s after its other files before the transaction (as an
+     * index build and a level change do), then the start of this software, in {@code startMode}, on the table directory.
+     * Before the start, when {@code change} is {@link #STATS_WRITTEN_AGAIN}, the stats file is written again 5 s later
+     * still; when it is {@link #OTHER_FILES_RESTORED}, the other files of the input are 10 s newer than the record; when
+     * it is {@link #TEMPORARY_FILE_NEWER}, a temporary stats file 15 s newer than the record is left next to the input;
+     * when it is {@link #STATS_OLDER}, the stats file is put back 3 s older than the record. If {@code completes}, the
+     * start deletes the input and the log, and keeps the output; otherwise it refuses the log and keeps them all.
      *
      * @return what {@link LogFile} and {@link DseTransactionLogs} logged during the start
      */
@@ -999,6 +999,8 @@ public class DseTransactionLogsTest
         SSTableReader output = MockSchema.sstable(2, 128, cfs);
         File directory = input.descriptor.directory;
         long others = latestModificationOfAllButTheStatsFile(input);
+        // an index build lists its files later
+        assertThat(input.descriptor.fileFor(Components.TOC).trySetLastModified(others + 2 * SECOND)).isTrue();
         File stats = statsFile(input, others + 5 * SECOND);
 
         LogTransaction txn = new LogTransaction(OperationType.MAJOR_COMPACTION, LifecycleTransaction.newId());
@@ -1016,12 +1018,13 @@ public class DseTransactionLogsTest
         String type = writeMode.isDse6() ? "compaction" : "majorcompaction";
         assertThat(logs.get(0).name()).isEqualTo(prefix + "_txn_" + type + '_' + txn.id() + ".log");
         // the remove record's update time: in DSE 6 compatibility mode the stats file's, the latest of all the input's
-        // files, as DSE 6 computes it; otherwise the latest of the others
+        // files, as DSE 6 computes it; in the other modes that can go back to an earlier major version the TOC's, and
+        // otherwise the latest of the files that never change
+        long expected = writeMode.isDse6() ? stats.lastModified() : writeMode.isBefore(6) ? others + 2 * SECOND : others;
         assertThat(Files.readAllLines(logs.get(0).toPath())).extracting(LogRecord::make)
                                                             .filteredOn(r -> r.type == LogRecord.Type.REMOVE)
                                                             .extracting(r -> r.updateTime)
-                                                            .containsExactly(writeMode.isDse6() ? stats.lastModified()
-                                                                                                : others);
+                                                            .containsExactly(expected);
         Set<File> inputFiles = LogTransactionTest.getAllFilePaths(input);
         inputFiles.add(stats);
         Set<File> outputFiles = LogTransactionTest.getAllFilePaths(output);
