@@ -22,7 +22,10 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+
+import com.google.common.collect.Iterables;
 
 import org.agrona.collections.Int2ObjectHashMap;
 import org.slf4j.Logger;
@@ -38,6 +41,7 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.execution.Unstoppable;
+import org.apache.cassandra.utils.NoSpamLogger;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
@@ -216,14 +220,33 @@ public class AccordDurableOnFlush implements BiConsumer<Long, TableMetadata>
             notifyNow(commandStore, report);
             return;
         }
+        if (!hasMemtablesUpTo(cfs, memtableId))
+        {
+            notifyNow(commandStore, report);
+            return;
+        }
+
+        cfs.waitForPriorFlushes().addListener(() -> {
+            // a memtable stays if its flush has failed, and then the writes in it are only in the journal
+            if (hasMemtablesUpTo(cfs, memtableId))
+                NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, metadata.toString(), 1, TimeUnit.MINUTES,
+                                 "{} can't report its writes to {} as durable because an earlier flush of the table has failed. " +
+                                 "Restart this node to replay them from the Accord journal. Its stop can take up to accord.shutdown_grace_period.",
+                                 commandStore, metadata);
+            else
+                notifyNow(commandStore, report);
+        });
+    }
+
+    private static boolean hasMemtablesUpTo(ColumnFamilyStore cfs, long memtableId)
+    {
         View view = cfs.getTracker().getView();
-        boolean notifyNow = true;
-        for (Memtable memtable : view.liveMemtables)
-            notifyNow &= memtable.getMemtableId() > memtableId;
-        for (Memtable memtable : view.flushingMemtables)
-            notifyNow &= memtable.getMemtableId() > memtableId;
-        if (notifyNow) notifyNow(commandStore, report);
-        else cfs.waitForPriorFlushes().addListener(() -> notifyNow(commandStore, report));
+        for (Memtable memtable : Iterables.concat(view.liveMemtables, view.flushingMemtables))
+        {
+            if (memtable.getMemtableId() <= memtableId)
+                return true;
+        }
+        return false;
     }
 
     static void notifyNow(CommandStore commandStore, ReportDurable report)
