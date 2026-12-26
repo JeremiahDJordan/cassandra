@@ -104,7 +104,7 @@ public final class CompressedChecksummedDataInput extends ChecksummedDataInput
     protected void readBuffer()
     {
         sourcePosition = filePosition;
-        if (isEOF())
+        if (isEOF() || isTruncated(CompressedHintsWriter.METADATA_SIZE))
             return;
 
         metadataBuffer.clear();
@@ -114,6 +114,8 @@ public final class CompressedChecksummedDataInput extends ChecksummedDataInput
 
         int uncompressedSize = metadataBuffer.getInt();
         int compressedSize = metadataBuffer.getInt();
+        if (isTruncated(compressedSize))
+            return;
 
         if (compressedBuffer == null || compressedSize > compressedBuffer.capacity())
         {
@@ -151,10 +153,24 @@ public final class CompressedChecksummedDataInput extends ChecksummedDataInput
         }
     }
 
+    /**
+     * A file ends in a part of a block if its write failed. The rest of the file is skipped then.
+     */
+    private boolean isTruncated(int length)
+    {
+        long size = channel.size();
+        if (filePosition + length <= size)
+            return false;
+
+        filePosition = size;
+        return true;
+    }
+
     @Override
     public void close()
     {
-        bufferPool.put(compressedBuffer);
+        if (compressedBuffer != null)
+            bufferPool.put(compressedBuffer);
         super.close();
     }
 
