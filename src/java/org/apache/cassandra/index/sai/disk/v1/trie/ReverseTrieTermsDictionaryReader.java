@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.disk.v1.trie;
 
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
 
@@ -27,6 +28,7 @@ import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SizedInts;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.lucene.index.CorruptIndexException;
 
 /**
  * Page-aware reverse iterator reader for a trie terms dictionary written by {@link TrieTermsDictionaryWriter}.
@@ -65,6 +67,12 @@ public class ReverseTrieTermsDictionaryReader extends ReverseValueIterator<Rever
     public Pair<ByteComparable, Long> next()
     {
         return nextValue(this::getKeyAndPayload);
+    }
+
+    @Override
+    protected RuntimeException corruptTrie(String message)
+    {
+        return new UncheckedIOException(new CorruptIndexException(message, source.channel().file().path()));
     }
 
     private Pair<ByteComparable, Long> getKeyAndPayload()
