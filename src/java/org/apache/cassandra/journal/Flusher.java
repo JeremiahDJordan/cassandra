@@ -569,7 +569,7 @@ final class Flusher<K, V>
         while (fsyncFinishedFor < flushTime);
     }
 
-    void awaitFsync(ActiveSegment<K, V> segment, int fsyncedTo)
+    void awaitFsync(ActiveSegment<K, V> segment, int fsyncedTo, long startedAt, long timeoutNanos)
     {
         while (true)
         {
@@ -584,6 +584,11 @@ final class Flusher<K, V>
                 break;
             }
             failIfTerminated(signal);
+            if (clock.now() - startedAt >= timeoutNanos)
+            {
+                signal.cancel();
+                throw new IllegalStateException("Timed out while waiting for journal " + journal.name + " to be synced");
+            }
             signal.awaitThrowUncheckedOnInterrupt(1, SECONDS);
         }
     }
