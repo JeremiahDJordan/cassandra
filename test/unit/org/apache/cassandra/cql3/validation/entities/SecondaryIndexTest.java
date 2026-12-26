@@ -53,7 +53,9 @@ import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CustomCassandraIndex;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -1188,6 +1190,40 @@ public class SecondaryIndexTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
         assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
+    }
+
+    /**
+     * The index is built for all rows of an added sstable, also if the row cache has the partition without them.
+     */
+    @Test
+    public void testAddedSSTableWithCachedPartition() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = {'keys': 'ALL', 'rows_per_partition': 'ALL'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        flush();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        cfs.clearUnsafe();
+        createIndex("CREATE INDEX ON %s (v)");
+
+        // the read caches the partition
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(1));
+
+        // the backup links of the sstable exist from its flush
+        boolean incrementalBackups = DatabaseDescriptor.isIncrementalBackupsEnabled();
+        DatabaseDescriptor.setIncrementalBackupsEnabled(false);
+        try
+        {
+            cfs.addSSTables(ImmutableSet.of(sstable));
+        }
+        finally
+        {
+            DatabaseDescriptor.setIncrementalBackupsEnabled(incrementalBackups);
+        }
+        assertRows(execute("SELECT ck FROM %s WHERE v = 0"), row(0));
+        assertRows(execute("SELECT ck FROM %s WHERE v = 1"), row(1));
     }
 
     @Test
