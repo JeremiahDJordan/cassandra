@@ -118,6 +118,54 @@ public class AccordElementSelectionTest extends CQLTester
         assertInvalidIndexOrKey(transaction(let + "UPDATE %1$s SET m[?] = x.v WHERE k = 0;"), "null", "unset");
     }
 
+    @Test
+    public void testInvalidReferences() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (k int, c frozen<list<int>>, d frozen<list<int>>, v int, l list<int>, u frozen<" + type + ">, PRIMARY KEY (k, c, d)) WITH CLUSTERING ORDER BY (c ASC, d DESC) AND transactional_mode = 'full'");
+
+        for (String reference : new String[]{ "x.c[0]", "x.d[0]", "x.d[?]", "x.k[0]" })
+            assertInvalidReference("cannot be selected in a transaction", reference);
+        for (String reference : new String[]{ "x.v[0]", "x.v[?]", "x.u[0]" })
+            assertInvalidReference("is not a collection", reference);
+        for (String reference : new String[]{ "x.v.a", "x.l.a" })
+            assertInvalidReference("is not a user type", reference);
+        assertInvalidReference("has no field b", "x.u.b");
+    }
+
+    private void assertInvalidReference(String message, String reference)
+    {
+        for (String statement : new String[]{ "SELECT %s;",
+                                              "IF %s IS NULL THEN DELETE FROM %%1$s WHERE k = 0; END IF",
+                                              "IF %s = 1 THEN DELETE FROM %%1$s WHERE k = 0; END IF",
+                                              "UPDATE %%1$s SET v = %s WHERE k = 0 AND c = [1] AND d = [1];" })
+            assertInvalidPreparation(message, String.format(statement, reference));
+    }
+
+    @Test
+    public void testReferencesOfCompatibleTypes() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, a ascii, tu timeuuid, l list<int>, b blob, t text, vi varint, i uuid, fl frozen<list<int>>, ml map<int, blob>, u frozen<" + type + ">, u2 frozen<" + type + ">, tp frozen<tuple<int, int>>, tp2 frozen<tuple<int, int>>) WITH transactional_mode = 'full'");
+        exec(new SimpleStatement(formatQuery("INSERT INTO %s (k, v, fl, u, tp) VALUES (0, 1, [1, 2], {a : 3}, (4, 5))")));
+
+        for (String assignment : new String[]{ "b = x.v", "t = x.a", "vi = x.v", "i = x.tu", "fl = x.l", "ml[0] = x.v", "b = x.l[0]" })
+            assertInvalidPreparation("Invalid reference type", "UPDATE %1$s SET " + assignment + " WHERE k = 0;");
+
+        // a frozen collection can be written to one that isn't frozen
+        execPrepared("LET x = (SELECT * FROM %1$s WHERE k = 0); UPDATE %1$s SET l = x.fl WHERE k = 0;");
+        assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT v, l FROM %s WHERE k = 0"))), row(1, list(1, 2)));
+
+        execPrepared("LET x = (SELECT * FROM %1$s WHERE k = 0); UPDATE %1$s SET u2 = x.u, tp2 = x.tp WHERE k = 0;");
+        assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT to_json(u2), to_json(tp2) FROM %s WHERE k = 0"))), row("{\"a\": 3}", "[4, 5]"));
+    }
+
+    private void assertInvalidPreparation(String message, String statement)
+    {
+        String query = formatQuery(transaction("LET x = (SELECT * FROM %1$s WHERE k = 0 LIMIT 1); " + statement));
+        assertThatThrownBy(() -> sessionNet().prepare(query)).as(statement).isInstanceOf(InvalidQueryException.class).hasMessageContaining(message);
+    }
+
     private ResultSet execPrepared(String statement, Object... values)
     {
         return exec(sessionNet().prepare(formatQuery(transaction(statement))).bind(values));
