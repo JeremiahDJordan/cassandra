@@ -296,7 +296,7 @@ For BATCH operations, timestamp handling is more complex:
 - If the batch uses `USING TIMESTAMP`, the user timestamp will be used
 - If all mutations in a BATCH use `USING TIMESTAMP`, the user timestamp will be used
 - If not using `USING TIMESTAMP` and all partition keys are on Accord, the Accord timestamp is used
-- If the BATCH has some partitions on Accord and others not on Accord, the server timestamp will be used (writes to the Accord table will not be linearizable for multi-table batches where one table is not migrating to Accord)
+- If the BATCH has some partitions on Accord and others not on Accord, the timestamp of the request will be used, which drivers take from the clock of the client by default (writes to the Accord table will not be linearizable for multi-table batches where one table is not migrating to Accord, and can lose against earlier writes if the clock of the client is behind)
 - If the batch mixes server timestamp and `USING TIMESTAMP` mutations, the default behavior is to reject the batch, configurable via `accord.mixed_time_source_handling` with values:
   * `reject` (default) - reject the CQL operation
   * `log` - accept the operation using server timestamp but log operations where writes to the Accord table will not be linearizable

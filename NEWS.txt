@@ -282,6 +282,14 @@ Upgrading
     request. Auth cache request/hit/miss counts and the system_views.cidr_filtering_metrics_* counts and
     latencies will therefore report fewer events than before. (see CASSANDRA-21606)
     - Guardrail configurations of zero are now treated as zero instead of unlimited. See CASSANDRA-21517.
+    - A logged BATCH on tables with Accord transactions gets the timestamp of its transaction, unless it
+      uses USING TIMESTAMP or some of its partitions are not on Accord. In that last case it keeps the
+      timestamp of the request, which drivers take from the clock of the client. If the BATCH deletes a
+      partition or a range of rows and also writes to it, these writes are now kept, also if the DELETE
+      comes last, as in an unlogged BATCH. A logged BATCH with a partition on Accord that mixes statements
+      with and without USING TIMESTAMP is rejected by default, as an unlogged one is, see
+      accord.mixed_time_source_handling. All of this also applies to single statements and unlogged batches
+      on tables with materialized views or triggers.
 
 
 Deprecation
