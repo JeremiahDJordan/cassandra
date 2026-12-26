@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.net;
 
+import java.io.IOException;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -26,6 +27,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -60,11 +62,20 @@ class ResponseVerbHandler implements IVerbHandler
                                                                      Verb.PAXOS2_CLEANUP_RSP2, Verb.PAXOS2_CLEANUP_FINISH_PREPARE_RSP, Verb.PAXOS2_CLEANUP_FINISH_PREPARE_REQ,
                                                                      Verb.PAXOS2_CLEANUP_COMPLETE_RSP, Verb.PAXOS2_CLEANUP_COMPLETE_REQ);
     @Override
-    public void doVerb(Message message)
+    @SuppressWarnings("unchecked")
+    public void doVerb(Message message) throws IOException
     {
         RequestCallbacks.CallbackInfo callbackInfo = MessagingService.instance().callbacks.remove(message.id(), message.from());
         if (callbackInfo == null)
         {
+            // Accord keeps the callbacks of its requests itself, but a failure has the same verb for all of them
+            IVerbHandler accordHandler = message.isFailureResponse() ? AccordService.responseHandlerOrNoop() : null;
+            if (accordHandler != null)
+            {
+                accordHandler.doVerb(message);
+                return;
+            }
+
             String msg = "Callback already removed for {} (from {})";
             if (logger.isTraceEnabled())
                 logger.trace(msg, message.id(), message.from());
