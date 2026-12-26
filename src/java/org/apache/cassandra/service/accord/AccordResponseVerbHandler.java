@@ -44,11 +44,13 @@ class AccordResponseVerbHandler<T extends Reply> implements IVerbHandler<T>
     private static final Logger logger = LoggerFactory.getLogger(AccordResponseVerbHandler.class);
     private static final NoSpamLogStatement dropping = NoSpamLogger.getStatement(logger, "Dropping response {} from {}", 1L, TimeUnit.SECONDS);
 
+    private final Node node;
     private final RequestCallbacks callbacks;
     private final AccordEndpointMap endpointMapper;
 
-    AccordResponseVerbHandler(RequestCallbacks callbacks, AccordEndpointMap endpointMapper)
+    AccordResponseVerbHandler(Node node, RequestCallbacks callbacks, AccordEndpointMap endpointMapper)
     {
+        this.node = node;
         this.callbacks = callbacks;
         this.endpointMapper = endpointMapper;
     }
@@ -57,7 +59,7 @@ class AccordResponseVerbHandler<T extends Reply> implements IVerbHandler<T>
     public void doVerb(Message message)
     {
         Node.Id from = endpointMapper.mappedIdOrNull(message.from(), message);
-        if (from == null || endpointMapper.isHardRemoved(from))
+        if (from == null || AccordVerbHandler.isHardRemoved(node, endpointMapper, from))
         {
             dropping.debug(message.verb(), message.from());
             return;

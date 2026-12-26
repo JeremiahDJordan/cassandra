@@ -19,9 +19,11 @@
 package org.apache.cassandra.service.accord.topology;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +59,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesByEndpoint;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.Diff;
@@ -73,13 +77,21 @@ import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
+import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
+import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
+import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
+import org.apache.cassandra.tcm.sequences.InProgressSequences;
+import org.apache.cassandra.tcm.sequences.Move;
+import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
@@ -93,6 +105,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 public class AccordTopology
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordTopology.class);
+    /** Introduces pending replicas without a vote on the fast path, which all nodes have to treat alike */
+    private static final CassandraVersion MIN_VERSION_PENDING_REPLICAS = new CassandraVersion("6.0-alpha3-SNAPSHOT");
 
     public static Id tcmIdToAccord(NodeId nodeId)
     {
@@ -121,12 +135,14 @@ public class AccordTopology
         private final KeyspaceMetadata keyspace;
         private final List<Range<Token>> ranges;
         private final SortedArrayList<Id> nodes;
+        private final SortedArrayList<Id> pending;
 
-        private KeyspaceShard(KeyspaceMetadata keyspace, List<Range<Token>> ranges, SortedArrayList<Id> nodes)
+        private KeyspaceShard(KeyspaceMetadata keyspace, List<Range<Token>> ranges, SortedArrayList<Id> nodes, SortedArrayList<Id> pending)
         {
             this.keyspace = keyspace;
             this.ranges = ranges;
             this.nodes = nodes;
+            this.pending = pending;
         }
 
         // return the keyspace fast path strategy if the inherit keyspace strategy is used
@@ -146,7 +162,7 @@ public class AccordTopology
                                        .reduce(Ranges.EMPTY, Ranges::with)
                                        .mergeTouching();
 
-            SortedArrayList<Id> electorate = strategyFor(metadata).calculateFastPath(nodes, unavailable, dcMap);
+            SortedArrayList<Id> electorate = electorate(strategyFor(metadata), unavailable, dcMap);
 
             List<Shard> shards = new ArrayList<>(ranges.size());
             for (accord.primitives.Range range : ranges)
@@ -161,7 +177,28 @@ public class AccordTopology
             return shards;
         }
 
-        private static KeyspaceShard forRange(KeyspaceMetadata keyspace, List<Range<Token>> ranges, Directory directory, Set<InetAddressAndPort> readEndpoints, Set<InetAddressAndPort> writeEndpoints)
+        /**
+         * If a pending replica is hard removed because its bootstrap was aborted, the others only need a quorum of the established
+         * replicas if it had no vote on the fast path. The electorate can't be smaller than the slow quorum.
+         */
+        private SortedArrayList<Id> electorate(FastPathStrategy strategy, SortedArrayList<Id> unavailable, Map<Id, String> dcMap)
+        {
+            SortedArrayList<Id> established = nodes.without(pending);
+            if (pending.isEmpty() || established.isEmpty())
+                return strategy.calculateFastPath(nodes, unavailable, dcMap);
+
+            SortedArrayList<Id> electorate = strategy.calculateFastPath(established, unavailable, dcMap);
+            int slowQuorum = Shard.slowQuorumSize(nodes.size());
+            for (Id id : Iterables.concat(established.without(unavailable), established, pending))
+            {
+                if (electorate.size() >= slowQuorum)
+                    break;
+                electorate = electorate.with(SortedArrayList.ofSorted(id));
+            }
+            return electorate;
+        }
+
+        private static KeyspaceShard forRange(KeyspaceMetadata keyspace, List<Range<Token>> ranges, Directory directory, Set<InetAddressAndPort> readEndpoints, Set<InetAddressAndPort> writeEndpoints, Set<InetAddressAndPort> pendingEndpoints)
         {
             // TCM doesn't create wrap around ranges
             for (Range<Token> range : ranges)
@@ -171,24 +208,34 @@ public class AccordTopology
             Sets.SetView<InetAddressAndPort> readOnly = Sets.difference(readEndpoints, writeEndpoints);
             Invariants.require(readOnly.isEmpty(), "Read only replicas detected: %s", readOnly);
 
-            SortedArrayList<Id> nodes = new SortedArrayList<>(writeEndpoints.stream()
-                                                                    .map(directory::peerId)
-                                                                    .map(AccordTopology::tcmIdToAccord)
-                                                                    .sorted().toArray(Id[]::new));
+            return new KeyspaceShard(keyspace, ranges, toIds(directory, writeEndpoints), toIds(directory, pendingEndpoints));
+        }
 
-            return new KeyspaceShard(keyspace, ranges, nodes);
+        private static SortedArrayList<Id> toIds(Directory directory, Set<InetAddressAndPort> endpoints)
+        {
+            Id[] ids = new Id[endpoints.size()];
+            int i = 0;
+            for (InetAddressAndPort endpoint : endpoints)
+                ids[i++] = tcmIdToAccord(directory.peerId(endpoint));
+            return SortedArrayList.copyUnsorted(Arrays.asList(ids), Id[]::new);
         }
 
         public static List<KeyspaceShard> forKeyspace(KeyspaceMetadata keyspace, DataPlacements placements, Directory directory)
         {
+            return forKeyspace(keyspace, placements, directory, Collections.emptyList());
+        }
+
+        private static List<KeyspaceShard> forKeyspace(KeyspaceMetadata keyspace, DataPlacements placements, Directory directory, List<PlacementDeltas> pendingDeltas)
+        {
             class Group
             {
-                private final Set<InetAddressAndPort> reads, writes;
+                private final Set<InetAddressAndPort> reads, writes, pending;
 
-                Group(Set<InetAddressAndPort> reads, Set<InetAddressAndPort> writes)
+                Group(Set<InetAddressAndPort> reads, Set<InetAddressAndPort> writes, Set<InetAddressAndPort> pending)
                 {
                     this.reads = reads;
                     this.writes = writes;
+                    this.pending = pending;
                 }
 
                 @Override
@@ -197,17 +244,20 @@ public class AccordTopology
                     if (this == o) return true;
                     if (o == null || getClass() != o.getClass()) return false;
                     Group group = (Group) o;
-                    return reads.equals(group.reads) && writes.equals(group.writes);
+                    return reads.equals(group.reads) && writes.equals(group.writes) && pending.equals(group.pending);
                 }
 
                 @Override
                 public int hashCode()
                 {
-                    return Objects.hash(reads, writes);
+                    return Objects.hash(reads, writes, pending);
                 }
             }
             ReplicationParams replication = keyspace.params.replication;
             DataPlacement placement = placements.get(replication);
+            List<RangesByEndpoint> pendingReplicas = new ArrayList<>(pendingDeltas.size());
+            for (PlacementDeltas deltas : pendingDeltas)
+                pendingReplicas.add(deltas.get(replication).writes.additions(directory));
 
             List<Range<Token>> ranges = placement.reads.sortedRanges();
             List<KeyspaceShard> shards = new ArrayList<>(ranges.size());
@@ -216,14 +266,32 @@ public class AccordTopology
             {
                 VersionedEndpoints.ForRange reads = placement.reads.forRange(range);
                 VersionedEndpoints.ForRange writes = placement.writes.forRange(range);
-                groupRanges.computeIfAbsent(new Group(reads.endpoints(), writes.endpoints()), i -> new ArrayList<>()).add(range);
+                Set<InetAddressAndPort> pending = pending(pendingReplicas, range, Sets.difference(writes.endpoints(), reads.endpoints()));
+                groupRanges.computeIfAbsent(new Group(reads.endpoints(), writes.endpoints(), pending), i -> new ArrayList<>()).add(range);
             }
             for (Map.Entry<Group, List<Range<Token>>> e : groupRanges.entrySet())
             {
                 Group group = e.getKey();
-                shards.add(forRange(keyspace, e.getValue(), directory, group.reads, group.writes));
+                shards.add(forRange(keyspace, e.getValue(), directory, group.reads, group.writes, group.pending));
             }
             return shards;
+        }
+
+        private static Set<InetAddressAndPort> pending(List<RangesByEndpoint> pendingReplicas, Range<Token> range, Set<InetAddressAndPort> writeOnly)
+        {
+            Set<InetAddressAndPort> pending = new HashSet<>();
+            for (InetAddressAndPort endpoint : writeOnly)
+            {
+                for (RangesByEndpoint added : pendingReplicas)
+                {
+                    for (Replica replica : added.get(endpoint))
+                    {
+                        if (replica.range().intersects(range))
+                            pending.add(endpoint);
+                    }
+                }
+            }
+            return pending;
         }
 
         public SortedArrayList<Id> nodes()
@@ -285,9 +353,35 @@ public class AccordTopology
         return builder.build();
     }
 
-    public static Topology createAccordTopology(Epoch epoch, DistributedSchema schema, DataPlacements placements,
-                                                Directory directory, AccordNodeInfos nodeInfo, ShardLookup lookup)
+    /**
+     * The write replicas that the operations in progress have added and that don't serve reads yet. After its middle step, the
+     * replicas of an operation that only get writes are those that it removes.
+     *
+     * The result has to be the same on all nodes, so replicas aren't treated as pending in epochs that a version without this knows.
+     */
+    private static List<PlacementDeltas> pendingDeltas(Directory directory, InProgressSequences sequences)
     {
+        if (directory.clusterMinVersion.cassandraVersion.compareTo(MIN_VERSION_PENDING_REPLICAS) < 0)
+            return Collections.emptyList();
+
+        List<PlacementDeltas> deltas = new ArrayList<>();
+        for (MultiStepOperation<?> operation : sequences)
+        {
+            switch (operation.nextStep())
+            {
+                case MID_JOIN: deltas.add(((BootstrapAndJoin) operation).startJoin.delta()); break;
+                case MID_REPLACE: deltas.add(((BootstrapAndReplace) operation).startReplace.delta()); break;
+                case MID_MOVE: deltas.add(((Move) operation).startMove.delta()); break;
+                case MID_LEAVE: deltas.add(((UnbootstrapAndLeave) operation).startLeave.delta()); break;
+            }
+        }
+        return deltas;
+    }
+
+    public static Topology createAccordTopology(Epoch epoch, DistributedSchema schema, DataPlacements placements, Directory directory,
+                                                AccordNodeInfos nodeInfo, InProgressSequences sequences, ShardLookup lookup)
+    {
+        List<PlacementDeltas> pendingDeltas = pendingDeltas(directory, sequences);
         List<Shard> res = new ArrayList<>();
         SortedArrayList<Id> excludeFromFastQuorum = nodeInfo.excludedFromFastQuorum();
         SortedArrayList<Id> hardRemoved = nodeInfo.hardRemoved();
@@ -298,7 +392,7 @@ public class AccordTopology
             List<TableMetadata> tables = keyspace.tables.stream().filter(TableMetadata::requiresAccordSupport).collect(Collectors.toList());
             if (tables.isEmpty())
                 continue;
-            List<KeyspaceShard> ksShards = KeyspaceShard.forKeyspace(keyspace, placements, directory);
+            List<KeyspaceShard> ksShards = KeyspaceShard.forKeyspace(keyspace, placements, directory, pendingDeltas);
             tables.forEach(table -> ksShards.forEach(shard -> res.addAll(shard.createForTable(epoch, table, excludeFromFastQuorum, hardRemoved, dcMap, lookup))));
         }
 
@@ -315,7 +409,7 @@ public class AccordTopology
 
     public static Topology createAccordTopology(ClusterMetadata metadata, ShardLookup lookup)
     {
-        return createAccordTopology(metadata.epoch, metadata.schema, metadata.placements(), metadata.directory, metadata.accordNodeInfos, lookup);
+        return createAccordTopology(metadata.epoch, metadata.schema, metadata.placements(), metadata.directory, metadata.accordNodeInfos, metadata.inProgressSequences, lookup);
     }
 
     public static Topology createAccordTopology(ClusterMetadata metadata, Topology current)

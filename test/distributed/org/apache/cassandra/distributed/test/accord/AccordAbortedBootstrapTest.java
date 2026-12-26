@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -32,11 +33,13 @@ import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.Util.spinUntilSuccess;
 import static org.apache.cassandra.Util.spinUntilTrue;
@@ -57,21 +60,36 @@ public class AccordAbortedBootstrapTest extends TestBaseImpl
     {
         try (Cluster cluster = start(4, node -> node > 4 ? 2 : node))
         {
-            String id = nodeId(cluster.get(2));
+            boolean[] replaced = keysOf(cluster, 2);
             stop(cluster, cluster.get(2));
             failBootstrap(cluster, 5);
             IInvokableInstance failed = ClusterUtils.replaceHostAndStart(cluster, cluster.get(2));
             assertThat(needsReplacedNode(failed)).isFalse();
-            abort(cluster, failed);
-            // two of the four replicas since the replacement are left, until later epochs are ready
-            spinUntilSuccess(() -> assertKeys(cluster, 1), 300);
+            abort(cluster, failed, () -> {
+                int open = 0;
+                for (int k = 0; k < KEYS; k++)
+                {
+                    int key = k;
+                    if (!replaced[k])
+                        write(cluster, 1, k, 1);
+                    // two of the four replicas since the replacement are left, so the outcome of these transactions stays open
+                    else if (open++ < 4)
+                        assertThatThrownBy(() -> write(cluster, 1, key, 1)).as("key " + key).isInstanceOf(RuntimeException.class);
+                }
+                assertThat(open).isBetween(4, KEYS - 1);
+            });
+            // two are enough now, as the one that failed is hard removed, also to recover the transactions from before
+            for (int k = 0; k < KEYS; k++)
+            {
+                int key = k;
+                spinUntilSuccess(() -> write(cluster, 1, key, 2), 300);
+            }
+            assertKeys(cluster, 1, 2);
 
-            CompletableFuture<Void> replacement = CompletableFuture.runAsync(() -> ClusterUtils.replaceHostAndStart(cluster, cluster.get(2), (i, p) -> {}, c -> c.set("accord.retry_join_bootstrap", "5s*attempts,attempts=20")));
-            spinUntilTrue(() -> cluster.size() == 6 && needsReplacedNode(cluster.get(6)), 180);
-            cluster.get(1).nodetoolResult("accord", "mark_hard_removed", id).asserts().failure().errorContains("--accept-data-loss");
-            cluster.get(1).nodetoolResult("accord", "mark_hard_removed", "--accept-data-loss", id).asserts().success();
-            replacement.get(10, TimeUnit.MINUTES);
-            assertKeys(cluster, 6);
+            // the next replacement doesn't need the replaced node either
+            CompletableFuture<IInvokableInstance> replacement = CompletableFuture.supplyAsync(() -> ClusterUtils.replaceHostAndStart(cluster, cluster.get(2), (i, p) -> {}, c -> c.set("accord.retry_join_bootstrap", "5s*attempts,attempts=20")));
+            assertThat(needsReplacedNode(replacement.get(10, TimeUnit.MINUTES))).isFalse();
+            assertKeys(cluster, 6, 2);
         }
     }
 
@@ -84,7 +102,7 @@ public class AccordAbortedBootstrapTest extends TestBaseImpl
             IInvokableInstance failed = ClusterUtils.addInstance(cluster, cluster.get(1).config(), c -> c.set("auto_bootstrap", true));
             failed.startup();
             stop(cluster, cluster.get(3));
-            abort(cluster, failed);
+            abort(cluster, failed, () -> {});
         }
     }
 
@@ -122,7 +140,7 @@ public class AccordAbortedBootstrapTest extends TestBaseImpl
                                       .start(), 3);
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
         for (int k = 0; k < KEYS; k++)
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, 0)"), ConsistencyLevel.QUORUM, k);
+            write(cluster, 1, k, 0);
         return cluster;
     }
 
@@ -136,10 +154,28 @@ public class AccordAbortedBootstrapTest extends TestBaseImpl
         cluster.filters().verbs(Verb.ACCORD_GET_MAX_CONFLICT_REQ.id).from(node).drop();
     }
 
-    private static void abort(Cluster cluster, IInvokableInstance failed)
+    private static boolean[] keysOf(Cluster cluster, int node)
+    {
+        boolean[] keys = new boolean[KEYS];
+        for (int k = 0; k < KEYS; k++)
+        {
+            int key = k;
+            keys[k] = cluster.get(node).callOnInstance(() -> StorageService.instance.getNaturalReplicasForToken(KEYSPACE, Int32Type.instance.decompose(key))
+                                                                                  .endpoints().contains(FBUtilities.getBroadcastAddressAndPort()));
+        }
+        return keys;
+    }
+
+    private static void write(Cluster cluster, int coordinator, int k, int v)
+    {
+        cluster.coordinator(coordinator).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, v);
+    }
+
+    private static void abort(Cluster cluster, IInvokableInstance failed, Runnable beforeAbort)
     {
         String id = nodeId(failed);
         stop(cluster, failed);
+        beforeAbort.run();
         cluster.filters().reset();
         cluster.get(1).nodetoolResult("abortbootstrap", "--node", id).asserts().success();
         cluster.get(1).nodetoolResult("accord", "mark_hard_removed", id).asserts().failure().errorContains("it already is");
@@ -157,9 +193,9 @@ public class AccordAbortedBootstrapTest extends TestBaseImpl
         cluster.get(1).runOnInstance(() -> spinUntilTrue(() -> Gossiper.instance.getLiveMembers().stream().noneMatch(e -> e.getHostAddress(false).equals(address)), 60));
     }
 
-    private static void assertKeys(Cluster cluster, int coordinator)
+    private static void assertKeys(Cluster cluster, int coordinator, int expected)
     {
         for (int k = 0; k < KEYS; k++)
-            assertRows(cluster.coordinator(coordinator).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, 0));
+            assertRows(cluster.coordinator(coordinator).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, expected));
     }
 }

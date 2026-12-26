@@ -500,6 +500,13 @@ Upgrading
       have rejected, so replicas can differ if both versions execute transactions of a migrating table.
     - While a table migrates away from Accord, a read of a key that has not been migrated yet waits until a quorum has
       applied the Accord transactions of the key, also at consistency level ONE, and times out without a quorum.
+    - A node that joins or replaces another one, and the new replicas during a move, decommission or removenode, have
+      no vote on the fast path of Accord until they serve reads. If such a node fails and is aborted while another
+      replica is down, the remaining replicas can go on. With a replication factor of 3, transactions on the ranges of
+      the operation need one more round trip meanwhile if one of the replicas from before is down or slow, so always
+      while a dead node is replaced or removed. This starts once all nodes run this version. Do not start or leave
+      unfinished a join, replacement, move, decommission or removenode during a rolling upgrade, nor while the cluster
+      also has nodes with an earlier build of 6.0-alpha3.
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
