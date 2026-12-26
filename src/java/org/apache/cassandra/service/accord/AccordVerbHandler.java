@@ -52,6 +52,14 @@ public class AccordVerbHandler<T extends Request> implements IVerbHandler<T>
         this.endpointMapper = endpointMapper;
     }
 
+    /**
+     * Accord can get the topology with the mark from another node before the endpoint map has been updated
+     */
+    static boolean isHardRemoved(Node node, AccordEndpointMap endpointMapper, Node.Id id)
+    {
+        return endpointMapper.isHardRemoved(id) || node.topology().current().hardRemovedIds().contains(id);
+    }
+
     @Override
     public void doVerb(Message<T> message) throws IOException
     {
@@ -70,7 +78,7 @@ public class AccordVerbHandler<T extends Request> implements IVerbHandler<T>
          *  which can be problematic in absense of proper Accord<->Messaging backpressure
          */
         Node.Id fromNodeId = endpointMapper.mappedIdOrNull(message.from(), message);
-        if (fromNodeId == null || endpointMapper.isHardRemoved(fromNodeId))
+        if (fromNodeId == null || isHardRemoved(node, endpointMapper, fromNodeId))
         {
             dropping.debug(message.verb(), message.from());
             return;
@@ -86,7 +94,7 @@ public class AccordVerbHandler<T extends Request> implements IVerbHandler<T>
             node.withEpochAtLeast(waitForEpoch, null, (ignored, withEpochFailure) -> {
                 if (withEpochFailure != null)
                     throw new RuntimeException("Timed out waiting for epoch when processing message from " + fromNodeId + " to " + node + " message " + message, withEpochFailure);
-                if (endpointMapper.isHardRemoved(fromNodeId))
+                if (isHardRemoved(node, endpointMapper, fromNodeId))
                 {
                     dropping.debug(message.verb(), message.from());
                     return;
