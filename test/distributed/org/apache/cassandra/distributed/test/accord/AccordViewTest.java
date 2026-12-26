@@ -18,20 +18,37 @@
 
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.Argument;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
 import org.apache.cassandra.batchlog.BatchlogManager;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.view.TableViews;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -180,6 +197,111 @@ public class AccordViewTest extends TestBaseImpl
             assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a FROM %s.t WHERE k = 1"), ConsistencyLevel.QUORUM));
             await().untilAsserted(() -> assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a FROM %s.v"), ConsistencyLevel.ALL)));
             assertTrue(cluster.stream().anyMatch(i -> !i.logs().grep("without the commit log").getResult().isEmpty()));
+        }
+    }
+
+    @Test
+    public void testDeletionOverTombstoneThreshold() throws Exception
+    {
+        try (Cluster cluster = init(cluster(1)))
+        {
+            cluster.get(1).runOnInstance(() -> {
+                DatabaseDescriptor.setTombstoneWarnThreshold(5);
+                DatabaseDescriptor.setTombstoneFailureThreshold(10);
+            });
+            for (String mode : new String[]{ "mixed_reads", "full" })
+            {
+                String table = KEYSPACE + ".t_" + mode;
+                cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, a int, PRIMARY KEY (k, c)) WITH transactional_mode = '" + mode + "'");
+                cluster.schemaChange("CREATE MATERIALIZED VIEW " + KEYSPACE + ".v_" + mode + " AS SELECT * FROM " + table +
+                                     " WHERE a IS NOT NULL AND k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (a, k, c)");
+                execute(cluster, "INSERT INTO " + table + " (k, c, a) VALUES (1, 100, 1)");
+                for (int c = 0; c < 20; c++)
+                    execute(cluster, "DELETE FROM " + table + " WHERE k = 1 AND c = " + c);
+
+                execute(cluster, "DELETE FROM " + table + " WHERE k = 1");
+                execute(cluster, "INSERT INTO " + table + " (k, c, a) VALUES (1, 200, 2)");
+                assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE k = 1", ConsistencyLevel.QUORUM), row(200));
+                await().untilAsserted(() -> assertRows(cluster.coordinator(1).execute("SELECT a, c FROM " + KEYSPACE + ".v_" + mode, ConsistencyLevel.ALL), row(2, 200)));
+                assertFalse(cluster.get(1).logs().grep("tombstone cells for query .*t_" + mode + ".*tombstone_warn_threshold").getResult().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void testPairedReplicaDown() throws Exception
+    {
+        try (Cluster cluster = init(cluster(2), 1))
+        {
+            createTable(cluster, "full");
+            cluster.schemaChange(withKeyspace(CREATE_VIEW));
+            // the row of the table is on node 1, those of the view first on node 1 and then on node 2
+            int k = keyOwnedBy(cluster.get(1), 0);
+            int a1 = keyOwnedBy(cluster.get(1), k + 1);
+            int a2 = keyOwnedBy(cluster.get(2), 0);
+            execute(cluster, "INSERT INTO %s.t (k, a) VALUES (" + k + ", " + a1 + ")");
+            awaitView(cluster, row(a1, k));
+
+            cluster.get(2).shutdown().get();
+            ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(2), "Down");
+            execute(cluster, "INSERT INTO %s.t (k, a) VALUES (" + k + ", " + a2 + ")");
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a FROM %s.t WHERE k = " + k), ConsistencyLevel.QUORUM), row(a2));
+
+            cluster.get(2).startup();
+            ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(2), "Up");
+            await().atMost(1, TimeUnit.MINUTES)
+                   .untilAsserted(() -> assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a, k FROM %s.v"), ConsistencyLevel.ALL), row(a2, k)));
+        }
+    }
+
+    private static int keyOwnedBy(IInvokableInstance instance, int first)
+    {
+        return instance.callOnInstance(() -> {
+            int key = first;
+            while (StorageService.instance.getNaturalReplicasForToken(KEYSPACE, "t", String.valueOf(key)).selfIfPresent() == null)
+                key++;
+            return key;
+        });
+    }
+
+    @Test
+    public void testFailedUpdateOfView() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK).set("materialized_views_enabled", "true"))
+                                           .withInstanceInitializer(FailingViewUpdate::install)
+                                           .start()))
+        {
+            createTable(cluster, "full");
+            cluster.schemaChange(withKeyspace(CREATE_VIEW));
+            for (int a = 1; a <= 2; a++)
+            {
+                execute(cluster, "INSERT INTO %s.t (k, a) VALUES (1, " + a + ")");
+                assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a FROM %s.t WHERE k = 1"), ConsistencyLevel.QUORUM), row(a));
+            }
+            execute(cluster, "INSERT INTO %s.t (k, a) VALUES (2, 1)");
+            awaitView(cluster, row(1, 2));
+            assertEquals(1, cluster.get(1).logs().grep("without updating its materialized views \\[v\\]").getResult().size());
+        }
+    }
+
+    /** Fails the view updates of the partition 1 */
+    public static class FailingViewUpdate
+    {
+        static void install(ClassLoader classLoader, int node)
+        {
+            new ByteBuddy().rebase(TableViews.class)
+                           .method(named("pushViewReplicaUpdates"))
+                           .intercept(MethodDelegation.to(FailingViewUpdate.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        public static void pushViewReplicaUpdates(@Argument(0) PartitionUpdate update, @SuperCall Callable<Void> zuper) throws Exception
+        {
+            if (update.partitionKey().getKey().equals(ByteBufferUtil.bytes(1)))
+                throw new RuntimeException("failed view update");
+            zuper.call();
         }
     }
 

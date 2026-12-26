@@ -16,6 +16,7 @@
  * Allow nodetool garbagecollect to take a user defined list of SSTables (CASSANDRA-16767)
  * Add a guardrail for misprepared statements (CASSANDRA-21139)
 Merged from 6.0:
+ * Apply the writes of Accord transactions if a materialized view can't be updated (CASSANDRA-XXXXX)
  * Write the updates of materialized views of Accord tables to the commit log (CASSANDRA-XXXXX)
  * Allow the reads that materialized views and index builds do of tables that use Accord (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
