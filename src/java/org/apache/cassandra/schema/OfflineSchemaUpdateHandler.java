@@ -93,4 +93,10 @@ public class OfflineSchemaUpdateHandler implements SchemaUpdateHandler
         this.schema = DistributedSchema.EMPTY;
         return ImmediateFuture.success(true);
     }
+
+    @Override
+    public UUID getVersion()
+    {
+        return schema.getVersion();
+    }
 }

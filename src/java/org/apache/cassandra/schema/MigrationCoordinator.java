@@ -500,6 +500,8 @@ public class MigrationCoordinator
         {
             Map.Entry<UUID, VersionInfo> entry = it.next();
             it.remove();
+            // so that a pull in flight isn't retried when it fails
+            entry.getValue().endpoints.clear();
             entry.getValue().waitQueue.signal();
         }
     }
@@ -672,6 +674,12 @@ public class MigrationCoordinator
                 }
                 return pullComplete(endpoint, info, true);
             }
+        }
+
+        @Override
+        public boolean invokeOnFailure()
+        {
+            return true;
         }
 
         public boolean isLatencyForSnitch()

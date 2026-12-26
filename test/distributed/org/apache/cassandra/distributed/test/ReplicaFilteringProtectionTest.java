@@ -21,6 +21,8 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.util.Collections;
 
+import com.google.common.collect.Iterators;
+
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -233,13 +235,27 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                    row(1), row(2), row(7));
     }
 
+    @Test
+    public void testPagedPartitionReadWithMissedUpdates()
+    {
+        String table = createTable("paged_missed_updates", "(k int, c1 int, c2 int, s int static, v int, PRIMARY KEY (k, c1, c2))");
+
+        // Node 2 has two matching rows, node 1 newer versions of both that don't match.
+        write(2, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 0, 2, 1) USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 1, 2, 2) USING TIMESTAMP 40", table);
+        write(1, "INSERT INTO %s (k, c1, c2, v) VALUES (0, 1, 0, 0) USING TIMESTAMP 59", table);
+        write(1, "INSERT INTO %s (k, c1, c2, v, s) VALUES (0, 1, 1, 0, 6) USING TIMESTAMP 184", table);
+
+        // Paged by 1, each page reads the partition with a limit, so it is completed at several checkpoints, and
+        // each of them can add a row to read by name from node 1.
+        String query = "SELECT c1, c2, v, s FROM " + table + " WHERE k = 0 AND c2 < 3 AND v > 0 ORDER BY c1 ASC ALLOW FILTERING";
+        assertRows(cluster.coordinator(1).execute(query, ALL));
+        assertRows(Iterators.toArray(cluster.coordinator(1).executeWithPaging(query, ALL, 1), Object[].class));
+    }
+
     private String createRangeTombstoneTable(String name)
     {
-        cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsWarnThreshold(DEFAULT_WARN_THRESHOLD));
-        cluster.get(1).runOnInstance(() -> StorageService.instance.setCachedReplicaRowsFailThreshold(DEFAULT_FAIL_THRESHOLD));
-        String table = KEYSPACE + '.' + name;
-        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
-        return table;
+        return createTable(name, "(k int, c int, v int, PRIMARY KEY (k, c))");
     }
 
     @Test
@@ -636,6 +652,44 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                    row(0));
         assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE k = 0 AND v = 1 PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING", ALL),
                    row(0), row(1));
+    }
+
+    /**
+     * Node 1 returns partition 1 for its row 1, which matches v = 1, with its older sx = 4, which leaves out its row 2;
+     * row 2 matches sx = 5 with the newer static row of node 2, which has no rows.
+     */
+    @Test
+    public void testRowsOfReplicaWithStricterStaticRow()
+    {
+        String table = createTable("stricter_static_row", "(k int, c int, sx int static, v int, PRIMARY KEY (k, c))");
+        write(1, "INSERT INTO %s (k, sx) VALUES (1, 4) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v) VALUES (1, 1, 1) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v) VALUES (1, 2, 0) USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, sx) VALUES (1, 5) USING TIMESTAMP 2", table);
+
+        assertRows(cluster.coordinator(1).execute("SELECT c FROM " + table + " WHERE v = 1 OR sx = 5 ALLOW FILTERING", ALL),
+                   row(1), row(2));
+    }
+
+    /**
+     * Partition 1 has an older st = 4 and a small row 0 on node 1, which only matches with the newer st = 5 of node 2,
+     * before a row of 500 bytes on both nodes. The second phase returns row 0 in place of that row for PER PARTITION
+     * LIMIT 1, so the row of partition 2 needs a short read protection request after the page of 256 bytes.
+     */
+    @Test
+    public void testDifferingStaticRowBeforePerPartitionLimit()
+    {
+        String table = createTable("differing_static_row_before_per_partition_limit", "(k int, c int, st int static, v int, t text, PRIMARY KEY (k, c))");
+        String text = "x".repeat(500);
+        write(1, "INSERT INTO %s (k, st) VALUES (1, 4) USING TIMESTAMP 1", table);
+        write(1, "INSERT INTO %s (k, c, v, t) VALUES (1, 0, 2, 'a') USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, st) VALUES (1, 5) USING TIMESTAMP 2", table);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, t) VALUES (1, 1, 1, ?) USING TIMESTAMP 1", ALL, text);
+        write(1, "INSERT INTO %s (k, c, v, t) VALUES (0, 0, 1, '" + text + "') USING TIMESTAMP 1", table);
+        write(2, "INSERT INTO %s (k, c, v, t) VALUES (0, 0, 0, '" + text + "') USING TIMESTAMP 2", table);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, t) VALUES (2, 0, 1, 'z') USING TIMESTAMP 1", ALL);
+
+        assertEquals(2, rowsInPagesOfBytes("SELECT k, c, t FROM " + table + " WHERE st = 5 OR v = 1 PER PARTITION LIMIT 1 ALLOW FILTERING", 256));
     }
 
     private String createTable(String name, String columns)

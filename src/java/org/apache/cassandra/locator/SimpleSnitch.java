@@ -18,9 +18,8 @@
 package org.apache.cassandra.locator;
 
 /**
- * A simple endpoint snitch implementation that treats Strategy order as proximity,
- * allowing non-read-repaired reads to prefer a single endpoint, which improves
- * cache locality.
+ * A simple endpoint snitch implementation that puts the local node first and keeps
+ * the other nodes in Strategy order.
  */
 public class SimpleSnitch extends AbstractEndpointSnitch
 {
@@ -40,15 +39,19 @@ public class SimpleSnitch extends AbstractEndpointSnitch
     @Override
     public <C extends ReplicaCollection<? extends C>> C sortedByProximity(final InetAddressAndPort address, C unsortedAddress)
     {
-        // Optimization to avoid walking the list
+        // Optimization to avoid copying the list unless the local node is a replica after the first
+        for (int i = 1; i < unsortedAddress.size(); i++)
+        {
+            if (unsortedAddress.get(i).endpoint().equals(address))
+                return super.sortedByProximity(address, unsortedAddress);
+        }
         return unsortedAddress;
     }
 
     @Override
     public int compareEndpoints(InetAddressAndPort target, Replica r1, Replica r2)
     {
-        // Making all endpoints equal ensures we won't change the original ordering (since
-        // Collections.sort is guaranteed to be stable)
-        return 0;
+        // The local node first; the stable sort keeps the other endpoints in their original order
+        return Boolean.compare(!target.equals(r1.endpoint()), !target.equals(r2.endpoint()));
     }
 }

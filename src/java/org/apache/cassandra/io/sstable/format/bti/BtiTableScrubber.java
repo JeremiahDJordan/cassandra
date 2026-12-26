@@ -23,13 +23,13 @@ import java.nio.ByteBuffer;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.io.sstable.IScrubber;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat.Components;
 import org.apache.cassandra.io.util.File;
@@ -93,7 +93,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
     }
 
     @Override
-    public void scrubInternal(SSTableRewriter writer)
+    public void scrubInternal(CompactionAwareWriter writer)
     {
         if (indexAvailable() && indexIterator.dataPosition() != sstable.getDataFileSliceDescriptor().dataStart)
         {
@@ -108,6 +108,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
         while (!dataFile.isEOF())
         {
             scrubInfo.throwIfStopRequested();
+            scrubInfo.updatePosition();
 
             // position in a data file where the partition starts
             long dataStart = dataFile.getFilePointer();

@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.Maps;
@@ -91,7 +92,15 @@ class ViewBuilder
         }
         else
         {
-            SystemDistributedKeyspace.startViewBuild(ksName, view.name, localHostId);
+            try
+            {
+                SystemDistributedKeyspace.startViewBuild(ksName, view.name, localHostId);
+            }
+            catch (Exception e)
+            {
+                logger.warn("Failed to update the distributed status of view({}.{}) to started, building it anyway",
+                            ksName, view.name, e);
+            }
 
             logger.debug("Starting build of view({}.{}). Flushing base table {}.{}",
                          ksName, view.name, ksName, baseCfs.name);
@@ -161,13 +170,15 @@ class ViewBuilder
 
         // Submit a new view build task for each building range.
         // We keep record of all the submitted tasks to be able of stopping them.
+        AtomicBoolean waitedForSchema = new AtomicBoolean();
         List<Future<Long>> futures = pendingRanges.entrySet()
                                                   .stream()
                                                   .map(e -> new ViewBuilderTask(baseCfs,
                                                                                 view,
                                                                                 e.getKey(),
                                                                                 e.getValue().left,
-                                                                                e.getValue().right))
+                                                                                e.getValue().right,
+                                                                                waitedForSchema))
                                                   .peek(tasks::add)
                                                   .map(CompactionManager.instance::submitViewBuilder)
                                                   .collect(toList());

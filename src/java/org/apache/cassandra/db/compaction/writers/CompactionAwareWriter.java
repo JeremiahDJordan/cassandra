@@ -72,6 +72,8 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     private final List<Token> diskBoundaries;
     private int locationIndex;
     protected Directories.DataDirectory currentDirectory;
+    /** The header of a scrub's output, see {@link #forScrub}. */
+    private SerializationHeader scrubHeader;
 
     protected CompactionAwareWriter(CompactionRealm realm,
                                     Directories directories,
@@ -175,6 +177,38 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     }
 
     /**
+     * Appends the partition to the current sstable, and if that fails, truncates the sstable to where it was before.
+     * Call {@link #maybeSwitchWriter} with the partition's key first.
+     */
+    public AbstractRowIndexEntry tryAppend(UnfilteredRowIterator partition)
+    {
+        return sstableWriter.tryAppend(partition);
+    }
+
+    /**
+     * Makes this writer write the output of a scrub: with the scrubbed sstable's header, without the input's commit log
+     * intervals, so that replay can restore partitions the scrub drops, and without opening the output early. Call
+     * before the first append.
+     */
+    public CompactionAwareWriter forScrub(SerializationHeader header)
+    {
+        this.scrubHeader = header;
+        sstableWriter.disableEarlyOpening();
+        return this;
+    }
+
+    protected SerializationHeader serializationHeader()
+    {
+        return scrubHeader != null ? scrubHeader : SerializationHeader.make(realm.metadata(), nonExpiredSSTables);
+    }
+
+    protected MetadataCollector metadataCollector(Iterable<SSTableReader> sstables)
+    {
+        return scrubHeader != null ? new MetadataCollector(realm.metadata().comparator)
+                                   : new MetadataCollector(sstables, realm.metadata().comparator);
+    }
+
+    /**
      * Write a partition without considering location change.
      * Exposed for TieredCompactionStrategy which needs to control the location itself.
      */
@@ -200,7 +234,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
      * specific strategy has decided a new sstable is needed.
      * Guaranteed to be called before the first call to realAppend.
      */
-    protected void maybeSwitchWriter(DecoratedKey key)
+    public void maybeSwitchWriter(DecoratedKey key)
     {
         if (maybeSwitchLocation(key))
             return;
@@ -269,8 +303,8 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
-                         .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator))
-                         .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
+                         .setMetadataCollector(metadataCollector(txn.originals()))
+                         .setSerializationHeader(serializationHeader())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(txn, realm);

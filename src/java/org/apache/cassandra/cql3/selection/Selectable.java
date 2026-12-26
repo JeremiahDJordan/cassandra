@@ -502,7 +502,7 @@ public interface Selectable extends AssignmentTestable
             Selector.Factory factory = factories.get(0);
 
             // If the user is trying to cast a type on its own type we simply ignore it.
-            if (type.getType().equals(factory.getReturnType()))
+            if (type.getType().equals(factory.getReturnType().unwrap()))
                 return factory;
 
             FunctionName name = FunctionName.nativeFunction(CastFcts.getFunctionName(type));
@@ -786,21 +786,28 @@ public interface Selectable extends AssignmentTestable
             this.selectables = selectables;
         }
 
+        private static boolean isListOrVector(AbstractType<?> type)
+        {
+            return type instanceof ListType || (type != null && type.isVector());
+        }
+
         private Selectable target(AbstractType<?> target)
         {
             // when the target isn't known, fallback to list; cases like "SELECT [1, 2]" can't be known, but used to be list type!
             // If a vector is actually desired, then can use type cast/hints: "SELECT (vector<int, 2>) [k, v1]"
-            if (target == null || target instanceof ListType)
-                return new WithList(selectables);
-            else if (target.isVector())
+            if (target != null && target.isVector())
                 return new WithVector(selectables);
-            throw new IllegalArgumentException("Unsupported target type: " + target.asCQL3Type());
+            return new WithList(selectables);
         }
 
         @Override
         public TestResult testAssignment(String keyspace, ColumnSpecification receiver)
         {
-            return target(receiver == null ? null : receiver.type).testAssignment(keyspace, receiver);
+            AbstractType<?> type = receiver == null ? null : receiver.type;
+            if (type != null && !isListOrVector(type))
+                return TestResult.NOT_ASSIGNABLE;
+
+            return target(type).testAssignment(keyspace, receiver);
         }
 
         @Override
@@ -809,7 +816,10 @@ public interface Selectable extends AssignmentTestable
                                           List<ColumnMetadata> defs,
                                           VariableSpecifications boundNames)
         {
-            return target(expectedType).newSelectorFactory(cfm, expectedType, defs, boundNames);
+            // any other expected type comes from a selection assignable through the literal's own type, like a slice of the
+            // literal passed to a blob parameter
+            AbstractType<?> type = isListOrVector(expectedType) ? expectedType : null;
+            return target(type).newSelectorFactory(cfm, type, defs, boundNames);
         }
 
         @Override
@@ -1366,7 +1376,7 @@ public interface Selectable extends AssignmentTestable
             public Selectable prepare(TableMetadata cfm)
             {
                 Selectable selectable = raw.prepare(cfm);
-                AbstractType<?> type = this.typeRaw.prepare(cfm.keyspace).getType().freeze();
+                AbstractType<?> type = this.typeRaw.prepare(cfm.keyspace).getType().unwrap().freeze();
                 return new WithTypeHint(typeRaw.toString(), type, selectable);
             }
         }

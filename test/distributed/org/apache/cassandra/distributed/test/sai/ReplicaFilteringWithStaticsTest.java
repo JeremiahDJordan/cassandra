@@ -19,6 +19,9 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import com.google.common.collect.Iterators;
 import org.junit.AfterClass;
@@ -412,6 +415,160 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         String where = disjunction ? "s1 = 42 OR v0 = true" : "s1 = 42";
         String select = withKeyspace("SELECT ck0, ck1 FROM %s." + table + " WHERE " + where + (sai ? "" : " ALLOW FILTERING"));
         assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(true, 5.0));
+    }
+
+    /**
+     * The range tombstones of a partition before, between and after its matching rows, and those of a partition whose
+     * matching rows were all deleted, shadow the rows of a replica that missed them when a small limit or page size has
+     * SAI read the partition in several batches of keys.
+     */
+    @Test
+    public void testRangeTombstonesAroundMatchesWithSmallLimitSAI()
+    {
+        String table = "range_tombstones_around_matches_sai";
+        createTableWithStaticAndRegularIndexes(table);
+
+        // Every node gets the rows and an old static value. Node 3 misses the range deletions and the new static value,
+        // so it doesn't match, and RFP completion reads its whole partition. The other partitions match st = 5 but not
+        // v = 1, so that the query reads the keys of the rows of partition 1.
+        List<Integer> clusterings = new ArrayList<>();
+        for (int ck = 1; ck <= 150; ck++)
+            clusterings.add(ck);
+        clusterings.addAll(Arrays.asList(200, 201, 202, 203, 204, 210, 211, 212, 213, 214));
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            for (int pk = 100; pk < 600; pk++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, st, v) VALUES (?, 1, 5, 2) USING TIMESTAMP 1"), pk);
+            for (int ck : clusterings)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 150"));
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck > 200 AND ck < 210"));
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck > 210"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+
+        String select = withKeyspace("SELECT ck FROM %s." + table + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ALL })
+            {
+                for (int pageSize : new int[]{ 1, 2, 100 })
+                {
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 1", cl, pageSize), row(200));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", cl, pageSize), row(200), row(210));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, cl, pageSize), row(200), row(210));
+                }
+            }
+        }
+
+        // A partition whose rows matching v = 1 were all deleted on nodes 1 and 2, among rows that don't match.
+        String deleted = "range_tombstones_without_matches_sai";
+        createTableWithStaticAndRegularIndexes(deleted);
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + deleted + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            for (int ck = 1; ck <= 4; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + deleted + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+            for (int ck = 100; ck < 120; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + deleted + " (pk, ck, v) VALUES (1, ?, 2) USING TIMESTAMP 1"), ck);
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + deleted + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 4"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + deleted + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+
+        select = withKeyspace("SELECT ck FROM %s." + deleted + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (int pageSize : new int[]{ 1, 2, 100 })
+            {
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", ALL, pageSize));
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, ALL, pageSize));
+            }
+        }
+    }
+
+    /**
+     * The range tombstone of rows that a compaction removed from the indexes of the replicas that have it shadows those
+     * rows on a replica that missed it.
+     */
+    @Test
+    public void testRangeTombstoneOfCompactedRowsSAI()
+    {
+        String table = "range_tombstone_of_compacted_rows_sai";
+        createTableWithStaticAndRegularIndexes(table);
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            // rows and partitions that match st = 5 but not v = 1, so that the query reads the keys of the rows of
+            // partition 1
+            for (int pk = 100; pk < 200; pk++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, st, v) VALUES (?, 1, 5, 2) USING TIMESTAMP 1"), pk);
+            for (int ck = 100; ck < 200; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, ?, 2) USING TIMESTAMP 1"), ck);
+            for (int ck : new int[]{ 1, 2, 3, 4, 10 })
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+        }
+        // nodes 1 and 2 delete rows 1 to 4 and compact them away; node 3 misses the deletion and the new static value
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).flush(KEYSPACE);
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 4"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+            CLUSTER.get(node).flush(KEYSPACE);
+            CLUSTER.get(node).forceCompact(KEYSPACE, table);
+        }
+
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT ck FROM %s." + table + " WHERE st = 5 AND v = 1"), ALL), row(10));
+    }
+
+    /**
+     * A row that the replicas with a range deletion return within their limit, and that doesn't match once reconciled,
+     * doesn't let a deleted row after it come back from a replica that missed the deletion.
+     */
+    @Test
+    public void testRangeTombstoneBeyondReplicaLimitSAI()
+    {
+        String table = "range_tombstone_beyond_limit_sai";
+        createTableWithStaticAndRegularIndexes(table);
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, 10, 1) USING TIMESTAMP 1"));
+            CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, 11, 1) USING TIMESTAMP 1"));
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck > 10"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+        // node 3 has a newer value of row 10 that doesn't match
+        CLUSTER.get(3).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 4 SET v = 2 WHERE pk = 1 AND ck = 10"));
+
+        String select = withKeyspace("SELECT ck FROM %s." + table + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (int pageSize : new int[]{ 1, 100 })
+            {
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 1", ALL, pageSize));
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", ALL, pageSize));
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, ALL, pageSize));
+            }
+        }
+    }
+
+    private static void createTableWithStaticAndRegularIndexes(String table)
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk int, ck int, st int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'"));
+        disableCompaction(CLUSTER, KEYSPACE, table);
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(st) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(v) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
     }
 
     @AfterClass

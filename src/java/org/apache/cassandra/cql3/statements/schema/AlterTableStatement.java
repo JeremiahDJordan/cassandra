@@ -339,7 +339,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 for (AbstractType<?> fieldType : ((UserType) type).fieldTypes())
                 {
                     if (fieldType.isMultiCell())
-                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column " + column.name);
+                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column %s", column.name);
                 }
             }
 
@@ -514,6 +514,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             if (null != table.getColumn(newName))
             {
                 throw ire("Cannot rename column %s to %s in table '%s'; another column with that name already exists",
+                          oldName,
+                          newName,
+                          table);
+            }
+
+            // sstables can still have data of the dropped column, which is read using the name of the column
+            if (null != table.getDroppedColumn(newName.bytes))
+            {
+                throw ire("Cannot rename column %s to %s in table '%s'; a dropped column with that name exists",
                           oldName,
                           newName,
                           table);

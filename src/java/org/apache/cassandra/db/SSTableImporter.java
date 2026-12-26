@@ -19,6 +19,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -36,6 +37,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -51,6 +54,9 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.StatsComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -81,7 +87,7 @@ public class SSTableImporter
      * are returned so that the user can re-upload files or remove corrupt files.
      *
      * If one of the directories in srcPaths is not readable/does not exist, we exit immediately to let
-     * the user change permissions or similar on the directory.
+     * the user change permissions or similar on the directory. The same goes for the data directory of a table.
      *
      * @param options
      * @return list of failed directories
@@ -112,87 +118,85 @@ public class SSTableImporter
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
         boolean cassandra5Mode = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5;
-        if (options.verifySSTables || options.verifyTokens || options.failOnMissingIndex || cassandra5Mode)
+        for (Pair<Directories.SSTableLister, String> listerPair : listers)
         {
-            for (Pair<Directories.SSTableLister, String> listerPair : listers)
+            Directories.SSTableLister lister = listerPair.left;
+            String dir = listerPair.right;
+            for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
             {
-                Directories.SSTableLister lister = listerPair.left;
-                String dir = listerPair.right;
-                for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
+                Descriptor descriptor = entry.getKey();
+                if (!currentDescriptors.contains(entry.getKey()))
                 {
-                    Descriptor descriptor = entry.getKey();
-                    if (!currentDescriptors.contains(entry.getKey()))
+                    try
                     {
-                        try
+                        abortIfDraining();
+                        validatePartitioner(descriptor);
+
+                        if (cassandra5Mode)
+                            checkApacheReadable(descriptor, entry.getValue());
+
+                        if (options.failOnMissingIndex)
                         {
-                            abortIfDraining();
-
-                            if (cassandra5Mode)
-                                checkApacheReadable(descriptor, entry.getValue());
-
-                            if (options.failOnMissingIndex)
+                            Index.Group saiIndexGroup = cfs.indexManager.getIndexGroup(StorageAttachedIndexGroup.GROUP_KEY);
+                            if (saiIndexGroup != null)
                             {
-                                Index.Group saiIndexGroup = cfs.indexManager.getIndexGroup(StorageAttachedIndexGroup.GROUP_KEY);
-                                if (saiIndexGroup != null)
+                                String keyspace = cfs.getKeyspaceName();
+                                String table = cfs.getTableName();
+
+                                SSTableReader reader = SSTableReader.open(cfs, descriptor);
+                                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+                                if (group == null)
+                                    throw new IllegalStateException(String.format("Missing SAI index group to import for SSTable %s on %s.%s",
+                                                                                  descriptor.toString(),
+                                                                                  keyspace,
+                                                                                  table));
+
+                                IndexDescriptor indexDescriptor = group.descriptorFor(reader);
+                                if (!indexDescriptor.perSSTableComponents().isComplete())
+                                    throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                                                  descriptor.toString(),
+                                                                                  keyspace,
+                                                                                  table));
+
+                                for (Index index : saiIndexGroup.getIndexes())
                                 {
-                                    String keyspace = cfs.getKeyspaceName();
-                                    String table = cfs.getTableName();
-
-                                    SSTableReader reader = SSTableReader.open(cfs, descriptor);
-                                    StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-                                    if (group == null)
-                                        throw new IllegalStateException(String.format("Missing SAI index group to import for SSTable %s on %s.%s",
-                                                                                      descriptor.toString(),
+                                    TableMetadata tableMetadata = cfs.metadata();
+                                    IndexMetadata indexMetadata = index.getIndexMetadata();
+                                    Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, indexMetadata);
+                                    IndexContext indexContext = new IndexContext(tableMetadata.keyspace,
+                                                                                 tableMetadata.name,
+                                                                                 tableMetadata.id,
+                                                                                 tableMetadata.partitionKeyType,
+                                                                                 tableMetadata.comparator,
+                                                                                 target.left,
+                                                                                 target.right,
+                                                                                 indexMetadata,
+                                                                                 cfs);
+                                    if (!indexDescriptor.perIndexComponents(indexContext).isComplete())
+                                        throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                                                      index.getIndexMetadata().name,
                                                                                       keyspace,
                                                                                       table));
-
-                                    IndexDescriptor indexDescriptor = group.descriptorFor(reader);
-                                    if (!indexDescriptor.perSSTableComponents().isComplete())
-                                        throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
-                                                                                      descriptor.toString(),
-                                                                                      keyspace,
-                                                                                      table));
-
-                                    for (Index index : saiIndexGroup.getIndexes())
-                                    {
-                                        TableMetadata tableMetadata = cfs.metadata();
-                                        IndexMetadata indexMetadata = index.getIndexMetadata();
-                                        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, indexMetadata);
-                                        IndexContext indexContext = new IndexContext(tableMetadata.keyspace,
-                                                                                     tableMetadata.name,
-                                                                                     tableMetadata.id,
-                                                                                     tableMetadata.partitionKeyType,
-                                                                                     tableMetadata.comparator,
-                                                                                     target.left,
-                                                                                     target.right,
-                                                                                     indexMetadata,
-                                                                                     cfs);
-                                        if (!indexDescriptor.perIndexComponents(indexContext).isComplete())
-                                            throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
-                                                                                          index.getIndexMetadata().name,
-                                                                                          keyspace,
-                                                                                          table));
-                                    }
                                 }
                             }
+                        }
 
-                            if (options.verifySSTables || options.verifyTokens)
-                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
-                        }
-                        catch (Throwable t)
+                        if (options.verifySSTables || options.verifyTokens)
+                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                    }
+                    catch (Throwable t)
+                    {
+                        if (dir != null)
                         {
-                            if (dir != null)
-                            {
-                                logger.error("[{}] Failed verifying SSTable {} in directory {}", importID, descriptor, dir, t);
-                                failedDirectories.add(dir);
-                            }
-                            else
-                            {
-                                logger.error("[{}] Failed verifying SSTable {}", importID, descriptor, t);
-                                throw new RuntimeException("Failed verifying SSTable " + descriptor, t);
-                            }
-                            break;
+                            logger.error("[{}] Failed verifying SSTable {} in directory {}", importID, descriptor, dir, t);
+                            failedDirectories.add(dir);
                         }
+                        else
+                        {
+                            logger.error("[{}] Failed verifying SSTable {}", importID, descriptor, t);
+                            throw new RuntimeException("Failed verifying SSTable " + descriptor, t);
+                        }
+                        break;
                     }
                 }
             }
@@ -271,11 +275,23 @@ public class SSTableImporter
             if (!cfs.indexManager.validateSSTableAttachedIndexes(newSSTables, false, options.validateIndexChecksum))
                 cfs.indexManager.buildSSTableAttachedIndexesBlocking(newSSTables);
 
-            cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
-            for (SSTableReader reader : newSSTables)
+            try
             {
-                if (options.invalidateCaches && cfs.isRowCacheEnabled())
-                    invalidateCachesForSSTable(reader);
+                cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
+            }
+            finally
+            {
+                // also if the build of an index fails, because the sstables are live then
+
+                // whatever the options say, because the next update of a counter adds to its cached count
+                if (cfs.metadata().isCounter())
+                    invalidateCounterCache(newSSTables);
+
+                for (SSTableReader reader : newSSTables)
+                {
+                    if (options.invalidateCaches && cfs.isRowCacheEnabled())
+                        invalidateCachesForSSTable(reader);
+                }
             }
         }
         catch (Throwable t)
@@ -350,6 +366,19 @@ public class SSTableImporter
     }
 
     /**
+     * Has to be called before an sstable is opened, because the disk failure policy applies to an sstable that can't be
+     * opened.
+     */
+    private void validatePartitioner(Descriptor descriptor) throws IOException
+    {
+        ValidationMetadata validation = StatsComponent.load(descriptor, MetadataType.VALIDATION).validationMetadata();
+        String partitioner = cfs.getPartitioner().getClass().getCanonicalName();
+        if (validation != null && !partitioner.equals(validation.partitioner))
+            throw new RuntimeException(String.format("Cannot import %s, because its partitioner %s is not the partitioner %s of the table",
+                                                     descriptor, validation.partitioner, partitioner));
+    }
+
+    /**
      * Create SSTableListers based on srcPaths
      *
      * If srcPaths is empty, we create a lister that lists sstables in the data directories (deprecated use)
@@ -371,6 +400,7 @@ public class SSTableImporter
                 {
                     throw new RuntimeException("Insufficient permissions on directory " + path);
                 }
+                validateNotDataDirectory(dir, path);
                 listers.add(Pair.create(cfs.getDirectories().sstableLister(dir, Directories.OnTxnErr.IGNORE).skipTemporary(true), path));
             }
         }
@@ -380,6 +410,47 @@ public class SSTableImporter
         }
 
         return listers;
+    }
+
+    /**
+     * The sstables of another table are live, and an import would move them or change their metadata. New sstables in
+     * the directory of the table itself are loaded by a refresh.
+     */
+    private void validateNotDataDirectory(File dir, String path)
+    {
+        for (ColumnFamilyStore table : ColumnFamilyStore.all())
+        {
+            for (ColumnFamilyStore store : table.concatWithIndexes())
+            {
+                for (File dataDirectory : store.getDirectories().getCFDirectoriesUnchecked())
+                {
+                    if (isSameFile(dir, dataDirectory))
+                        throw new RuntimeException(String.format("Cannot import from %s, because it is the data directory of %s.%s%s",
+                                                                 path, store.getKeyspaceName(), store.getTableName(), advice(store)));
+                }
+            }
+        }
+    }
+
+    private String advice(ColumnFamilyStore source)
+    {
+        if (source.isIndex())
+            return "";
+        return source == cfs ? ". Use nodetool refresh to load new SSTables from it"
+                             : ". Import from a copy of a snapshot or a backup of the table instead";
+    }
+
+    private static boolean isSameFile(File a, File b)
+    {
+        try
+        {
+            return Files.isSameFile(a.toPath(), b.toPath());
+        }
+        catch (IOException e)
+        {
+            // the source directory was readable just before, so it isn't one that can't be read or doesn't exist
+            return false;
+        }
     }
 
     private static class MovedSSTable
@@ -452,6 +523,14 @@ public class SSTableImporter
         {
             throw new RuntimeException("Failed to import sstable " + reader.getFilename(), ex);
         }
+    }
+
+    private void invalidateCounterCache(Set<SSTableReader> sstables)
+    {
+        List<Bounds<Token>> bounds = new ArrayList<>(sstables.size());
+        for (SSTableReader sstable : sstables)
+            bounds.add(new Bounds<>(sstable.getFirst().getToken(), sstable.getLast().getToken()));
+        cfs.invalidateCounterCache(bounds);
     }
 
     /**

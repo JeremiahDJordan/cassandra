@@ -50,18 +50,26 @@ public class LimitingRebufferer extends WrappingRebufferer
     public BufferHolder rebuffer(long position)
     {
         super.rebuffer(position);
-        int posInBuffer = Ints.checkedCast(position - offset);
-        int remaining = buffer.limit() - posInBuffer;
-        if (remaining == 0)
-            return this;
-
-        if (remaining > limitQuant)
+        try
         {
-            buffer.limit(posInBuffer + limitQuant); // certainly below current limit
-            remaining = limitQuant;
+            int posInBuffer = Ints.checkedCast(position - offset);
+            int remaining = buffer.limit() - posInBuffer;
+            if (remaining == 0)
+                return this;
+
+            if (remaining > limitQuant)
+            {
+                buffer.limit(posInBuffer + limitQuant); // certainly below current limit
+                remaining = limitQuant;
+            }
+            limiter.acquire(remaining);
+            return this;
         }
-        limiter.acquire(remaining);
-        return this;
+        catch (Throwable t)
+        {
+            release();
+            throw t;
+        }
     }
 
     @Override

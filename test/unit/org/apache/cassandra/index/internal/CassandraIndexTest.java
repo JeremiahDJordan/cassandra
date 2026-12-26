@@ -39,6 +39,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -62,6 +63,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -608,6 +610,22 @@ public class CassandraIndexTest extends CQLTester
     }
 
     @Test
+    public void indexTableFlushKeepsBaseTableCommitLogDirty() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+
+        // an index build of new sstables, as after streaming, flushes the index table on its own
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
+                     .anyMatch(segment -> segment.getDirtyTableIds().contains(baseCfs.metadata.id)));
+    }
+
+    @Test
     public void indexCorrectlyMarkedAsBuildAndRemoved() throws Throwable
     {
         String selectBuiltIndexesQuery = String.format("SELECT * FROM %s.\"%s\"",
@@ -640,6 +658,24 @@ public class CassandraIndexTest extends CQLTester
         assertRows(execute(selectBuiltIndexesQuery), row("system", "PaxosUncommittedIndex", null));
     }
 
+    @Test
+    public void rebuildOnFailedScrubKeepsBaseTableViewAndTruncationRecord() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        assertTrue(indexCfs.rebuildOnFailedScrub(new RuntimeException("scrub failure")));
+
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+        assertRows(execute("SELECT k FROM " + KEYSPACE + '.' + view), row(1));
+        assertEquals(Long.MIN_VALUE, SystemKeyspace.getTruncatedAt(baseCfs.metadata.id));
+    }
 
     // this is slightly annoying, but we cannot read rows from the methods in Util as
     // ReadCommand#executeLocally uses metadata retrieved via the tableId, which the index

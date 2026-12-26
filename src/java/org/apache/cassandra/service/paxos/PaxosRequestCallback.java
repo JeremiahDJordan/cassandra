@@ -53,8 +53,6 @@ public abstract class PaxosRequestCallback<T> extends FailureRecordingCallback<T
         try
         {
             response = execute.apply(parameter, getBroadcastAddressAndPort());
-            if (response == null)
-                return;
         }
         catch (Exception ex)
         {
@@ -66,7 +64,11 @@ public abstract class PaxosRequestCallback<T> extends FailureRecordingCallback<T
             return;
         }
 
-        onResponse(response, getBroadcastAddressAndPort());
+        // a replica answers a request that returns no response, e.g. for a key it doesn't replicate, with a failure
+        if (response == null)
+            onFailure(getBroadcastAddressAndPort(), UNKNOWN);
+        else
+            onResponse(response, getBroadcastAddressAndPort());
     }
 
     static boolean shouldExecuteOnSelf(InetAddressAndPort replica)

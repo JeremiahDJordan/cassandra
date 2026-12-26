@@ -121,7 +121,6 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_LOG_TTL_LINEARIZABILITY_VIOLATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_MODERN_RELEASE;
 import static org.apache.cassandra.config.Config.PaxosVariant.v2_without_linearizable_reads_or_rejected_writes;
-import static org.apache.cassandra.db.Keyspace.openAndGetStore;
 import static org.apache.cassandra.exceptions.RequestFailureReason.TIMEOUT;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.config.DatabaseDescriptor.*;
@@ -1012,7 +1011,9 @@ public class Paxos
         if (failedAttemptsDueToContention > 0)
         {
             metrics.casWriteMetrics.contention.update(failedAttemptsDueToContention);
-            openAndGetStore(metadata).metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
         }
 
         metrics.casWriteMetrics.executionTimeMetrics.addNano(latency);
@@ -1117,10 +1118,12 @@ public class Paxos
             metrics.readMetrics.executionTimeMetrics.addNano(latency);
             metrics.casReadMetrics.executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyForConsensus).executionTimeMetrics.addNano(latency);
-            TableMetadata table = read.metadata();
-            ColumnFamilyStore cfs = Keyspace.open(table.keyspace).getColumnFamilyStore(table.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(read.metadata());
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
             if (failedAttemptsDueToContention > 0)
                 metrics.casReadMetrics.contention.update(failedAttemptsDueToContention);
         }

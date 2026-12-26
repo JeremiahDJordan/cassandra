@@ -38,6 +38,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -724,7 +725,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casWriteMetrics.serviceTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(latency);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
             CostCalculator.populateCostSensors(sensors);
         }
     }
@@ -738,11 +741,9 @@ public class StorageProxy implements StorageProxyMBean
             return;
 
         casMetrics.contention.update(contentions);
-        Keyspace.open(table.keyspace)
-                .getColumnFamilyStore(table.name)
-                .metric
-                .topCasPartitionContention
-                .addSample(key.getKey(), contentions);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(table);
+        if (cfs != null)
+            cfs.metric.topCasPartitionContention.addSample(key.getKey(), contentions);
     }
 
     /**
@@ -1193,7 +1194,7 @@ public class StorageProxy implements StorageProxyMBean
         if (shouldBlock)
         {
             AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal::makeMutation, requestTime);
+            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal, requestTime);
         }
 
         Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
@@ -1224,7 +1225,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 if (allowHints && shouldHint(replica))
                 {
-                    submitHint(proposal.makeMutation(), replica, null);
+                    submitHint(proposal, replica);
                 }
             }
         }
@@ -1502,14 +1503,12 @@ public class StorageProxy implements StorageProxyMBean
                 Set<Mutation> nonLocalMutations = new HashSet<>(mutations);
                 Token baseToken = StorageService.instance.getTokenMetadataForKeyspace(ks).partitioner.getToken(dataKey);
 
-                ConsistencyLevel consistencyLevel = ConsistencyLevel.ONE;
-
                 //Since the base -> view replication is 1:1 we only need to store the BL locally
                 ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forLocalBatchlogWrite();
                 BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
                                                               () -> asyncRemoveFromBatchlog(replicaPlan, batchUUID, requestTime));
 
-                // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
+                // add a handler for each mutation, but don't initiate any writes yet
                 for (Mutation mutation : mutations)
                 {
                     String keyspaceName = mutation.getKeyspaceName();
@@ -1555,15 +1554,7 @@ public class StorageProxy implements StorageProxyMBean
                         ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWrite(replicationStrategy,
                                                                                               EndpointsForToken.of(tk, pairedEndpoint.get()),
                                                                                               pendingReplicas);
-                        wrappers.add(wrapViewBatchResponseHandler(mutation,
-                                                                  consistencyLevel,
-                                                                  consistencyLevel,
-                                                                  liveAndDown,
-                                                                  baseComplete,
-                                                                  WriteType.BATCH,
-                                                                  cleanup,
-                                                                  requestTime,
-                                                                  metrics));
+                        wrappers.add(wrapViewBatchResponseHandler(mutation, liveAndDown, baseComplete, cleanup, requestTime, metrics));
                     }
                 }
 
@@ -1702,10 +1693,14 @@ public class StorageProxy implements StorageProxyMBean
             Set<ColumnFamilyStore> uniqueColumnFamilyStores = new HashSet<>();
             for (IMutation mutation : mutations)
             {
+                // the keyspace or table may have been dropped during the write
+                Keyspace keyspace = Schema.instance.getKeyspaceInstance(mutation.getKeyspaceName());
+                if (keyspace == null)
+                    continue;
                 for (TableId tableId : mutation.getTableIds())
                 {
-                    ColumnFamilyStore store = Keyspace.open(mutation.getKeyspaceName()).getColumnFamilyStore(tableId);
-                    if (uniqueColumnFamilyStores.add(store))
+                    ColumnFamilyStore store = keyspace.getIfExists(tableId);
+                    if (store != null && uniqueColumnFamilyStores.add(store))
                         store.metric.coordinatorWriteLatency.update(latency, NANOSECONDS);
                 }
             }
@@ -1836,27 +1831,24 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
-     * Same as performWrites except does not initiate writes (but does perform availability checks).
-     * Keeps track of ViewWriteMetrics
+     * Same as performWrites except does not initiate writes.
+     * Keeps track of ViewWriteMetrics. The batchlog entry waits for every replica of {@code liveAndDown}.
      */
     private static WriteResponseHandlerWrapper wrapViewBatchResponseHandler(Mutation mutation,
-                                                                            ConsistencyLevel consistencyLevel,
-                                                                            ConsistencyLevel batchConsistencyLevel,
                                                                             ReplicaLayout.ForTokenWrite liveAndDown,
                                                                             AtomicLong baseComplete,
-                                                                            WriteType writeType,
                                                                             BatchlogResponseHandler.BatchlogCleanup cleanup,
                                                                             Dispatcher.RequestTime requestTime,
                                                                             ClientRequestsMetrics metrics)
     {
         Keyspace keyspace = Keyspace.open(mutation.getKeyspaceName());
-        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, liveAndDown, ReplicaPlans.writeAll);
+        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forViewWrite(keyspace, liveAndDown);
         AbstractReplicationStrategy replicationStrategy = replicaPlan.replicationStrategy();
         AbstractWriteResponseHandler<IMutation> writeHandler = replicationStrategy.getWriteResponseHandler(replicaPlan, () -> {
             long delay = Math.max(0, currentTimeMillis() - baseComplete.get());
             metrics.viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
-        }, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockFor(replicationStrategy), cleanup, requestTime, metrics);
+        }, WriteType.BATCH, mutation, requestTime);
+        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, replicaPlan.liveAndDown().size(), cleanup, requestTime, metrics);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 
@@ -2617,9 +2609,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.serviceTimeMetrics.addNano(serviceLatency);
             metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
-            ColumnFamilyStore cfs = Keyspace.open(metadata.keyspace).getColumnFamilyStore(metadata.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
         return result;
     }
@@ -2692,7 +2687,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped during the read
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -2819,6 +2819,7 @@ public class StorageProxy implements StorageProxyMBean
         private final ReadCommand command;
         private final ReadCallback handler;
         private final boolean trackRepairedStatus;
+        private final long createdAtNanos;
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime)
         {
@@ -2827,10 +2828,11 @@ public class StorageProxy implements StorageProxyMBean
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus)
         {
-            super(Verb.READ_REQ, requestTime);
+            super(command.verb(), requestTime);
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
+            this.createdAtNanos = MonotonicClock.Global.preciseTime.now();
         }
 
         protected void runMayThrow()
@@ -2884,8 +2886,8 @@ public class StorageProxy implements StorageProxyMBean
                 }
 
                 if (!readRejected)
-                    // We track latency based on request processing time
-                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
+                    // like a remote replica, timed from when its read was issued
+                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - createdAtNanos, NANOSECONDS);
             }
             catch (Throwable t)
             {
@@ -3488,9 +3490,37 @@ public class StorageProxy implements StorageProxyMBean
         submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);
     }
 
+    /**
+     * Hints a Paxos commit as created in its ballot's millisecond, so that hint replay drops it if the table was
+     * truncated in or after that millisecond, as it drops every hint created in the millisecond of a truncation.
+     */
+    public static void submitHint(Commit commit, Replica target)
+    {
+        submitHint(commit.makeMutation(), EndpointsForToken.of(target.range().right, target), null, () -> commit.ballot.unix(MILLISECONDS));
+    }
+
     private static void submitHint(Mutation mutation,
                                    EndpointsForToken targets,
                                    AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        submitHint(mutation, targets, responseHandler, () -> hintCreationTime(mutation, responseHandler));
+    }
+
+    private static long hintCreationTime(Mutation mutation, AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        long creationTime = currentTimeMillis();
+        if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
+        {
+            long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
+            creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
+        }
+        return creationTime;
+    }
+
+    private static void submitHint(Mutation mutation,
+                                   EndpointsForToken targets,
+                                   AbstractWriteResponseHandler<IMutation> responseHandler,
+                                   LongSupplier creationTimeSupplier)
     {
         Replicas.assertFull(targets); // hints should not be written for transient replicas
         HintRunnable runnable = new HintRunnable(targets)
@@ -3511,12 +3541,7 @@ public class StorageProxy implements StorageProxyMBean
                         logger.debug("Discarding hint for endpoint not part of ring: {}", target);
                 }
 
-                long creationTime = currentTimeMillis();
-                if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
-                {
-                    long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
-                    creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
-                }
+                long creationTime = creationTimeSupplier.getAsLong();
                 logger.trace("Adding hints for {} with creation time {} ms", validTargets, creationTime);
                 // refused in the DSE modes only: not counted, and a write at ANY times out; with no target in the
                 // ring nothing is stored, and a write at ANY is acknowledged

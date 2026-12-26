@@ -18,8 +18,12 @@
 
 package org.apache.cassandra.db.commitlog;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -34,6 +38,7 @@ import org.apache.cassandra.utils.MonotonicClock;
 import static org.apache.cassandra.concurrent.Interruptible.State.NORMAL;
 import static org.apache.cassandra.concurrent.Interruptible.State.SHUTTING_DOWN;
 import static org.apache.cassandra.db.commitlog.AbstractCommitLogService.DEFAULT_MARKER_INTERVAL_MILLIS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 public class AbstractCommitLogServiceTest
 {
@@ -103,7 +108,12 @@ public class AbstractCommitLogServiceTest
     {
         FakeCommitLogService(long syncIntervalMillis)
         {
-            super(new FakeCommitLog(), "This is not a real commit log", syncIntervalMillis, MonotonicClock.Global.preciseTime, true);
+            this(syncIntervalMillis, MonotonicClock.Global.preciseTime, true);
+        }
+
+        FakeCommitLogService(long syncIntervalMillis, MonotonicClock clock, boolean markHeadersFaster)
+        {
+            super(new FakeCommitLog(), "This is not a real commit log", syncIntervalMillis, clock, markHeadersFaster);
             lastSyncedAt = 0;
         }
 
@@ -144,6 +154,43 @@ public class AbstractCommitLogServiceTest
         syncRunnable.run(SHUTTING_DOWN);
         Assert.assertEquals(2, commitLog.markCount.get());
         Assert.assertEquals(2, commitLog.syncCount.get());
+    }
+
+    @Test
+    public void testShutdownBeforeSyncClearsInterrupt() throws InterruptedException
+    {
+        // the shutdown interrupt arrives after the sync thread has read its state and before it clears its interrupt
+        AtomicBoolean pause = new AtomicBoolean();
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch shutDown = new CountDownLatch(1);
+        FreeRunningClock clock = new FreeRunningClock()
+        {
+            @Override
+            public long now()
+            {
+                if (pause.compareAndSet(true, false))
+                {
+                    paused.countDown();
+                    Uninterruptibles.awaitUninterruptibly(shutDown);
+                }
+                return nanoTime();
+            }
+        };
+        long syncTimeMillis = TimeUnit.MINUTES.toMillis(1);
+        FakeCommitLogService commitLogService = new FakeCommitLogService(syncTimeMillis, clock, false);
+        // without its initial permit, the sync thread waits out its marker interval after its first sync
+        commitLogService.haveWork.acquire(1);
+        pause.set(true);
+        commitLogService.start();
+        Assert.assertTrue(paused.await(1, TimeUnit.MINUTES));
+
+        long start = nanoTime();
+        commitLogService.shutdown();
+        shutDown.countDown();
+        commitLogService.awaitTermination();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(nanoTime() - start);
+        Assert.assertTrue("Expected the sync thread to stop before its next sync, but it took " + elapsedMillis + "ms",
+                          elapsedMillis < syncTimeMillis / 2);
     }
 
     private static class FakeCommitLog extends CommitLog

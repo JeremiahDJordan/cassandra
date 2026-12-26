@@ -42,6 +42,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -271,6 +272,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             reclaimExecutors = null;
     }
 
+    private static final AtomicLong failedFlushes = new AtomicLong();
+
     /**
      * Reason for initiating a memtable flush.
      */
@@ -444,6 +447,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private volatile ShardBoundaries cachedShardBoundaries = null;
 
     private volatile boolean neverPurgeTombstones = false;
+
+    private final AtomicLong lastFailedFlush = new AtomicLong();
 
     private class PaxosRepairHistoryLoader
     {
@@ -1369,6 +1374,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return postFlushExecutor.submit(current::getCommitLogLowerBound);
     }
 
+    /**
+     * @return the number of failed memtable flushes of all tables since this process started
+     */
+    public static long failedFlushes()
+    {
+        return failedFlushes.get();
+    }
+
+    /**
+     * @return {@link #failedFlushes()} as of the last failed flush of this table, or 0 if none failed
+     */
+    public long lastFailedFlush()
+    {
+        return lastFailedFlush.get();
+    }
+
     public CommitLogPosition forceBlockingFlush(FlushReason reason)
     {
         return FBUtilities.waitOnFuture(forceFlush(reason));
@@ -1408,7 +1429,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             if (flushFailure == null && mainMemtable != null)
             {
                 commitLogUpperBound = mainMemtable.getFinalCommitLogUpperBound();
-                CommitLog.instance.discardCompletedSegments(metadata.id, mainMemtable.getCommitLogLowerBound(), commitLogUpperBound);
+                // an index table has its base table's id: only the base table's flush can discard its commit log
+                if (!isIndex())
+                    CommitLog.instance.discardCompletedSegments(metadata.id, mainMemtable.getCommitLogLowerBound(), commitLogUpperBound);
             }
 
             metric.pendingFlushes.dec();
@@ -1523,6 +1546,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
             catch (Throwable t)
             {
+                lastFailedFlush.accumulateAndGet(failedFlushes.incrementAndGet(), Math::max);
                 postFlush.flushFailure = t;
                 JVMStabilityInspector.inspectThrowable(t);
             }
@@ -1801,24 +1825,31 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             Memtable mt = data.getMemtableFor(opGroup, commitLogPosition);
             UpdateTransaction indexer = newUpdateTransaction(update, context, updateIndexes, mt);
             long timeDelta;
-            // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
-            if (context.enterMemtableWrite())
-            {
-                try
-                {
-                    timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
-                }
-                finally
-                {
-                    context.exitMemtableWrite();
-                }
-            }
-            else
-            {
-                timeDelta = mt.put(update, indexer, opGroup);
-            }
             DecoratedKey key = update.partitionKey();
-            invalidateCachedPartition(key);
+            try
+            {
+                // Nesting is tracked on the context; updateIndexes cannot identify it, as index build and compaction cleanup also pass false. See Memtable#checkSpaceAndPut.
+                if (context.enterMemtableWrite())
+                {
+                    try
+                    {
+                        timeDelta = mt.checkSpaceAndPut(update, indexer, opGroup);
+                    }
+                    finally
+                    {
+                        context.exitMemtableWrite();
+                    }
+                }
+                else
+                {
+                    timeDelta = mt.put(update, indexer, opGroup);
+                }
+            }
+            finally
+            {
+                // also if the put throws, because an index can fail after the memtable applied the update
+                invalidateCachedPartition(key);
+            }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
             int dataSize = update.dataSize();
             if (metric.topWritePartitionSize.isEnabled()) // dont compute datasize if not needed
@@ -2202,13 +2233,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!isIndex() || !SecondaryIndexManager.isIndexColumnFamilyStore(this))
             return false;
 
-        try
+        // all the sstables and only them are discarded: an index table shares its base table's id and views
+        Boolean discarded = runWithCompactionsDisabled(() -> {
+            discardSSTables(Long.MAX_VALUE);
+            return true;
+        }, OperationType.P0, true, false, AbstractTableOperation.StopTrigger.TRUNCATE);
+        if (discarded == null)
         {
-            truncateBlocking();
-        }
-        catch (TruncateException e)
-        {
-            logger.warn("Unable to truncate {} to rebuild index after scrub failure", name, e);
+            logger.warn("Unable to stop compactions of {} to rebuild index after scrub failure", name);
             return false;
         }
 
@@ -3384,14 +3416,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!noSnapshot && isAutoSnapshotEnabled())
             snapshot(Keyspace.getTimestampedSnapshotNameWithPrefix(name, SNAPSHOT_TRUNCATE_PREFIX), DatabaseDescriptor.getAutoSnapshotTtl());
 
-        discardSSTables(truncatedAt);
+        try
+        {
+            discardSSTables(truncatedAt);
 
-        indexManager.truncateAllIndexesBlocking(truncatedAt);
-        viewManager.truncateBlocking(replayAfter, truncatedAt);
+            indexManager.truncateAllIndexesBlocking(truncatedAt);
+            viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
-        logger.trace("cleaning out row cache");
-        invalidateCaches();
+            SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
+        }
+        finally
+        {
+            logger.trace("cleaning out row cache");
+            invalidateCaches();
+            for (ColumnFamilyStore viewCfs : viewManager.allViewsCfs())
+                viewCfs.invalidateCaches();
+        }
         return true;
     }
 
@@ -3431,7 +3471,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @param callable what to do when compactions are paused
      * @param sstablesPredicate which sstables should we cancel compactions for
      * @param interruptValidation if we should interrupt validation compactions
-     * @param interruptViews if we should interrupt view compactions
+     * @param interruptViews if we should interrupt view compactions and view builds
      * @param interruptIndexes if we should interrupt compactions on indexes. NOTE: if you set this to true your sstablePredicate
      *                         must be able to handle LocalPartitioner sstables!
      * @param trigger the cause for interrupting compactions
@@ -3459,7 +3499,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             {
                 List<TableOperation> uninterruptibleOps = CompactionManager.instance.getCompactionsMatching(toInterruptForMetadata,
                                                                                                               sstablesPredicate,
-                                                                                                              (progress) -> progress.operationType().priority <= operationType.priority);
+                                                                                                              (progress) -> progress.operationType().priority <= operationType.priority
+                                                                                                                          && (interruptViews || progress.operationType() != OperationType.VIEW_BUILD));
                 if (!uninterruptibleOps.isEmpty())
                 {
                     logger.info("Unable to cancel in-progress compactions, since they're running with higher or same priority: {}. You can abort these operations using `nodetool stop`.",
@@ -3490,10 +3531,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 CompactionManager.instance.active.cancelScheduledTasksAffecting(toInterruptFor, sstablesPredicate, trigger);
 
                 // interrupt in-progress compactions
-                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
+                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, interruptViews, trigger);
 
                 // keep interrupting until done, as operations holding matching sstables may start new tasks meanwhile
-                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
+                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate, interruptValidation, interruptViews, trigger);
 
                 // doublecheck that we finished, instead of timing out
                 if (!allCompactionsFinished(toInterruptFor, sstablesPredicate))
@@ -3714,6 +3755,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public boolean onlyPurgeRepairedTombstones()
     {
+        // index sstables are never repaired
+        if (isIndex())
+            return false;
+
         // Here we need to ask the CSM for the parameters in case they were changed over JMX without changing the schema,
         // for now the CSM has the up-to-date copy of the params
         CompactionParams params = strategyContainer.getCompactionParams();

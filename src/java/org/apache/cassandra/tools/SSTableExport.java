@@ -145,10 +145,11 @@ public class SSTableExport
             System.exit(1);
         }
         Descriptor desc = Descriptor.fromFileWithComponent(ssTableFile, false).left;
+        SSTableReader sstable = null;
         try
         {
             TableMetadata metadata = Util.metadataFromSSTable(desc);
-            SSTableReader sstable = SSTableReader.openNoValidation(null, desc, TableMetadataRef.forOfflineTools(metadata));
+            sstable = SSTableReader.openNoValidation(null, desc, TableMetadataRef.forOfflineTools(metadata));
             if (cmd.hasOption(ENUMERATE_KEYS_OPTION))
             {
                 try (KeyIterator iter = sstable.keyIterator())
@@ -220,6 +221,11 @@ public class SSTableExport
         catch (IOException e)
         {
             e.printStackTrace(System.err);
+        }
+        finally
+        {
+            if (sstable != null)
+                sstable.selfRef().release();
         }
 
         System.exit(0);

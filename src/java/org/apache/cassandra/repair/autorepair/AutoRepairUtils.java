@@ -391,6 +391,18 @@ public class AutoRepairUtils
         return null;
     }
 
+    /**
+     * Repair histories of the hosts in the cluster. A host that has left the cluster can't take its turn, and its
+     * record stays until enough nodes vote to delete it.
+     */
+    private static List<AutoRepairHistory> getAutoRepairHistoryInCluster(RepairType repairType)
+    {
+        List<AutoRepairHistory> autoRepairHistories = getAutoRepairHistory(repairType);
+        if (autoRepairHistories != null)
+            autoRepairHistories.removeIf(history -> getBroadcastAddress(history.hostId) == null);
+        return autoRepairHistories;
+    }
+
     // A host may add itself in delete hosts for some other hosts due to restart or some temp gossip issue. If a node's record
     // delete_hosts is not growing for more than 2 hours, we consider it as a normal node so we clear the delete_hosts for that node
     public static void clearDeleteHosts(RepairType repairType, UUID hostId)
@@ -963,7 +975,7 @@ public class AutoRepairUtils
             }
 
             // refresh auto repair histories
-            autoRepairHistories = getAutoRepairHistory(repairType);
+            autoRepairHistories = getAutoRepairHistoryInCluster(repairType);
             if (autoRepairHistories == null)
             {
                 logger.error("No record found");
@@ -1012,7 +1024,7 @@ public class AutoRepairUtils
                     for (UUID priorityID : currentRepairStatus.priority)
                     {
                         // remove ids doesn't belong to this ring
-                        if (!hostIdsInCurrentRing.contains(priorityID))
+                        if (priorityID == null || !hostIdsInCurrentRing.contains(priorityID))
                         {
                             logger.info("{} is not part of the current ring, will be removed from priority list.", priorityID);
                             removePriorityStatus(repairType, priorityID);
@@ -1172,14 +1184,13 @@ public class AutoRepairUtils
         {
             //find hostId from IP address
             UUID hostId = StorageService.instance.getTokenMetadata().getHostId(host);
+            if (hostId == null)
+                throw new IllegalArgumentException("Unknown host " + host);
             hostIds.add(hostId);
-            if (hostId != null)
-            {
-                logger.info("Add host {} to the priority list", hostId);
-            }
         }
         if (!hostIds.isEmpty())
         {
+            logger.info("Add hosts {} to the priority list", hostIds);
             SetSerializer<UUID> serializer = SetSerializer.getInstance(UUIDSerializer.instance, UTF8Type.instance.comparatorSet);
             addPriorityHost.execute(QueryState.forInternalCalls(),
                                     QueryOptions.forInternalCalls(internalQueryCL,
@@ -1194,7 +1205,7 @@ public class AutoRepairUtils
         logger.info("Remove host {} from priority list", hostId);
         delStatementPriorityStatus.execute(QueryState.forInternalCalls(),
                                            QueryOptions.forInternalCalls(internalQueryCL,
-                                                                         Lists.newArrayList(ByteBufferUtil.bytes(hostId),
+                                                                         Lists.newArrayList(UUIDSerializer.instance.serialize(hostId),
                                                                                             ByteBufferUtil.bytes(repairType.toString()))),
                                            Dispatcher.RequestTime.forImmediateExecution());
     }

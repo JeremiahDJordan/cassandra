@@ -18,6 +18,8 @@
 package org.apache.cassandra.db.compaction;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -42,6 +44,7 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.UpdateBuilder;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SerializationHeader;
@@ -277,7 +280,11 @@ public class AntiCompactionTest
 
     private SSTableReader writeFile(ColumnFamilyStore cfs, int count)
     {
-        File dir = cfs.getDirectories().getDirectoryForNewSSTables();
+        return writeFile(cfs, count, cfs.getDirectories().getDirectoryForNewSSTables());
+    }
+
+    private SSTableReader writeFile(ColumnFamilyStore cfs, int count, File dir)
+    {
         Descriptor desc = cfs.newSSTableDescriptor(dir);
 
         try (SSTableTxnWriter writer = SSTableTxnWriter.create(cfs, desc, 0, 0, NO_PENDING_REPAIR, false, new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS)))
@@ -294,6 +301,53 @@ public class AntiCompactionTest
             assertNotNull(sstables);
             assertEquals(1, sstables.size());
             return sstables.iterator().next();
+        }
+    }
+
+    @Test
+    public void antiCompactionKeepsInputDirectory() throws IOException
+    {
+        Path tmpDir = Files.createTempDirectory("AntiCompactionTest");
+        List<Directories.DataDirectory> dataDirectories = Lists.newArrayList(new Directories.DataDirectory(new File(tmpDir, "1")),
+                                                                             new Directories.DataDirectory(new File(tmpDir, "2")),
+                                                                             new Directories.DataDirectory(new File(tmpDir, "3")));
+        // the other choice is always the first directory
+        Directories.DataDirectory firstDirectory = dataDirectories.get(0);
+        Directories directories = new Directories(cfs.metadata(), dataDirectories)
+        {
+            @Override
+            public File getWriteableLocationAsFile(long writeSize)
+            {
+                return getLocationForDisk(firstDirectory);
+            }
+        };
+        ColumnFamilyStore store = new ColumnFamilyStore(cfs.keyspace, cfs.getTableName(), Util.newSeqGen(), cfs.metadata, directories, false, false, true);
+        store.disableAutoCompaction();
+        try
+        {
+            for (Directories.DataDirectory dataDirectory : dataDirectories)
+            {
+                store.addSSTable(writeFile(store, 10, directories.getLocationForDisk(dataDirectory)));
+                store.addSSTable(writeFile(store, 10, directories.getLocationForDisk(dataDirectory)));
+            }
+
+            for (SSTableReader sstable : Lists.newArrayList(store.getLiveSSTables()))
+            {
+                Set<SSTableReader> before = Sets.newHashSet(store.getLiveSSTables());
+                try (LifecycleTransaction txn = store.getTracker().tryModify(sstable, OperationType.ANTICOMPACTION))
+                {
+                    CompactionManager.instance.antiCompactGroup(store, atEndpoint(range(0, 4), NO_RANGES), txn, nextTimeUUID(), () -> false);
+                }
+                Set<SSTableReader> outputs = Sets.difference(store.getLiveSSTables(), before);
+                assertFalse(outputs.isEmpty());
+                for (SSTableReader output : outputs)
+                    assertEquals(sstable.descriptor.directory, output.descriptor.directory);
+            }
+        }
+        finally
+        {
+            // the store shares the table's metrics
+            store.getTracker().dropSSTables();
         }
     }
 

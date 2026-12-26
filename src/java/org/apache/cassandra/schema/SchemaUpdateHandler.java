@@ -19,6 +19,7 @@
 package org.apache.cassandra.schema;
 
 import java.time.Duration;
+import java.util.UUID;
 
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
 import org.apache.cassandra.utils.concurrent.Awaitable;
@@ -72,7 +73,18 @@ public interface SchemaUpdateHandler
      * a fresh schema definition from a remote source. Once the schema definition is received, the local schema is
      * replaced (instead of being merged which usually happens when the update is received).
      * <p/>
-     * The returned awaitable is fulfilled when the schema is received and applied.
+     * The returned awaitable is fulfilled when the schema is received and applied. If it is a future, cancelling it
+     * gives up the reset unless the received schema is already being applied.
      */
     Awaitable clear();
+
+    /**
+     * The version of the schema this handler applied last. A handler sets it before it updates the schema, which starts
+     * the builds of new views, so that they wait for the other nodes to have it; the default, the schema's version, is
+     * updated after.
+     */
+    default UUID getVersion()
+    {
+        return Schema.instance.getVersion();
+    }
 }

@@ -258,7 +258,7 @@ public class PaxosRepair extends AbstractPaxosRepair
                 return PaxosCommit.commit(latestCommitted, participants, paxosConsistency, commitConsistency(), true,
                                           new CommittingRepair());
             }
-            else if (isAcceptedButNotCommitted && !isPromisedButNotAccepted && !reproposalMayBeRejected)
+            else if (isAcceptedButNotCommitted && !isPromisedButNotAccepted && !reproposalMayBeRejected && !latestAccepted.update.isEmpty())
             {
                 if (logger.isTraceEnabled())
                     logger.trace("PaxosRepair of {} completing {}", partitionKey(), latestAccepted);
@@ -276,6 +276,8 @@ public class PaxosRepair extends AbstractPaxosRepair
             }
             else if (isAcceptedButNotCommitted || isPromisedButNotAccepted || latestWitnessed.compareTo(latestPreviouslyWitnessed) < 0)
             {
+                // An empty accepted update may stand for a proposal accepted before a truncation that a replica yet to
+                // truncate still holds at the same ballot (see PaxosState.Snapshot.removeExpired), so it gets a new ballot
                 Ballot ballot = staleBallotNewerThan(latest(latestWitnessed, latestPreviouslyWitnessed), paxosConsistency);
                 // We need to propose a no-op > latestPromised, to ensure we don't later discover
                 // that latestPromised had already been accepted (by a minority) and repair it
@@ -586,7 +588,7 @@ public class PaxosRepair extends AbstractPaxosRepair
         Map<String, Set<InetAddressAndPort>> allDcMap = mapToDc(allEndpoints, dcFunc);
         Map<String, Set<InetAddressAndPort>> liveDcMap = mapToDc(liveEndpoints, dcFunc);
 
-        if (!hasQuorumOrSingleDead(allEndpoints, liveEndpoints, strictQuorum))
+        if (liveEndpoints.isEmpty() || !hasQuorumOrSingleDead(allEndpoints, liveEndpoints, strictQuorum))
             return false;
 
         if (onlyQuorumRequired)
@@ -608,7 +610,7 @@ public class PaxosRepair extends AbstractPaxosRepair
      * SERIAL or LOCAL_SERIAL
      *
      * if paxos_topology_repair_strict_each_quorum is set to false (the default), we will accept either a quorum or n-1 live nodes
-     * in the cluster and per dc. If paxos_topology_repair_no_dc_checks is true, we only check the live nodes in the cluster,
+     * in the cluster and per dc, with at least one live replica of the range. If paxos_topology_repair_no_dc_checks is true, we only check the live nodes in the cluster,
      * and do not do any per-dc checks.
      */
     public static boolean hasSufficientLiveNodesForTopologyChange(Keyspace keyspace, Range<Token> range, Collection<InetAddressAndPort> liveEndpoints)
