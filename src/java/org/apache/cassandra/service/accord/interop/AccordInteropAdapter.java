@@ -84,6 +84,15 @@ public class AccordInteropAdapter extends TxnAdapter
         this.isUserFacing = isUserFacing;
     }
 
+    /**
+     * A replica that executes the backlog of a key only reads its own data
+     */
+    public static boolean permitsBacklogExecution(Txn txn)
+    {
+        ConsistencyLevel consistencyLevel = txn.read() instanceof TxnRead ? ((TxnRead) txn.read()).cassandraConsistencyLevel() : null;
+        return consistencyLevel == null || consistencyLevel == ConsistencyLevel.ONE;
+    }
+
     @Override
     public void execute(Node node, ExclusiveAsyncExecutor executor, Topologies any, FullRoute<?> route, Ballot ballot, ExecutePath path, CoordinationFlags flags, TxnId txnId, Txn txn, Timestamp executeAt, Deps stableDeps, Deps sendDeps, BiConsumer<? super Result, Throwable> callback)
     {
