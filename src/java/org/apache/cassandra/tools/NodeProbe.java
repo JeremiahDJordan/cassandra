@@ -1903,6 +1903,11 @@ public class NodeProbe implements AutoCloseable
         ssProxy.rebuild(sourceDc, keyspace, tokens, specificSources, excludeLocalDatacenterNodes);
     }
 
+    public List<String> getAccordTablesLeftOutOfRebuild(String keyspace)
+    {
+        return ssProxy.getAccordTablesLeftOutOfRebuild(keyspace);
+    }
+
     public List<String> sampleKeyRange()
     {
         return ssProxy.sampleKeyRange();

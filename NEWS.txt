@@ -438,6 +438,9 @@ New features
       InMemoryResponses, InMemoryRowLimitHits and InMemorySizeLimitHits count the responses kept in memory and the ones
       serialized because of each limit. Responses kept in memory are not counted in the ReplicaResponseSize metrics.
       (CASSANDRA-21354)
+    - nodetool rebuild prints which tables it leaves out because they use Accord, before it starts. Accord fetches the
+      ranges that a node gains itself. If a node has lost data of such a table, run nodetool repair --full on the table.
+      StorageServiceMBean.getAccordTablesLeftOutOfRebuild lists these tables.
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
     - -Dcassandra.sai.vector.deferred_graph_insert.enabled=true (default false) makes a write insert the new vectors it
       adds to an SAI vector memtable index into the index's graph after the memtable releases the partition's lock
