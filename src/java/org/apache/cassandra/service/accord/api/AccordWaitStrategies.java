@@ -31,7 +31,6 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.RetryStrategy;
 import org.apache.cassandra.service.TimeoutStrategy;
 
-import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.none;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.of;
 import static org.apache.cassandra.service.TimeoutStrategy.LatencySourceFactory.rw;
@@ -217,7 +216,7 @@ public class AccordWaitStrategies
 
     static RetryStrategy recover(TxnId txnId)
     {
-        if (txnId.is(ExclusiveSyncPoint))
+        if (txnId.isSyncPoint())
             return recoverSyncPoint;
         return recoverTxn;
     }
