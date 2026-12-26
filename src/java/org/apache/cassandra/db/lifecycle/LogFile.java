@@ -47,7 +47,10 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LogRecord.Type;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -300,8 +303,8 @@ final class LogFile implements AutoCloseable
         // on disk right now and make sure the information still matches. We don't want to delete
         // files by mistake if the user has copied them from backup and forgot to remove a txn log
         // file that obsoleted the very same files. So we check the latest update time and make sure
-        // it matches. Because we delete files from oldest to newest, the latest update time should
-        // always match.
+        // it matches. Because we delete files from oldest to newest at a start, the latest update time
+        // should always match then, or be 0 when only files that can change are left.
         record.status.onDiskRecord = record.withExistingFiles(existingFiles);
         // we can have transaction files with mismatching updateTime resolutions due to switching between jdk8 and jdk11, truncate both to be consistent:
         if (truncateMillis(record.updateTime) != truncateMillis(record.status.onDiskRecord.updateTime) && record.status.onDiskRecord.updateTime > 0)
@@ -310,15 +313,19 @@ final class LogFile implements AutoCloseable
             if (DseCompat.writesForDse() && DseTransactionLogs.isDseRemoveRecord(record, existingFiles))
                 return;
 
-            // handle the case where we have existing broken transaction file on disk, where the update time is
-            // based on the stats file. This is just for the first upgrade, patched versions never base the update
-            // time on the stats file.
-            LogRecord statsIncluded = LogRecord.make(record.type, existingFiles, existingFiles.size(), record.absolutePath(), true);
-            if (truncateMillis(statsIncluded.updateTime) == truncateMillis(record.updateTime))
+            // An earlier release bases the update time on the index files and the TOC, too, and a DSE mode on the stats
+            // file as well, as do existing broken transaction files on disk.
+            for (LogRecord.TimeOf timeOf : LogRecord.TimeOf.values())
             {
-                logger.warn("Found a legacy log record {} with updateTime based on the stats file, ignoring to allow startup to continue", record);
+                if (truncateMillis(updateTime(record, existingFiles, timeOf)) != truncateMillis(record.updateTime))
+                    continue;
+                if (timeOf == LogRecord.TimeOf.ALL_FILES)
+                    logger.warn("Found a legacy log record {} with updateTime based on the stats file, ignoring to allow startup to continue", record);
                 return;
             }
+
+            if (isDeletionCutOff(record, existingFiles) || isIndexBuiltLater(record, existingFiles))
+                return;
 
             record.setError(String.format("Unexpected files detected for sstable [%s]: " +
                                           "last update time [%tc] (%d) should have been [%tc] (%d)",
@@ -328,6 +335,42 @@ final class LogFile implements AutoCloseable
                                           record.updateTime,
                                           record.updateTime));
         }
+    }
+
+    private static long updateTime(LogRecord record, List<File> existingFiles, LogRecord.TimeOf timeOf)
+    {
+        return LogRecord.make(record.type, existingFiles, existingFiles.size(), record.absolutePath(), timeOf).updateTime;
+    }
+
+    /**
+     * An sstable is deleted file by file, with the data file first and not from the oldest to the newest. If the node stops
+     * meanwhile, the newest file can be gone. Without the data file there is nothing to protect, unless somebody has put a
+     * newer file there.
+     */
+    private static boolean isDeletionCutOff(LogRecord record, List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA)
+                return false;
+        }
+        return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= truncateMillis(record.updateTime);
+    }
+
+    /**
+     * An index build can go on after a record that has the time of an index file or the TOC, and write newer ones. The
+     * number of an sstable can be used again, so files with one can also be those of another sstable that was restored.
+     */
+    private static boolean isIndexBuiltLater(LogRecord record, List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA && SequenceBasedSSTableId.Builder.instance.isUniqueIdentifier(file.name().split("-")[1]))
+                return false;
+        }
+        long recorded = truncateMillis(record.updateTime);
+        return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= recorded
+               && truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.ALL_BUT_STATS)) > recorded;
     }
 
     /**
