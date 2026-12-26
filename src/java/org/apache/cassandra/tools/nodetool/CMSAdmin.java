@@ -339,6 +339,10 @@ public class CMSAdmin extends AbstractCommand
                 String fileLocation = noneSet ? probe.getCMSOperationsProxy().dumpClusterMetadata()
                                               : probe.getCMSOperationsProxy().dumpClusterMetadata(epoch, transformEpoch, version.name());
                 printCMSDumpLocation(probe, fileLocation);
+                if (!probe.getAccordManagedKeyspaces().isEmpty())
+                    probe.output().err.println("WARNING: the cluster has Accord tables. After a start with this dump, Accord doesn't follow changes of " +
+                                               "the schema and the topology until its state is removed on all nodes, and data can be lost. See " +
+                                               "\"Recovery of the cluster metadata\" in the documentation on operating Accord for the steps.");
             }
             catch (IOException e)
             {

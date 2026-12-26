@@ -137,6 +137,25 @@ public class ClusterMetadataDumpTest extends TestBaseImpl
     }
 
     @Test
+    public void dumpClusterMetadataWarnsAboutAccordTablesTest() throws IOException
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.set("accord.enabled", true))
+                                             .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.plain (k int PRIMARY KEY)"));
+            NodeToolResult res = cluster.get(1).nodetoolResult("cms", "dump");
+            res.asserts().success();
+            assertFalse(res.getStderr().contains("Accord"));
+
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.accord (k int PRIMARY KEY) WITH transactional_mode = 'full'"));
+            res = cluster.get(1).nodetoolResult("cms", "dump");
+            res.asserts().success().stderrContains("the cluster has Accord tables");
+            assertFalse(res.getStdout().contains("WARNING"));
+        }
+    }
+
+    @Test
     public void dumpClusterMetadataWithParamsTest() throws IOException
     {
         try (Cluster cluster = init(builder().withNodes(3)
