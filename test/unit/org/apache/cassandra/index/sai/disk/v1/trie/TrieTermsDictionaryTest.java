@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.disk.v1.trie;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -38,15 +39,19 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.lucene.index.CorruptIndexException;
+import org.assertj.core.api.ThrowableAssert;
 
 import static org.apache.cassandra.index.sai.disk.v1.trie.TrieTermsDictionaryReader.NOT_FOUND;
 import static org.apache.cassandra.utils.bytecomparable.ByteComparable.compare;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TrieTermsDictionaryTest extends SaiRandomizedTest
 {
@@ -94,6 +99,29 @@ public class TrieTermsDictionaryTest extends SaiRandomizedTest
             assertEquals(1, reader.exactMatch(asByteComparable.apply("abb")));
             assertEquals(NOT_FOUND, reader.exactMatch(asByteComparable.apply("abba")));
         }
+    }
+
+    @Test
+    public void testNodeThatIsItsOwnChild() throws Exception
+    {
+        File file = new File(temporaryFolder.newFile());
+        // a node without payload whose only child, for the byte 'a', is 0 bytes before it
+        Files.write(file.toPath(), new byte[]{ 0x10, 'a' });
+        try (FileHandle input = new FileHandle.Builder(file).complete();
+             TrieTermsDictionaryReader reader = new TrieTermsDictionaryReader(input.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), 0, encodingVersion);
+             ReverseTrieTermsDictionaryReader reverseReader = new ReverseTrieTermsDictionaryReader(input.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), 0))
+        {
+            assertCorrupt(file, reader::getMinTerm);
+            assertCorrupt(file, reader::getMaxTerm);
+            assertCorrupt(file, () -> reader.floor(v -> ByteSource.of("b", v)));
+            assertCorrupt(file, reader::hasNext);
+            assertCorrupt(file, reverseReader::hasNext);
+        }
+    }
+
+    private static void assertCorrupt(File file, ThrowableAssert.ThrowingCallable read)
+    {
+        assertThatThrownBy(read).hasCauseInstanceOf(CorruptIndexException.class).hasMessageContaining(file.path());
     }
 
     @Test
