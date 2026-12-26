@@ -17,11 +17,20 @@
  */
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
 import org.junit.Test;
 
-import org.apache.cassandra.distributed.Cluster;
-import org.apache.cassandra.service.accord.AccordService;
+import accord.topology.EpochReady;
 
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+
+import static org.apache.cassandra.Util.spinUntilTrue;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class AccordDecommissionTest extends AccordDecommissionTestBase
@@ -36,6 +45,32 @@ public class AccordDecommissionTest extends AccordDecommissionTestBase
     public void testTwoDecommissionsRF3() throws Throwable
     {
         testTwoDecommissions(6, 3);
+    }
+
+    /**
+     * Two nodes lose a range when the replication factor is decreased, and get it back from the node that leaves
+     */
+    @Test
+    public void testDecommissionAfterDecreaseOfReplicationFactor() throws Throwable
+    {
+        try (Cluster cluster = start(4, 3))
+        {
+            // the epoch in which the nodes lose ranges can't be retired before the decommission starts
+            keepFromSyncing(cluster, 3);
+            cluster.schemaChange(withKeyspace("ALTER KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
+            CompletableFuture<NodeToolResult> decommission = decommissionWaitingFor(cluster, 3);
+            cluster.filters().reset();
+            decommission.get(5, TimeUnit.MINUTES).asserts().success();
+            assertFalse(cluster.get(2).logs().grep("go back to nodes that lost them").getResult().isEmpty());
+            for (int node : new int[]{ 1, 3, 4 })
+                spinUntilTrue(cluster.get(node).callsOnInstance(AccordDecommissionTest::isReady)::call, WAIT_SECONDS);
+            assertReadsAndWrites(cluster, 3, 0);
+        }
+    }
+
+    private static boolean isReady()
+    {
+        return AccordService.instance().epochReadyFor(ClusterMetadata.current(), EpochReady::reads).isDone();
     }
 
     private static void testTwoDecommissions(int nodes, int rf) throws Throwable
