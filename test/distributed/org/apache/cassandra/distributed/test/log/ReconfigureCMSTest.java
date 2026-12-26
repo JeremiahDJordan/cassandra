@@ -323,6 +323,53 @@ public class ReconfigureCMSTest extends FuzzTestBase
         }
     }
 
+    /**
+     * Removing a live member first would leave the CMS with one live and one dead member.
+     */
+    @Test
+    public void testShrinkWithDeadMember() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withNodeIdTopology(networkTopology(3, node -> dcAndRack(node == 1 ? "dc1" : "dc2", "rack1")))
+                                           .withConfig(conf -> conf.with(Feature.NETWORK, Feature.GOSSIP))
+                                           .start()))
+        {
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "dc1:1", "dc2:2").asserts().success();
+            ClusterUtils.stopUnchecked(cluster.get(3));
+            ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(3), "Down");
+
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "dc1:1")
+                   .asserts().failure()
+                   .errorContains("without a majority of live members")
+                   .errorContains("First run nodetool cms reconfigure dc1:1 dc2:1,");
+            assertEquals(3, ClusterUtils.getCMSMembers(cluster.get(1)).size());
+
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "dc1:1", "dc2:1").asserts().success();
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "dc1:1").asserts().success();
+            assertEquals(1, ClusterUtils.getCMSMembers(cluster.get(1)).size());
+        }
+    }
+
+    @Test
+    public void testReconfigureWithoutLiveMajority() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(conf -> conf.with(Feature.NETWORK, Feature.GOSSIP))
+                                           .start()))
+        {
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().success();
+            for (int node : new int[]{ 2, 3 })
+            {
+                ClusterUtils.stopUnchecked(cluster.get(node));
+                ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(node), "Down");
+            }
+
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "1")
+                   .asserts().failure()
+                   .errorContains("The CMS has no majority of live members");
+        }
+    }
+
     @Test
     public void testReconfigurationViolatesRackDiversityIfNecessary() throws Exception
     {

@@ -97,6 +97,8 @@ New features
 
 Upgrading
 ---------
+    - nodetool cms reconfigure is refused if one of its steps would leave the CMS without a majority of live members, or
+      if it has none already. Before, it could hang, and no other metadata change was possible either. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs

@@ -120,6 +120,7 @@ public class ClusterMetadataUpgradeTest extends UpgradeTestBase
                 ClusterMetadata diffing = ClusterMetadata.current().transformer().with(diffingDirectory).buildForGossipMode();
                 ClusterMetadataService.instance().setFromGossip(diffing);
             });
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().failure().errorContains("cms initialize");
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();
             cluster.get(3).logs().watchFor("Initiator directory different from our");
             cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
