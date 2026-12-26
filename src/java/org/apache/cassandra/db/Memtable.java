@@ -332,12 +332,21 @@ public class Memtable implements Comparable<Memtable>
             }
         }
 
-        long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
-        minTimestamp = Math.min(minTimestamp, previous.stats().minTimestamp);
+        long[] pair;
+        try
+        {
+            pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
+        }
+        finally
+        {
+            // the update can fail after it was applied (in Indexer#finish), so record its columns and stats anyway
+            if (!previous.isEmpty())
+                minTimestamp = Math.min(minTimestamp, previous.stats().minTimestamp);
+            columnsCollector.update(update.columns());
+            statsCollector.update(update.stats());
+            currentOperations.addAndGet(update.operationCount());
+        }
         liveDataSize.addAndGet(initialSize + pair[0]);
-        columnsCollector.update(update.columns());
-        statsCollector.update(update.stats());
-        currentOperations.addAndGet(update.operationCount());
         return pair[1];
     }
 
