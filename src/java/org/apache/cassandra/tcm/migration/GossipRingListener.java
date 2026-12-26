@@ -210,7 +210,9 @@ public class GossipRingListener extends GossipCMSListener
     private static void excise(InetAddressAndPort endpoint, String[] pieces, ClusterMetadata metadata)
     {
         NodeId node = metadata.directory.peerId(endpoint);
-        if (node != null)
+        // The new owners have streamed the data of a node that left from it, so they lack the writes that there are hints
+        // for, and these are written again for them. After a removal they have streamed from the other replicas.
+        if (node != null && pieces[0].equals(VersionedValue.REMOVED_TOKEN))
         {
             UUID hostId = metadata.directory.hostId(node);
             // enough time for writes to expire and the timeout callbacks, which write most hints, to fire

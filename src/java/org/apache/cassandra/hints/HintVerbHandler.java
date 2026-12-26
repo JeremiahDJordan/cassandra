@@ -45,11 +45,13 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_HINTS_HANDLER;
 import static org.apache.cassandra.exceptions.RequestFailureReason.INCOMPATIBLE_SCHEMA;
+import static org.apache.cassandra.exceptions.RequestFailureReason.INVALID_ROUTING;
 import static org.apache.cassandra.exceptions.RequestFailureReason.REPLICA_BEHIND_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
@@ -135,6 +137,17 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             return;
         }
 
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeState localState = metadata.myNodeState();
+        // In the gossip modes the sender can be a node that deletes the hints of a node that has left.
+        if ((localState == NodeState.LEAVING || localState == NodeState.LEFT) && !metadata.epoch.isBefore(Epoch.FIRST))
+        {
+            // The new owners may have streamed the data of this node already, and it may not get to send them the hint any
+            // more. The sender keeps the hint and writes it for them when this node has left.
+            MessagingService.instance().respondWithFailure(INVALID_ROUTING, message);
+            return;
+        }
+
         // We must perform validation before applying the hint, and there is no other place to do it other than here.
         // The hint can also be from a later version of a table than its sender's epoch, when the sender wrote it from
         // an update it decoded while it was behind itself, such as a coordinator that was behind committing an accepted
@@ -179,7 +192,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             return;
         }
 
-        ClusterMetadata metadata = ClusterMetadata.current();
+        metadata = ClusterMetadata.current();
         NodeId localId = metadata.myNodeId();
         if (!hostId.equals(localId.toUUID()) && !hostId.equals(metadata.directory.hostId(localId)))
         {
@@ -227,6 +240,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                 hint.applyFuture().addCallback(
                 o -> {
                     HintsServiceMetrics.hintsApplySucceeded.mark();
+                    HintsService.instance.writeForPendingReplicas(hint);
                     respond(message);
                 },
                 e -> {

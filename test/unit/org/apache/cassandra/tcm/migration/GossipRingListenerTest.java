@@ -44,7 +44,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
-import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.hints.HintsEndpointProvider;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
@@ -380,39 +380,28 @@ public class GossipRingListenerTest
     }
 
     @Test
-    public void testLeftNodeExcised() throws Throwable
+    public void testLeftNode()
     {
-        // hints are dropped once writes to the node have timed out
-        DatabaseDescriptor.setWriteRpcTimeout(100);
-        Injections.Counter excised = Injections.newCounter("hints_excised")
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(HintsService.class).onMethod("excise"))
-                                               .build();
-        Injections.inject(excised);
-        try
-        {
-            Nodes.peers().update(peer3, peer -> peer.setHostId(new UUID(0, 3)), true);
-            put(peer3, withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer3), vvf.leaving(Collections.singleton(t(300)))));
-            change(peer3, ApplicationState.STATUS_WITH_PORT);
-            assertEquals(NodeState.LEAVING, ClusterMetadata.current().directory.peerState(peer3));
-            assertFalse("a leaving node isn't a fat client", Gossiper.instance.isGossipOnlyMember(peer3));
+        UUID hostId = UUID.randomUUID();
+        put(peer3, normal(1, hostId, 300));
+        change(peer3, ApplicationState.STATUS_WITH_PORT);
+        Nodes.peers().update(peer3, peer -> peer.setHostId(hostId), true);
+        events.clear();
+        put(peer3, withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer3), vvf.leaving(Collections.singleton(t(300)))));
+        change(peer3, ApplicationState.STATUS_WITH_PORT);
+        assertEquals(NodeState.LEAVING, ClusterMetadata.current().directory.peerState(peer3));
+        assertFalse("a leaving node isn't a fat client", Gossiper.instance.isGossipOnlyMember(peer3));
+        assertFalse(HintsEndpointProvider.instance.hasLeft(hostId));
 
-            put(peer3, withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer3), vvf.left(Collections.singleton(t(300)), Gossiper.computeExpireTime())));
-            change(peer3, ApplicationState.STATUS_WITH_PORT);
-            assertEquals(NodeState.LEFT, ClusterMetadata.current().directory.peerState(peer3));
-            assertTrue(Gossiper.instance.isQuarantined(peer3));
-            assertNotNull("its state is kept until it expires", Gossiper.instance.getEndpointStateForEndpoint(peer3));
-            assertFalse("its peers row is removed", Nodes.peers().get(peer3).isExisting());
-            assertEquals(Collections.singletonList("LEAVE " + peer3), events);
-
-            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-            while (excised.get() == 0 && System.nanoTime() < deadline)
-                Thread.sleep(10);
-            assertEquals(1, excised.get());
-        }
-        finally
-        {
-            excised.disable();
-        }
+        put(peer3, withStatus(Gossiper.instance.getEndpointStateForEndpoint(peer3), vvf.left(Collections.singleton(t(300)), Gossiper.computeExpireTime())));
+        change(peer3, ApplicationState.STATUS_WITH_PORT);
+        assertEquals(NodeState.LEFT, ClusterMetadata.current().directory.peerState(peer3));
+        assertTrue(Gossiper.instance.isQuarantined(peer3));
+        assertNotNull("its state is kept until it expires", Gossiper.instance.getEndpointStateForEndpoint(peer3));
+        assertFalse("its peers row is removed", Nodes.peers().get(peer3).isExisting());
+        assertEquals(Collections.singletonList("LEAVE " + peer3), events);
+        assertTrue(HintsEndpointProvider.instance.hasLeft(hostId));
+        assertFalse("not in gossip", HintsEndpointProvider.instance.hasLeft(UUID.randomUUID()));
     }
 
     @Test

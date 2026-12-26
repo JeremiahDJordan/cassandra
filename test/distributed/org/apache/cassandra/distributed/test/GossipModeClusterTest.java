@@ -34,17 +34,22 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.action.GossipHelper;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -62,6 +67,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.MUTATION_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -334,6 +340,80 @@ public class GossipModeClusterTest extends TestBaseImpl
             node.nodetoolResult("decommission").asserts().failure().errorContains("Node in DRAINED state");
             assertEquals(0, node.logs().grep(mark, "Error while decommissioning node|DECOMMISSIONING").getResult().size());
         }
+    }
+
+    /**
+     * The leaving node was down for the writes, so the new owners of its tokens can't stream them from it. Of the two nodes
+     * with hints for it, one is restarted after it has left.
+     */
+    @Test
+    public void testHintsOfDecommissionedNode() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY)"));
+            cluster.get(3).shutdown().get();
+            for (int node = 1; node <= 2; node++)
+            {
+                cluster.get(node).runOnInstance(() -> HintsService.instance.pauseDispatch());
+                for (int k = node; k <= 100; k += 2)
+                    cluster.coordinator(node).execute(withKeyspace("INSERT INTO %s.tbl (k) VALUES (?)"), ConsistencyLevel.ANY, k);
+                assertTrue(totalHints(cluster.get(node)) > 0);
+            }
+
+            cluster.get(3).startup();
+            cluster.get(3).nodetoolResult("decommission", "--force").asserts().success();
+            cluster.get(1).runOnInstance(() -> HintsService.instance.resumeDispatch());
+            cluster.get(2).shutdown().get();
+            cluster.get(2).startup();
+            await().atMost(2, MINUTES).untilAsserted(() -> {
+                int rows = 0;
+                for (int node = 1; node <= 2; node++)
+                    rows += cluster.get(node).executeInternal(withKeyspace("SELECT k FROM %s.tbl")).length;
+                assertEquals(100, rows);
+            });
+        }
+    }
+
+    /**
+     * A node that has left and joins again with the same host id gets its hints.
+     */
+    @Test
+    public void testHintsOfRejoinedNode() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY)"));
+            String hostId = cluster.get(2).callOnInstance(() -> SystemKeyspace.getLocalHostId().toString());
+            writeWithHintForNode2(cluster, 1);
+
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
+            cluster.get(2).shutdown().get();
+            GossipHelper.withProperty(CassandraRelevantProperties.OVERRIDE_DECOMMISSION, true, () -> cluster.get(2).startup());
+            assertEquals(hostId, cluster.get(2).callOnInstance(() -> SystemKeyspace.getLocalHostId().toString()));
+
+            writeWithHintForNode2(cluster, 2);
+            await().atMost(2, MINUTES)
+                   .untilAsserted(() -> assertRows(cluster.get(2).executeInternal(withKeyspace("SELECT k FROM %s.tbl WHERE k = 2")), row(2)));
+        }
+    }
+
+    private static void writeWithHintForNode2(Cluster cluster, int k)
+    {
+        long hints = totalHints(cluster.get(1));
+        IMessageFilters.Filter filter = cluster.filters().verbs(MUTATION_REQ.id).from(1).to(2).drop();
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k) VALUES (?)"), ConsistencyLevel.ONE, k);
+        await().atMost(1, MINUTES).until(() -> totalHints(cluster.get(1)) > hints);
+        filter.off();
+    }
+
+    private static long totalHints(IInvokableInstance node)
+    {
+        return node.callOnInstance(() -> StorageMetrics.totalHints.getCount());
     }
 
     private static String peerState(String address)

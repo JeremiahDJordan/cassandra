@@ -142,6 +142,7 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.gms.VersionedValue.VersionedValueFactory;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.hints.PendingHintsInfo;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
@@ -4012,8 +4013,19 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 Thread.sleep(100);
 
             logger.info("{}: streaming the hints written after leaving the ring to other nodes", Mode.LEAVING);
-            HintsService.instance.transferHints(this::getPreferredHintsStreamTarget).get();
-            int filesLeft = HintsService.instance.getPendingHintsInfo().stream().mapToInt(info -> info.totalFiles).sum();
+            // A transfer writes the hints for nodes that have left again for the current replicas, as those for Accord that it
+            // no longer executes. The next one transfers these.
+            int transfers = 0;
+            int filesLeft;
+            do
+            {
+                HintsService.instance.transferHints(this::getPreferredHintsStreamTarget).get();
+                HintsService.instance.flushAndCloseAllWriters();
+                filesLeft = 0;
+                for (PendingHintsInfo info : HintsService.instance.getPendingHintsInfo())
+                    filesLeft += info.totalFiles;
+            }
+            while (filesLeft > 0 && ++transfers < 3);
             if (filesLeft == 0)
                 logger.info("Transferred the hints written after leaving the ring");
             else

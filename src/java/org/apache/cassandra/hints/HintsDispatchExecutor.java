@@ -37,6 +37,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -460,9 +461,9 @@ final class HintsDispatchExecutor
             logger.debug("Dispatching hints file {}", descriptor.fileName());
 
             InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
-            if (address == null && !hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID))
+            if (isTransfer)
             {
-                if (isTransfer)
+                if (address == null && !hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID))
                 {
                     // the transfer target left the cluster: a failure, so that the transfer retries with another one
                     logger.warn("Hints transfer target {} is no longer a member of the cluster", hostId);
@@ -470,39 +471,47 @@ final class HintsDispatchExecutor
                     return false;
                 }
 
-                // the host the hints are for no longer exists; find a new home for each hint entry
-                dropOrConvert(descriptor);
-                return true;
+                // Hints for a host that left the cluster are not transferred: in the gossip modes the target would keep
+                // them as orphan files, since it never dispatches to a host it cannot resolve. Give them a new home here
+                // instead, as their own dispatch would.
+                if (address != null && (HintsEndpointProvider.instance.hasLeft(store.hostId) || HintsEndpointProvider.instance.endpointForHost(descriptor.hostId) == null))
+                    return dropOrConvert(descriptor);
             }
-
-            // Hints for a host that left the cluster are not transferred: the target would keep them as orphan
-            // files, since it never dispatches to a host it cannot resolve. Give them a new home here instead,
-            // as their own dispatch would.
-            if (isTransfer && address != null && HintsEndpointProvider.instance.endpointForHost(descriptor.hostId) == null)
+            else if (!hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) && (address == null || HintsEndpointProvider.instance.hasLeft(store.hostId)))
             {
-                dropOrConvert(descriptor);
-                return true;
+                // the host the hints are for no longer exists; find a new home for each hint entry
+                return dropOrConvert(descriptor);
             }
 
             return deliver(descriptor, address);
         }
 
-        private void dropOrConvert(HintsDescriptor descriptor)
+        private boolean dropOrConvert(HintsDescriptor descriptor)
         {
             // a DSE 6 file for a host not in the ring stays as DSE wrote it
             if (descriptor.version == HintsDescriptor.VERSION_DSE_6)
             {
                 store.cleanUp(descriptor);
-                return;
+                return true;
             }
             if (SKIP_REWRITING_HINTS_ON_HOST_LEFT.getBoolean())
             {
                 logger.debug("Host {} is no longer a member of cluster, dropping hints", descriptor.hostId);
                 store.cleanUp(descriptor);
                 store.delete(descriptor);
+                return true;
             }
-            else
-                convert(descriptor);
+            // without an address the dispatcher finds a new home for each hint entry
+            return deliver(descriptor, null);
+        }
+
+        private boolean canDeliver(@Nullable InetAddressAndPort address)
+        {
+            if (address != null)
+                return isAlive.test(hostId);
+
+            // a transfer has to go on if hinted handoff is disabled, although no node takes the hints then
+            return isTransfer || store.hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) || DatabaseDescriptor.hintedHandoffEnabled();
         }
 
         private boolean deliver(HintsDescriptor descriptor, @Nullable InetAddressAndPort address)
@@ -513,7 +522,7 @@ final class HintsDispatchExecutor
             // Abort when the node we deliver to goes down. On a transfer (decommission) that is the transfer
             // target, not descriptor.hostId: the node the hints were written for is typically down, which is
             // why the hints exist, and testing it would abort every transfer of such hints.
-            BooleanSupplier shouldAbort = () -> (!hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) && !isAlive.test(hostId)) || isPaused.get();
+            BooleanSupplier shouldAbort = () -> isPaused.get() || !canDeliver(address);
 
             int dispatchVersion;
             if (address == null)
@@ -615,20 +624,6 @@ final class HintsDispatchExecutor
             store.markDispatchOffset(descriptor, dispatcher.dispatchPosition());
             store.offerFirst(descriptor);
             logger.info("Finished hinted handoff of file {} to destination {}: {}, partially", descriptor.fileName(), dispatcher.destination(), hostId);
-        }
-
-        // for each hint in the hints file for a node that isn't part of the ring anymore, write RF hints for each replica
-        private void convert(HintsDescriptor descriptor)
-        {
-            File file = descriptor.file(hintsDirectory);
-
-            try (HintsReader reader = HintsReader.open(file, rateLimiter))
-            {
-                reader.forEach(page -> page.hintsIterator().forEachRemaining(HintsService.instance::writeForAllReplicas));
-                store.delete(descriptor);
-                store.cleanUp(descriptor);
-                logger.info("Finished converting hints file {}", descriptor.fileName());
-            }
         }
     }
 

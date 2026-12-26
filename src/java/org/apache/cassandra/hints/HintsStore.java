@@ -43,6 +43,7 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -187,7 +188,11 @@ final class HintsStore
     {
         if (hostId.equals(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID))
             return true;
-        return HintsEndpointProvider.instance.isAlive(hostId);
+        // the hints for a host that has left become hints for other nodes
+        if (HintsEndpointProvider.instance.hasLeft(hostId))
+            return DatabaseDescriptor.hintedHandoffEnabled();
+        // a node that leaves refuses hints
+        return HintsEndpointProvider.instance.isAlive(hostId) && !HintsEndpointProvider.instance.isLeaving(hostId);
     }
 
     HintsDescriptor poll()
