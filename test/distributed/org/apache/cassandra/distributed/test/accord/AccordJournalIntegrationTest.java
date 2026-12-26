@@ -19,10 +19,13 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import net.bytebuddy.ByteBuddy;
@@ -30,16 +33,26 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
+import org.apache.commons.io.FileUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import accord.local.Command;
+import accord.local.CommandStore;
+import accord.local.Node;
 import accord.local.SafeCommandStore;
+import accord.local.durability.DurabilityService.SyncRemote;
+import accord.primitives.Ranges;
+import accord.primitives.Routable;
+import accord.primitives.Status;
 import accord.primitives.Txn;
+import accord.primitives.TxnId;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.CassandraKeyspaceWriteHandler;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -49,17 +62,31 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.journal.Journal;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.JournalKey;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.journal.AccordJournal;
+import org.apache.cassandra.service.accord.journal.ReplayMarkers;
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Shared;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
+import static accord.local.durability.DurabilityService.SyncLocal.Self;
+import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.service.accord.AccordService.getBlocking;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class AccordJournalIntegrationTest extends TestBaseImpl
@@ -229,6 +256,177 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void restartAfterFailedWriteInReplay() throws Throwable
+    {
+        FailApply.State.afterWrite = false;
+        FailApply.State.failures.set(0);
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false")
+                                                                       .set("accord.shard_durability_cycle", "1h")
+                                                                       .set("accord.journal.failure_policy", "ALLOW_UNSAFE_STARTUP"))
+                                           .withInstanceInitializer(FailApply::install)
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            IInvokableInstance node = cluster.get(1);
+            insert(cluster, TABLE, 1, 1);
+            restart(node);
+            insert(cluster, TABLE, FailApply.KEY, 1);
+
+            stopAndLoseLastWrites(node);
+            FailApply.State.enabled = true;
+            node.startup();
+            assertTrue(FailApply.State.failures.get() > 0);
+            assertRows(select(cluster, TABLE, FailApply.KEY));
+
+            // a later sync point and a flush don't make the missing write durable, so the next start tries it again
+            node.runOnInstance(() -> syncTable("test_table"));
+            FailApply.State.enabled = false;
+            restart(node);
+            assertRows(select(cluster, TABLE, FailApply.KEY), row(1));
+        }
+        finally
+        {
+            FailApply.State.enabled = false;
+        }
+    }
+
+    @Test(timeout = 300_000)
+    public void failedWriteInReplayEndsStart() throws Throwable
+    {
+        FailApply.State.afterWrite = false;
+        FailApply.State.failures.set(0);
+        FailApply.State.exits.set(0);
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false")
+                                                                       .set("accord.shard_durability_cycle", "1h"))
+                                           .withInstanceInitializer(FailApply::install)
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> true);
+            final String TABLE = createTable(cluster);
+            IInvokableInstance node = cluster.get(1);
+            insert(cluster, TABLE, 1, 1);
+            restart(node);
+            insert(cluster, TABLE, FailApply.KEY, 1);
+
+            stopAndLoseLastWrites(node);
+            FailApply.State.enabled = true;
+            node.startup();
+            assertTrue(FailApply.State.failures.get() > 0);
+            assertTrue(FailApply.State.exits.get() > 0);
+            Assert.assertFalse(node.logs().grep("Could not apply the write of transaction .* of table").getResult().isEmpty());
+        }
+        finally
+        {
+            FailApply.State.enabled = false;
+        }
+    }
+
+    /**
+     * The end of the journal is lost, so it still has the store of the dropped table, and its writes as applied
+     */
+    @Test
+    public void restartAfterCrashWithDroppedTable() throws Throwable
+    {
+        FailApply.State.exits.set(0);
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false")
+                                                                       .set("accord.shard_durability_cycle", "1h")
+                                                                       .set("accord.journal.replay_save_point", "NO")
+                                                                       .set("accord.journal.stop_marker_failure_policy", "ALLOW_UNSAFE_STARTUP")
+                                                                       .set("auto_snapshot", false))
+                                           .withInstanceInitializer(FailApply::install)
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> true);
+            final String TABLE = createTable(cluster);
+            IInvokableInstance node = cluster.get(1);
+            cluster.schemaChange("CREATE KEYSPACE dropped WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            cluster.schemaChange("CREATE TABLE dropped.tbl (k int, c int, v int, primary key (k, c)) WITH transactional_mode='full'");
+            insert(cluster, "dropped.tbl", 1, 1);
+            cluster.coordinator(1).execute("BEGIN TRANSACTION\n" +
+                                           "INSERT INTO " + TABLE + " (k, c, v) VALUES (1, 1, 1);\n" +
+                                           "INSERT INTO dropped.tbl (k, c, v) VALUES (3, 1, 1);\n" +
+                                           "COMMIT TRANSACTION", ConsistencyLevel.QUORUM);
+            Path journal = Path.of(node.config().getString("accord.journal_directory"));
+            Path crashed = journal.resolveSibling("crashed_journal");
+            node.runOnInstance(() -> {
+                Util.spinUntilTrue(AccordJournalIntegrationTest::allWritesAreApplied, 60);
+                ((AccordService) AccordService.instance()).journal().unsafeGetJournal().fsync();
+            });
+            FileUtils.copyDirectory(journal.toFile(), crashed.toFile());
+            cluster.schemaChange("DROP TABLE dropped.tbl");
+            ClusterUtils.stopUnchecked(node);
+            FileUtils.deleteDirectory(journal.toFile());
+            FileUtils.moveDirectory(crashed.toFile(), journal.toFile());
+
+            node.startup();
+            assertEquals(0, FailApply.State.exits.get());
+            assertRows(select(cluster, TABLE, 1), row(1));
+        }
+    }
+
+    private static void syncTable(String table)
+    {
+        AccordService service = (AccordService) AccordService.instance();
+        TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metadata();
+        Node node = service.node();
+        // one from before would do otherwise
+        TxnId minBound = new TxnId(node.epoch(), node.uniqueNow(), Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, node.id());
+        getBlocking(service.sync(null, minBound, Ranges.single(TokenRange.fullRange(metadata.id, metadata.partitioner)), null, null, Self, SyncRemote.Quorum, UnknownReadable, 1L, TimeUnit.MINUTES));
+    }
+
+    /**
+     * As after a crash: the data that was written since the last start is gone, and so is the save point of the stop
+     */
+    private static void stopAndLoseLastWrites(IInvokableInstance node)
+    {
+        String saveDirectory = node.callOnInstance(() -> {
+            // an insert can return before it is applied
+            Util.spinUntilTrue(AccordJournalIntegrationTest::allWritesAreApplied, 60);
+            ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("test_table");
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            cfs.discardSSTables(Long.MAX_VALUE);
+            return ReplayMarkers.saveDirectory().path();
+        });
+        ClusterUtils.stopUnchecked(node);
+        for (File store : new File(saveDirectory).tryList())
+        {
+            File[] savePoints = store.tryList();
+            Arrays.sort(savePoints, Comparator.comparingLong(savePoint -> Long.parseLong(savePoint.name())));
+            savePoints[savePoints.length - 1].deleteRecursive();
+        }
+    }
+
+    private static boolean allWritesAreApplied()
+    {
+        AccordService service = (AccordService) AccordService.instance();
+        for (CommandStore commandStore : service.node().commandStores().all())
+        {
+            JournalKey min = new JournalKey(TxnId.NONE, JournalKey.Type.COMMAND_DIFF, commandStore.id());
+            JournalKey max = new JournalKey(TxnId.MAX.withoutNonIdentityFlags(), JournalKey.Type.COMMAND_DIFF, commandStore.id());
+            try (CloseableIterator<Journal.KeyRefs<JournalKey>> keys = service.journal().keyIterator(min, max, true, 0))
+            {
+                while (keys.hasNext())
+                {
+                    TxnId txnId = keys.next().key().id;
+                    if (!txnId.is(Txn.Kind.Write))
+                        continue;
+
+                    Command command = ((AccordCommandStore) commandStore).loadCommand(txnId);
+                    if (command == null || !command.hasBeen(Status.Applied))
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
     private static void restart(IInvokableInstance node)
     {
         ClusterUtils.stopUnchecked(node);
@@ -257,6 +455,7 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
             public static volatile boolean afterWrite;
             public static volatile String txnId;
             public static final AtomicInteger failures = new AtomicInteger();
+            public static final AtomicInteger exits = new AtomicInteger();
 
             public static void fail()
             {
@@ -269,6 +468,12 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
         {
             new ByteBuddy().rebase(CassandraKeyspaceWriteHandler.class)
                            .method(named("beginWrite"))
+                           .intercept(MethodDelegation.to(FailApply.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+            // the replay runs before the instance replaces the killer
+            new ByteBuddy().rebase(JVMStabilityInspector.Killer.class)
+                           .method(named("killCurrentJVM").and(takesArguments(3)))
                            .intercept(MethodDelegation.to(FailApply.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
@@ -285,6 +490,13 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
             if (State.enabled && !State.afterWrite && mutation.getKeyspaceName().equals(KEYSPACE) && Int32Type.instance.compose(mutation.key().getKey()) == KEY)
                 State.fail();
             return zuper.call();
+        }
+
+        @SuppressWarnings("unused")
+        public static void killCurrentJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
+        {
+            State.exits.incrementAndGet();
+            throw new RuntimeException("The JVM exits");
         }
 
         @SuppressWarnings("unused")
