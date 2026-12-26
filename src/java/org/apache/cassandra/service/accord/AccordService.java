@@ -362,6 +362,7 @@ public class AccordService implements IAccordService, Shutdownable
 
     private volatile BootstrapReason rebootstrapOnStart;
     private volatile boolean loggedHardRemoved;
+    private volatile boolean hasReplayedJournal;
     private final Condition isShutdown = Condition.newOneTimeCondition();
 
     private static final IAccordService NOOP_SERVICE = new NoOpAccordService();
@@ -447,6 +448,27 @@ public class AccordService implements IAccordService, Shutdownable
                         "when Accord replays the journal. Truncate it again in that case.", table, t);
             return null;
         }
+    }
+
+    /**
+     * The epochs to answer a peer from that asks for topologies from {@code minEpoch} on, or null if we can't answer it yet.
+     * We also answer while we start, once we have replayed our journal. Otherwise nodes that start together wait for each other.
+     */
+    public static @Nullable ActiveEpochs activeEpochsForPeers(long minEpoch)
+    {
+        if (isSetup())
+            return instance().isEnabled() ? instance().topology().active() : null;
+
+        IAccordService service = unsafeInstance;
+        if (!(service instanceof AccordService) || !((AccordService) service).hasReplayedJournal)
+            return null;
+
+        // the peer asks nobody else after our answer, so leave it to a node that is up if we may be behind or if it needs all epochs
+        ActiveEpochs epochs = service.topology().active();
+        if (minEpoch <= 0 || epochs.isEmpty() || epochs.epoch() < minEpoch - 1 || epochs.epoch() < ClusterMetadata.current().epoch.getEpoch())
+            return null;
+
+        return epochs;
     }
 
     public static IVerbHandler<Void> watermarkHandlerOrNoop()
@@ -808,6 +830,7 @@ public class AccordService implements IAccordService, Shutdownable
             node.unsafeSetReplaying(false);
         }
         node.commandStores().forAllUnsafe(commandStore -> ((AccordCommandStore)commandStore).ensureDurable());
+        hasReplayedJournal = rebootstrap == null;
     }
 
     private Long2LongHashMap restoreFromSavePoints(CommandStores commandStores)
@@ -1499,6 +1522,7 @@ public class AccordService implements IAccordService, Shutdownable
             return;
 
         logger.info("Stopping Accord");
+        hasReplayedJournal = false;
         requestInstance = replyInstance = null;
         node.durability().stop();
         // TODO (expected): stop TopologyManager from reporting new topologies
