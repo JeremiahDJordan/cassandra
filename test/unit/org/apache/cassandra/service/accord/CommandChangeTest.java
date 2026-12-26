@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service.accord;
 
+import java.nio.ByteBuffer;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -147,6 +148,45 @@ public class CommandChangeTest
                         checks.assertAll();
                     }
             });
+        }
+    }
+
+    @Test
+    public void minimal()
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            qt().forAll(AccordGenerators.commandsBuilder())
+                .check(cmdBuilder -> {
+                    SoftAssertions checks = new SoftAssertions();
+                    for (SaveStatus saveStatus : SaveStatus.values())
+                    {
+                        if (cmdBuilder.txnId.awaitsOnlyDeps() && saveStatus.is(Status.Truncated))
+                            continue;
+
+                        Command orig = cmdBuilder.build(saveStatus);
+                        CommandChangeWriter writer = CommandChangeWriter.make(null, orig);
+                        if (writer == null)
+                            continue;
+
+                        out.clear();
+                        writer.write(out, Version.LATEST);
+                        ByteBuffer bytes = out.asNewBuffer();
+                        CommandChanges full = new CommandChanges(orig.txnId(), Load.ALL);
+                        full.deserializeNext(new DataInputBuffer(bytes, true), Version.LATEST);
+                        for (Load load : new Load[]{ Load.MINIMAL, Load.MINIMAL_WITH_DEPS })
+                        {
+                            CommandChanges minimal = new CommandChanges(orig.txnId(), load);
+                            minimal.deserializeNext(new DataInputBuffer(bytes, true), Version.LATEST);
+                            checks.assertThat(minimal.saveStatus()).isEqualTo(full.saveStatus());
+                            checks.assertThat(minimal.participants()).isEqualTo(full.participants());
+                            checks.assertThat(minimal.durability()).isEqualTo(full.durability());
+                            checks.assertThat(minimal.executeAt()).isEqualTo(full.executeAt());
+                            checks.assertThat(minimal.partialDeps()).isEqualTo(load == Load.MINIMAL ? null : full.partialDeps());
+                        }
+                    }
+                    checks.assertAll();
+                });
         }
     }
 

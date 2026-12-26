@@ -63,8 +63,6 @@ import accord.local.ExecutionContext;
 import accord.local.ExecutionContext.Empty;
 import accord.local.MaxConflicts;
 import accord.local.MaxDecidedRX;
-import accord.local.MinimalCommand;
-import accord.local.MinimalCommand.MinimalWithDeps;
 import accord.local.NodeCommandStoreService;
 import accord.local.RedundantBefore;
 import accord.local.RedundantBefore.Bounds;
@@ -599,7 +597,6 @@ public class AccordCommandStore extends CommandStore
         }
     }
 
-    @VisibleForTesting
     public Command loadCommand(TxnId txnId)
     {
         return journal.loadCommand(id, txnId, safeGetRedundantBefore(), durableBefore());
@@ -624,16 +621,6 @@ public class AccordCommandStore extends CommandStore
             }
         }
         return command;
-    }
-
-    public MinimalCommand loadMinimal(TxnId txnId)
-    {
-        return journal.loadMinimal(id, txnId, safeGetRedundantBefore(), durableBefore());
-    }
-
-    public MinimalWithDeps loadMinimalWithDeps(TxnId txnId)
-    {
-        return journal.loadMinimalWithDeps(id, txnId, safeGetRedundantBefore(), durableBefore());
     }
 
     public AccordCompactionInfo getCompactionInfo()

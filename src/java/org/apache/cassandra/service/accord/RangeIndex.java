@@ -19,7 +19,7 @@
 package org.apache.cassandra.service.accord;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
+import java.io.UncheckedIOException;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -28,8 +28,6 @@ import accord.local.Command;
 import accord.local.CommandSummaries;
 import accord.local.FindKeys;
 import accord.local.MaxDecidedRX;
-import accord.local.MinimalCommand;
-import accord.local.MinimalCommand.MinimalWithDeps;
 import accord.local.RedundantBefore;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
@@ -37,21 +35,15 @@ import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
-import accord.utils.Invariants;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.UnknownTableException;
-import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.accord.AccordKeyspace.CommandsForKeyAccessor;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.service.accord.execution.AccordCacheEntry;
-import org.apache.cassandra.service.accord.journal.CommandChanges;
-import org.apache.cassandra.service.accord.serializers.Version;
 
-import static accord.api.Journal.Load.MINIMAL;
-import static accord.api.Journal.Load.MINIMAL_WITH_DEPS;
-import static accord.local.FindKeys.SUPERSEDING;
+import static org.apache.cassandra.service.accord.execution.AccordCache.CommandAdapter.COMMAND_ADAPTER;
 
 public interface RangeIndex
 {
@@ -78,20 +70,18 @@ public interface RangeIndex
 
         protected CommandSummaries.Summary loadFromDisk(TxnId txnId)
         {
-            if (findKeys != SUPERSEDING)
+            try
             {
-                MinimalCommand cmd = commandStore().loadMinimal(txnId);
-                if (cmd != null)
-                    return ifRelevant(cmd);
+                Command command = commandStore().loadCommand(txnId);
+                return command == null ? null : ifRelevant(command);
             }
-            else
+            catch (UncheckedIOException e)
             {
-                MinimalWithDeps cmd = commandStore().loadMinimalWithDeps(txnId);
-                if (cmd != null)
-                    return ifRelevant(cmd);
+                // a transaction of a dropped table is left out, as in ifRelevant
+                if (e.getCause() instanceof UnknownTableException)
+                    return null;
+                throw e;
             }
-
-            return null;
         }
 
         public CommandSummaries.Summary ifRelevant(AccordCacheEntry<TxnId, Command, ?> state)
@@ -123,31 +113,10 @@ public interface RangeIndex
             if (command == null)
                 return null;
 
-            if (command instanceof Command)
-                return ifRelevant((Command) command);
+            if (!(command instanceof Command))
+                command = COMMAND_ADAPTER.inflate(commandStore(), txnId, command);
 
-            Invariants.require(command instanceof ByteBuffer);
-            CommandChanges builder = new CommandChanges(txnId, findKeys != SUPERSEDING ? MINIMAL : MINIMAL_WITH_DEPS);
-            ByteBuffer buffer = (ByteBuffer) command;
-            buffer.mark();
-            try (DataInputBuffer buf = new DataInputBuffer(buffer, false))
-            {
-                builder.deserializeNext(buf, Version.LATEST);
-                if (findKeys != SUPERSEDING) return ifRelevant(builder.asMinimal());
-                else return ifRelevant(builder.asMinimalWithDeps());
-            }
-            catch (UnknownTableException e)
-            {
-                return null;
-            }
-            catch (IOException e)
-            {
-                throw new RuntimeException(e);
-            }
-            finally
-            {
-                buffer.reset();
-            }
+            return command == null ? null : ifRelevant((Command) command);
         }
     }
 
