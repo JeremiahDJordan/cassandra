@@ -474,23 +474,26 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
 
             public Fragment deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, Version version) throws IOException
             {
-                return deserialize(key, tables, in, version, STABLE);
-            }
-
-            /**
-             * @param headerSerializer {@link SerializationHeader.StableHeaderSerializer#STABLE}, or a {@link TimeOffsetHeaderDeserializer}
-             *                         to bind a normalised base update to its execution time
-             */
-            public Fragment deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, Version version, SerializationHeader.AbstractStableHeaderSerializer headerSerializer) throws IOException
-            {
                 int idx = in.readUnsignedVInt32();
                 // TODO (required): why FROM_REMOTE?
-                PartitionUpdate baseUpdate = PartitionUpdate.serializer.deserialize(key, tables, in, version.messageVersion(), FROM_REMOTE, headerSerializer, null);
+                PartitionUpdate baseUpdate = PartitionUpdate.serializer.deserialize(key, tables, in, version.messageVersion(), FROM_REMOTE, STABLE, null);
                 TxnReferenceOperations referenceOps = TxnReferenceOperations.serializer.deserialize(tables, in, version);
                 long timestampOrTtl = in.readUnsignedVInt();
                 if (timestampOrTtl < MIN_ENCODED_TTL)
                     throw new IOException("Invalid encoded timestamp or TTL " + timestampOrTtl);
                 return new Fragment(timestampOrTtl, key, idx, baseUpdate, referenceOps);
+            }
+
+            /**
+             * @param headerSerializer {@link SerializationHeader.StableHeaderSerializer#STABLE}, or a {@link TimeOffsetHeaderDeserializer}
+             *                         to bind a normalised base update to its execution time
+             * @return null if the fragment has reference operations
+             */
+            public PartitionUpdate deserializeUpdateIfComplete(PartitionKey key, TableMetadatas tables, DataInputPlus in, Version version, SerializationHeader.AbstractStableHeaderSerializer headerSerializer) throws IOException
+            {
+                in.readUnsignedVInt32();
+                PartitionUpdate baseUpdate = PartitionUpdate.serializer.deserialize(key, tables, in, version.messageVersion(), FROM_REMOTE, headerSerializer, null);
+                return TxnReferenceOperations.deserializeIsEmpty(in) ? baseUpdate : null;
             }
 
             public long serializedSize(Fragment fragment, TableMetadatas tables, Version version)
