@@ -1813,7 +1813,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                     // this ensures that the writers are aborted by FlushRunnable.writeSortedContents(), in the worst
                     // case we'll repeat the same exception twice if the initial exception was thrown whilst waiting
                     // on a future
-                    t = perform(t, () -> FBUtilities.waitOnFutures(futures));
+                    for (Future<SSTableMultiWriter> future : futures)
+                        t = perform(t, () -> Uninterruptibles.getUninterruptibly(future));
 
                     //finally abort the transaction
                     t = txn.abort(t);
