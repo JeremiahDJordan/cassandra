@@ -46,6 +46,7 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -68,6 +69,21 @@ public class ViewTest extends ViewAbstractTest
     /** Latch used by {@link #testTruncateWhileBuilding()} Byteman injections. */
     @SuppressWarnings("unused")
     private static final CountDownLatch blockViewBuild = new CountDownLatch(1);
+
+    @Test
+    public void testTruncateClearsRowCacheOfView() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k) " +
+                                 "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        execute("INSERT INTO %s (k, v) VALUES (0, 1)");
+        String select = "SELECT k FROM " + KEYSPACE + '.' + view + " WHERE v = 1";
+        assertRows(execute(select), row(0));
+
+        getCurrentColumnFamilyStore().truncateBlocking();
+        assertEmpty(execute(select));
+    }
 
     @Test
     public void testNonExistingOnes() throws Throwable
