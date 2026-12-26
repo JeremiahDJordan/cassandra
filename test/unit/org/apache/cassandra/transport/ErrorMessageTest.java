@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.transport;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
+import java.nio.file.NotDirectoryException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -33,6 +35,9 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
+import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.transport.messages.EncodeAndDecodeTestBase;
 import org.apache.cassandra.transport.messages.ErrorMessage;
@@ -189,6 +194,23 @@ public class ErrorMessageTest extends EncodeAndDecodeTestBase<ErrorMessage>
 
         assertEquals(failureReasonMap1, rfe.failureReasonByEndpoint);
         assertEquals(failureReasonMap1, wfe.failureReasonByEndpoint);
+    }
+
+    @Test
+    public void testUnexpectedErrorDoesNotNameFile()
+    {
+        File file = new File("/data/ks/tab/nb-1-big-Data.db");
+        for (Throwable t : new Throwable[]{ new FSWriteError(new IOException("Unable to create directory " + file), file),
+                                            new CorruptSSTableException(new IOException("Bad checksum"), file),
+                                            new RuntimeException("Failed to list files in " + file, new NotDirectoryException(file.path())),
+                                            new RuntimeException("Unable to read " + file, new IOException("Closed")) })
+        {
+            String message = encodeThenDecode(ErrorMessage.fromException(t), ProtocolVersion.V5).error.getMessage();
+            assertEquals("An I/O error occurred. See the server log for details.", message);
+        }
+
+        IllegalStateException other = new IllegalStateException("Not a file");
+        assertEquals(other.toString(), encodeThenDecode(ErrorMessage.fromException(other), ProtocolVersion.V5).error.getMessage());
     }
 
     protected Message.Codec<ErrorMessage> getCodec()

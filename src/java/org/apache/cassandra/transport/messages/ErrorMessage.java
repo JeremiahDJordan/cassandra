@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.transport.messages;
 
+import java.io.IOException;
 import java.net.InetAddress;
 import java.util.Collections;
 import java.util.List;
@@ -35,9 +36,12 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.*;
+import org.apache.cassandra.io.FSError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.transport.*;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.Throwables;
 
 /**
  * Message to indicate an error to the client.
@@ -457,7 +461,16 @@ public class ErrorMessage extends Message.Response
         if (unexpectedExceptionHandler == null || !unexpectedExceptionHandler.apply(e))
             logger.error("Unexpected exception during request", e);
 
-        return new ErrorMessage(new ServerError(e), streamId);
+        ServerError error = Throwables.anyCauseMatches(e, ErrorMessage::canNameFile)
+                            ? new ServerError("An I/O error occurred. See the server log for details.")
+                            : new ServerError(e);
+        return new ErrorMessage(error, streamId);
+    }
+
+    /** The names of the server's files are for its log only. */
+    private static boolean canNameFile(Throwable t)
+    {
+        return t instanceof IOException || t instanceof FSError || t instanceof CorruptSSTableException;
     }
 
     /**
