@@ -141,8 +141,24 @@ public class TxnNamedRead extends AbstractParameterisedVersionedSerialized<ReadC
         else if (inclusiveRight && !endIsMinKeyBound)
             stopTokenKey = new TokenKey(tableId, stopToken);
         else
-            stopTokenKey = TokenKey.before(tableId, stopToken);
+            stopTokenKey = stopBefore(tableId, startTokenKey, stopToken);
         return TokenRange.create(startTokenKey, stopTokenKey);
+    }
+
+    /**
+     * The last key before the token, as the end of a range can become the home key of its transaction, which has to be a
+     * real token. This isn't possible if there is no token in between, or if the partitioner can't tell which one it is.
+     */
+    private static TokenKey stopBefore(TableId tableId, TokenKey start, Token token)
+    {
+        if (!token.getPartitioner().preservesOrder())
+        {
+            Token previous = token.prevValidToken();
+            TokenKey stop = new TokenKey(tableId, previous);
+            if (!previous.isMinimum() && stop.compareTo(start) > 0)
+                return stop;
+        }
+        return TokenKey.before(tableId, token);
     }
 
     public long estimatedSizeOnHeap()
