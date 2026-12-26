@@ -21,6 +21,7 @@ package org.apache.cassandra.concurrent;
 import java.io.IOException;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -117,6 +118,24 @@ public class DebuggableScheduledThreadPoolExecutorTest
         }
 
         assert future.isCancelled();
+        assert value.get() == 2;
+
+
+        //The same for a submitted task
+        Future<?> submitted = testPool.submit(() -> { value.incrementAndGet(); });
+        try
+        {
+            submitted.get(2, TimeUnit.SECONDS);
+            Assert.fail("Task should be cancelled");
+        }
+        catch (CancellationException e)
+        {
+
+        }
+        catch (TimeoutException e)
+        {
+            Assert.fail("Task should be cancelled");
+        }
         assert value.get() == 2;
     }
 }
