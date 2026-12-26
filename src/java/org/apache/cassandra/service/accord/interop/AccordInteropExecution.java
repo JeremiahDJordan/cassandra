@@ -444,17 +444,16 @@ public class AccordInteropExecution implements ReadCoordinator
     @Override
     public ReadCommand maybeAllowOutOfRangeReads(ReadCommand readCommand, ConsistencyLevel cl)
     {
-        // Reading from a single coordinator so there is no reconciliation at the coordinator and filtering/limits
-        // need to be pushed down to query execution
-        boolean withoutReconciliation = cl == null || cl == ConsistencyLevel.ONE;
+        // We always reconcile the replies here. A read from a single replica, whose consistency level is ONE, only asks for more
+        // data for this, so it must filter like the first read.
         // Really just want to enable allowPotentialTxnConflicts without changing anything else
         // but didn't want to add another method for constructing a modified read command
         if (readCommand instanceof SinglePartitionReadCommand)
-            return ((SinglePartitionReadCommand)readCommand).withTransactionalSettings(withoutReconciliation, readCommand.nowInSec());
+            return ((SinglePartitionReadCommand)readCommand).withTransactionalSettings(false, readCommand.nowInSec());
         else
         {
             PartitionRangeReadCommand rangeCommand = ((PartitionRangeReadCommand)readCommand);
-            return rangeCommand.withTransactionalSettings(readCommand.nowInSec(), rangeCommand.dataRange().keyRange(), true, withoutReconciliation);
+            return rangeCommand.withTransactionalSettings(readCommand.nowInSec(), rangeCommand.dataRange().keyRange(), true, false);
         }
     }
 

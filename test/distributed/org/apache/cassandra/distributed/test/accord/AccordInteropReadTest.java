@@ -29,6 +29,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.impl.RowUtil;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.distributed.util.QueryResultUtil;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -36,6 +37,8 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class AccordInteropReadTest extends TestBaseImpl
 {
@@ -85,6 +88,33 @@ public class AccordInteropReadTest extends TestBaseImpl
             QueryResultUtil.assertThat(result).isEqualTo(obj(obj(1, 1, 2)));
             cluster.get(1).runOnInstance(() -> QueryResultUtil.assertThat(localRead("SELECT * FROM ks.tbl WHERE k=1")).isEqualTo(obj(obj(1, 1, 2))));
             cluster.get(2).runOnInstance(() -> QueryResultUtil.assertThat(localRead("SELECT * FROM ks.tbl WHERE k=1")).isEqualTo(obj(obj(1, 1, 2))));
+        }
+    }
+
+    /**
+     * The replicas return the rows that match in one of the columns, and are asked for more if these turn out not to match in both
+     */
+    @Test
+    public void filteringReadWithLimitTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(2)
+                                        .withConfig(config -> config.with(GOSSIP).with(NETWORK)).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks WITH REPLICATION={'class':'SimpleStrategy', 'replication_factor':2}");
+            cluster.schemaChange("CREATE TABLE ks.tbl (k int, c int, a int, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE' AND " + TransactionalMode.test_interop_read.asCqlParam());
+            cluster.schemaChange("CREATE INDEX ON ks.tbl (a) USING 'sai'");
+            cluster.schemaChange("CREATE INDEX ON ks.tbl (b) USING 'sai'");
+            SAIUtil.waitForIndexQueryable(cluster, "ks");
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 1, 1)"));
+            cluster.get(2).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 1, 1)"));
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, a) VALUES (1, 2, 1)"));
+            cluster.get(2).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, c, b) VALUES (1, 2, 1)"));
+
+            for (String key : new String[]{ "k = 1 AND ", "" })
+            {
+                String query = "SELECT c FROM ks.tbl WHERE " + key + "a = 1 AND b = 1 LIMIT 1 ALLOW FILTERING";
+                assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.QUORUM), row(2));
+            }
         }
     }
 }
