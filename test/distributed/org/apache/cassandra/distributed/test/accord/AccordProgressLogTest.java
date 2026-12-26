@@ -31,6 +31,7 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
@@ -202,6 +203,34 @@ public class AccordProgressLogTest extends TestBaseImpl
         finally
         {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testCatchUpWithRangeReadThatExcludesItsEnd() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withoutVNodes()
+                                           .withConfig(c -> c.with(Feature.NETWORK, Feature.GOSSIP)
+                                                             .set("accord.ephemeral_reads", "false")
+                                                             .set("accord.repair_timeout", "40s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k blob PRIMARY KEY, v int) WITH " + TransactionalMode.full.asCqlParam()));
+            for (int token = 998; token <= 1000; token++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, Murmur3Partitioner.LongToken.keyForToken(token), token);
+
+            // node 3 learns of the read, but not how it ends
+            IMessageFilters.Filter filter = cluster.filters().outbound().from(1, 2).to(3).messagesMatching((from, to, message) -> {
+                String verb = Verb.fromId(message.verb()).name();
+                return verb.startsWith("ACCORD_") && verb.endsWith("_REQ") && !verb.contains("PRE_ACCEPT");
+            }).drop();
+            // some messages of a read are sent after it returns, so those of the last one may arrive
+            for (int i = 0; i < 5; i++)
+                assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT v FROM %s.tbl WHERE token(k) < 1000"), ConsistencyLevel.QUORUM), row(998), row(999));
+            filter.off();
+
+            cluster.get(1).nodetoolResult("repair", "--accord-only", KEYSPACE, "tbl").asserts().success();
         }
     }
 }

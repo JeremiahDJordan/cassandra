@@ -42,6 +42,7 @@ import accord.primitives.Deps;
 import accord.primitives.FullRoute;
 import accord.primitives.Keys;
 import accord.primitives.Participants;
+import accord.primitives.Ranges;
 import accord.primitives.Timestamp;
 import accord.primitives.TimestampWithUniqueHlc;
 import accord.primitives.Txn;
@@ -93,6 +94,7 @@ import org.apache.cassandra.service.accord.txn.AccordUpdate;
 import org.apache.cassandra.service.accord.txn.TxnData;
 import org.apache.cassandra.service.accord.txn.TxnDataKeyValue;
 import org.apache.cassandra.service.accord.txn.TxnDataRangeValue;
+import org.apache.cassandra.service.accord.txn.TxnNamedRead;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.UnrecoverableRepairUpdate;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
@@ -224,6 +226,13 @@ public class AccordInteropExecution implements ReadCoordinator
         if (id == null)
         {
             callback.onFailure(to, RequestFailure.NODE_DOWN);
+            return;
+        }
+        ReadCommand command = message.payload;
+        if (command.isRangeRequest() && !((Ranges) txn.read().keys()).intersects(TxnNamedRead.boundsAsAccordRange(command.dataRange().keyRange(), command.metadata().id)))
+        {
+            // short read protection can ask for what is left between the last token of the transaction and an excluded end
+            callback.onResponse(message.responseWith(command.createEmptyResponse()).withFrom(to));
             return;
         }
         // TODO (desired): It would be better to use the re-use the command from the transaction but it's fragile

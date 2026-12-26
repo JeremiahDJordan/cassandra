@@ -33,6 +33,7 @@ import javax.annotation.Nullable;
 import com.google.common.collect.Sets;
 
 import org.assertj.core.api.Assertions;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -42,6 +43,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.QueryResult;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
@@ -49,6 +51,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.dht.Murmur3Partitioner.LongToken.keyForToken;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
 
 @RunWith(Parameterized.class)
@@ -117,6 +120,27 @@ public class InteropTokenRangeTest extends TestBaseImpl
                           .describedAs("Token %d with operator token(pk) BETWEEN token(?) AND token(?)", token)
                           .isEqualTo(TokenOperator.eq.expected(token, tokens));
             }
+        }
+    }
+
+    @Test
+    public void testShortReadAtLastToken() throws IOException
+    {
+        Assume.assumeTrue("full reads one replica", mode != TransactionalMode.full);
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)).start()))
+        {
+            String createTable = withKeyspace("CREATE TABLE %s.tbl (pk blob primary key)");
+            if (mode != null)
+                createTable += " WITH " + mode.asCqlParam();
+            cluster.schemaChange(createTable);
+
+            // node 1 returns the row at its limit, and then has to look for more rows between the tokens 999 and 1000
+            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (pk) VALUES (?) USING TIMESTAMP 1"), keyForToken(999));
+            for (int node = 2; node <= 3; node++)
+                cluster.get(node).executeInternal(withKeyspace("DELETE FROM %s.tbl USING TIMESTAMP 2 WHERE pk = ?"), keyForToken(999));
+
+            QueryResult result = cluster.coordinator(1).executeWithResult(withKeyspace("SELECT * FROM %s.tbl WHERE token(pk) < 1000 LIMIT 1"), ALL);
+            Assertions.assertThat(tokens(result)).isEmpty();
         }
     }
 
