@@ -815,6 +815,9 @@ public abstract class ColumnCondition
 
             if (udtField != null)
             {
+                if (!receiver.type.isUDT())
+                    throw invalidRequest("Invalid field access syntax for non-UDT column %s", receiver.name);
+
                 UserType userType = (UserType) receiver.type;
                 int fieldPosition = userType.fieldPosition(udtField);
                 if (fieldPosition == -1)
