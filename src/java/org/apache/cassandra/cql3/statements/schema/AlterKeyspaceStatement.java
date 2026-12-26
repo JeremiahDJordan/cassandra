@@ -34,6 +34,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.LocalStrategy;
+import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.ReplicationFactor;
 import org.apache.cassandra.locator.SimpleStrategy;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -135,6 +136,50 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
         super.validate(state);
 
         Guardrails.keyspaceProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
+
+        validateFullReplicas(ClusterMetadata.current());
+    }
+
+    /**
+     * Refuses changes that could make a transient replica a full one. That transition lacks the pending state necessary
+     * for correctness, so the replica would be read as if it had all data. This is only for new statements, as older
+     * ones in the metadata log have to be applied.
+     */
+    private void validateFullReplicas(ClusterMetadata metadata)
+    {
+        KeyspaceMetadata current = metadata.schema.getKeyspaces().getNullable(keyspaceName);
+        if (allow_unsafe_transient_changes || current == null || !current.replicationStrategy.hasTransientReplicas())
+            return;
+
+        attrs.validate();
+        KeyspaceMetadata proposed = current.withSwapped(attrs.asAlteredKeyspaceParams(current.params));
+        if (changesFullReplicasWithTransient(current.replicationStrategy, proposed.replicationStrategy))
+            throw new ConfigurationException("Can't add or remove full replicas if there are any transient replicas. You must first remove all transient replicas, then change the # of full replicas, then add back the transient replicas");
+    }
+
+    private static boolean changesFullReplicasWithTransient(AbstractReplicationStrategy oldStrategy, AbstractReplicationStrategy newStrategy)
+    {
+        if (!(oldStrategy instanceof NetworkTopologyStrategy && newStrategy instanceof NetworkTopologyStrategy))
+            return changesFullReplicasWithTransient(oldStrategy.getReplicationFactor(), newStrategy.getReplicationFactor());
+
+        NetworkTopologyStrategy oldNts = (NetworkTopologyStrategy) oldStrategy;
+        NetworkTopologyStrategy newNts = (NetworkTopologyStrategy) newStrategy;
+        for (String dc : oldNts.getDatacenters())
+        {
+            if (changesFullReplicasWithTransient(oldNts.getReplicationFactor(dc), newNts.getReplicationFactor(dc)))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean changesFullReplicasWithTransient(ReplicationFactor oldRF, ReplicationFactor newRF)
+    {
+        if (!oldRF.hasTransientReplicas() || newRF.fullReplicas == oldRF.fullReplicas)
+            return false;
+
+        // The same replicas can have fewer full ones. If their number changes too, the racks can turn a transient
+        // replica into a full one.
+        return newRF.fullReplicas > oldRF.fullReplicas || newRF.allReplicas != oldRF.allReplicas;
     }
 
     @Override
@@ -210,11 +255,10 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
                     throw new ConfigurationException("Cannot use transient replication on keyspaces using secondary indexes");
         }
 
-        //This is true right now because the transition from transient -> full lacks the pending state
-        //necessary for correctness. What would happen if we allowed this is that we would attempt
-        //to read from a transient replica as if it were a full replica.
+        //validateFullReplicas refuses the unsafe changes. This check stays because all nodes have to accept the same
+        //statements from the metadata log.
         if (oldFull > newFull && oldTrans > 0)
-            throw new ConfigurationException("Can't add full replicas if there are any transient replicas. You must first remove all transient replicas, then change the # of full replicas, then add back the transient replicas");
+            throw new ConfigurationException("Can't remove full replicas if there are any transient replicas. You must first remove all transient replicas, then change the # of full replicas, then add back the transient replicas");
 
         //Don't increase transient replication factor by more than one at a time if changing number of replicas
         //Just like with changing full replicas it's not safe to do this as you could read from too many replicas
