@@ -330,6 +330,10 @@ Upgrading
     - nodetool import refuses a source directory that is the data directory of a table or an index of the node, because it
       would take the live SSTables of that table. Import from a copy of a snapshot or a backup instead. To load new
       SSTables from the data directory of the table itself, use nodetool refresh.
+    - An IN restriction on a partition key column with a storage-attached index, in a query that doesn't restrict the
+      whole partition key (e.g. WHERE pk1 IN (0, 2) ALLOW FILTERING for PRIMARY KEY ((pk1, pk2))), is accepted and
+      served by the index instead of being refused with "Select on indexed columns and with IN clause for the
+      PRIMARY KEY are not supported".
 
 4.0.20
 ======
