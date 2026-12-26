@@ -140,6 +140,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -181,6 +182,12 @@ public class StorageAttachedIndex implements Index
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index on the blob values of column %s while there are nodes on a messaging " +
     "version below DS 22 (5.0.10): nodes %s don't support it";
+    public static final String COMPRESSION_OPTION_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index with the compression option on column %s while there are nodes on a " +
+    "messaging version below DS 23, because nodes %s do not support it";
+    public static final String COMPRESSION_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
+    "Cannot create a storage-attached index with the compression option while storage_compatibility_mode is %s; " +
+    "set storage_compatibility_mode to UPGRADING or NONE";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -414,6 +421,7 @@ public class StorageAttachedIndex implements Index
                                                                      IndexWriterConfig.SIMILARITY_FUNCTION,
                                                                      IndexWriterConfig.SOURCE_MODEL,
                                                                      IndexWriterConfig.OPTIMIZE_FOR,
+                                                                     IndexWriterConfig.COMPRESSION,
                                                                      LuceneAnalyzer.INDEX_ANALYZER,
                                                                      LuceneAnalyzer.QUERY_ANALYZER,
                                                                      AnalyzerEqOperatorSupport.OPTION);
@@ -506,17 +514,29 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects the creation of an index on blob values (CASSANDRA-20012), on a blob column or on the elements, keys,
-     * values or entries of a non-frozen collection of blobs, while some node of the cluster may not be able to build
-     * it: only DataStax nodes on messaging version DS 22 or later support them (see {@link DataStaxFeatureSupport}).
-     * Frozen ({@code FULL}) indexes of blobs aren't affected. Only checked when the index is created, so that an
-     * existing index doesn't block other schema changes.
+     * Rejects the creation of an index on blob values (CASSANDRA-20012) or with the {@code compression} option while
+     * some node of the cluster may not be able to build it (see {@link DataStaxFeatureSupport}), or when creating an
+     * index with {@code compression} in a compatibility mode that still allows rolling back to an earlier release.
+     * Frozen ({@code FULL}) indexes of blobs aren't affected by the blob check. Only checked when the index is created,
+     * so that an existing index doesn't block other schema changes.
      */
     public static void validateSupportedByAllNodes(TableMetadata table, IndexMetadata index)
     {
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-        if (target == null || !indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right)))
+        if (target == null)
             return;
+
+        boolean hasBlobTerms = indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right));
+        boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
+        if (!hasBlobTerms && !hasCompression)
+            return;
+
+        if (hasCompression)
+        {
+            StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+            if (mode.isBefore(5) || mode == StorageCompatibilityMode.CASSANDRA_5)
+                throw new InvalidRequestException(String.format(COMPRESSION_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE, mode));
+        }
 
         if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
@@ -533,9 +553,20 @@ public class StorageAttachedIndex implements Index
         }
         Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
                                                               peers);
-        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax22OrLater);
-        if (!unsupported.isEmpty())
-            throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+
+        if (hasBlobTerms)
+        {
+            Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax22OrLater);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+        }
+
+        if (hasCompression)
+        {
+            Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax23OrLater);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(COMPRESSION_OPTION_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+        }
     }
 
     /**

@@ -18,19 +18,25 @@
 package org.apache.cassandra.index.sai.disk.v1;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.VectorType;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorSourceModel;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.utils.JsonUtils;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_SEARCH_MAX_TOP_K;
 
@@ -55,6 +61,11 @@ public class IndexWriterConfig
     public static final String SIMILARITY_FUNCTION = "similarity_function";
     public static final String SOURCE_MODEL = "source_model";
     public static final String OPTIMIZE_FOR = "optimize_for"; // unused, retained for compatibility w/ old schemas
+    public static final String COMPRESSION = "compression";
+
+    public static final int DEFAULT_COMPRESSION_CHUNK_LENGTH_IN_KB = 4;
+    public static final int MAX_COMPRESSION_CHUNK_LENGTH_IN_KB = 32;
+    public static final double DEFAULT_COMPRESSION_MIN_SAVING = 0.125;
 
     public static final int MAXIMUM_MAXIMUM_NODE_CONNECTIONS = 512;
     public static final int MAXIMUM_CONSTRUCTION_BEAM_WIDTH = 3200;
@@ -105,6 +116,8 @@ public class IndexWriterConfig
     private final boolean enableHierarchy; // defaults to false
     private final Quantization quantizationType; // defaults to PQ
     private final Integer quantizedBytes; // PQ code bytes; see getPreferredCompression
+    @Nullable
+    private final CompressionParams compression;
 
     /** How an index quantizes its vectors on disk, set with the {@code quantization} index option. */
     public enum Quantization
@@ -167,6 +180,24 @@ public class IndexWriterConfig
                              Quantization quantization,
                              Integer quantizedBytes)
     {
+        this(indexName, bkdPostingsSkip, bkdPostingsMinLeaves, maximumNodeConnections, constructionBeamWidth,
+             similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes, null);
+    }
+
+    public IndexWriterConfig(String indexName,
+                             int bkdPostingsSkip,
+                             int bkdPostingsMinLeaves,
+                             int maximumNodeConnections,
+                             int constructionBeamWidth,
+                             VectorSimilarityFunction similarityFunction,
+                             VectorSourceModel sourceModel,
+                             Float neighborhoodOverflow,
+                             Float alpha,
+                             boolean enableHierarchy,
+                             Quantization quantization,
+                             Integer quantizedBytes,
+                             @Nullable CompressionParams compression)
+    {
         this.indexName = indexName;
         this.bkdPostingsSkip = bkdPostingsSkip;
         this.bkdPostingsMinLeaves = bkdPostingsMinLeaves;
@@ -179,6 +210,7 @@ public class IndexWriterConfig
         this.enableHierarchy = enableHierarchy;
         this.quantizationType = quantization;
         this.quantizedBytes = quantizedBytes;
+        this.compression = compression;
     }
 
     public String getIndexName()
@@ -248,6 +280,20 @@ public class IndexWriterConfig
     }
 
     /**
+     * Returns the compression parameters for a flush or compaction segment, or {@code null} when compression is disabled.
+     */
+    @Nullable
+    public CompressionParams compressionFor(String keyspace, boolean isFlush)
+    {
+        if (compression == null)
+            return null;
+        CompressionParams chosen = isFlush ? compression.forFlush(keyspace) : compression.forCompaction(keyspace);
+        if (!chosen.isEnabled() || chosen.getSstableCompressor().encryptionOnly() != null)
+            return null;
+        return chosen.withChunksOf(compression);
+    }
+
+    /**
      * The PQ compression of vectors of {@code dimension} dimensions: {@code quantized_bytes} code bytes if set, else
      * the source model's size.
      */
@@ -284,6 +330,7 @@ public class IndexWriterConfig
         boolean enableHierarchy = DEFAULT_ENABLE_HIERARCHY;
         Quantization quantization = DEFAULT_QUANTIZATION;
         Integer quantizedBytes = null;
+        CompressionParams compression = parseCompression(options, type, indexName);
 
         // the BKD options below skip the vector option checks
         if (!type.isVector() && (options.get(QUANTIZATION) != null || options.get(QUANTIZED_BYTES) != null))
@@ -448,7 +495,63 @@ public class IndexWriterConfig
             quantizedBytes = quantizationOption(options, QUANTIZED_BYTES, Quantization.PQ, quantization, 1, ((VectorType<?>) type).dimension, indexName);
         }
 
-        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes);
+        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes, compression);
+    }
+
+    @Nullable
+    private static CompressionParams parseCompression(Map<String, String> options, AbstractType<?> type, String indexName)
+    {
+        String option = options.get(COMPRESSION);
+        if (option == null)
+            return null;
+        if (type.isVector())
+            throw new InvalidRequestException(String.format("CQL type %s cannot have compression options%s",
+                                                            type.asCQL3Type(), forIndex(indexName)));
+
+        Map<String, String> tableOptions = parseCompressionJson(option);
+        try
+        {
+            if (!tableOptions.isEmpty() && CompressionParams.isEnabled(tableOptions))
+            {
+                if (CompressionParams.isEncrypting(tableOptions))
+                    throw new InvalidRequestException("SAI block compression cannot use an encrypting compressor because postings and incompressible blocks are stored uncompressed");
+                tableOptions.putIfAbsent(CompressionParams.CHUNK_LENGTH_IN_KB, Integer.toString(DEFAULT_COMPRESSION_CHUNK_LENGTH_IN_KB));
+                tableOptions.putIfAbsent(CompressionParams.MIN_COMPRESS_RATIO, Double.toString(1.0 / (1.0 - DEFAULT_COMPRESSION_MIN_SAVING)));
+            }
+
+            CompressionParams params = CompressionParams.fromMap(tableOptions);
+            if (!params.isEnabled())
+                return null;
+            if (params.getSstableCompressor().encryptionOnly() != null)
+                throw new InvalidRequestException("SAI block compression cannot use an encrypting compressor because postings and incompressible blocks are stored uncompressed");
+            if (params.chunkLength() > MAX_COMPRESSION_CHUNK_LENGTH_IN_KB * 1024)
+                throw new InvalidRequestException(CompressionParams.CHUNK_LENGTH_IN_KB + " of a SAI index cannot be greater than " + MAX_COMPRESSION_CHUNK_LENGTH_IN_KB);
+            return params;
+        }
+        catch (ConfigurationException e)
+        {
+            throw new InvalidRequestException(e.getMessage(), e);
+        }
+    }
+
+    private static Map<String, String> parseCompressionJson(String option)
+    {
+        Map<String, String> result = new HashMap<>();
+        try
+        {
+            Map<String, Object> json = JsonUtils.fromJsonMap(option);
+            if (json != null && !json.containsValue(null))
+            {
+                for (Map.Entry<String, Object> entry : json.entrySet())
+                    result.put(entry.getKey(), entry.getValue().toString());
+                return result;
+            }
+        }
+        catch (MarshalException e)
+        {
+            // treated the same as a null map
+        }
+        throw new InvalidRequestException("The option " + COMPRESSION + " is not a JSON object with non-null values: " + option);
     }
 
     /**
@@ -523,7 +626,7 @@ public class IndexWriterConfig
     @Override
     public String toString()
     {
-        return String.format("IndexWriterConfig{%s=%d, %s=%d, %s=%d, %s=%d, %s=%s, %s=%s, %s=%f, %s=%f, %s=%b, %s=%s, %s=%s}",
+        return String.format("IndexWriterConfig{%s=%d, %s=%d, %s=%d, %s=%d, %s=%s, %s=%s, %s=%f, %s=%f, %s=%b, %s=%s, %s=%s, %s=%s}",
                              POSTING_LIST_LVL_SKIP_OPTION, bkdPostingsSkip,
                              POSTING_LIST_LVL_MIN_LEAVES, bkdPostingsMinLeaves,
                              MAXIMUM_NODE_CONNECTIONS, maximumNodeConnections,
@@ -534,6 +637,7 @@ public class IndexWriterConfig
                              ALPHA, alpha,
                              ENABLE_HIERARCHY, enableHierarchy,
                              QUANTIZATION, quantizationType,
-                             QUANTIZED_BYTES, quantizedBytes);
+                             QUANTIZED_BYTES, quantizedBytes,
+                             COMPRESSION, compression);
     }
 }

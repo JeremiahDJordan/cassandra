@@ -455,6 +455,22 @@ public final class CompressionParams
                                      minCompressRatio, otherOptions);
     }
 
+    /** These parameters with the chunk length and {@link #MIN_COMPRESS_RATIO} of others. */
+    public CompressionParams withChunksOf(CompressionParams others)
+    {
+        return new CompressionParams(sstableCompressor, others.chunkLength, others.maxCompressedLength,
+                                     others.minCompressRatio, otherOptions);
+    }
+
+    /**
+     * Checks whether the options specify an encrypting compressor without instantiating it.
+     */
+    public static boolean isEncrypting(Map<String, String> options)
+    {
+        Class<? extends ICompressor> compressor = parseCompressorClass(options.get(CLASS));
+        return compressor != null && Encryptor.class.isAssignableFrom(compressor);
+    }
+
     /** These parameters without {@link #MIN_COMPRESS_RATIO}: for big {@code m*}, whose readers decompress all. */
     public CompressionParams withEveryChunkCompressed()
     {

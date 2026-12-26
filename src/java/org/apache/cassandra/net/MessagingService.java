@@ -404,6 +404,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the given messaging version is {@link #VERSION_DS_23} or a later DataStax version.
+     */
+    public static boolean isDataStax23OrLater(int version)
+    {
+        return version >= VERSION_DS_23 && isDataStax50OrLater(version);
+    }
+
+    /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages and
      * serializes everything else as {@link #VERSION_DS_21}. So data that is written for storage, and the checks that
