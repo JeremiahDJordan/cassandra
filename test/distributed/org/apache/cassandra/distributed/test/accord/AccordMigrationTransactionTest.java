@@ -45,7 +45,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 /**
- * Transactions that read a table while it migrates to Accord.
+ * Transactions that read a table while it migrates to Accord. Node 1 coordinates them and doesn't have the latest value.
  */
 public class AccordMigrationTransactionTest extends AccordTestBase
 {
@@ -72,7 +72,7 @@ public class AccordMigrationTransactionTest extends AccordTestBase
     @Test
     public void testReadsWaitForEarlierTransaction() throws Exception
     {
-        createTable();
+        createTables();
         repair();
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try
@@ -107,16 +107,74 @@ public class AccordMigrationTransactionTest extends AccordTestBase
         }
     }
 
-    private void createTable()
+    @Test
+    public void testCondition() throws Exception
+    {
+        createTables();
+        repair();
+        writeOnNodes2And3();
+        executeConditionally();
+        assertRows(read(qualifiedAccordTableName, 1), row(2));
+    }
+
+    @Test
+    public void testIncrement() throws Exception
+    {
+        createTables();
+        repair();
+        writeOnNodes2And3();
+        execute("UPDATE " + qualifiedAccordTableName + " SET v += 10 WHERE k = 1;");
+        assertRows(read(qualifiedAccordTableName, 1), row(12));
+    }
+
+    @Test
+    public void testSeveralKeysAndTables() throws Exception
+    {
+        createTables();
+        repair();
+        writeOnNodes2And3();
+        Object[][] result = execute("LET a = (SELECT v FROM " + qualifiedAccordTableName + " WHERE k = 1);\n" +
+                                    "LET b = (SELECT * FROM " + qualifiedAccordTableName + " WHERE k = 2);\n" +
+                                    "LET c = (SELECT v FROM " + qualifiedRegularTableName + " WHERE k = 1);\n" +
+                                    "SELECT a.v, b.v, c.v;\n" +
+                                    "UPDATE " + qualifiedAccordTableName + " SET v += 10 WHERE k = 1;\n" +
+                                    "UPDATE " + qualifiedRegularTableName + " SET v = b.v WHERE k = 2;");
+        assertRows(result, row(2, 2, 1));
+        assertRows(read(qualifiedAccordTableName, 1), row(12));
+        assertRows(read(qualifiedRegularTableName, 2), row(2));
+    }
+
+    private void createTables()
     {
         SHARED_CLUSTER.schemaChange("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int)");
-        SHARED_CLUSTER.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v) VALUES (1, 1)", ConsistencyLevel.ALL);
+        SHARED_CLUSTER.schemaChange("CREATE TABLE " + qualifiedRegularTableName + " (k int PRIMARY KEY, v int) WITH transactional_mode='full'");
+        for (int k = 1; k <= 2; k++)
+        {
+            SHARED_CLUSTER.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v) VALUES (?, 1)", ConsistencyLevel.ALL, k);
+            SHARED_CLUSTER.coordinator(1).execute("INSERT INTO " + qualifiedRegularTableName + " (k, v) VALUES (?, 1)", ConsistencyLevel.ALL, k);
+        }
         SHARED_CLUSTER.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " WITH transactional_mode='full'");
     }
 
     private void repair()
     {
         SHARED_CLUSTER.get(1).nodetoolResult("repair", "-full", "-skip-paxos", "-skip-accord", KEYSPACE, accordTableName).asserts().success();
+    }
+
+    // as after a Paxos commit at QUORUM
+    private void writeOnNodes2And3()
+    {
+        for (int node = 2; node <= 3; node++)
+            for (int k = 1; k <= 2; k++)
+                SHARED_CLUSTER.get(node).executeInternal("UPDATE " + qualifiedAccordTableName + " SET v = 2 WHERE k = ?", k);
+    }
+
+    private void executeConditionally()
+    {
+        execute("LET r = (SELECT v FROM " + qualifiedAccordTableName + " WHERE k = 1);\n" +
+                "IF r.v = 1 THEN\n" +
+                "  UPDATE " + qualifiedAccordTableName + " SET v = 3 WHERE k = 1;\n" +
+                "END IF");
     }
 
     private static boolean isForWrite(int node, IMessage message)
@@ -130,5 +188,10 @@ public class AccordMigrationTransactionTest extends AccordTestBase
     private static Object[][] execute(String statements)
     {
         return SHARED_CLUSTER.coordinator(1).execute("BEGIN TRANSACTION\n" + statements + "\nCOMMIT TRANSACTION", ConsistencyLevel.QUORUM);
+    }
+
+    private static Object[][] read(String table, int k)
+    {
+        return SHARED_CLUSTER.coordinator(2).execute("SELECT v FROM " + table + " WHERE k = ?", ConsistencyLevel.SERIAL, k);
     }
 }
