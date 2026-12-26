@@ -192,7 +192,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
     protected void verifyStorageAttachedIndexes()
     {
-        if (realm == null || isOffline)
+        if (realm == null || isOffline || !options.verifyAttachedIndexes)
             return;
 
         try

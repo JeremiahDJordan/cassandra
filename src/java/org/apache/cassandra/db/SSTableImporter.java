@@ -33,15 +33,14 @@ import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
-import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentDiscovery;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -55,15 +54,13 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.IndexMetadata;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Refs;
+import org.apache.lucene.index.CorruptIndexException;
 
 public class SSTableImporter
 {
@@ -129,53 +126,10 @@ public class SSTableImporter
                             abortIfDraining();
 
                             if (options.failOnMissingIndex)
-                            {
-                                Index.Group saiIndexGroup = cfs.indexManager.getIndexGroup(StorageAttachedIndexGroup.GROUP_KEY);
-                                if (saiIndexGroup != null)
-                                {
-                                    String keyspace = cfs.getKeyspaceName();
-                                    String table = cfs.getTableName();
-
-                                    SSTableReader reader = SSTableReader.openForBatch(cfs, descriptor, entry.getValue(), cfs.metadata);
-                                    StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-                                    if (group == null)
-                                        throw new IllegalStateException(String.format("Missing SAI index group to import for SSTable %s on %s.%s",
-                                                                                      descriptor.toString(),
-                                                                                      keyspace,
-                                                                                      table));
-
-                                    IndexDescriptor indexDescriptor = group.descriptorFor(reader);
-                                    if (!indexDescriptor.perSSTableComponents().isComplete())
-                                        throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
-                                                                                      descriptor.toString(),
-                                                                                      keyspace,
-                                                                                      table));
-
-                                    for (Index index : saiIndexGroup.getIndexes())
-                                    {
-                                        TableMetadata tableMetadata = cfs.metadata();
-                                        IndexMetadata indexMetadata = index.getIndexMetadata();
-                                        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, indexMetadata);
-                                        IndexContext indexContext = new IndexContext(tableMetadata.keyspace,
-                                                                                     tableMetadata.name,
-                                                                                     tableMetadata.id,
-                                                                                     tableMetadata.partitionKeyType,
-                                                                                     tableMetadata.comparator,
-                                                                                     target.left,
-                                                                                     target.right,
-                                                                                     indexMetadata,
-                                                                                     cfs);
-                                        if (!indexDescriptor.perIndexComponents(indexContext).isComplete())
-                                            throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
-                                                                                          index.getIndexMetadata().name,
-                                                                                          keyspace,
-                                                                                          table));
-                                    }
-                                }
-                            }
+                                requireAttachedIndexes(descriptor, entry.getValue());
 
                             if (options.verifySSTables || options.verifyTokens)
-                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify, options.validateIndexChecksum);
                         }
                         catch (Throwable t)
                         {
@@ -465,17 +419,19 @@ public class SSTableImporter
      * @param verifyTokens to verify that the tokens are owned by the current node
      * @param verifySSTables to verify the sstables given. If this is false a "quick" verification will be run, just deserializing metadata
      * @param extendedVerify to validate the values in the sstables
+     * @param validateIndexChecksum to compare the checksums of the storage-attached indexes
      */
-    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, boolean verifyTokens, boolean verifySSTables, boolean extendedVerify)
+    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, boolean verifyTokens, boolean verifySSTables, boolean extendedVerify, boolean validateIndexChecksum)
     {
         SSTableReader reader = null;
         try
         {
-            reader = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            reader = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
             IVerifier.Options verifierOptions = IVerifier.options()
                                                          .extendedVerification(extendedVerify)
                                                          .checkOwnsTokens(verifyTokens)
                                                          .quick(!verifySSTables)
+                                                         .verifyAttachedIndexes(false)
                                                          .invokeDiskFailurePolicy(false)
                                                          .mutateRepairStatus(false).build();
 
@@ -483,6 +439,7 @@ public class SSTableImporter
             {
                 verifier.verify();
             }
+            verifyAttachedIndexes(reader, validateIndexChecksum);
         }
         catch (Throwable t)
         {
@@ -493,6 +450,91 @@ public class SSTableImporter
             if (reader != null)
                 reader.selfRef().release();
         }
+    }
+
+    /**
+     * Throws an exception if the sstable lacks files of a storage-attached index.
+     */
+    private void requireAttachedIndexes(Descriptor descriptor, Set<Component> components)
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        if (group == null)
+            return;
+
+        SSTableReader reader = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
+        try
+        {
+            IndexDescriptor indexDescriptor = loadIndexDescriptor(reader, group);
+            if (!indexDescriptor.perSSTableComponents().isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                              descriptor, cfs.getKeyspaceName(), cfs.getTableName()));
+
+            for (StorageAttachedIndex index : group.getIndexes())
+            {
+                if (!indexDescriptor.perIndexComponents(index.getIndexContext()).isComplete())
+                    throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                                  index.getIndexMetadata().name, cfs.getKeyspaceName(), cfs.getTableName()));
+            }
+        }
+        finally
+        {
+            reader.selfRef().release();
+        }
+    }
+
+    /**
+     * Throws an exception if the files of a storage-attached index are damaged, or if missing ones can't be built, and
+     * changes none of them. Missing ones are built when the sstable is in the data directory.
+     */
+    private void verifyAttachedIndexes(SSTableReader reader, boolean validateChecksum) throws CorruptIndexException
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        if (group == null || group.getIndexes().isEmpty())
+            return;
+
+        IndexDescriptor descriptor = loadIndexDescriptor(reader, group);
+        IndexComponents.ForRead perSSTable = descriptor.perSSTableComponents();
+        if (perSSTable.isComplete())
+        {
+            if (perSSTable.isEmpty())
+                throw new CorruptIndexException("Missing SAI components of all indexes", reader.getFilename());
+            verifyComponents(perSSTable, validateChecksum);
+        }
+
+        for (StorageAttachedIndex index : group.getIndexes())
+        {
+            IndexContext context = index.getIndexContext();
+            IndexComponents.ForRead perIndex = descriptor.perIndexComponents(context);
+            if (perSSTable.isComplete() && perIndex.isComplete())
+                verifyComponents(perIndex, validateChecksum);
+            else if (!descriptor.versionForNewComponents().canWrite(context))
+                throw new IllegalStateException(String.format("SSTable %s has SAI components of version %s, in which the index %s can't be built",
+                                                              reader.getFilename(), descriptor.versionForNewComponents(), context.getIndexName()));
+        }
+    }
+
+    private static void verifyComponents(IndexComponents.ForRead components, boolean validateChecksum) throws CorruptIndexException
+    {
+        if (components.isEmpty())
+            return;
+
+        if (!components.isValid(validateChecksum))
+            throw new CorruptIndexException("Damaged SAI components of " + (components.context() == null ? "all indexes" : "index " + components.context().getIndexName()),
+                                            components.descriptor().toString());
+
+        // when an index is opened, the checksum of this one is always compared
+        components.onDiskFormat().validateIndexComponent(components.get(components.metadataComponent()), true);
+    }
+
+    /**
+     * That of the group would stay in memory, and be used for another import of the same files.
+     */
+    private IndexDescriptor loadIndexDescriptor(SSTableReader reader, StorageAttachedIndexGroup group)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : group.getIndexes())
+            contexts.add(index.getIndexContext());
+        return IndexDescriptor.load(reader, contexts, () -> StorageAttachedIndexGroup.versionForNewSSTables(cfs));
     }
 
     /**
