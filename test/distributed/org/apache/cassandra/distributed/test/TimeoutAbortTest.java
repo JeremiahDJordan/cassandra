@@ -111,6 +111,23 @@ public class TimeoutAbortTest extends TestBaseImpl
     }
 
     @Test
+    public void localRangeReadTimeoutTest() throws IOException
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 20);
+             Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("read_request_timeout", "500ms").set("range_request_timeout", "60s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, primary key (id, ck))"));
+            for (int i = 0; i < 100; i++)
+                cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck) values (1, ?)"), ConsistencyLevel.ALL, i);
+
+            // takes at least 2 seconds
+            assertEquals(100, cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl"), ConsistencyLevel.ALL).length);
+        }
+    }
+
+    @Test
     public void saiTimeoutTest() throws IOException
     {
         try (Cluster cluster = init(Cluster.build(1)

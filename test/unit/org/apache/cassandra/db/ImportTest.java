@@ -48,6 +48,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.RowCacheKey;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -72,6 +73,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -80,6 +82,9 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMKiller;
+import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -417,6 +422,31 @@ public class ImportTest extends CQLTester
             assertEquals(0, sstable.getSSTableLevel());
     }
 
+
+    /**
+     * A legacy index gets the imported rows of a partition that was in the row cache.
+     */
+    @Test
+    public void importIndexesCachedPartitionTest() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        cfs.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(true).build());
+
+        assertRows(execute("SELECT ck FROM %s WHERE v = 1"), row(1));
+        CacheService.instance.invalidateRowCache();
+    }
 
     @Test
     public void importClearRepairedTest() throws Throwable
@@ -772,6 +802,62 @@ public class ImportTest extends CQLTester
         }
     }
 
+    /**
+     * The next update of a counter adds to the imported value of this node.
+     */
+    @Test
+    public void testImportCounterCacheInvalidation() throws Throwable
+    {
+        String table = createTable("create table %s (id int primary key, c counter)");
+        execute("update %s set c = c + 1 where id = 0");
+
+        createTable("create table %s (id int primary key, c counter)");
+        execute("update %s set c = c + 10 where id = 0");
+        flush();
+        ColumnFamilyStore source = getCurrentColumnFamilyStore();
+        Set<SSTableReader> sstables = source.getLiveSSTables();
+        source.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        ColumnFamilyStore cfs = getColumnFamilyStore(KEYSPACE, table);
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).build());
+        assertRows(execute(String.format("select c from %s.%s where id = 0", KEYSPACE, table)), row(10L));
+
+        execute(String.format("update %s.%s set c = c + 1 where id = 0", KEYSPACE, table));
+        assertRows(execute(String.format("select c from %s.%s where id = 0", KEYSPACE, table)), row(11L));
+    }
+
+    @Test
+    public void testImportCacheInvalidationIfIndexFails() throws Throwable
+    {
+        createTable("create table %s (pk int, ck int, v int, primary key (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + RowCacheCQLTest.FailingIndex.class.getName() + '\'');
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        execute("insert into %s (pk, ck, v) values (0, 0, 0)");
+        flush();
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        getCurrentColumnFamilyStore().clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+
+        execute("insert into %s (pk, ck, v) values (0, 1, 1)");
+        assertRows(execute("select ck from %s where pk = 0"), row(1));
+
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(true).build();
+        SSTableImporter importer = new SSTableImporter(getCurrentColumnFamilyStore());
+        RowCacheCQLTest.FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(() -> importer.importNewSSTables(options)).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            RowCacheCQLTest.FailingIndex.shouldFail = false;
+        }
+
+        assertRows(execute("select ck from %s where pk = 0"), row(0), row(1));
+        CacheService.instance.invalidateRowCache();
+    }
+
     @Test
     public void testImportCacheEnabledWithoutSrcDir() throws Throwable
     {
@@ -848,6 +934,102 @@ public class ImportTest extends CQLTester
         for (File f : sstableToCorrupt.descriptor.directory.tryList()) // clean up the corrupt files which truncate does not handle
             f.tryDelete();
 
+    }
+
+    @Test
+    public void testImportOtherPartitioner() throws Throwable
+    {
+        testImportOtherPartitioner(true);
+    }
+
+    @Test
+    public void testImportOtherPartitionerWithoutVerification() throws Throwable
+    {
+        testImportOtherPartitioner(false);
+    }
+
+    /**
+     * An sstable with another partitioner than the table, here one of a legacy index, isn't imported, and doesn't stop
+     * the node.
+     */
+    private void testImportOtherPartitioner(boolean verify) throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        File indexDir = indexCfs.getLiveSSTables().iterator().next().descriptor.directory;
+        Path temp = Files.createTempDirectory("importtest");
+        PathUtils.deleteRecursiveOnExit(temp);
+        Path source = createDirectories(temp.toString(), "ks", "t");
+        for (File file : indexDir.tryList())
+            Files.copy(file.toPath(), source.resolve(file.name()));
+
+        // like the index with one clustering column, because opening the sstable fails earlier otherwise
+        createTable("CREATE TABLE %s (id int, c int, d int, PRIMARY KEY (id, c))");
+        SSTableImporter.Options options = SSTableImporter.Options.options(source.toString()).verifySSTables(verify).verifyTokens(verify).build();
+        Config.DiskFailurePolicy policy = DatabaseDescriptor.getDiskFailurePolicy();
+        KillerForTests killer = new KillerForTests();
+        JVMKiller originalKiller = JVMStabilityInspector.replaceKiller(killer);
+        try
+        {
+            DatabaseDescriptor.setDiskFailurePolicy(Config.DiskFailurePolicy.die);
+            List<String> failedDirectories = new SSTableImporter(getCurrentColumnFamilyStore()).importNewSSTables(options);
+            assertEquals(Collections.singletonList(source.toString()), failedDirectories);
+            assertFalse(killer.wasKilled());
+
+            // the same with nodetool refresh
+            File tableDir = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+            for (File file : indexDir.tryList())
+                Files.copy(file.toPath(), tableDir.toPath().resolve(file.name()));
+            assertThatThrownBy(() -> getCurrentColumnFamilyStore().loadNewSSTables()).hasStackTraceContaining("is not the partitioner");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDiskFailurePolicy(policy);
+            JVMStabilityInspector.replaceKiller(originalKiller);
+        }
+        assertFalse(killer.wasKilled());
+        assertEmpty(execute("SELECT * FROM %s"));
+    }
+
+    /**
+     * The data directories of tables and indexes can't be imported, but snapshots can.
+     */
+    @Test
+    public void testImportFromDataDirectory() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore source = getCurrentColumnFamilyStore();
+        SSTableReader sstable = source.getLiveSSTables().iterator().next();
+        SSTableReader indexSSTable = source.indexManager.getAllIndexColumnFamilyStores().iterator().next().getLiveSSTables().iterator().next();
+        SnapshotManager.instance.takeSnapshot("import", source.getKeyspaceTableName());
+        Path temp = Files.createTempDirectory("importtest");
+        PathUtils.deleteRecursiveOnExit(temp);
+        Path link = temp.resolve("link");
+        Files.createSymbolicLink(link, sstable.descriptor.directory.toPath());
+
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        SSTableImporter importer = new SSTableImporter(getCurrentColumnFamilyStore());
+        String ownDirectory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables().toString();
+        for (String directory : new String[]{ sstable.descriptor.directory.toString(), link.toString(), indexSSTable.descriptor.directory.toString(), ownDirectory })
+        {
+            SSTableImporter.Options options = SSTableImporter.Options.options(directory).build();
+            assertThatThrownBy(() -> importer.importNewSSTables(options)).hasMessageContaining("it is the data directory of");
+        }
+        SSTableImporter.Options ownOptions = SSTableImporter.Options.options(ownDirectory).build();
+        assertThatThrownBy(() -> importer.importNewSSTables(ownOptions)).hasMessageContaining("Use nodetool refresh");
+        assertTrue(sstable.descriptor.fileFor(Components.DATA).exists());
+        assertTrue(indexSSTable.descriptor.fileFor(Components.DATA).exists());
+        assertEmpty(execute("SELECT * FROM %s"));
+
+        File snapshot = Directories.getSnapshotDirectory(sstable.descriptor, "import");
+        importer.importNewSSTables(SSTableImporter.Options.options(snapshot.toString()).copyData(true).build());
+        assertRows(execute("SELECT * FROM %s"), row(0, 0));
     }
 
     /**

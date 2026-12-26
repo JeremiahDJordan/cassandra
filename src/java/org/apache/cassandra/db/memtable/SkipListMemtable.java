@@ -213,6 +213,7 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
             updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
         long addedSize = initialSize;
+        // recorded once the update is applied, because the index can fail after that
         BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
             updateMin(minTimestamp, update.stats().minTimestamp);
             liveDataSize.addAndGet(addedSize + applied.dataSize);

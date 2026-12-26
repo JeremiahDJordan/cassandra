@@ -21,7 +21,13 @@ package org.apache.cassandra.tools;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 
+import com.google.common.collect.ImmutableMap;
+
+import org.apache.commons.io.FileUtils;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -31,6 +37,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
@@ -38,6 +45,7 @@ import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.log.SystemKeyspaceStorage;
 import org.apache.cassandra.tcm.transformations.CustomTransformation;
+import org.apache.cassandra.tools.ToolRunner.ToolResult;
 
 import static org.apache.cassandra.db.SystemKeyspace.METADATA_LOG;
 import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
@@ -233,6 +241,30 @@ public class OfflineClusterMetadataDumpIntegrationTest extends OfflineToolUtils
         {
             assertThat(e.epoch.getEpoch()).isLessThanOrEqualTo(5);
         }
+    }
+
+    /**
+     * The tool uses the local system tables of the node itself if they have their own directory
+     */
+    @Test
+    public void testLogOfOwnDataDirectory() throws IOException
+    {
+        storage.append(entry(1));
+        storage.append(entry(2));
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(SYSTEM_KEYSPACE_NAME, METADATA_LOG);
+        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+
+        Path data = Files.createTempDirectory("local_system_data");
+        for (File directory : cfs.getDirectories().getCFDirectories())
+            FileUtils.copyDirectory(directory.toJavaIOFile(), data.resolve(SYSTEM_KEYSPACE_NAME).resolve(directory.name()).toFile());
+
+        Path conf = Files.createTempDirectory("conf");
+        FileUtils.copyDirectory(Path.of("conf").toFile(), conf.toFile());
+        Files.writeString(conf.resolve("cassandra.yaml"), "\nlocal_system_data_file_directory: " + data + '\n', StandardOpenOption.APPEND);
+
+        ToolResult tool = ToolRunner.invoke(ImmutableMap.of("CASSANDRA_CONF", conf.toString()), "tools/bin/offlineclustermetadatadump", "log");
+        tool.assertOnExitCode();
+        assertThat(tool.getStdout()).contains("Epoch{epoch=2}");
     }
 
     /**

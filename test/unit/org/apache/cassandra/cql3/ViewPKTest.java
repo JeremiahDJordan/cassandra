@@ -30,6 +30,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.CacheService;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -434,5 +435,24 @@ public class ViewPKTest extends ViewAbstractTest
         executeNet("UPDATE %s SET v2=? WHERE id1=? AND id2=?", "rab", 0, 1);
         assertRowsNet(executeNet("SELECT * FROM %s"), row(0, 1, null, "rab"));
         assertRowsNet(executeViewNet("SELECT * FROM %s"));
+    }
+
+    /**
+     * A truncate of the table clears the row cache of the view.
+     */
+    @Test
+    public void testTruncateWithRowCache() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE v IS NOT NULL AND pk IS NOT NULL AND ck IS NOT NULL PRIMARY KEY (v, pk, ck) " +
+                   "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        updateView("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 1)");
+        assertRows(executeView("SELECT pk FROM %s WHERE v = 1"), row(0));
+
+        execute("TRUNCATE %s");
+
+        assertEmpty(executeView("SELECT pk FROM %s WHERE v = 1"));
     }
 }

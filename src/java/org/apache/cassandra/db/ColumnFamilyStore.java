@@ -2052,8 +2052,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             }
             finally
             {
-                // Also when the put throws: an index transaction can fail after the memtable applied the update, and
-                // the cached partition would then miss it. Invalidating after a write that wasn't applied is harmless.
+                // also if the put throws, because an index can fail after the memtable applied the update
                 invalidateCachedPartition(key);
             }
             metric.topWritePartitionFrequency.addSample(key.getKey(), 1);
@@ -3485,14 +3484,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                                              "Stopping parent sessions {} due to truncation of tableId=" + metadata.id);
         data.notifyTruncated(replayAfter, noSnapshot, truncatedAt, DatabaseDescriptor.getAutoSnapshotTtl());
 
-        discardSSTables(truncatedAt);
+        try
+        {
+            discardSSTables(truncatedAt);
 
-        indexManager.truncateAllIndexesBlocking(truncatedAt);
-        viewManager.truncateBlocking(replayAfter, truncatedAt);
+            indexManager.truncateAllIndexesBlocking(truncatedAt);
+            viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
-        logger.trace("cleaning out row cache");
-        invalidateCaches();
+            SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
+        }
+        finally
+        {
+            logger.trace("cleaning out row cache");
+            invalidateCaches();
+            for (ColumnFamilyStore viewCfs : viewManager.allViewsCfs())
+                viewCfs.invalidateCaches();
+        }
         return true;
     }
 

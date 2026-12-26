@@ -1756,6 +1756,9 @@ Upgrading
       a refused partition, delete it, run nodetool flush and nodetool garbagecollect on the table (on a table with
       only_purge_repaired_tombstones, garbagecollect only collects repaired sstables), write its rows again, and run
       the rewrite again.
+    - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
+      of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
+      To load new SSTables from the data directory of the table itself, use nodetool refresh.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted

@@ -347,41 +347,45 @@ public class CassandraStreamReceiver implements StreamReceiver
                 finally
                 {
                     addLock.unlock();
+                    // also if the build of an index fails, because the sstables are live then
+                    invalidateCaches(readers);
                 }
                 // An SSTable-attached index created since they were validated or built doesn't cover them.
                 if (added)
                     cfs.indexManager.checkSSTableAttachedIndexesAfterAdding(readers);
-
-                //invalidate row and counter cache
-                if (added && (cfs.isRowCacheEnabled() || cfs.metadata().isCounter()))
-                {
-                    List<Bounds<Token>> boundsToInvalidate = new ArrayList<>(readers.size());
-                    readers.forEach(sstable -> boundsToInvalidate.add(new Bounds<Token>(sstable.getFirst().getToken(), sstable.getLast().getToken())));
-                    Set<Bounds<Token>> nonOverlappingBounds = Bounds.getNonOverlappingBounds(boundsToInvalidate);
-
-                    if (cfs.isRowCacheEnabled())
-                    {
-                        int invalidatedKeys = cfs.invalidateRowCache(nonOverlappingBounds);
-                        if (invalidatedKeys > 0)
-                            logger.debug("[Stream #{}] Invalidated {} row cache entries on table {}.{} after stream " +
-                                         "receive task completed.", session.planId(), invalidatedKeys,
-                                         cfs.getKeyspaceName(), cfs.getTableName());
-                    }
-
-                    if (cfs.metadata().isCounter())
-                    {
-                        int invalidatedKeys = cfs.invalidateCounterCache(nonOverlappingBounds);
-                        if (invalidatedKeys > 0)
-                            logger.debug("[Stream #{}] Invalidated {} counter cache entries on table {}.{} after stream " +
-                                         "receive task completed.", session.planId(), invalidatedKeys,
-                                         cfs.getKeyspaceName(), cfs.getTableName());
-                    }
-                }
             }
         }
 
         if (!added)
             onTruncated();
+    }
+
+    private void invalidateCaches(Collection<SSTableReader> readers)
+    {
+        if (cfs.isRowCacheEnabled() || cfs.metadata().isCounter())
+        {
+            List<Bounds<Token>> boundsToInvalidate = new ArrayList<>(readers.size());
+            readers.forEach(sstable -> boundsToInvalidate.add(new Bounds<Token>(sstable.getFirst().getToken(), sstable.getLast().getToken())));
+            Set<Bounds<Token>> nonOverlappingBounds = Bounds.getNonOverlappingBounds(boundsToInvalidate);
+
+            if (cfs.isRowCacheEnabled())
+            {
+                int invalidatedKeys = cfs.invalidateRowCache(nonOverlappingBounds);
+                if (invalidatedKeys > 0)
+                    logger.debug("[Stream #{}] Invalidated {} row cache entries on table {}.{} after stream " +
+                                 "receive task completed.", session.planId(), invalidatedKeys,
+                                 cfs.getKeyspaceName(), cfs.getTableName());
+            }
+
+            if (cfs.metadata().isCounter())
+            {
+                int invalidatedKeys = cfs.invalidateCounterCache(nonOverlappingBounds);
+                if (invalidatedKeys > 0)
+                    logger.debug("[Stream #{}] Invalidated {} counter cache entries on table {}.{} after stream " +
+                                 "receive task completed.", session.planId(), invalidatedKeys,
+                                 cfs.getKeyspaceName(), cfs.getTableName());
+            }
+        }
     }
 
     /**

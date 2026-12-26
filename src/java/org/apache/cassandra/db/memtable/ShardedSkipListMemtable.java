@@ -436,6 +436,7 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
             }
 
             long addedSize = initialSize;
+            // recorded once the update is applied, because the index can fail after that
             BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
                 updateMin(minTimestamp, update.stats().minTimestamp);
                 liveDataSize.addAndGet(addedSize + applied.dataSize);
