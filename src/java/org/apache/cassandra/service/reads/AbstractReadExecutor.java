@@ -403,6 +403,14 @@ public abstract class AbstractReadExecutor
      */
     public void awaitResponses(boolean logBlockingReadRepairAttempt) throws ReadTimeoutException
     {
+        awaitResponses(logBlockingReadRepairAttempt, true);
+    }
+
+    /**
+     * @param startReadRepair whether to ask for the full data if the digests don't match; there is no result otherwise
+     */
+    public void awaitResponses(boolean logBlockingReadRepairAttempt, boolean startReadRepair) throws ReadTimeoutException
+    {
         try
         {
             handler.awaitResults();
@@ -425,7 +433,7 @@ public abstract class AbstractReadExecutor
         {
             setResult(digestResolver.getData());
         }
-        else
+        else if (startReadRepair)
         {
             Tracing.trace("Digest mismatch: Mismatch for key {}", getKey());
             readRepair.startRepair(digestResolver, this::setResult);
@@ -457,7 +465,7 @@ public abstract class AbstractReadExecutor
         }
     }
 
-    boolean isDone()
+    public boolean isDone()
     {
         return result != null;
     }
