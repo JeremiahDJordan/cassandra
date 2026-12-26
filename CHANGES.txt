@@ -1,4 +1,5 @@
 4.0.22
+ * Invalidate the row cache also if an index fails after sstables are added or discarded (CASSANDRA-XXXXX)
  * Remove a partition from the row cache also if an index fails on the write (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
