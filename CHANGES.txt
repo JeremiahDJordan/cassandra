@@ -1,5 +1,6 @@
 6.0-alpha3
  * Don't write to a hints file any more after a write, sync or close has failed (CASSANDRA-XXXXX)
+ * Pass hints on to the nodes that take over their tokens (CASSANDRA-XXXXX)
  * Don't delete replayed batches whose hints aren't on disk (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
