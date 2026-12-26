@@ -253,6 +253,11 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - A SELECT with a function on several elements of GROUP BY, such as
+      GROUP BY k, floor(c1, 1h), floor(c2, 1h), is refused, because a function is only supported on the last element.
+      Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too
+      many groups if the function returns the same for several of the values, and the right ones otherwise.
+      GROUP BY k, c1, floor(c2, 1h) returns the same groups as before.
 
 5.0.7
 ======
