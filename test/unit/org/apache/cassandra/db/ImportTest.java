@@ -37,6 +37,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.RowCacheKey;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -60,6 +62,9 @@ import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMKiller;
+import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.KillerForTests;
 
 import static org.apache.lucene.codecs.CodecUtil.FOOTER_MAGIC;
 import static org.apache.lucene.codecs.CodecUtil.writeBEInt;
@@ -706,6 +711,64 @@ public class ImportTest extends CQLTester
         for (File f : sstableToCorrupt.descriptor.directory.tryList()) // clean up the corrupt files which truncate does not handle
             f.tryDelete();
 
+    }
+
+    @Test
+    public void testImportOtherPartitioner() throws Throwable
+    {
+        testImportOtherPartitioner(true);
+    }
+
+    @Test
+    public void testImportOtherPartitionerWithoutVerification() throws Throwable
+    {
+        testImportOtherPartitioner(false);
+    }
+
+    /**
+     * An sstable with another partitioner than the table, here one of a legacy index, isn't imported, and doesn't stop
+     * the node.
+     */
+    private void testImportOtherPartitioner(boolean verify) throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        File indexDir = indexCfs.getLiveSSTables().iterator().next().descriptor.directory;
+        Path temp = Files.createTempDirectory("importtest");
+        PathUtils.deleteRecursiveOnExit(temp);
+        Path source = createDirectories(temp.toString(), "ks", "t");
+        for (File file : indexDir.tryList())
+            Files.copy(file.toPath(), source.resolve(file.name()));
+
+        // like the index with one clustering column, because opening the sstable fails earlier otherwise
+        createTable("CREATE TABLE %s (id int, c int, d int, PRIMARY KEY (id, c))");
+        SSTableImporter.Options options = SSTableImporter.Options.options(source.toString()).verifySSTables(verify).verifyTokens(verify).build();
+        Config.DiskFailurePolicy policy = DatabaseDescriptor.getDiskFailurePolicy();
+        KillerForTests killer = new KillerForTests();
+        JVMKiller originalKiller = JVMStabilityInspector.replaceKiller(killer);
+        try
+        {
+            DatabaseDescriptor.setDiskFailurePolicy(Config.DiskFailurePolicy.die);
+            List<String> failedDirectories = new SSTableImporter(getCurrentColumnFamilyStore()).importNewSSTables(options);
+            assertEquals(Collections.singletonList(source.toString()), failedDirectories);
+            assertFalse(killer.wasKilled());
+
+            // the same with nodetool refresh
+            File tableDir = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+            for (File file : indexDir.tryList())
+                Files.copy(file.toPath(), tableDir.toPath().resolve(file.name()));
+            assertThatThrownBy(() -> getCurrentColumnFamilyStore().loadNewSSTables()).hasStackTraceContaining("is not the partitioner");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDiskFailurePolicy(policy);
+            JVMStabilityInspector.replaceKiller(originalKiller);
+        }
+        assertFalse(killer.wasKilled());
+        assertEmpty(execute("SELECT * FROM %s"));
     }
 
     /**
