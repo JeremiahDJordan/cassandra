@@ -235,10 +235,16 @@ with 5 or 6 for the third. Restart one of the nodes if that is possible.
 `--accept-data-loss` marks the node anyway. Such transactions are lost, or
 the remaining replicas can end up with different data.
 
-After an aborted replacement with a replication factor of 2 or 3, the dead
-and the aborted node together can be too many. The abort then fails if it
-can't mark the aborted node, and the next replacement logs an error if the
-dead one has to be marked. Use the option if the command is refused because
+After an aborted replacement with a replication factor of 3, the next one
+needs no response from the dead node either. This can be needed if the
+aborted node already served reads, or if a node of the cluster ran an older
+version when the replacement was started.
+
+With a replication factor of 2, the dead and the aborted node together can be
+too many. The abort then fails if it can't mark the aborted node, and the next
+replacement logs an error if the dead one has to be marked. This also goes for
+marking the dead node with a replication factor of 3. Use the option if the
+command is refused because
 the replicas that are left could miss a transaction. Nothing is lost by it
 if these are the only marked nodes, and the dead one was down before the
 first replacement was started and all the time since. Each transaction then
