@@ -36,6 +36,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
@@ -964,5 +965,25 @@ public class InsertUpdateIfConditionTest extends CQLTester
         assertRows(execute("UPDATE %s SET d = 10s WHERE k = 1 IF d IN (1s, 2s)"), row(true));
 
         assertRows(execute("SELECT * FROM %s WHERE k = 1"), row(1, Duration.from("10s"), 6));
+    }
+
+    @Test
+    public void testAdditionOfOrToNoValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a tinyint, b smallint, c int, d text)");
+        execute("INSERT INTO %s (k, a, b, c, d) VALUES (0, 1, 2, 3, 'a') USING TIMESTAMP 1");
+
+        for (String column : new String[]{ "a", "b", "c", "d" })
+        {
+            assertRows(execute("UPDATE %s SET " + column + " = " + column + " + ? WHERE k = 0 IF EXISTS", unset()), row(true));
+            assertRows(execute("UPDATE %s SET " + column + " = " + column + " + ? WHERE k = 0 IF EXISTS", (Object) null), row(true));
+            assertRows(execute("SELECT writetime(" + column + ") FROM %s"), row(1L));
+        }
+        assertRows(execute("UPDATE %s SET c = c + blobAsInt(0x) WHERE k = 0 IF EXISTS"), row(true));
+        assertRows(execute("SELECT * FROM %s"), row(0, (byte) 1, (short) 2, 3, "a"));
+
+        execute("INSERT INTO %s (k, c) VALUES (1, blobAsInt(0x))");
+        assertRows(execute("UPDATE %s SET c = c + 1 WHERE k = 1 IF EXISTS"), row(true));
+        assertRows(execute("SELECT c FROM %s WHERE k = 1"), row(ByteBufferUtil.EMPTY_BYTE_BUFFER));
     }
 }
