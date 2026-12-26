@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 
@@ -53,6 +54,7 @@ import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.txn.RetryWithNewProtocolResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -171,6 +173,9 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             }
             else
             {
+                // the client isn't told the cause
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, coordinationFailed.getClass().getName(), 1, TimeUnit.MINUTES,
+                                 "Accord request {} failed", txnId, fail);
                 report = bookkeeping.newFailed(txnId, keysOrRanges);
             }
             // this case happens when a non-timeout exception is seen, and we are unable to move forward
