@@ -742,7 +742,7 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
         return hasFifo() ? unsafeQueuedTasks().size() : 0;
     }
 
-    final boolean isLoaded()
+    public final boolean isLoaded()
     {
         return (status & IS_LOADED) != 0;
     }

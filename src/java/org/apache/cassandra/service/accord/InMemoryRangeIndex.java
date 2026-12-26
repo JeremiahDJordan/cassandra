@@ -90,7 +90,7 @@ public class InMemoryRangeIndex extends InMemoryRangeSummaryIndex implements Ran
                 for (TxnId txnId : load)
                 {
                     AccordCacheEntry<TxnId, Command, ?> entry = caches.commands().getUnsafe(txnId);
-                    if (entry == null)
+                    if (entry == null || !entry.isLoaded())
                     {
                         loadFromDisk.add(txnId);
                     }
