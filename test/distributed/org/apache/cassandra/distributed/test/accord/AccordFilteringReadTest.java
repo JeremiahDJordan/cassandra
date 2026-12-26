@@ -1,0 +1,104 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test.accord;
+
+import java.io.IOException;
+
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
+
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+
+/**
+ * Reads of a partition with filters, by Accord.
+ */
+@RequiresClusterMetadataService
+public class AccordFilteringReadTest extends TestBaseImpl
+{
+    private static Cluster cluster;
+
+    @BeforeClass
+    public static void setUpCluster() throws IOException
+    {
+        cluster = init(Cluster.build(3).withConfig(config -> config.set("paxos_variant", "v2")
+                                                                   .set("dynamic_snitch", false)
+                                                                   .with(GOSSIP).with(NETWORK)).start(), 3);
+    }
+
+    @AfterClass
+    public static void closeCluster()
+    {
+        if (cluster != null)
+            cluster.close();
+    }
+
+    /**
+     * Accord reads from a quorum while the table is migrated. Rows of one replica don't match on the other one, so that
+     * the coordinator has to read more rows than the limit.
+     */
+    @Test
+    public void testLimitWithDivergedReplicas()
+    {
+        String table = KEYSPACE + ".limited";
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
+        for (int c = 1; c <= 6; c++)
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (1, ?, 1)", ALL, c);
+        migrateKey("limited");
+        for (int node : new int[]{ 2, 3 })
+        {
+            for (int c : new int[]{ 1, 4 })
+                cluster.get(node).executeInternal("UPDATE " + table + " SET v = 2 WHERE k = 1 AND c = ?", c);
+        }
+
+        String select = "SELECT c FROM " + table + " WHERE k = 1 AND v = 1";
+        assertRows(cluster.coordinator(1).execute(select + " LIMIT 3 ALLOW FILTERING", SERIAL), row(2), row(3), row(5));
+        assertRows(cluster.coordinator(1).execute(select + " ORDER BY c DESC LIMIT 3 ALLOW FILTERING", SERIAL), row(6), row(5), row(3));
+        assertRows(cluster.coordinator(1).executeWithPaging(select + " ALLOW FILTERING", SERIAL, 2), row(2), row(3), row(5), row(6));
+        assertRows(executeTransaction(select + " LIMIT 3 ALLOW FILTERING", SERIAL), row(2), row(3), row(5));
+
+        // the limit per partition applies to the parts together
+        assertRows(cluster.coordinator(1).execute(select + " PER PARTITION LIMIT 2 LIMIT 3 ALLOW FILTERING", SERIAL), row(2), row(3));
+    }
+
+    /**
+     * Migrates a table to Accord up to the point where Accord can read it, and the key 1.
+     */
+    private static void migrateKey(String table)
+    {
+        cluster.schemaChange("ALTER TABLE " + KEYSPACE + '.' + table + " WITH transactional_mode = 'full'");
+        cluster.get(1).nodetoolResult("repair", "-skip-paxos", "-skip-accord", KEYSPACE, table).asserts().success();
+        cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + '.' + table + " WHERE k = 1", SERIAL);
+    }
+
+    private static Object[][] executeTransaction(String select, ConsistencyLevel cl)
+    {
+        return cluster.coordinator(1).execute("BEGIN TRANSACTION " + select + "; COMMIT TRANSACTION", cl);
+    }
+}
