@@ -92,6 +92,10 @@ The `blockdev` setting sets the number of 512 byte sectors to read ahead.
 The argument of 8 above is equivalent to 4KB, or 8 * 512 bytes.
 ====
 
+A btrfs file system has a read ahead setting of its own, and `blockdev` has no
+effect on it. Write the value in KB to `/sys/fs/btrfs/<id>/bdi/read_ahead_kb`
+instead, where `<id>` is the UUID of the file system.
+
 All systems are different, so use these recommendations as a starting point and
 tune, based on your SLA and throughput requirements.
 To understand how read ahead impacts disk resource usage, we recommend carefully

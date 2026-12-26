@@ -180,17 +180,75 @@ public class StartupChecksTest
     @Test
     public void testGetReadAheadKBPath()
     {
-        Path sdaDirectory = StartupChecks.getReadAheadKBPath("/dev/sda12");
-        Assert.assertEquals(Paths.get("/sys/block/sda/queue/read_ahead_kb"), sdaDirectory);
+        Path root = Paths.get("/");
+        Assert.assertEquals(Paths.get("/sys/block/sda/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/sda12"));
+        Assert.assertEquals(Paths.get("/sys/block/scsi/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/scsi1"));
+        Assert.assertEquals(Paths.get("/sys/block/sca/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", "/dev/sca"));
+        Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "ext4", "/invaliddir/xpto"));
+    }
 
-        Path scsiDirectory = StartupChecks.getReadAheadKBPath("/dev/scsi1");
-        Assert.assertEquals(Paths.get("/sys/block/scsi/queue/read_ahead_kb"), scsiDirectory);
+    @Test
+    public void testGetBtrfsReadAheadKBPath() throws Exception
+    {
+        Path root = Files.createTempDirectory("root").toRealPath();
+        try
+        {
+            Path devices = Files.createDirectories(root.resolve("dev/mapper")).getParent();
+            Path device = Files.createFile(devices.resolve("sda1"));
+            Files.createSymbolicLink(devices.resolve("mapper/data"), device);
+            Files.createDirectories(root.resolve("sys/block/sda/queue"));
+            Path fileSystems = Files.createDirectories(root.resolve("sys/fs/btrfs/features")).getParent();
+            Files.createDirectories(fileSystems.resolve("1cd41d89/devices/sdc1"));
+            Files.createDirectories(fileSystems.resolve("59c1d382/devices/sda1"));
+            Files.createDirectories(fileSystems.resolve("59c1d382/devices/sdb1"));
 
-        Path dirWithoutNumbers = StartupChecks.getReadAheadKBPath("/dev/sca");
-        Assert.assertEquals(Paths.get("/sys/block/sca/queue/read_ahead_kb"), dirWithoutNumbers);
+            Path setting = fileSystems.resolve("59c1d382/bdi/read_ahead_kb");
+            Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", device.toString()));
+            Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/mapper/data"));
+            // the setting of the device, which has both
+            Assert.assertEquals(root.resolve("sys/block/sda/queue/read_ahead_kb"), StartupChecks.getReadAheadKBPath(root, "ext4", device.toString()));
 
-        Path invalidDir = StartupChecks.getReadAheadKBPath("/invaliddir/xpto");
-        Assert.assertNull(invalidDir);
+            // not in the container
+            Assert.assertEquals(setting, StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/sdb1"));
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/mapper/sdb1"));
+
+            // names that aren't those of the kernel
+            Files.createFile(devices.resolve("mapper/sdb1"));
+            Files.createSymbolicLink(devices.resolve("mapper/outside"), Files.createFile(root.resolve("sda1")));
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/mapper/sdb1"));
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/mapper/outside"));
+
+            Files.createFile(devices.resolve("sda2"));
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "btrfs", devices + "/sda2"));
+            new File(root.resolve("sys/fs")).deleteRecursive();
+            Assert.assertNull(StartupChecks.getReadAheadKBPath(root, "btrfs", device.toString()));
+        }
+        finally
+        {
+            new File(root).deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testGetReadAheadKBPathOfOtherMounts() throws Exception
+    {
+        Path root = Files.createTempDirectory("root").toRealPath();
+        try
+        {
+            Files.createDirectories(root.resolve("dev/sda1"));
+            Files.createFile(root.resolve("sda1"));
+            Files.createDirectories(root.resolve("sys/block/sda/queue"));
+            Files.createDirectories(root.resolve("sys/fs/btrfs/59c1d382/devices/sda1"));
+            for (String type : new String[]{ "btrfs", "ext4" })
+            {
+                for (String mounted : new String[]{ "/", "tank/sda1", "server:/export/sda1", "sda1", root + "/sda1", root + "/dev", root + "/dev/.", root + "/dev/..", "tank\0", "" })
+                    Assert.assertNull(mounted, StartupChecks.getReadAheadKBPath(root, type, mounted));
+            }
+        }
+        finally
+        {
+            new File(root).deleteRecursive();
+        }
     }
 
     @Test
