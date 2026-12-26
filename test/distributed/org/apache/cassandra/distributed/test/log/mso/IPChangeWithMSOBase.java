@@ -72,6 +72,7 @@ public class IPChangeWithMSOBase extends TestBaseImpl
                 cluster.get(i).shutdown().get();
                 IInstanceConfig nodeConfig = cluster.newInstanceConfig();
                 nodeConfig.set("data_file_directories", cluster.get(i).config().get("data_file_directories"));
+                nodeConfig.set("accord.journal_directory", cluster.get(i).config().get("accord.journal_directory"));
                 cluster.bootstrap(nodeConfig, AbstractCluster.CURRENT_VERSION).startup();
             }
 

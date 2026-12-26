@@ -215,6 +215,17 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A node that has run Accord before no longer starts if its Accord journal is missing from accord.journal_directory,
+      for instance because a disk isn't mounted. Until now it started without its votes, so acknowledged writes could be
+      missing in reads. If the journal can't be restored, start the node once with accord.journal.replay set to
+      REBOOTSTRAP_INCOMPLETE, so that it rebuilds its Accord state from the other replicas. This needs a quorum of each
+      range without this node, so both others with a replication factor of 3. If a keyspace with Accord tables has a
+      replication factor of 1 or 2, this can't work, and the start waits for ever. Remove the setting once the node has
+      finished starting, otherwise it does this at each start. If all replicas have lost their journals, for instance in
+      a cluster that was restored from snapshots, which don't contain it, stop all clients and start all nodes once with
+      accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP instead. Check the directory before the
+      first start with this version, as a missing journal is only noticed then if a part of it had already been
+      compacted.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
