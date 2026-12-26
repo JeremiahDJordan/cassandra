@@ -647,7 +647,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             return null;
 
         ReadQuery retry = getReadQuery(options, state, query.columnFilter(), rowFilter, query.limits(),
-                                       query.nowInSec(), IndexRegistry.obtain(table), PotentialTxnConflicts.DISALLOW);
+                                       query.nowInSec(), IndexRegistry.obtain(table), PotentialTxnConflicts.DISALLOW, false);
         rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(retry));
         return retry;
     }
@@ -746,6 +746,41 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                               AggregationSpecification aggregationSpec,
                               PotentialTxnConflicts potentialTxnConflicts)
     {
+        return getQuery(options, state, columnFilter, nowInSec, userLimit, perPartitionLimit, userOffset, aggregationSpec, potentialTxnConflicts, false);
+    }
+
+    /**
+     * The read of a transaction, which Accord executes by partition key whatever its filter
+     */
+    ReadQuery getQueryForTransaction(QueryOptions options)
+    {
+        // While the table is migrated, Accord reads from a quorum whatever the consistency level is
+        if (table.params.transactionalMigrationFrom.isMigrating())
+            options = QueryOptions.withConsistencyLevel(options, options.getSerialConsistency());
+
+        return getQuery(options,
+                        ClientState.forInternalCalls(),
+                        selection.newSelectors(options).getColumnFilter(),
+                        0,
+                        getLimit(options),
+                        getPerPartitionLimit(options),
+                        getOffset(options),
+                        getAggregationSpec(options),
+                        PotentialTxnConflicts.DISALLOW,
+                        true);
+    }
+
+    private ReadQuery getQuery(QueryOptions options,
+                               ClientState state,
+                               ColumnFilter columnFilter,
+                               long nowInSec,
+                               int userLimit,
+                               int perPartitionLimit,
+                               int userOffset,
+                               AggregationSpecification aggregationSpec,
+                               PotentialTxnConflicts potentialTxnConflicts,
+                               boolean readsByPartitionKey)
+    {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
         checkUnavailableAnalyzers(rowFilter, indexRegistry);
@@ -759,7 +794,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                 && !options.getConsistency().isSerialConsistency()
                                 ? rowFilter.withoutReconciliation()
                                 : rowFilter;
-        ReadQuery query = getReadQuery(options, state, columnFilter, queryFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
+        ReadQuery query = getReadQuery(options, state, columnFilter, queryFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts, readsByPartitionKey);
 
         // Whether the read uses an index is decided from its index query plan rather than from the restrictions, which
         // don't say whether an index serves the restrictions nested in disjunctions: it doesn't serve those with a
@@ -799,7 +834,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 else if (rowFilter.needsReconciliation())
                 {
                     rowFilter = rowFilter.withoutReconciliation();
-                    query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
+                    query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts, readsByPartitionKey);
                 }
             }
 
@@ -812,7 +847,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         else if (queryFilter != rowFilter && !query.isEmpty())
         {
             // an ordering that no index serves isn't top-K, so the read keeps the filter of its consistency level
-            query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts);
+            query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts, readsByPartitionKey);
         }
 
         // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
@@ -1343,7 +1378,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
     private ReadQuery getReadQuery(QueryOptions options, ClientState state, ColumnFilter columnFilter,
                                    RowFilter rowFilter, DataLimits limit, long nowInSec,
-                                   IndexRegistry indexRegistry, PotentialTxnConflicts potentialTxnConflicts)
+                                   IndexRegistry indexRegistry, PotentialTxnConflicts potentialTxnConflicts,
+                                   boolean readsByPartitionKey)
     {
         if (rowFilter.isUnsatisfiable())
             return ReadQuery.empty(table, limit);
@@ -1357,7 +1393,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // one replica when the digests match. Whether the replicas use an index is decided from the commands, whose
         // index plan covers nested expressions. Reads of several partitions stay single-partition reads, which don't
         // compare digests when their replicas may return candidate rows (see ReadCommand#returnsCandidateRows).
-        if (rowFilter.isStrict())
+        if (rowFilter.isStrict() || readsByPartitionKey)
             return getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
 
         ReadQuery sliceQuery = getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
@@ -1474,7 +1510,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         ClientState state = ClientState.forInternalCalls();
         ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
         RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
-        return getReadQuery(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec, IndexRegistry.EMPTY, PotentialTxnConflicts.DISALLOW);
+        return getReadQuery(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec, IndexRegistry.EMPTY, PotentialTxnConflicts.DISALLOW, false);
     }
 
     /**

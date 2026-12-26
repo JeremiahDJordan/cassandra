@@ -487,6 +487,8 @@ Upgrading
       the Accord state at once.
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
+    - A SELECT in a transaction that doesn't restrict the whole partition key is refused when the transaction is prepared.
+      It failed at the execution before.
     - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
       -Dcassandra.unsafe_boot_with_clustermetadata), Accord doesn't follow later changes of the schema and the
       topology until its state is removed on all nodes. Before that, topology changes and some schema changes are
