@@ -47,6 +47,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
+import org.apache.cassandra.journal.Params;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
@@ -1341,5 +1342,39 @@ public class DatabaseDescriptorTest
         assertThatThrownBy(() -> DatabaseDescriptor.setCmsReconfigurationWaitTimeout(0))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("cms_reconfiguration_wait_timeout must be positive");
+    }
+
+    @Test
+    public void testAccordJournalGroupFlushPeriod()
+    {
+        DurationSpec.IntMillisecondsBound tenMillis = new DurationSpec.IntMillisecondsBound("10ms");
+
+        Config conf = accordJournalGroupConfig();
+        conf.commitlog_sync_group_window = tenMillis;
+        DatabaseDescriptor.applyAccordJournalFlushPeriod(conf);
+        assertEquals(tenMillis, conf.accord.journal.flushPeriod);
+
+        conf = accordJournalGroupConfig();
+        conf.accord.journal.flushPeriod = tenMillis;
+        DatabaseDescriptor.applyAccordJournalFlushPeriod(conf);
+        assertEquals(tenMillis, conf.accord.journal.flushPeriod);
+
+        Config neither = accordJournalGroupConfig();
+        assertThatThrownBy(() -> DatabaseDescriptor.applyAccordJournalFlushPeriod(neither)).isInstanceOf(ConfigurationException.class)
+                                                                                         .hasMessageContaining("accord.journal.flush_period or commitlog_sync_group_window");
+
+        Config zero = accordJournalGroupConfig();
+        zero.commitlog_sync_group_window = tenMillis;
+        zero.accord.journal.flushPeriod = new DurationSpec.IntMillisecondsBound("0ms");
+        assertThatThrownBy(() -> DatabaseDescriptor.applyAccordJournalFlushPeriod(zero)).isInstanceOf(ConfigurationException.class);
+    }
+
+    private static Config accordJournalGroupConfig()
+    {
+        Config conf = new Config();
+        conf.commitlog_sync_period = new DurationSpec.IntMillisecondsBound("10s");
+        conf.accord.enabled = true;
+        conf.accord.journal.flushMode = Params.FlushMode.GROUP;
+        return conf;
     }
 }
