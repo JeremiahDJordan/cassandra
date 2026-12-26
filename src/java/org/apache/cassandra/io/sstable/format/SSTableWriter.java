@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.io.sstable.format;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.*;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -344,12 +347,32 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         FileUtils.renameWithOutConfirm(tmpdesc.filenameFor(Component.SUMMARY), newdesc.filenameFor(Component.SUMMARY));
     }
 
+    /**
+     * The copy can be for another table than the one that the sstable was written for.
+     */
+    private static void clearCommitLogIntervals(Descriptor descriptor)
+    {
+        if (!new File(descriptor.filenameFor(Component.STATS)).exists())
+            return;
+
+        try
+        {
+            descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
     {
         for (Component component : Sets.difference(components, Sets.newHashSet(Component.DATA, Component.SUMMARY)))
         {
             FileUtils.copyWithConfirm(tmpdesc.filenameFor(component), newdesc.filenameFor(component));
         }
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.copyWithConfirm(tmpdesc.filenameFor(Component.DATA), newdesc.filenameFor(Component.DATA));
@@ -364,6 +387,8 @@ public abstract class SSTableWriter extends SSTable implements Transactional
         {
             FileUtils.createHardLinkWithConfirm(tmpdesc.filenameFor(component), newdesc.filenameFor(component));
         }
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.createHardLinkWithConfirm(tmpdesc.filenameFor(Component.DATA), newdesc.filenameFor(Component.DATA));

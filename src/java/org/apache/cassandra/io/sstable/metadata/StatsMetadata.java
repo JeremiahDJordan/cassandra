@@ -175,6 +175,31 @@ public class StatsMetadata extends MetadataComponent
                                  isTransient);
     }
 
+    public StatsMetadata clearCommitLogIntervals()
+    {
+        return new StatsMetadata(estimatedPartitionSize,
+                                 estimatedCellPerPartitionCount,
+                                 IntervalSet.empty(),
+                                 minTimestamp,
+                                 maxTimestamp,
+                                 minLocalDeletionTime,
+                                 maxLocalDeletionTime,
+                                 minTTL,
+                                 maxTTL,
+                                 compressionRatio,
+                                 estimatedTombstoneDropTime,
+                                 sstableLevel,
+                                 minClusteringValues,
+                                 maxClusteringValues,
+                                 hasLegacyCounterShards,
+                                 repairedAt,
+                                 totalColumnsSet,
+                                 totalRows,
+                                 originatingHostId,
+                                 pendingRepair,
+                                 isTransient);
+    }
+
     public StatsMetadata mutateRepairedMetadata(long newRepairedAt, UUID newPendingRepair, boolean newIsTransient)
     {
         return new StatsMetadata(estimatedPartitionSize,
