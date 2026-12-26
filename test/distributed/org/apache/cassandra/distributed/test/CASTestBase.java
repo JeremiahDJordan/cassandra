@@ -34,6 +34,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstance;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.gms.ApplicationState;
@@ -47,7 +48,9 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.paxos.PaxosRepair;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
@@ -93,6 +96,18 @@ public abstract class CASTestBase extends TestBaseImpl
             }
         });
         filter.off();
+    }
+
+    static void promiseNewerBallot(IInvokableInstance instance, String tableName, int pk)
+    {
+        instance.runOnInstance(() -> {
+            TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata.get();
+            DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+            try (PaxosState state = PaxosState.get(key, metadata))
+            {
+                state.promiseIfNewer(Paxos.newBallot(state.currentSnapshot().promised, SERIAL), true);
+            }
+        });
     }
 
     static int pk(Cluster cluster, int lb, int ub)
