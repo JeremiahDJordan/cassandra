@@ -708,6 +708,14 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 // JOINED appears before BOOTSTRAPPING & BOOT_REPLACE so we can fall
                 // through when we start as REGISTERED/LEFT and complete a full startup
                 logger.info("{}", StorageService.Mode.NORMAL);
+
+                // the node is only LEAVING after the first step
+                MultiStepOperation<?> inProgress = metadata.inProgressSequences.get(self);
+                if (inProgress != null && InProgressSequences.isLeave(inProgress))
+                {
+                    logger.info("The decommission of this node has not finished, resume with `nodetool decommission` or abort with `nodetool abortdecommission`");
+                    StorageService.instance.markDecommissionFailed();
+                }
                 break;
             case BOOTSTRAPPING:
             case BOOT_REPLACING:
