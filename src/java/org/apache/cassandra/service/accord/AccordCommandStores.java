@@ -300,14 +300,14 @@ public class AccordCommandStores extends CommandStores implements CacheSize, Shu
         return true;
     }
 
-    public AsyncChain<Boolean> saveState(Descriptor descriptor)
+    public AsyncChain<Boolean> saveState(Descriptor descriptor, boolean isFlushed)
     {
         saveDirectory().createDirectoriesIfNotExists();
         List<AsyncChain<Boolean>> chains = new ArrayList<>();
         for (ShardHolder shard : current())
         {
             AccordCommandStore commandStore = (AccordCommandStore)shard.store;
-            chains.add(commandStore.saveState(descriptor));
+            chains.add(commandStore.saveState(descriptor, isFlushed));
         }
         return AsyncChains.reduce(chains, Boolean::logicalAnd, true);
     }

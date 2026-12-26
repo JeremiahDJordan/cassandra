@@ -950,7 +950,7 @@ public class AccordCommandStore extends CommandStore
         return null;
     }
 
-    AsyncChain<Boolean> saveState(Descriptor descriptor)
+    AsyncChain<Boolean> saveState(Descriptor descriptor, boolean isFlushed)
     {
         return chain((Unterminatable)() -> "Save State", safeStore -> {
             // our listeners or progress log can lack what it would have registered, and only a replay registers it again
@@ -967,6 +967,9 @@ public class AccordCommandStore extends CommandStore
                 }
                 return false;
             }
+
+            if (!isFlushed)
+                return false;
 
             // the next start only applies it if it replays the journal from before the transaction
             TxnId stuck = findStuckApply();
