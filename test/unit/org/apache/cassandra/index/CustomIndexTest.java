@@ -22,12 +22,14 @@ package org.apache.cassandra.index;
 
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -42,13 +44,17 @@ import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
@@ -775,6 +781,27 @@ public class CustomIndexTest extends CQLTester
     }
 
     @Test
+    public void testFailing2iFlushWaitsForTableFlush() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, value int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.CustomIndexTest$BrokenCustom2IWithSlowTableFlush'");
+        execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 0, 0);
+
+        try
+        {
+            getCurrentColumnFamilyStore().forceBlockingFlush();
+            fail("Exception should have been propagated");
+        }
+        catch (Throwable t)
+        {
+            assertTrue(t.getMessage().contains("Broken2I"));
+        }
+
+        BrokenCustom2IWithSlowTableFlush index = (BrokenCustom2IWithSlowTableFlush) getCurrentColumnFamilyStore().indexManager.listIndexes().iterator().next();
+        assertTrue("The writers were aborted while the table was still being flushed", index.partitionWritten);
+    }
+
+    @Test
     public void indexBuildingPagesLargePartitions() throws Throwable
     {
         createTable("CREATE TABLE %s(k int, c int, v int, PRIMARY KEY(k,c))");
@@ -978,6 +1005,53 @@ public class CustomIndexTest extends CQLTester
         public Callable<?> getBlockingFlushTask()
         {
             throw new RuntimeException("Broken2I");
+        }
+    }
+
+    /**
+     * An index that fails to flush while a partition of the table is being written
+     */
+    public static class BrokenCustom2IWithSlowTableFlush extends BrokenCustom2I
+    {
+        private final CountDownLatch partitionStarted = new CountDownLatch(1);
+        private volatile boolean partitionWritten;
+
+        public BrokenCustom2IWithSlowTableFlush(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Callable<?> getBlockingFlushTask()
+        {
+            Uninterruptibles.awaitUninterruptibly(partitionStarted, 1, TimeUnit.MINUTES);
+            return super.getBlockingFlushTask();
+        }
+
+        @Override
+        public SSTableFlushObserver getFlushObserver(Descriptor descriptor, OperationType opType)
+        {
+            return new SSTableFlushObserver()
+            {
+                public void begin()
+                {
+                }
+
+                public void startPartition(DecoratedKey key, long indexPosition)
+                {
+                    partitionStarted.countDown();
+                    Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+                }
+
+                public void nextUnfilteredCluster(Unfiltered unfilteredCluster)
+                {
+                    partitionWritten = true;
+                }
+
+                public void complete()
+                {
+                }
+            };
         }
     }
 
