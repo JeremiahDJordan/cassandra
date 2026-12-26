@@ -819,6 +819,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     // ClusterMetadata is null on startup when there are local reads from system tables before it's initialized
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, @Nullable ClusterMetadata cm)
     {
+        return executeLocally(executionController, cm, true);
+    }
+
+    /**
+     * @param failOnTombstones whether the read fails at the tombstone failure threshold. If not, it only warns.
+     */
+    public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, @Nullable ClusterMetadata cm, boolean failOnTombstones)
+    {
         long startTimeNanos = nanoTime();
 
         COMMAND.set(this);
@@ -879,7 +887,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 iterator = maybeRecordPurgeableTombstones(iterator, cfs);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos, failOnTombstones);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -1047,7 +1055,7 @@ public abstract class ReadCommand extends AbstractReadQuery
      * Wraps the provided iterator so that metrics on what is scanned by the command are recorded.
      * This also log warning/trow TombstoneOverwhelmingException if appropriate.
      */
-    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos)
+    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos, boolean failOnTombstones)
     {
         class MetricRecording extends Transformation<UnfilteredRowIterator>
         {
@@ -1062,7 +1070,7 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             private Threshold.GuardedCounter createTombstoneCounter()
             {
-                Threshold guardrail = shouldRespectTombstoneThresholds()
+                Threshold guardrail = shouldRespectTombstoneThresholds() && failOnTombstones
                                                 ? Guardrails.scannedTombstones
                                                 : Threshold.NEVER_TRIGGERED;
                 return guardrail.newCounter(() -> ReadCommand.this.toCQLString(Redaction.REDACT), false, null);
@@ -1164,7 +1172,10 @@ public abstract class ReadCommand extends AbstractReadQuery
                 metric.totalRowsRead.inc(liveRows);
 
                 metric.incLiveRows(liveRows);
-                metric.incTombstones(tombstones.get(), tombstones.checkAndTriggerWarning());
+                boolean warnOnly = !failOnTombstones && shouldRespectTombstoneThresholds() && Guardrails.scannedTombstones.triggersOn(tombstones.get(), null);
+                metric.incTombstones(tombstones.get(), warnOnly || tombstones.checkAndTriggerWarning());
+                if (warnOnly)
+                    logger.warn("Read {} live rows and {} tombstones for query {}", liveRows, tombstones.get(), ReadCommand.this.toCQLString(Redaction.REDACT));
 
                 Tracing.trace("Read {} live rows and {} tombstone ones", liveRows, tombstones.get());
             }

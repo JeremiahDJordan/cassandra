@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.function.Supplier;
@@ -45,6 +46,7 @@ import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.repair.CassandraKeyspaceRepairManager;
+import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.db.view.ViewManager;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.exceptions.InternalRequestExecutionException;
@@ -71,6 +73,7 @@ import org.apache.cassandra.service.ReplicaWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -701,9 +704,17 @@ public class Keyspace
                     catch (Throwable t)
                     {
                         JVMStabilityInspector.inspectThrowable(t);
-                        logger.error(String.format("Unknown exception caught while attempting to update MaterializedView! %s",
-                                                   upd.metadata().toString()), t);
-                        throw t;
+                        if (writeOptions == WriteOptions.FOR_ACCORD_APPLY)
+                        {
+                            // Nothing else can execute on the key before the write is applied
+                            logSkippedViewUpdate(upd, t);
+                        }
+                        else
+                        {
+                            logger.error(String.format("Unknown exception caught while attempting to update MaterializedView! %s",
+                                                       upd.metadata().toString()), t);
+                            throw t;
+                        }
                     }
                 }
 
@@ -748,6 +759,22 @@ public class Keyspace
         if (future != null)
             future.setFailure(exception);
         throw exception;
+    }
+
+    private void logSkippedViewUpdate(PartitionUpdate update, Throwable t)
+    {
+        TableMetadata table = update.metadata();
+        List<String> views = new ArrayList<>();
+        for (View view : viewManager.forTable(table))
+            views.add(view.name);
+
+        NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, "skipped view update " + table.id, 1, TimeUnit.MINUTES,
+                         "Applying a transaction to {} with token {} without updating its materialized views {}, as that failed. " +
+                         "Rows of these views can be missing or outdated on this node or on another replica of the views. If other " +
+                         "replicas have the right rows, run nodetool repair --full for the views on all nodes, within their " +
+                         "gc_grace_seconds. Otherwise drop the views and create them again. " +
+                         "This is logged at most once per minute for a table.",
+                         table, update.partitionKey().getToken(), views, t);
     }
 
     public AbstractReplicationStrategy getReplicationStrategy()

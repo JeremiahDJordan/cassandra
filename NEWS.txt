@@ -1094,6 +1094,11 @@ Upgrading
     - A counter update that isn't coordinated by one of its replicas fails if its result doesn't reach the consistency
       level. Before, the client was told that it had succeeded. As with any counter update that fails, it may have been
       counted, so repeating it can count it twice.
+    - If a materialized view can't be updated for a write to a table that uses Accord, the write is applied to the table
+      without the view. Rows of the view can then be missing or outdated on one of its replicas, which can be another
+      node. The node logs this as an error with the names of the table and its views. If other replicas have the right
+      rows, run nodetool repair --full for the views on all nodes, within their gc_grace_seconds, otherwise drop them and
+      create them again. A repair of the table doesn't help. Tables that don't use Accord still refuse the write.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)
