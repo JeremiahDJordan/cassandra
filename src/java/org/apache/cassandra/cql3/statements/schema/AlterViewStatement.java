@@ -27,6 +27,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -55,6 +56,7 @@ public final class AlterViewStatement extends AlterSchemaStatement
     public void validate(ClientState state)
     {
         super.validate(state);
+        attrs.validateForView();
 
         // save the query state to use it for guardrails validation in #apply
         this.state = state;
@@ -104,7 +106,11 @@ public final class AlterViewStatement extends AlterSchemaStatement
                       "must be set to zero, see CASSANDRA-12868 for more information");
         }
 
-        ViewMetadata newView = view.copy(view.metadata.withSwapped(params));
+        TableMetadata.Builder builder = view.metadata.unbuild().params(params);
+        // An older statement in the metadata log that only set the mode changed the view then, and so its epoch
+        if (attrs.setsTransactionalMode())
+            builder.epoch(metadata.nextEpoch());
+        ViewMetadata newView = view.copy(builder.build());
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.withSwapped(newView)));
     }
 
