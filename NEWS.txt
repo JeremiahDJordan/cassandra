@@ -188,6 +188,13 @@ Upgrading
       replication factor of 1, and of 3 if another replica is marked stale. The new option --skip-accord-wait leaves
       without waiting and without these checks, and transactions on the keys that the node owned can time out
       afterwards. Once the node has left, it marks itself stale.
+    - nodetool move waits in the same way before its first step if it returns a range to a node that lost it shortly
+      before, for example through an earlier move. It then fails if any replica of a table that uses Accord transactions
+      is down or goes down meanwhile, also one that doesn't replicate this range. Before, it kept waiting if the replica
+      replicated this range, and went on otherwise. If there are such tables, every move also fails if Accord has not
+      caught up with the cluster metadata within accord.expire_epoch_wait, or if a node that is up doesn't confirm which
+      epochs are retired. It can then be resumed with nodetool move --resume or aborted with nodetool abortmove. A
+      replica that will not return can be marked with nodetool accord mark_stale, but not with a replication factor of 2.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
