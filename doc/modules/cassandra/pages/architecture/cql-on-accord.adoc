@@ -258,7 +258,9 @@ Accord timestamp once a range starts migration, but will fall back to
 server timestamp when migrating away from Accord. For normal CQL operations,
 `USING TIMESTAMP` is supported and will cause the data to use the user
 timestamp instead of the Accord one, though this breaks linearizability
-and should be avoided when possible.
+and should be avoided when possible. If the user timestamp is ahead of
+the servers' clock, updates of the same cell that are executed before that time
+are reported as applied, but the cell with the later timestamp is kept.
 
 For BATCH operations, timestamp handling is more complex: if the batch
 uses `USING TIMESTAMP`, the user timestamp will be used. If all mutations
