@@ -202,12 +202,15 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         // is visible, for the reads that purge the tombstones older than it
         if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
             updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
-        updateMin(minTimestamp, update.stats().minTimestamp);
-        liveDataSize.addAndGet(initialSize + updater.dataSize);
-        columnsCollector.update(update.columns());
-        statsCollector.update(update.stats());
-        currentOperations.addAndGet(update.operationCount());
+        long addedSize = initialSize;
+        // recorded once the update is applied, because the index can fail after that
+        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
+            updateMin(minTimestamp, update.stats().minTimestamp);
+            liveDataSize.addAndGet(addedSize + applied.dataSize);
+            columnsCollector.update(update.columns());
+            statsCollector.update(update.stats());
+            currentOperations.addAndGet(update.operationCount());
+        });
         return updater.colUpdateTimeDelta;
     }
 
