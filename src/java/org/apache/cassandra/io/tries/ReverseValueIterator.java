@@ -129,7 +129,7 @@ public class ReverseValueIterator<Concrete extends ReverseValueIterator<Concrete
             prev = new IterationPosition(position, childIndex, limitByte, prev);
             if (collector != null)
                 collector.add(s);
-            go(transition(childIndex)); // childIndex is positive, this transition must exist
+            goToChild(transition(childIndex)); // childIndex is positive, this transition must exist
         }
 
         // The end was followed to its last byte: this node is the entry equal to it, if it has a payload.
@@ -223,7 +223,7 @@ public class ReverseValueIterator<Concrete extends ReverseValueIterator<Concrete
             child = transition(childIdx);
             if (child != NONE)
             {
-                go(child);
+                goToChild(child);
 
                 stack.childIndex = childIdx;
 
