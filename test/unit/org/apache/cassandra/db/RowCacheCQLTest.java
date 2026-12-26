@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -348,9 +349,35 @@ public class RowCacheCQLTest extends CQLTester
         }
     }
 
+    /**
+     * A truncate that fails because of an index clears the cache.
+     */
+    @Test
+    public void testIndexFailureOnTruncate()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        flush();
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(() -> getCurrentColumnFamilyStore().truncateBlocking()).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            FailingIndex.shouldFail = false;
+        }
+
+        assertEmpty(execute("SELECT ck FROM %s WHERE pk = 0"));
+    }
+
     public static class FailingIndex extends StubIndex
     {
-        static volatile boolean shouldFail;
+        public static volatile boolean shouldFail;
 
         public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
         {
@@ -373,6 +400,30 @@ public class RowCacheCQLTest extends CQLTester
                     if (shouldFail)
                         throw new RuntimeException("Index failure");
                 }
+            };
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+
+        @Override
+        public IndexBuildingSupport getBuildTaskSupport()
+        {
+            if (shouldFail)
+                throw new RuntimeException("Index failure");
+            return super.getBuildTaskSupport();
+        }
+
+        @Override
+        public Callable<?> getTruncateTask(long truncatedAt)
+        {
+            return () -> {
+                if (shouldFail)
+                    throw new RuntimeException("Index failure");
+                return null;
             };
         }
     }
