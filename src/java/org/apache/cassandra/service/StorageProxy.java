@@ -3571,6 +3571,47 @@ public class StorageProxy implements StorageProxyMBean
                                                QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        AbstractReadExecutor[] reads = executeReads(commands, consistencyLevel, coordinator, requestTime, readTracker);
+
+        // if we didn't do a read repair, return the contents of the data response, if we did do a read
+        // repair, merge the full data reads
+        List<PartitionIterator> results = new ArrayList<>(reads.length);
+        List<ReadRepair<?, ?>> repairs = new ArrayList<>(reads.length);
+        for (AbstractReadExecutor read : reads)
+        {
+            results.add(read.getResult());
+            repairs.add(read.getReadRepair());
+        }
+
+        // if we did a read repair, assemble repair mutation and block on them
+        return concatAndBlockOnRepair(results, repairs);
+    }
+
+    /**
+     * Same as {@link #fetchRows}, but with a result for each command
+     */
+    public static List<PartitionIterator> fetchRowsSeparately(List<SinglePartitionReadCommand> commands,
+                                                              ConsistencyLevel consistencyLevel,
+                                                              ReadCoordinator coordinator,
+                                                              Dispatcher.RequestTime requestTime,
+                                                              QueryInfoTracker.ReadTracker readTracker)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        AbstractReadExecutor[] reads = executeReads(commands, consistencyLevel, coordinator, requestTime, readTracker);
+
+        List<PartitionIterator> results = new ArrayList<>(reads.length);
+        for (AbstractReadExecutor read : reads)
+            results.add(concatAndBlockOnRepair(Collections.singletonList(read.getResult()), Collections.singletonList(read.getReadRepair())));
+        return results;
+    }
+
+    private static AbstractReadExecutor[] executeReads(List<SinglePartitionReadCommand> commands,
+                                                       ConsistencyLevel consistencyLevel,
+                                                       ReadCoordinator coordinator,
+                                                       Dispatcher.RequestTime requestTime,
+                                                       QueryInfoTracker.ReadTracker readTracker)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
         int cmdCount = commands.size();
 
         AbstractReadExecutor[] reads = new AbstractReadExecutor[cmdCount];
@@ -3625,18 +3666,7 @@ public class StorageProxy implements StorageProxyMBean
             reads[i].awaitReadRepair();
         }
 
-        // if we didn't do a read repair, return the contents of the data response, if we did do a read
-        // repair, merge the full data reads
-        List<PartitionIterator> results = new ArrayList<>(cmdCount);
-        List<ReadRepair<?, ?>> repairs = new ArrayList<>(cmdCount);
-        for (int i=0; i<cmdCount; i++)
-        {
-            results.add(reads[i].getResult());
-            repairs.add(reads[i].getReadRepair());
-        }
-
-        // if we did a read repair, assemble repair mutation and block on them
-        return concatAndBlockOnRepair(results, repairs);
+        return reads;
     }
 
     public static class LocalReadRunnable extends DroppableRunnable implements RunnableDebuggableTask
