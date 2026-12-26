@@ -128,12 +128,15 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     /**
-     * @param replayCommitLog runs before messaging starts if the node has its own cluster metadata, otherwise at the
-     *                        end, when it has got the metadata from its peers
+     * The commit log is replayed before messaging starts if the node has its own cluster metadata. A new node replays it at
+     * the end, when it has got the metadata from its peers, and for a start from gossip see
+     * {@link #initializeFromGossip(Function, Runnable, Runnable)}.
+     *
+     * @param prepareReplay runs right before the replay of the commit log
      */
     public static void initialize(Set<InetAddressAndPort> seeds,
                                   Function<Processor, Processor> wrapProcessor,
-                                  Runnable replayCommitLog,
+                                  Runnable prepareReplay,
                                   Runnable initMessaging) throws InterruptedException, ExecutionException, IOException, StartupException
     {
         StartupMode mode = StartupMode.get(seeds);
@@ -142,7 +145,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         if (hasMetadata)
             CC4UpgradeNodesPersistence.archiveIfDue();
         Runnable replayAndInitMessaging = () -> {
-            replayCommitLog.run();
+            prepareReplay.run();
+            CassandraDaemon.replayCommitLog();
             initMessaging.run();
         };
         switch (mode)
@@ -243,7 +247,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 break;
             case UPGRADE:
                 logger.info("Initializing from gossip");
-                initializeFromGossip(wrapProcessor, initMessaging);
+                initializeFromGossip(wrapProcessor, prepareReplay, initMessaging);
                 break;
             case BOOT_WITH_CLUSTERMETADATA:
                 String fileName = CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.getString();
@@ -251,8 +255,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 reinitializeWithClusterMetadata(fileName, wrapProcessor, replayAndInitMessaging);
                 break;
         }
-        if (!hasMetadata)
-            replayCommitLog.run();
+        if (mode == StartupMode.VOTE)
+        {
+            prepareReplay.run();
+            CassandraDaemon.replayCommitLog();
+        }
     }
 
     /**
@@ -700,8 +707,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * service after replay. Otherwise, once admitted the node writes its record and gossip generation and
      * sets the cluster metadata, whose tokens give the disk boundaries the replayed tables are flushed at. The peers keep
      * the gossip states they showed.
+     * <p>
+     * Messaging starts before the replay here, but the node ignores the requests of its peers until its cluster metadata is
+     * set. By then the replayed mutations are applied and the uncommitted Paxos state is rebuilt from them.
      */
-    public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
+    public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable prepareReplay, Runnable initMessaging) throws StartupException
     {
         ClusterMetadata emptyFromSystemTables = emptyWithSchemaFromSystemTables();
         LocalLog.LogSpec logSpec = LocalLog.logSpec()
@@ -725,6 +735,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
         Set<InetAddressAndPort> storedPeers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
         Admission.Admitted beforeReplay = Admission.admit(admission, local);
+        // only for an admitted node, as a refused one is started again
+        prepareReplay.run();
+        CassandraDaemon.beforeCommitLogReplay();
         AtomicReference<Admission.Admitted> catchUp = new AtomicReference<>();
         // Normally the replay flush uses the ring's disk boundaries. An ignored node only learns its
         // tokens after this flush, when it can fetch the initialized directory.
@@ -750,6 +763,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     if (admitted.decision.outcome != StartupAdmission.Outcome.CATCH_UP)
                         DatabaseDescriptor.getStartupChecksConfiguration().verifyLocation();
                     CC4UpgradeNodesPersistence.archiveIfDue();
+                    CassandraDaemon.afterCommitLogReplay();
                     if (admitted.decision.outcome == StartupAdmission.Outcome.CATCH_UP)
                         catchUp.set(admitted);
                     else

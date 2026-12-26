@@ -307,10 +307,7 @@ public class CassandraDaemon
             disableAutoCompaction(Schema.instance.localKeyspaces().names());
             Startup.initialize(DatabaseDescriptor.getSeeds(),
                                p -> p,
-                               () -> {
-                                   snapshotSystemKeyspaces();
-                                   replayCommitLog();
-                               },
+                               this::snapshotSystemKeyspaces,
                                () -> MessagingService.instance().waitUntilListeningUnchecked());
             disableAutoCompaction(Schema.instance.distributedKeyspaces().names());
             CMSOperations.initJmx();
@@ -513,20 +510,41 @@ public class CassandraDaemon
     /**
      * Applies the writes of the commit log. This has to be done before messaging listens, as a peer could otherwise
      * read from this node, or have it update a counter, without those writes. In the gossip modes the replay needs the
-     * peers' gossip states, so there messaging listens first.
+     * peers' gossip states, so there messaging listens first, see {@link Startup#initializeFromGossip}.
      */
     public static void replayCommitLog()
+    {
+        beforeCommitLogReplay();
+        try
+        {
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
+            // the replay may have changed the node metadata
+            Nodes.getInstance().reload();
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+        afterCommitLogReplay();
+    }
+
+    public static void beforeCommitLogReplay()
     {
         disableAutoCompaction(Schema.instance.distributedKeyspaces().names());
         maybeSetRegistered();
         PaxosState.initializeTrackers();
+    }
+
+    /**
+     * Completes the state that is derived from the replayed writes, once {@link Nodes} has them.
+     */
+    public static void afterCommitLogReplay()
+    {
+        // In the DSE 6 mode this writes the truncation records into DSE's nodes/local, which a record saved before a
+        // crash may have missed.
+        Dse6TruncationRecords.mirror();
         try
         {
-            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
-            // The replay may have changed the node metadata. In the DSE 6 mode this also writes the truncation records
-            // into DSE's nodes/local, which a record saved before a crash may have missed.
-            Nodes.getInstance().reload();
-            Dse6TruncationRecords.mirror();
             PaxosState.maybeRebuildUncommittedState();
         }
         catch (IOException e)

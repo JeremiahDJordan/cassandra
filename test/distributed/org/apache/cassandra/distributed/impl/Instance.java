@@ -838,7 +838,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         CassandraDaemon.disableAutoCompaction(Schema.instance.localKeyspaces().names());
         Startup.initialize(DatabaseDescriptor.getSeeds(),
                            TestProcessor::new,
-                           CassandraDaemon::replayCommitLog,
+                           () -> {},
                            () -> {
                                 if (config.has(NETWORK))
                                 {

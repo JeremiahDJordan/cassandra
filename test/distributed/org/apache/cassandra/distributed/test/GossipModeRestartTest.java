@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
@@ -47,6 +48,7 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
@@ -55,12 +57,14 @@ import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
+import org.apache.cassandra.utils.AssertionUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Shared;
 
@@ -367,6 +371,72 @@ public class GossipModeRestartTest extends TestBaseImpl
             cluster.get(3).nodetoolResult("status").asserts().success().stdoutContains("UN  127.0.0.2");
             cluster.coordinator(3).execute(withKeyspace("TRUNCATE %s.tbl"), ConsistencyLevel.ALL);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k FROM %s.tbl"), ConsistencyLevel.ALL));
+        }
+    }
+
+    /**
+     * A node that restarts in a gossip mode ignores requests until it has rebuilt its uncommitted Paxos state.
+     */
+    @Test
+    public void testRequestsDuringPaxosStateRebuild() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .withInstanceInitializer(BlockedRebuild::install)
+                                           .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY)"));
+            for (int k = 0; k < 20; k++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k) VALUES (?)"), ConsistencyLevel.ONE, k);
+            String select = withKeyspace("SELECT k FROM %s.tbl WHERE k = ?");
+            Object key = cluster.get(2).executeInternal(withKeyspace("SELECT k FROM %s.tbl"))[0][0];
+
+            // node 1 sends the read although node 2 doesn't gossip yet
+            cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setPhiConvictThreshold(Double.MAX_VALUE));
+            ClusterUtils.stopAbrupt(cluster, cluster.get(2));
+            BlockedRebuild.State.released = new CountDownLatch(1);
+            BlockedRebuild.State.blocked = new CountDownLatch(1);
+            CompletableFuture<Void> startup = CompletableFuture.runAsync(() -> cluster.get(2).startup());
+            try
+            {
+                assertTrue(BlockedRebuild.State.blocked.await(2, MINUTES));
+                assertThatThrownBy(() -> cluster.coordinator(1).execute(select, ConsistencyLevel.ONE, key))
+                    .is(AssertionUtils.isInstanceof(RequestTimeoutException.class));
+            }
+            finally
+            {
+                BlockedRebuild.State.released.countDown();
+            }
+            startup.get(2, MINUTES);
+            assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.ONE, key), row(key));
+        }
+    }
+
+    public static class BlockedRebuild
+    {
+        static void install(ClassLoader cl, int node)
+        {
+            if (node == 2)
+                new ByteBuddy().rebase(PaxosState.class)
+                               .method(named("maybeRebuildUncommittedState"))
+                               .intercept(MethodDelegation.to(BlockedRebuild.class))
+                               .make()
+                               .load(cl, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void maybeRebuildUncommittedState(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            State.blocked.countDown();
+            State.released.await();
+            zuper.call();
+        }
+
+        @Shared
+        public static class State
+        {
+            public static volatile CountDownLatch blocked = new CountDownLatch(0);
+            public static volatile CountDownLatch released = new CountDownLatch(0);
         }
     }
 }
