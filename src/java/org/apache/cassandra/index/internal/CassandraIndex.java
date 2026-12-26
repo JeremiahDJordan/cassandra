@@ -21,6 +21,7 @@
 package org.apache.cassandra.index.internal;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -383,6 +384,9 @@ public abstract class CassandraIndex implements Index
 
         return new Indexer()
         {
+            // A search deletes an entry whose row it doesn't find, so entries are written once the rows can be read
+            private final List<PartitionUpdate> indexUpdates = new ArrayList<>();
+
             public void begin()
             {
             }
@@ -451,6 +455,22 @@ public abstract class CassandraIndex implements Index
 
             public void finish()
             {
+                for (PartitionUpdate indexUpdate : indexUpdates)
+                    write(indexUpdate);
+            }
+
+            private void apply(PartitionUpdate indexUpdate)
+            {
+                // only a write to the memtable can be seen by a search before it is complete
+                if (memtable != null)
+                    indexUpdates.add(indexUpdate);
+                else
+                    write(indexUpdate);
+            }
+
+            private void write(PartitionUpdate indexUpdate)
+            {
+                indexCfs.getWriteHandler().write(indexUpdate, ctx, false);
             }
 
             private void indexCells(Clustering<?> clustering, Iterable<Cell<?>> cells)
@@ -467,11 +487,10 @@ public abstract class CassandraIndex implements Index
                 if (cell == null || !cell.isLive(nowInSec))
                     return;
 
-                insert(key.getKey(),
-                       clustering,
-                       cell,
-                       LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime()),
-                       ctx);
+                apply(insert(key.getKey(),
+                             clustering,
+                             cell,
+                             LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime())));
             }
 
             private void removeCells(Clustering<?> clustering, Iterable<Cell<?>> cells)
@@ -488,7 +507,7 @@ public abstract class CassandraIndex implements Index
                 if (cell == null || !cell.isLive(nowInSec))
                     return;
 
-                delete(key.getKey(), clustering, cell, ctx, nowInSec);
+                apply(delete(key.getKey(), clustering, cell, nowInSec));
             }
 
             private void indexPrimaryKey(final Clustering<?> clustering,
@@ -496,10 +515,10 @@ public abstract class CassandraIndex implements Index
                                          final Row.Deletion deletion)
             {
                 if (liveness.timestamp() != LivenessInfo.NO_TIMESTAMP)
-                    insert(key.getKey(), clustering, null, liveness, ctx);
+                    apply(insert(key.getKey(), clustering, null, liveness));
 
                 if (!deletion.isLive())
-                    delete(key.getKey(), clustering, deletion.time(), ctx);
+                    apply(delete(key.getKey(), clustering, deletion.time()));
             }
 
             private LivenessInfo getPrimaryKeyIndexLiveness(Row row)
@@ -533,72 +552,64 @@ public abstract class CassandraIndex implements Index
                                  DeletionTime deletion,
                                  WriteContext ctx)
     {
-        doDelete(indexKey, indexClustering, deletion, ctx);
+        indexCfs.getWriteHandler().write(entryDeletion(indexKey, indexClustering, deletion), ctx, false);
         logger.trace("Removed index entry for stale value {}", indexKey);
     }
 
     /**
      * Called when adding a new entry to the index
      */
-    private void insert(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        Cell<?> cell,
-                        LivenessInfo info,
-                        WriteContext ctx)
+    private PartitionUpdate insert(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   Cell<?> cell,
+                                   LivenessInfo info)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                cell));
         Row row = BTreeRow.noCellLiveRow(buildIndexClustering(rowKey, clustering, cell), info);
-        PartitionUpdate upd = partitionUpdate(valueKey, row);
-        indexCfs.getWriteHandler().write(upd, ctx, false);
-        logger.trace("Inserted entry into index for value {}", valueKey);
+        logger.trace("Inserting entry into index for value {}", valueKey);
+        return partitionUpdate(valueKey, row);
     }
 
     /**
      * Called when deleting entries on non-primary key columns
      */
-    private void delete(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        Cell<?> cell,
-                        WriteContext ctx,
-                        long nowInSec)
+    private PartitionUpdate delete(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   Cell<?> cell,
+                                   long nowInSec)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                cell));
-        doDelete(valueKey,
-                 buildIndexClustering(rowKey, clustering, cell),
-                 DeletionTime.build(cell.timestamp(), nowInSec),
-                 ctx);
+        return entryDeletion(valueKey,
+                             buildIndexClustering(rowKey, clustering, cell),
+                             DeletionTime.build(cell.timestamp(), nowInSec));
     }
 
     /**
      * Called when deleting entries from indexes on primary key columns
      */
-    private void delete(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        DeletionTime deletion,
-                        WriteContext ctx)
+    private PartitionUpdate delete(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   DeletionTime deletion)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                null));
-        doDelete(valueKey,
-                 buildIndexClustering(rowKey, clustering, null),
-                 deletion,
-                 ctx);
+        return entryDeletion(valueKey,
+                             buildIndexClustering(rowKey, clustering, null),
+                             deletion);
     }
 
-    private void doDelete(DecoratedKey indexKey,
-                          Clustering<?> indexClustering,
-                          DeletionTime deletion,
-                          WriteContext ctx)
+    private PartitionUpdate entryDeletion(DecoratedKey indexKey,
+                                          Clustering<?> indexClustering,
+                                          DeletionTime deletion)
     {
         Row row = BTreeRow.emptyDeletedRow(indexClustering, Row.Deletion.regular(deletion));
-        PartitionUpdate upd = partitionUpdate(indexKey, row);
-        indexCfs.getWriteHandler().write(upd, ctx, false);
-        logger.trace("Removed index entry for value {}", indexKey);
+        logger.trace("Removing index entry for value {}", indexKey);
+        return partitionUpdate(indexKey, row);
     }
 
     private void validatePartitionKey(DecoratedKey partitionKey) throws InvalidRequestException
