@@ -568,8 +568,9 @@ If all nodes have logged the line, start the clients. If nodes went on without i
 Accord tables on each node with `nodetool snapshot`, because a row may have only one copy left. Then replace the lost nodes one at a
 time with empty directories, run a full repair of the Accord tables, and only then start the clients.
 
-A node that was down during the procedure must not be started before the state of Accord is removed on it too. Run a full repair of the
-Accord tables on it afterwards.
+A node that was down during the procedure must not be started before the state of Accord is removed on it too. If it's started with the
+state while the other nodes are up, it logs `If it was removed on all other nodes, it has to be removed on this one too`. Run a full repair
+of the Accord tables on it afterwards.
 
 === If a cluster was started with a dump earlier
 
