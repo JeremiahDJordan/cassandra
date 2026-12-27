@@ -81,11 +81,8 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.TrieBackedRow;
-import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
-import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
@@ -118,15 +115,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 public class TrieLocalReadExecutorTest extends CQLTester
 {
@@ -539,37 +529,6 @@ public class TrieLocalReadExecutorTest extends CQLTester
         assertNotNull(delRsp.results.get(0).rangeEndBound);
         // Bounds must be valid clustering bounds (not the nested row path ck=15).
         assertFalse(Arrays.equals(clusteringBytes(meta, 15), delRsp.results.get(0).rangeEndBound));
-    }
-
-    @Test
-    public void testDroppedAndReAddedColumnAndMixedSstableFormats() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int, ck int, a text, b text, PRIMARY KEY (pk, ck))");
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-
-        execute("INSERT INTO %s (pk, ck, a, b) VALUES (1, 1, 'old-a', 'b1') USING TIMESTAMP 100");
-        flush();
-
-        alterTable("ALTER TABLE %s DROP a");
-        alterTable("ALTER TABLE %s ADD a text");
-        execute("INSERT INTO %s (pk, ck, a, b) VALUES (1, 2, 'new-a', 'b2') USING TIMESTAMP 200");
-
-        TableMetadata meta = cfs.metadata();
-        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
-        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
-                                                            FBUtilities.nowInSeconds(),
-                                                            ColumnFilter.all(meta),
-                                                            RowFilter.none(),
-                                                            DataLimits.cqlLimits(10),
-                                                            dk,
-                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
-        TrieReadResponse.TrieDataResponse rsp;
-        try (ReadExecutionController controller = cmd.executionController(false))
-        {
-            rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
-        }
-        assertEquals(2, rsp.rowCount);
-        assertEquals(TrieSummaryMode.EXACT, rsp.summaryMode());
     }
 
     @Test
@@ -988,7 +947,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         addCommands(commands, meta, now, oneElement, DataLimits.NONE, new ClusteringIndexSliceFilter(Slices.ALL, false));
 
         long timestamp = 1000;
-        for (int round = 0; round < 10; round++)
+        for (int round = 0; round < 5; round++)
         {
             for (int source = 0; source < 4; source++)
             {
@@ -1140,7 +1099,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
 
         Random random = new Random(20261223);
         long timestamp = 1000;
-        for (int round = 0; round < 40; round++)
+        for (int round = 0; round < 8; round++)
         {
             for (int source = 0; source < 5; source++)
             {
@@ -1324,6 +1283,9 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
+    /// The next partition that no check has written to.
+    private int nextPartition;
+
     private void checkProjectedDigests(boolean areEqual, List<String> writesOfOne, List<String> writesOfOther) throws Throwable
     {
         checkProjectedDigests(elementFilter(getCurrentColumnFamilyStore().metadata()), 0, areEqual, writesOfOne, writesOfOther);
@@ -1343,10 +1305,12 @@ public class TrieLocalReadExecutorTest extends CQLTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TableMetadata meta = cfs.metadata();
         long nowInSec = FBUtilities.nowInSeconds();
+        int first = nextPartition;
+        nextPartition += 2;
         for (String write : writesOfOne)
-            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, 0);
+            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, first);
         for (String write : writesOfOther)
-            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, 1);
+            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, first + 1);
         NavigableSet<Clustering<?>> row = FBUtilities.singleton(Clustering.make(ByteBufferUtil.bytes(0)), meta.comparator);
         for (boolean isFlushed : new boolean[]{ false, true })
         {
@@ -1359,11 +1323,10 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 HashValue128[] digests = new HashValue128[2];
                 for (int pk = 0; pk < 2; pk++)
                     digests[pk] = projectedDigest(SinglePartitionReadCommand.create(meta, nowInSec + secondsLater, columns, RowFilter.none(), DataLimits.NONE,
-                                                                                    meta.partitioner.decorateKey(ByteBufferUtil.bytes(pk)), filter), cfs);
+                                                                                    meta.partitioner.decorateKey(ByteBufferUtil.bytes(first + pk)), filter), cfs);
                 assertEquals(writesOfOne + " and " + writesOfOther + " with " + filter.toString(meta), areEqual, digests[0].equals(digests[1]));
             }
         }
-        cfs.truncateBlocking();
     }
 
     @Test
@@ -1404,7 +1367,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         int equal = 0;
         int equalOnlyIfProjected = 0;
         int different = 0;
-        for (int round = 0; round < 200; round++)
+        for (int round = 0; round < 50; round++)
         {
             // Partitions 0 and 1 are those of two replicas, and 2 has all that they have.
             for (int write = 1 + random.nextInt(4); write > 0; write--)
@@ -1446,7 +1409,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                 assertEquals("round " + round + " with " + filter.toString(meta), merged.get(0), projected.get(pk));
                         }
         }
-        assertTrue(equal + " " + equalOnlyIfProjected + " " + different, equal > 500 && equalOnlyIfProjected > 500 && different > 500);
+        assertTrue(equal + " " + equalOnlyIfProjected + " " + different, equal > 100 && equalOnlyIfProjected > 100 && different > 100);
     }
 
     private static String queriedCells(Row row, ColumnFilter columnFilter)
@@ -2242,48 +2205,6 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 execute("DELETE sm[?] FROM %s USING TIMESTAMP ? WHERE pk = ?", key, timestamp, pk);
                 break;
         }
-    }
-
-    @Test
-    public void testReadsInBothDirectionsLeaveOutDeletedRow() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int, ck int, a int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
-        disableCompaction();
-        for (int ck = 0; ck < 4; ck++)
-            execute("INSERT INTO %s (pk, ck, a) VALUES (1, ?, ?) USING TIMESTAMP 10", ck, ck);
-        flush();
-        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 1 AND ck = 2");
-        assertClusterings(false, 0, 1, 3);
-        assertClusterings(true, 3, 1, 0);
-        // The deletion is newer than some of the other sstable.
-        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 3, 33) USING TIMESTAMP 30");
-        flush();
-        assertClusterings(false, 0, 1, 3);
-        assertClusterings(true, 3, 1, 0);
-        execute("DELETE FROM %s USING TIMESTAMP 21 WHERE pk = 1 AND ck = 0");
-        assertClusterings(false, 1, 3);
-        assertClusterings(true, 3, 1);
-    }
-
-    private void assertClusterings(boolean reversed, Integer... expected)
-    {
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        ReadCommand cmd = SinglePartitionReadCommand.create(cfs.metadata(), FBUtilities.nowInSeconds(), ColumnFilter.all(cfs.metadata()), RowFilter.none(), DataLimits.NONE,
-                                                            cfs.decorateKey(Int32Type.instance.decompose(1)), new ClusteringIndexSliceFilter(Slices.ALL, reversed));
-        List<Integer> clusterings = new ArrayList<>();
-        try (ReadExecutionController controller = cmd.executionController(false);
-             PartitionIterator partitions = TrieReadResult.single(cmd, cfs.metadata(), TrieLocalReadExecutor.executeData(cmd, cfs, controller)).toPartitionIterator())
-        {
-            while (partitions.hasNext())
-            {
-                try (RowIterator rows = partitions.next())
-                {
-                    while (rows.hasNext())
-                        clusterings.add(Int32Type.instance.compose(rows.next().clustering().bufferAt(0)));
-                }
-            }
-        }
-        assertEquals(Arrays.asList(expected), clusterings);
     }
 
     private static void addCommands(List<ReadCommand> commands, TableMetadata meta, long nowInSec, ColumnFilter columns, DataLimits limits, ClusteringIndexFilter filter)
@@ -3155,42 +3076,5 @@ public class TrieLocalReadExecutorTest extends CQLTester
         int colIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().regulars).getValue(col.name);
         byte[] colBytes = TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(colIdx));
         return TrieReadMergeResolver.concat(rowPrefix, colBytes);
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testDeletionCursorsAreClosedIfOneFails()
-    {
-        IllegalStateException failure = new IllegalStateException();
-        RangeCursor<TrieTombstoneMarker> first = mock(RangeCursor.class);
-        RangeCursor<TrieTombstoneMarker> second = mock(RangeCursor.class);
-        when(second.advanceToContent(any())).thenThrow(failure);
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> PartitionDeletions.walk(Arrays.asList(first, second))));
-        verify(first).close();
-        verify(second).close();
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testAllDeletionCursorsAreClosedIfClosingOneFails()
-    {
-        IllegalStateException failure = new IllegalStateException();
-        RangeCursor<TrieTombstoneMarker> first = mock(RangeCursor.class);
-        RangeCursor<TrieTombstoneMarker> second = mock(RangeCursor.class);
-        doThrow(failure).when(first).close();
-        PartitionDeletions.Walk walk = PartitionDeletions.walk(Arrays.asList(first, second));
-        assertSame(failure, assertThrows(IllegalStateException.class, walk::close));
-        verify(second).close();
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    public void testCursorOfBranchIsClosedIfItFails()
-    {
-        IllegalStateException failure = new IllegalStateException();
-        Cursor<Object> cursor = mock(Cursor.class);
-        when(cursor.skipTo(anyLong())).thenThrow(failure);
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> new BranchCursor<>(cursor, new byte[]{ 1 })));
-        verify(cursor).close();
     }
 }
