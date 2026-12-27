@@ -72,15 +72,20 @@ public class CompactionTaskTest
     private static TableMetadata gcGraceCfm;
     private static ColumnFamilyStore gcGraceCfs;
 
+    private static TableMetadata migratingCfm;
+    private static ColumnFamilyStore migratingCfs;
+
     @BeforeClass
     public static void setUpClass() throws Exception
     {
         SchemaLoader.prepareServer();
         cfm = CreateTableStatement.parse("CREATE TABLE tbl (k INT PRIMARY KEY, v INT)", "ks").build();
         gcGraceCfm = CreateTableStatement.parse("CREATE TABLE tbl2 (k INT PRIMARY KEY, col1 INT, col2 INT, col3 INT, data TEXT) WITH gc_grace_seconds = 0", "ks").build();
-        SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1), cfm, gcGraceCfm);
+        migratingCfm = CreateTableStatement.parse("CREATE TABLE tbl3 (k INT PRIMARY KEY, v INT) WITH gc_grace_seconds = 0 AND transactional_migration_from = 'full'", "ks").build();
+        SchemaLoader.createKeyspace("ks", KeyspaceParams.simple(1), cfm, gcGraceCfm, migratingCfm);
         cfs = Schema.instance.getColumnFamilyStoreInstance(cfm.id);
         gcGraceCfs = Schema.instance.getColumnFamilyStoreInstance(gcGraceCfm.id);
+        migratingCfs = Schema.instance.getColumnFamilyStoreInstance(migratingCfm.id);
     }
 
     @Before
@@ -91,6 +96,25 @@ public class CompactionTaskTest
 
         gcGraceCfs.getCompactionStrategyManager().enable();
         gcGraceCfs.truncateBlocking();
+
+        migratingCfs.truncateBlocking();
+    }
+
+    /**
+     * Accord isn't running, so it isn't known if all replicas have applied the delete
+     */
+    @Test
+    public void testTombstoneOfTableMigratingFromAccordIsKeptWithoutAccord()
+    {
+        QueryProcessor.executeInternal("DELETE FROM ks.tbl3 WHERE k = 1");
+        Util.flush(migratingCfs);
+        Assert.assertEquals(1, migratingCfs.getLiveSSTables().size());
+
+        try (LifecycleTransaction txn = migratingCfs.getTracker().tryModify(migratingCfs.getLiveSSTables(), OperationType.COMPACTION))
+        {
+            new CompactionTask(migratingCfs, txn, migratingCfs.getDefaultGcBefore(FBUtilities.nowInSeconds())).execute(CompactionManager.instance.active);
+        }
+        Assert.assertEquals(1, migratingCfs.getLiveSSTables().size());
     }
 
     @Test

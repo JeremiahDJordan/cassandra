@@ -50,6 +50,7 @@ import org.apache.cassandra.utils.Clock;
 
 import static accord.local.RedundantStatus.Property.LOCALLY_APPLIED;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class AccordTombstonePurgeTest extends AccordTestBase
 {
@@ -98,6 +99,40 @@ public class AccordTombstonePurgeTest extends AccordTestBase
 
             cluster.get(1).nodetoolResult("repair", "-full", KEYSPACE, table).asserts().success();
             assertRows(cluster.coordinator(1).execute("SELECT * FROM " + qualifiedAccordTableName + " WHERE k = 1", ConsistencyLevel.QUORUM));
+        });
+    }
+
+    /**
+     * Node 3 hasn't applied a delete when the table is altered back. The other nodes must not purge its tombstone.
+     */
+    @Test
+    public void testDeleteBeforeMigrationFromAccord() throws Exception
+    {
+        String table = accordTableName;
+        test("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND gc_grace_seconds = 1 AND read_repair = 'NONE'", cluster -> {
+            String select = "SELECT * FROM " + qualifiedAccordTableName + " WHERE k = 1";
+            cluster.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v) VALUES (1, 1)", ConsistencyLevel.QUORUM);
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertRows(cluster.get(3).executeInternal(select), row(1, 1)));
+            IMessageFilters.Filter filter = cluster.filters().allVerbs().to(3).messagesMatching((from, to, message) -> Verb.fromId(message.verb()).name().startsWith("ACCORD_")).drop();
+            cluster.coordinator(1).execute("DELETE FROM " + qualifiedAccordTableName + " WHERE k = 1", ConsistencyLevel.QUORUM);
+            for (int node = 1; node <= 2; node++)
+            {
+                int id = node;
+                Awaitility.await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertRows(cluster.get(id).executeInternal(select)));
+            }
+            cluster.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " WITH transactional_mode = 'off'");
+            // tombstones have a time in seconds
+            Thread.sleep(3000);
+            for (int node = 1; node <= 2; node++)
+            {
+                cluster.get(node).flush(KEYSPACE);
+                cluster.get(node).forceCompact(KEYSPACE, table);
+            }
+            assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.ALL));
+
+            filter.off();
+            cluster.get(1).nodetoolResult("repair", "-full", KEYSPACE, table).asserts().success();
+            assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.ALL));
         });
     }
 
