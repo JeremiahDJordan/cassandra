@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.util.Map;
 
+import org.apache.cassandra.cql3.terms.Lists;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
@@ -135,6 +136,14 @@ public abstract class RowUpdateBuilder implements FunctionContext
     public QueryOptions options()
     {
         return options;
+    }
+
+    /**
+     * The time UUIDs of {@code count} elements to prepend to a list, in the order of the elements
+     */
+    public byte[][] prependTimeUUIDsAsBytes(int count)
+    {
+        return Lists.Prepender.timeUUIDsAsBytes(count);
     }
 
     public <V> void newRow(Clustering<V> clustering) throws InvalidRequestException

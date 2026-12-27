@@ -53,6 +53,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 import static org.apache.cassandra.cql3.terms.Constants.UNSET_VALUE;
@@ -521,12 +522,27 @@ public abstract class Lists
             // during SSTable write.
             Guardrails.itemsPerCollection.guard(totalCount, column.name.toString(), false, builder.clientState);
 
+            byte[][] uuids = builder.prependTimeUUIDsAsBytes(totalCount);
+            int dataSize = 0;
+            for (int i = totalCount - 1; i >= 0; i--)
+            {
+                Cell<?> cell = builder.addCell(column, CellPath.create(ByteBuffer.wrap(uuids[i])), toAdd.get(i));
+                dataSize += cell.dataSize();
+            }
+            Guardrails.collectionListSize.guard(dataSize, column.name.toString(), false, builder.clientState);
+        }
+
+        /**
+         * The time UUIDs of {@code count} elements to prepend, in the order of the elements
+         */
+        public static byte[][] timeUUIDsAsBytes(int count)
+        {
             // we have to obey MAX_NANOS per batch - in the unlikely event a client has decided to prepend a list with
             // an insane number of entries.
             PrecisionTime pt = null;
             int remainingInBatch = 0;
-            int dataSize = 0;
-            for (int i = totalCount - 1; i >= 0; i--)
+            byte[][] uuids = new byte[count][];
+            for (int i = count - 1; i >= 0; i--)
             {
                 if (remainingInBatch == 0)
                 {
@@ -535,12 +551,17 @@ public abstract class Lists
                     pt = PrecisionTime.getNext(time, remainingInBatch);
                 }
 
-                // TODO: is this safe as part of LWTs?
-                ByteBuffer uuid = ByteBuffer.wrap(atUnixMillisAsBytes(pt.millis, (pt.nanos + remainingInBatch--)));
-                Cell<?> cell = builder.addCell(column, CellPath.create(uuid), toAdd.get(i));
-                dataSize += cell.dataSize();
+                uuids[i] = atUnixMillisAsBytes(pt.millis, (pt.nanos + remainingInBatch--));
             }
-            Guardrails.collectionListSize.guard(dataSize, column.name.toString(), false, builder.clientState);
+            return uuids;
+        }
+
+        /**
+         * The time for the time UUIDs of elements that are prepended at the given time, which is smaller for a later time
+         */
+        public static long prependMicros(long unixMicros)
+        {
+            return 2 * MILLISECONDS.toMicros(PrecisionTime.REFERENCE_TIME) - unixMicros;
         }
     }
 
