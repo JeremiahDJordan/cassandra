@@ -60,6 +60,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.start;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -264,6 +265,69 @@ public class BootWithMetadataTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void bootWithDumpThatLacksAccordTableTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                               .set("accord.enabled", true)
+                                                               .set("accord.catchup_on_start_fail_latency", "5s"))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            cluster.get(1).shutdown().get();
+
+            // without the state of Accord nothing needs the table
+            removeAccordState(cluster.get(1));
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename));
+
+            String later = dump(cluster.get(1));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t2 (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later)))
+            .hasStackTraceContaining("lacks the Accord tables [" + withKeyspace("%s.t2 ("));
+        }
+    }
+
+    @Test
+    public void bootTwiceWithSameDumpTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP).set("accord.enabled", false))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1));
+            cluster.get(1).shutdown().get();
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename));
+
+            // a second recovery needs a new dump, which can be at the epoch of the node
+            String later = dump(cluster.get(1), 0);
+            cluster.get(1).shutdown().get();
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later)))
+            .hasStackTraceContaining("is earlier than the epoch");
+        }
+    }
+
+    @Test
+    public void bootWithDumpOneEpochBehindTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP).set("accord.enabled", false))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1), 0);
+            long epoch = cluster.get(1).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY)"));
+            cluster.get(1).runOnInstance(() -> assertEquals(epoch + 1, ClusterMetadata.current().epoch.getEpoch()));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename)))
+            .hasStackTraceContaining("is earlier than the epoch");
+        }
+    }
+
     /**
      * Starts node 2, with the given cluster metadata if there is a file, and the others without waiting for it
      */
@@ -340,6 +404,21 @@ public class BootWithMetadataTest extends TestBaseImpl
             try
             {
                 return CMSOperations.instance.dumpClusterMetadata();
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
+    private static String dump(IInvokableInstance instance, int epochsAhead)
+    {
+        return instance.callOnInstance(() -> {
+            try
+            {
+                long epoch = ClusterMetadata.current().epoch.getEpoch();
+                return CMSOperations.instance.dumpClusterMetadata(epoch, epoch + epochsAhead, NodeVersion.CURRENT_METADATA_VERSION.toString());
             }
             catch (IOException e)
             {

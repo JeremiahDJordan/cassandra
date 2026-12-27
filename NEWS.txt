@@ -543,6 +543,8 @@ Upgrading
       refused, see the next entry. Removing the state too early loses acknowledged writes. nodetool cms dump and the
       start with a dump warn about it. See "Recovery of the cluster metadata" in the documentation on operating Accord
       for the steps.
+    - A start with -Dcassandra.unsafe_boot_with_clustermetadata is refused if the node has a later epoch than the file, or
+      if the file lacks an Accord table of the node and the node still has the state of Accord.
     - In a cluster with Accord tables, nodetool decommission, removenode and move and the start of a joining or
       replacing node wait until Accord on this node has caught up with the cluster metadata, and are refused if it
       doesn't within accord.expire_epoch_wait (10 seconds). The same goes for schema changes that create an Accord
@@ -997,8 +999,7 @@ Upgrading
         2. If a node has a cluster metadata log (an epoch after 1), the initialization committed: run `nodetool cms
            dump` on that node, which writes the file on that node and prints its path, copy the file to the node the
            command ran on, start that node once with -Dcassandra.unsafe_boot_with_clustermetadata=<the copy's path>,
-           and remove the property afterwards: a node started with it boots from that file at every start, and drops
-           the epochs committed since.
+           and remove the property afterwards, as later starts with that file are refused.
         3. If no node has one, start the node the command ran on once with
            -Dcassandra.discard_incomplete_cms_initialization=true and remove the property afterwards. Then, if a node
            that took part hasn't restarted since, run `nodetool cms abortinitialization --initiator <the node the
