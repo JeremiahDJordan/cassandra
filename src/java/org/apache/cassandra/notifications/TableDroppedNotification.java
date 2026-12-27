@@ -24,11 +24,13 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 public class TableDroppedNotification implements INotification
 {
     public final ColumnFamilyStore cfs;
+    public final boolean takeSnapshot;
     public final DurationSpec.IntSecondsBound ttl;
 
-    public TableDroppedNotification(ColumnFamilyStore cfs, DurationSpec.IntSecondsBound ttl)
+    public TableDroppedNotification(ColumnFamilyStore cfs, boolean takeSnapshot, DurationSpec.IntSecondsBound ttl)
     {
         this.cfs = cfs;
+        this.takeSnapshot = takeSnapshot;
         this.ttl = ttl;
     }
 }

@@ -611,9 +611,9 @@ public class Tracker
         notify(new TruncationNotification(cfstore, disableSnapshot, truncatedAt, ttl));
     }
 
-    public void notifyDropped(DurationSpec.IntSecondsBound ttl)
+    public void notifyDropped(boolean takeSnapshot, DurationSpec.IntSecondsBound ttl)
     {
-        notify(new TableDroppedNotification(cfstore, ttl));
+        notify(new TableDroppedNotification(cfstore, takeSnapshot, ttl));
     }
 
     public void notifyPreScrubbed()

@@ -367,6 +367,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     private final AtomicLong lastFailedFlush = new AtomicLong();
 
+    // set if the table is missing in a snapshot of the cluster metadata, as nobody may have dropped it
+    private volatile boolean alwaysSnapshotOnDrop = false;
+
     private class PaxosRepairHistoryLoader
     {
         private TablePaxosRepairHistory history;
@@ -3475,6 +3478,14 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return metadata().params.allowAutoSnapshot && DatabaseDescriptor.isAutoSnapshot();
     }
 
+    /**
+     * The drop of this table takes a snapshot that doesn't expire, whatever the settings are
+     */
+    public void alwaysSnapshotOnDrop()
+    {
+        alwaysSnapshotOnDrop = true;
+    }
+
     public boolean isTableIncrementalBackupsEnabled()
     {
         return DatabaseDescriptor.isIncrementalBackupsEnabled() && metadata().params.incrementalBackups;
@@ -3664,7 +3675,7 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
 
         try
         {
-            data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
+            data.notifyDropped(alwaysSnapshotOnDrop || isAutoSnapshotEnabled(), alwaysSnapshotOnDrop ? null : DatabaseDescriptor.getAutoSnapshotTtl());
         }
         catch (Throwable t)
         {
