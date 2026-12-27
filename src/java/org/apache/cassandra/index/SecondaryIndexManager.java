@@ -131,6 +131,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -642,32 +643,54 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         // Schedule all index building tasks with callbacks to handle success and failure
         List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
-        byType.forEach((buildingSupport, groupedIndexes) ->
+        List<Future<?>> builds = new ArrayList<>();
+        try
         {
-            List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, false);
-            List<ListenableFuture<?>> builderFutures = builders.stream().map(CompactionManager.instance::submitIndexBuild).collect(Collectors.toList());
-            final SettableFuture<Object> build = SettableFuture.create();
-            Futures.addCallback(Futures.allAsList(builderFutures), new FutureCallback<Object>()
+            byType.forEach((buildingSupport, groupedIndexes) ->
             {
-                @Override
-                public void onFailure(Throwable t)
+                List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, false);
+                List<Future<?>> builderFutures = new ArrayList<>(builders.size());
+                for (SecondaryIndexBuilder builder : builders)
                 {
-                    logger.warn("Failed to incrementally build indexes {}", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
-                    build.setException(t);
+                    Future<?> submitted = CompactionManager.instance.submitIndexBuild(builder);
+                    builds.add(submitted);
+                    builderFutures.add(submitted);
                 }
-
-                @Override
-                public void onSuccess(Object o)
+                final SettableFuture<Object> build = SettableFuture.create();
+                Futures.addCallback(Futures.allAsList(builderFutures), new FutureCallback<Object>()
                 {
-                    logger.info("Incremental index build of {} completed", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
-                    build.set(o);
-                }
-            }, ImmediateExecutor.INSTANCE);
-            futures.add(build);
-        });
+                    @Override
+                    public void onFailure(Throwable t)
+                    {
+                        logger.warn("Failed to incrementally build indexes {}", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
+                        build.setException(t);
+                    }
 
-        // Finally wait for the index builds to finish
-        FBUtilities.waitOnFutures(futures);
+                    @Override
+                    public void onSuccess(Object o)
+                    {
+                        logger.info("Incremental index build of {} completed", groupedIndexes.stream().map(i -> i.getIndexMetadata().name).collect(Collectors.toList()));
+                        build.set(o);
+                    }
+                }, ImmediateExecutor.INSTANCE);
+                futures.add(build);
+            });
+
+            // Finally wait for the index builds to finish
+            FBUtilities.waitOnFutures(futures);
+        }
+        catch (Throwable t)
+        {
+            // one that is still running would add its sstable to the indexes after the caller has given it up
+            for (Future<?> build : builds)
+                build.cancel(false);
+            for (Future<?> build : builds)
+                build.awaitUninterruptibly();
+            // to wait has cleared the interrupt
+            if (Throwables.anyCauseMatches(t, cause -> cause instanceof InterruptedException))
+                Thread.currentThread().interrupt();
+            throw t;
+        }
     }
 
     /**

@@ -30,9 +30,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -48,11 +52,19 @@ import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
@@ -69,6 +81,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
+import org.assertj.core.api.Assertions;
 
 import static org.apache.lucene.codecs.CodecUtil.FOOTER_MAGIC;
 import static org.apache.lucene.codecs.CodecUtil.writeBEInt;
@@ -1107,6 +1120,161 @@ public class ImportTest extends CQLTester
         Files.write(files[0].toPath(), bytes);
     }
 
+    private static final AtomicInteger builds = new AtomicInteger();
+
+    /**
+     * @return true for the first build of an index, the others go on after it has failed
+     */
+    public static boolean isFirstBuild()
+    {
+        if (builds.getAndIncrement() == 0)
+            return true;
+        Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+        return false;
+    }
+
+    @Test
+    public void testRefreshAfterFailedIndexBuild() throws Throwable
+    {
+        testRefreshAfterFailedIndexBuild(StorageAttachedIndexBuilder.class, "completeSSTable");
+    }
+
+    /**
+     * The files that all indexes of the SSTable share are complete, and those of its index aren't.
+     */
+    @Test
+    public void testRefreshAfterIndexBuildFailedLate() throws Throwable
+    {
+        testRefreshAfterFailedIndexBuild(SSTableIndexWriter.class, "complete");
+    }
+
+    private void testRefreshAfterFailedIndexBuild(Class<?> failingClass, String failingMethod) throws Throwable
+    {
+        for (boolean isCopy : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+            List<File> backupDirs = new ArrayList<>();
+            for (int i = 0; i < 3; i++)
+                backupDirs.add(moveNewSSTableToBackupDir(10 * i));
+            String index = createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+            builds.set(0);
+            Injections.inject(Injections.newCustom("fail_first_build")
+                                        .add(InvokePointBuilder.newInvokePoint().onClass(failingClass).onMethod(failingMethod))
+                                        .add(ActionBuilder.newActionBuilder()
+                                                          .conditions().when(Expression.expr(ImportTest.class.getName()).method("isFirstBuild").args())
+                                                          .actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                        .build());
+            try
+            {
+                String table = KEYSPACE + ' ' + currentTable();
+                assertFailedImport(backupDirs, isCopy, "nodetool refresh " + table + " adds them, and then nodetool rebuild_index " + table + ' ' + index + ' ');
+            }
+            finally
+            {
+                Injections.deleteAll();
+            }
+            for (StorageAttachedIndex attached : StorageAttachedIndexGroup.getIndexGroup(cfs).getIndexes())
+                assertEquals(0, attached.getIndexContext().getView().getIndexes().size());
+            assertEquals(0, StorageAttachedIndexGroup.getIndexGroup(cfs).openIndexFiles());
+
+            cfs.loadNewSSTables();
+            assertEquals(3, cfs.getLiveSSTables().size());
+            cfs.indexManager.rebuildIndexesBlocking(Set.of(index));
+            assertEquals(30, execute("SELECT * FROM %s").size());
+            assertEquals(30, execute("SELECT * FROM %s WHERE d >= 0").size());
+            assertEquals(30, execute("SELECT * FROM %s ORDER BY d LIMIT 100").size());
+
+            // opens the files as a start does
+            cfs.clearUnsafe();
+            cfs.loadNewSSTables();
+            assertEquals(3, cfs.getLiveSSTables().size());
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+            {
+                for (StorageAttachedIndex attached : StorageAttachedIndexGroup.getIndexGroup(cfs).getIndexes())
+                    assertTrue(IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, attached.getIndexContext()));
+            }
+        }
+    }
+
+    public static boolean isDataFile(File file)
+    {
+        return file.name().endsWith("-Data.db");
+    }
+
+    @Test
+    public void testMoveThatFailsBeforeTheDataFileIsUndone() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+        File backupDir = moveNewSSTableToBackupDir();
+        Map<String, String> files = contents(backupDir);
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).build();
+
+        Injections.inject(Injections.newCustom("fail_move_of_data")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(File.class).onMethod("move"))
+                                    .add(ActionBuilder.newActionBuilder()
+                                                      .conditions().when(Expression.expr(ImportTest.class.getName()).method("isDataFile").args(Expression.THIS))
+                                                      .actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                    .build());
+        try
+        {
+            assertFalse(importSSTables(options, 0).isEmpty());
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        assertNoFilesInDataDirectories();
+        assertEquals(files, contents(backupDir));
+        assertTrue(importSSTables(options, 10).isEmpty());
+    }
+
+    private void assertNoFilesInDataDirectories()
+    {
+        for (File directory : getCurrentColumnFamilyStore().getDirectories().getCFDirectories())
+            assertEquals(0, directory.tryList(File::isFile).length);
+    }
+
+    @Test
+    public void testImportWithDamagedIndexIsUndone() throws Throwable
+    {
+        for (boolean isCopy : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+            createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+            File damaged = moveNewSSTableToBackupDir();
+            breakIndexChecksum(damaged, "+KDTree.db");
+            File other = moveNewSSTableToBackupDir();
+            // these are made when it is opened
+            onlyFile(other, "-Filter.db").delete();
+            onlyFile(other, "-TOC.txt").delete();
+            Map<String, String> filesOfDamaged = contents(damaged);
+            Map<String, String> filesOfOther = contents(other);
+
+            assertFailedImport(List.of(damaged, other), isCopy, "Failed adding SSTables");
+            assertNoFilesInDataDirectories();
+            assertEquals(filesOfOther, contents(other));
+            // without copies the check has deleted the files of the damaged index, so the same import builds it
+            if (isCopy)
+                assertEquals(filesOfDamaged, contents(damaged));
+            else
+                assertTrue(importSSTables(SSTableImporter.Options.options(damaged.toString()).build(), 10).isEmpty());
+            assertTrue(importSSTables(SSTableImporter.Options.options(other.toString()).copyData(isCopy).build(), 10).isEmpty());
+            assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+        }
+    }
+
+    private void assertFailedImport(List<File> sources, boolean isCopy, String message) throws Throwable
+    {
+        Set<String> directories = sources.stream().map(File::toString).collect(Collectors.toSet());
+        Assertions.assertThatThrownBy(() -> importSSTables(SSTableImporter.Options.options(directories).copyData(isCopy).build(), 0))
+                  .hasMessageContaining(message);
+        assertEquals(0, execute("SELECT * FROM %s").size());
+        assertEquals(0, getCurrentColumnFamilyStore().getLiveSSTables().size());
+    }
+
     @Test
     public void testCopyOfSSTableWithoutIndexFilesKeepsSource() throws Throwable
     {
@@ -1238,7 +1406,12 @@ public class ImportTest extends CQLTester
 
     private File moveNewSSTableToBackupDir() throws Throwable
     {
-        for (int i = 0; i < 10; i++)
+        return moveNewSSTableToBackupDir(0);
+    }
+
+    private File moveNewSSTableToBackupDir(int firstId) throws Throwable
+    {
+        for (int i = firstId; i < firstId + 10; i++)
             execute("INSERT INTO %s (id, d) VALUES (?, ?)", i, i);
         flush();
         Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
