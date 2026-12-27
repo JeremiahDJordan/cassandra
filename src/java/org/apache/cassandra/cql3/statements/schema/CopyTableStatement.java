@@ -33,6 +33,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -271,6 +272,18 @@ public final class CopyTableStatement extends AlterSchemaStatement
                 if (StorageAttachedIndex.class.getCanonicalName().equals(index.getIndexClassName()))
                     StorageAttachedIndex.validateVectorVersion(table, index);
             }
+        }
+
+        // Only for the statement of a client. A node that executes it from the metadata log has to apply it.
+        if (state != null)
+        {
+            if (table.params.transactionalMode.accordIsEnabled && !DatabaseDescriptor.getAccordTransactionsEnabled())
+                throw ire("Cannot create table %s.%s with transactional mode %s with accord.enabled set to false",
+                          targetKeyspace, targetTableName, table.params.transactionalMode);
+
+            if (table.params.transactionalMigrationFrom.isMigrating())
+                throw ire("Cannot set transactional migration on new tables (%s.%s), %s",
+                          targetKeyspace, targetTableName, table.params.transactionalMigrationFrom);
         }
 
         return schema.withAddedOrUpdated(targetKeyspaceMeta.withSwapped(targetKeyspaceMeta.tables.with(table)));
