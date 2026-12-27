@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -45,6 +46,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.CMSOperations;
@@ -226,7 +228,8 @@ public class BootWithMetadataTest extends TestBaseImpl
                                              .start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
-            String filename = dump(cluster.get(2));
+            // a node that keeps its state asks for each epoch between its own and those of the file, and logs each failure
+            String filename = dump(cluster.get(2), 10);
             int nodeId = cluster.get(2).callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
             String resetFilename = filename + ".reset";
             ToolRunner.invoke("tools/bin/cmsofflinetool", "resetcms", "-f", filename, "-id", String.valueOf(nodeId), "-o", resetFilename)
@@ -246,11 +249,25 @@ public class BootWithMetadataTest extends TestBaseImpl
             for (int i = 1; i <= 3; i++)
                 restartUntilCaughtUp(cluster.get(i));
 
+            long mark = cluster.get(3).logs().mark();
             for (int i = 1; i <= 3; i++)
                 cluster.get(i).shutdown().get();
-            for (int i = 1; i <= 3; i++)
+            for (int i = 1; i <= 2; i++)
                 removeAccordState(cluster.get(i));
-            startAll(cluster, null, 1, 3);
+            startAll(cluster, null, 1);
+            // A node that kept its state says so. It has other epochs than the other nodes, so requests between them would fail.
+            int[] requests = Arrays.stream(Verb.values())
+                                   .filter(verb -> verb.name().startsWith("ACCORD_") && !verb.name().startsWith("ACCORD_FETCH_TOPOLOGY"))
+                                   .mapToInt(verb -> verb.id)
+                                   .toArray();
+            cluster.filters().verbs(requests).from(3).drop();
+            cluster.filters().verbs(requests).to(3).drop();
+            cluster.get(3).startup();
+            assertFalse(cluster.get(3).logs().grep(mark, "If it was removed on all other nodes, it has to be removed on this one too").getResult().isEmpty());
+            cluster.get(3).shutdown().get();
+            cluster.filters().reset();
+            removeAccordState(cluster.get(3));
+            cluster.get(3).startup();
 
             for (int k = 0; k < 20; k++)
                 assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));

@@ -1199,6 +1199,14 @@ public class AccordService implements IAccordService, Shutdownable
 
             if (remote != null) // TODO (required): if remote.min > highestKnown + 1, should we decide if we need to truncate our local topologies? Probably not until startup has finished.
             {
+                // Accord needs consecutive epochs, so it waits for the missing ones forever if no other node has them either
+                if (highestKnown >= 0 && remote.min > highestKnown + 1 && !remote.topologies.isEmpty())
+                    logger.error("Accord has the epochs up to {} on this node, but the first node that answered only has those since {}. If no other node has the epochs " +
+                                 "between, Accord doesn't follow the cluster metadata on this node. That is expected in a recovery of the cluster metadata, until the state " +
+                                 "of Accord is removed on all nodes. If it was removed on all other nodes, it has to be removed on this one too, after nodetool drain and " +
+                                 "a stop. Don't remove it earlier, as it can have the only copy of writes. See \"Recovery of the cluster metadata\" in the documentation on operating Accord.",
+                                 highestKnown, remote.min);
+
                 remote.forEach(node.topology()::reportTopology, remote.min, Integer.MAX_VALUE);
                 if (remote.current > highestKnown)
                     highestKnown = remote.current;
