@@ -20,10 +20,16 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Plan;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.assertEquals;
 
 public class VectorPlanningTest extends VectorTester
 {
+    private String filterIndex;
+
     @Test
     public void testPlaningOnHybridQueries()
     {
@@ -89,5 +95,52 @@ public class VectorPlanningTest extends VectorTester
                              "SELECT c FROM %s WHERE n >= 0 ORDER BY v ANN OF [0, 0] LIMIT 5 WITH excluded_indexes = {" + vectorIndex + '}');
         assertInvalidMessage(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, 'v'),
                              "SELECT c FROM %s WHERE n >= 0 ORDER BY v ANN OF [0, 0] LIMIT 5 WITH excluded_indexes = {" + numericIndex + ',' + vectorIndex + '}');
+    }
+
+    /**
+     * The estimates for a graph learn from the searches in it, so they have to know what a search without a filter costs.
+     */
+    @Test
+    public void testFewRowsAreComparedAfterSearchesWithoutFilter()
+    {
+        ColumnQueryMetrics.VectorIndexMetrics metrics = createTableForSearchesInGraph();
+        for (int i = 0; i < 20; i++)
+            assertThat(execute("SELECT pk FROM %s ORDER BY v ANN OF ? LIMIT 10", randomVectorBoxed(16))).hasSize(10);
+        assertEquals(20, metrics.annGraphSearches.getCount());
+
+        assertThat(execute("SELECT pk FROM %s WHERE n = 0 ORDER BY v ANN OF ? LIMIT 10 WITH included_indexes = {" + filterIndex + '}', randomVectorBoxed(16))).hasSize(10);
+        assertEquals(20, metrics.annGraphSearches.getCount());
+    }
+
+    @Test
+    public void testEstimatesAfterSearchesWithoutReranking()
+    {
+        ColumnQueryMetrics.VectorIndexMetrics metrics = createTableForSearchesInGraph();
+        for (int i = 0; i < 20; i++)
+            assertThat(execute("SELECT pk FROM %s ORDER BY v ANN OF ? LIMIT 10 WITH ann_options = {'rerank_k': -1}", randomVectorBoxed(16))).hasSize(10);
+        assertEquals(20, metrics.annGraphSearches.getCount());
+
+        // five of six rows
+        assertThat(execute("SELECT pk FROM %s WHERE token(pk) > ? ORDER BY v ANN OF ? LIMIT 10", Long.MIN_VALUE / 3 * 2, randomVectorBoxed(16))).hasSize(10);
+        assertEquals(21, metrics.annGraphSearches.getCount());
+
+        assertThat(execute("SELECT pk FROM %s WHERE n = 0 ORDER BY v ANN OF ? LIMIT 10 WITH included_indexes = {" + filterIndex + '}', randomVectorBoxed(16))).hasSize(10);
+        assertEquals(21, metrics.annGraphSearches.getCount());
+    }
+
+    /**
+     * Creates a table with 6000 rows in an sstable, 300 of them with each n, whose graph is searched unless comparing vectors is cheaper.
+     */
+    private ColumnQueryMetrics.VectorIndexMetrics createTableForSearchesInGraph()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, n int, v vector<float, 16>)");
+        String vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        filterIndex = createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        for (int i = 0; i < 6000; i++)
+            execute("INSERT INTO %s (pk, n, v) VALUES (?, ?, ?)", i, i % 20, randomVectorBoxed(16));
+        flush();
+        setMaxBruteForceRows(Integer.MAX_VALUE);
+        return (ColumnQueryMetrics.VectorIndexMetrics) getIndexContext(vectorIndex).getColumnQueryMetrics();
     }
 }
