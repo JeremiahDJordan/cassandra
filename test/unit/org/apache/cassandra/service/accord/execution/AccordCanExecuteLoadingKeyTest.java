@@ -278,7 +278,7 @@ public class AccordCanExecuteLoadingKeyTest
         assertTrue(String.valueOf(laterFailure.get()), laterFailure.get() instanceof InconsistentEntryException);
     }
 
-    private Throwable run(RoutingKey key) throws InterruptedException
+    private Throwable run(RoutingKey key)
     {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Condition done = Condition.newOneTimeCondition();
@@ -287,7 +287,7 @@ public class AccordCanExecuteLoadingKeyTest
                           failure.set(fail);
                           done.signal();
                       });
-        assertTrue(done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertTrue(done.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS));
         return failure.get();
     }
 
@@ -308,6 +308,71 @@ public class AccordCanExecuteLoadingKeyTest
         }, (success, fail) -> {});
         assertTrue(calculationDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
         assertFalse(run(slow) instanceof InconsistentEntryException);
+    }
+
+    /**
+     * The task still holds the key when its load fails, so the key stays in the cache until the task ends, and the next task loads it again
+     */
+    @Test
+    public void testKeyIsLoadedAgainAfterFailedLoad() throws InterruptedException
+    {
+        failLoad = true;
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Condition done = Condition.newOneTimeCondition();
+        store.execute(ExecutionContext.contextFor(null, null, RoutingKeys.of(ready, slow), LoadKeys.ASYNC, FindKeys.CONFLICTS, "task"), (Consumer<? super SafeCommandStore>) ignore -> {
+            releaseLoad.signal();
+            Util.spinAssertEquals(true, () -> isFailedToLoad(slow), TIMEOUT_SECONDS);
+        }, (success, fail) -> {
+            failure.set(fail);
+            done.signal();
+        });
+        assertTrue(done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertEquals("can't load the key", failure.get().getMessage());
+
+        failLoad = false;
+        // the result is reported before the task releases its keys
+        Util.spinAssertEquals(null, () -> run(slow), TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Nothing repeats what is left to do once the writes of a transaction are applied, so the next start has to
+     */
+    @Test
+    public void testPostApplyWithFailedLoadLosesUpdate() throws InterruptedException
+    {
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+        failLoad(ExecutionContext.contextFor(txnId, null, RoutingKeys.of(slow), LoadKeys.ASYNC, FindKeys.CONFLICTS, "post apply"));
+        assertTrue(hasLostUpdate());
+    }
+
+    @Test
+    public void testCalculationWithFailedLoadLosesNoUpdate() throws InterruptedException
+    {
+        failLoad(calculation(TxnId.fromValues(1, 1, 0, new Id(1)), RoutingKeys.of(slow)));
+        assertFalse(hasLostUpdate());
+    }
+
+    private void failLoad(ExecutionContext context) throws InterruptedException
+    {
+        failLoad = true;
+        releaseLoad.signal();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Condition done = Condition.newOneTimeCondition();
+        store.continuationChain(context, (Consumer<? super SafeCommandStore>) ignore -> {}).begin((success, fail) -> {
+            failure.set(fail);
+            done.signal();
+        });
+        assertTrue(done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertEquals("can't load the key", failure.get().getMessage());
+    }
+
+    private boolean hasLostUpdate() throws InterruptedException
+    {
+        AtomicBoolean lost = new AtomicBoolean();
+        Condition done = Condition.newOneTimeCondition();
+        store.execute((Unstoppable) () -> "check", (Consumer<? super SafeCommandStore>) ignore -> lost.set(store.exclusiveExecutor().hasRejectedConsequence()), (success, fail) -> done.signal());
+        assertTrue(done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        return lost.get();
     }
 
     private boolean isFailedToLoad(RoutingKey key)
