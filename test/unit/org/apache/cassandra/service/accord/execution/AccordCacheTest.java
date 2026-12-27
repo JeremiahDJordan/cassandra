@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.service.accord.execution;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.Function;
 
 import org.agrona.concurrent.NoOpLock;
@@ -167,6 +170,45 @@ public class AccordCacheTest
         Assert.assertSame(safeString2.global, cache.tail());
 
         assertCacheMetrics(cacheMetrics, 0, 2, 2, 2);
+    }
+
+    @Test
+    public void testListenerUnregistersListenersWhenNotified()
+    {
+        AccordCacheMetrics cacheMetrics = new AccordCacheMetrics(nextMetricId());
+        AccordCacheMetrics.Shard shard = cacheMetrics.newShard(new NoOpLock());
+
+        ManualExecutor executor = new ManualExecutor();
+        AccordCache cache = new AccordCache(saveExecutor(executor), 500);
+        AccordCache.Type<String, String, SafeString> type =
+            cache.newType(String.class, (s, k) -> k, (s, k, c, o) -> null, Function.identity(), (s, k, v) -> true, String::length, SafeString::new, shard);
+        AccordCache.Type<String, String, SafeString>.Instance instance = type.newInstance(null);
+        SafeString safeString = instance.acquire("1");
+        testLoad(executor, safeString, "1");
+
+        List<String> notified = new ArrayList<>();
+        List<AccordCache.Listener<String, String>> listeners = new ArrayList<>();
+        for (String name : Arrays.asList("first", "second", "third"))
+        {
+            listeners.add(new AccordCache.Listener<>()
+            {
+                @Override
+                public void onUpdate(AccordCacheEntry<String, String, ?> state)
+                {
+                    notified.add(name);
+                    if (name.equals("first"))
+                    {
+                        instance.unregister(this);
+                        instance.unregister(listeners.get(2));
+                    }
+                }
+            });
+        }
+        listeners.forEach(instance::register);
+        instance.notifyListeners(AccordCache.Listener::onUpdate, safeString.global);
+        Assert.assertEquals(Arrays.asList("first", "second"), notified);
+
+        instance.release(safeString, AccordExecutionTestUtils.owner(safeString));
     }
 
     @Test
