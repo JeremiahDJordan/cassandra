@@ -114,9 +114,9 @@ public class PackedCellsTest
         cells.add(ByteBufferUtil.bytes("a"), new BufferCellData(ByteBufferUtil.bytes("1"), 6000, 1_700_000_300L, 5, false));
         byte[] payload = payload(cells);
         assertEquals(1, countCells(payload));
-        // before the path and the value
+        // before the path and the value, as a signed vint
         int ttl = payload.length - 3;
-        assertEquals(5, payload[ttl]);
+        assertEquals(2 * 5, payload[ttl]);
         payload[ttl] = 0;
         assertRefused("a TTL of 0", payload);
     }

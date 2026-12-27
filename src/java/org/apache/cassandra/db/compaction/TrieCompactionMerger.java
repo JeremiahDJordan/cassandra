@@ -39,7 +39,6 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.UnfilteredValidation;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.PurgeFunction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.BufferCellData;
@@ -289,13 +288,10 @@ public final class TrieCompactionMerger implements AutoCloseable
 
         List<TrieTableReader> inputReaders = new ArrayList<>(currentSources.size());
         List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs = new ArrayList<>(currentSources.size());
-        EncodingStats encodingStats = first.currentData.encodingStats;
         boolean hasDeletions = false;
         boolean validateDeletions = DatabaseDescriptor.getCorruptedTombstoneStrategy() != Config.CorruptedTombstoneStrategy.disabled;
         for (SourceReader source : currentSources)
         {
-            if (source != first)
-                encodingStats = encodingStats.mergeWith(source.currentData.encodingStats);
             if (validateDeletions)
                 validateDeletionBranch(key, source, target);
             try
@@ -317,7 +313,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         boolean written;
         try
         {
-            written = mergeAndPurge(key, inputReaders, inputs, mergedView, hasDeletions, validateDeletions, encodingStats, trieWriter);
+            written = mergeAndPurge(key, inputReaders, inputs, mergedView, hasDeletions, validateDeletions, trieWriter);
         }
         catch (TrieSpaceExhaustedException e)
         {
@@ -470,12 +466,10 @@ public final class TrieCompactionMerger implements AutoCloseable
     {
         final TrieTableWriter writer;
         final DecoratedKey key;
-        final EncodingStats encodingStats;
         boolean started;
 
-        PartitionEmitter(TrieTableWriter writer, DecoratedKey key, EncodingStats encodingStats)
+        PartitionEmitter(TrieTableWriter writer, DecoratedKey key)
         {
-            this.encodingStats = encodingStats;
             this.writer = writer;
             this.key = key;
         }
@@ -515,7 +509,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             if (!started)
             {
-                writer.startCompactedPartition(key, encodingStats);
+                writer.startCompactedPartition(key);
                 started = true;
             }
         }
@@ -573,39 +567,16 @@ public final class TrieCompactionMerger implements AutoCloseable
         }
     }
 
-    /// What the partition data has about the deletions of a partition.
-    private static final class DeletionSummary
+    /// Looks for markers of rows and columns without deletions of their own, as when a newer deletion covers them.
+    private static final class LevelCheck
     {
-        int boundaryCount;
-        int tombstoneCount;
-        int flags;
-        long maxTimestamp = Long.MIN_VALUE;
-        /// Whether there is a marker of a row or column without deletions of its own, as when a newer deletion covers them.
         boolean hasEmptyLevel;
         private boolean isInRow;
         private boolean isRowEmpty;
         private boolean isInColumn;
         private boolean isColumnEmpty;
 
-        boolean isEmpty()
-        {
-            return flags == 0;
-        }
-
-        void add(TrieTombstoneMarker marker, TriePathReconstructor path, boolean isReturn)
-        {
-            flags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
-            if (marker.isBoundary())
-                ++boundaryCount;
-            if (!isReturn && startsRowOrAboveDeletion(marker, path.keyPos == 0))
-                ++tombstoneCount;
-            if (isPartitionOrStatic(marker, TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos)))
-                flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-            maxTimestamp = Math.max(maxTimestamp, maxTimestampOf(marker));
-            checkLevels(marker, isReturn);
-        }
-
-        private void checkLevels(TrieTombstoneMarker marker, boolean isReturn)
+        void add(TrieTombstoneMarker marker, boolean isReturn)
         {
             if (!isReturn && marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW))
             {
@@ -636,26 +607,6 @@ public final class TrieCompactionMerger implements AutoCloseable
             {
                 hasEmptyLevel |= isInRow && isRowEmpty;
                 isInRow = false;
-            }
-        }
-
-        void addAll(RangeTrie<TrieTombstoneMarker> deletions, TriePathReconstructor path)
-        {
-            path.resetPathLength(0);
-            try (RangeCursor<TrieTombstoneMarker> cursor = deletions.cursor(Direction.FORWARD))
-            {
-                long position = cursor.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker marker = BasicCursor.content(cursor, position);
-                    if (marker != null)
-                        add(marker, path, Cursor.isOnReturnPath(position));
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    path.advanceTo(position, next);
-                    position = next;
-                }
             }
         }
     }
@@ -741,7 +692,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                                   DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView,
                                   boolean hasDeletions,
                                   boolean validateDeletions,
-                                  EncodingStats encodingStats,
                                   TrieTableWriter writer)
     throws TrieSpaceExhaustedException
     {
@@ -750,7 +700,8 @@ public final class TrieCompactionMerger implements AutoCloseable
 
         // One cursor walks the partition: its deletion branch first, which hangs off the root, and then its live content.
         // Step 1: Look for what the merge and purge change in the deletions. If nothing, they are written as they are merged.
-        DeletionSummary deletions = new DeletionSummary();
+        LevelCheck levels = new LevelCheck();
+        boolean hasMarkers = false;
         RangeTrie<TrieTombstoneMarker> mergedDeletions = null;
         boolean hasCellOrColumnDeletions = false;
         boolean changesDeletions = false;
@@ -764,7 +715,6 @@ public final class TrieCompactionMerger implements AutoCloseable
             {
                 if (delCursor != null)
                 {
-                    path.resetPathLength(0);
                     recordedDeletions.clear();
                     long position = delCursor.getPositionAndAssertFresh();
                     while (true)
@@ -781,7 +731,8 @@ public final class TrieCompactionMerger implements AutoCloseable
                             if (point != null)
                                 changesDeletions |= purgeCovering(point, purger) == null;
                             hasCellOrColumnDeletions |= cellOrColumnDeletionOf(marker, isReturn) != null;
-                            deletions.add(marker, path, isReturn);
+                            levels.add(marker, isReturn);
+                            hasMarkers = true;
                         }
                         long next = delCursor.advance();
                         if (Cursor.isExhausted(next))
@@ -789,10 +740,9 @@ public final class TrieCompactionMerger implements AutoCloseable
                             recordedDeletions.add(delCursor, next);
                             break;
                         }
-                        path.advanceTo(position, next);
                         position = next;
                     }
-                    changesDeletions |= deletions.hasEmptyLevel;
+                    changesDeletions |= levels.hasEmptyLevel;
                     mergedDeletions = recordedDeletions.isComplete() ? recordedDeletions : mergedView.deletionBranchAtRoot();
                 }
             }
@@ -800,7 +750,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 deletionWalk.open(mergedDeletions);
 
             // Step 2: Walk merged live entries lazily, purge/convert expired & dead cells, and emit surviving live rows.
-            live = new LiveOutput(key, inputReaders, inputs, new PartitionEmitter(writer, key, encodingStats), purger, deletionWalk, validateDeletions);
+            live = new LiveOutput(key, inputReaders, inputs, new PartitionEmitter(writer, key), purger, deletionWalk, validateDeletions);
             path.resetPathLength(0);
             rowPath.clear();
             complexColumnPath.clear();
@@ -830,41 +780,25 @@ public final class TrieCompactionMerger implements AutoCloseable
             throw identifyCorruptSource(inputReaders, inputs, e);
         }
 
-        int flags = live.flags;
-        boolean hasMaxDelTs = live.hasMaxDeletionTimestamp;
-        long maxDelTs = live.maxDeletionTimestamp;
-        if (live.out.started)
-            writer.completeCompactedRows();
-        int liveRows = live.out.started ? writer.compactedRowCount() : 0;
+        int liveRows = live.out.started ? writer.completeCompactedRows() : 0;
         changesDeletions |= !live.deletions.taken.isEmpty() || live.out.started && writer.compactedDeletions() != null;
         RangeTrie<TrieTombstoneMarker> deletionBranch = null;
-        if (!deletions.isEmpty() && !changesDeletions)
+        if (hasMarkers && !changesDeletions)
         {
             deletionBranch = mergedDeletions;
         }
         else
         {
-            if (!deletions.isEmpty())
+            if (hasMarkers)
                 purgeDeletions(mergedDeletions, purger, live.deletions.taken, live.out, inputReaders, inputs);
-            deletions = new DeletionSummary();
             deletionBranch = live.out.started ? writer.compactedDeletions() : null;
-            if (deletionBranch != null)
-                deletions.addAll(deletionBranch, path);
         }
 
         if (liveRows == 0 && deletionBranch == null)
             return false;
 
-        flags |= deletions.flags;
-        if (deletions.maxTimestamp != Long.MIN_VALUE && (!hasMaxDelTs || deletions.maxTimestamp > maxDelTs))
-        {
-            maxDelTs = deletions.maxTimestamp;
-            flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-        }
-
-        TrieTablePartitionData pd = new TrieTablePartitionData(flags, liveRows, deletions.tombstoneCount, deletions.boundaryCount, maxDelTs);
         live.out.start();
-        writer.finishCompactedPartition(pd, deletionBranch);
+        writer.finishCompactedPartition(deletionBranch);
         return true;
     }
 
@@ -882,10 +816,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         /// what is there, and the writer decides again where they go.
         final DeletionWalk deletions;
         private final boolean validateDeletions;
-
-        int flags;
-        boolean hasMaxDeletionTimestamp;
-        long maxDeletionTimestamp = Long.MIN_VALUE;
 
         private boolean isStaticRow;
         private LivenessInfo rowLiveness = LivenessInfo.EMPTY;
@@ -991,16 +921,12 @@ public final class TrieCompactionMerger implements AutoCloseable
             if (isCopied)
             {
                 out.emitRow(path.keyBytes, path.keyPos, info, rowCopy);
-                for (DeletionTime deletion : rowCopy.columnDeletions())
-                    addColumnDeletion(deletion);
                 rowPath.clear();
             }
             else
                 out.emitRow(path.keyBytes, path.keyPos, info);
             isRowEmitted = true;
             canCopyElements = canCopyRows && !isExpired && LiveSummary.isLiveOrExpiring(info);
-            if (info.isExpiring())
-                addExpiring(info.timestamp());
             return isCopied;
         }
 
@@ -1009,33 +935,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             finishColumn();
             addDeletedColumnsBefore(null, 0);
-        }
-
-        private void addExpiring(long timestamp)
-        {
-            flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
-            if (isStaticRow)
-                flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-            addDeletionTimestamp(timestamp);
-        }
-
-        private void addDeletionTimestamp(long timestamp)
-        {
-            if (!hasMaxDeletionTimestamp || timestamp > maxDeletionTimestamp)
-            {
-                maxDeletionTimestamp = timestamp;
-                hasMaxDeletionTimestamp = true;
-                flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-            }
-        }
-
-        private void addColumnDeletion(DeletionTime deletion)
-        {
-            if (deletion.isLive())
-                return;
-            if (isStaticRow)
-                flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-            addDeletionTimestamp(deletion.markedForDeleteAt());
         }
 
         /// Adds the complex columns of the current row that only the deletion branch has something of and that come before
@@ -1087,9 +986,6 @@ public final class TrieCompactionMerger implements AutoCloseable
             {
                 emitRowOfCell();
                 out.emitCells(complexColumnPath.bytes, complexColumnPath.length, onlySource);
-                addColumnDeletion(keptColumnDeletion);
-                if (onlySource.onlyRowTimes().isExpiring())
-                    addExpiring(onlySource.onlyRowTimes().timestamp());
                 return;
             }
 
@@ -1118,7 +1014,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                 return;
             emitRowOfCell();
             out.writer.startCompactedColumn(complexColumnPath.bytes, complexColumnPath.length, keptColumnDeletion);
-            addColumnDeletion(keptColumnDeletion);
             isColumnEmitted = true;
         }
 
@@ -1167,7 +1062,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                 if (!cell.isTombstone())
                     cell = tombstone(cell.timestamp(), localDeletionTime);
             }
-            addExpiring(cell.timestamp());
             return cell;
         }
 
@@ -1327,8 +1221,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                 deletions.take();
             emitRowOfCell();
             out.emitCell(cellPath, length, cell);
-            if (cell.isExpiring())
-                addExpiring(cell.timestamp());
         }
 
         private void emitRowOfCell()
@@ -1639,40 +1531,6 @@ public final class TrieCompactionMerger implements AutoCloseable
     private static boolean isRange(@Nullable TrieTombstoneMarker.Covering c)
     {
         return c != null && c.deletionKind() == TrieTombstoneMarker.Kind.RANGE;
-    }
-
-    private static boolean startsRowOrAboveDeletion(TrieTombstoneMarker marker, boolean isRoot)
-    {
-        TrieTombstoneMarker.Covering r = marker.rightDeletion();
-        if (r != null && !r.equals(marker.leftDeletion())
-            // after a range the partition deletion goes on
-            && (r.deletionKind() == TrieTombstoneMarker.Kind.PARTITION && isRoot
-                || r.deletionKind() == TrieTombstoneMarker.Kind.RANGE
-                || r.deletionKind() == TrieTombstoneMarker.Kind.ROW))
-            return true;
-        TrieTombstoneMarker.Covering pt = marker.pointDeletion();
-        return pt != null && pt.deletionKind() == TrieTombstoneMarker.Kind.ROW;
-    }
-
-    private static boolean isPartitionOrStatic(TrieTombstoneMarker marker, boolean isStatic)
-    {
-        if (isStatic)
-            return true;
-        return (marker.leftDeletion() != null && marker.leftDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION)
-               || (marker.rightDeletion() != null && marker.rightDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION)
-               || (marker.pointDeletion() != null && marker.pointDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION);
-    }
-
-    private static long maxTimestampOf(TrieTombstoneMarker marker)
-    {
-        long max = Long.MIN_VALUE;
-        if (marker.leftDeletion() != null)
-            max = Math.max(max, marker.leftDeletion().markedForDeleteAt());
-        if (marker.rightDeletion() != null)
-            max = Math.max(max, marker.rightDeletion().markedForDeleteAt());
-        if (marker.pointDeletion() != null)
-            max = Math.max(max, marker.pointDeletion().markedForDeleteAt());
-        return max;
     }
 
     private void validateDeletionBranch(DecoratedKey key, SourceReader source, TableMetadata target)

@@ -79,24 +79,11 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
         this.encodingStats = encodingStats;
     }
 
-    TrieTablePartitionData withLiveSummary(@Nullable LiveSummary summary)
-    {
-        return new TrieTablePartitionData(key,
-                                          flags,
-                                          summary != null ? summary.rowCountIncludingStatic() : rowCountIncludingStatic,
-                                          tombstoneCount,
-                                          totalDeletionBranchMarkers,
-                                          maxDeletionOrExpiringTimestamp,
-                                          summary,
-                                          encodingStats);
-    }
-
     /// This with what the writer of the content has found.
     ///
     /// @param hasColumnDeletions whether complex columns have deletions at their nodes
     /// @param hasDeletionBranch  whether the partition has a deletion branch
-    /// @param addedMarkers       the number of markers of deletions that this has not counted
-    TrieTablePartitionData withContent(int rowCountIncludingStatic, boolean hasColumnDeletions, boolean hasDeletionBranch, int addedMarkers)
+    TrieTablePartitionData withContent(boolean hasColumnDeletions, boolean hasDeletionBranch, @Nullable LiveSummary summary)
     {
         int contentFlags = flags & ~(PARTITION_FLAG_HAS_COLUMN_DELETIONS | TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH);
         if (hasColumnDeletions)
@@ -107,9 +94,9 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
                                           contentFlags,
                                           rowCountIncludingStatic,
                                           tombstoneCount,
-                                          totalDeletionBranchMarkers + addedMarkers,
+                                          totalDeletionBranchMarkers,
                                           maxDeletionOrExpiringTimestamp,
-                                          liveSummary,
+                                          summary,
                                           encodingStats);
     }
 

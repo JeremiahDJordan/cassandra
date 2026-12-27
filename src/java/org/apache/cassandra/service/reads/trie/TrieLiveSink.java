@@ -22,7 +22,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
@@ -31,7 +30,6 @@ import com.dynatrace.hash4j.hashing.HashValue128;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
@@ -39,15 +37,12 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
-import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.io.sstable.format.trie.LivePartitionCopy;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FastByteOperations;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.apache.cassandra.utils.memory.HeapCloner;
 
 /// Output sink for live trie entries emitted by [TrieLocalReadExecutor] and [TrieSaiLocalReadExecutor].
 ///
@@ -56,7 +51,7 @@ import org.apache.cassandra.utils.memory.HeapCloner;
 /// - [DigestSink]: hashes forward entries directly into XXH3-128 without serializing bytes.
 /// - [StreamingSink]: streams forward or single-partition reverse entries directly into [ForwardOnDiskTrieWriter]
 ///   over a limit-sized [PooledDirectDataOutputBuffer], writing leaf cells directly without staging copies.
-/// - [SortedBatchSink]: collects out-of-order entries (reversed range reads, SAI reads, or stats-miss fallback),
+/// - [SortedBatchSink]: collects out-of-order entries (reversed range reads and SAI reads),
 ///   sorts them in ascending byte-comparable order, and streams them through [ForwardOnDiskTrieWriter].
 abstract class TrieLiveSink implements AutoCloseable
 {
@@ -89,15 +84,15 @@ abstract class TrieLiveSink implements AutoCloseable
         if (digestOnly)
             return forwardStreaming ? new DigestSink() : new SortedBatchSink(command, meta);
         if (forwardStreaming)
-            return new StreamingSink(command, meta, streamingStats, Direction.FORWARD);
+            return new StreamingSink(meta, streamingStats, Direction.FORWARD);
         if (allowStreaming && singlePartition && command.isReversed())
-            return new StreamingSink(command, meta, streamingStats, Direction.REVERSE);
+            return new StreamingSink(meta, streamingStats, Direction.REVERSE);
         return new SortedBatchSink(command, meta);
     }
 
-    static StreamingSink streaming(ReadCommand command, TableMetadata meta, EncodingStats streamingStats)
+    static StreamingSink streaming(TableMetadata meta, EncodingStats streamingStats)
     {
-        return new StreamingSink(command, meta, streamingStats, Direction.FORWARD);
+        return new StreamingSink(meta, streamingStats, Direction.FORWARD);
     }
 
     /// True if cells passed to this sink are retained as objects past the cursor step and therefore need cloning
@@ -252,7 +247,6 @@ abstract class TrieLiveSink implements AutoCloseable
 
     static final class StreamingSink extends TrieLiveSink
     {
-        private final ReadCommand command;
         private final TableMetadata meta;
         private final EncodingStats streamingStats;
         private final Direction direction;
@@ -262,13 +256,10 @@ abstract class TrieLiveSink implements AutoCloseable
         private PooledDirectDataOutputBuffer out;
         @Nullable
         private ForwardOnDiskTrieWriter<Object> writer;
-        @Nullable
-        private SortedBatchSink fallback;
         private byte[] keyBuf = new byte[128];
 
-        StreamingSink(ReadCommand command, TableMetadata meta, EncodingStats streamingStats, Direction direction)
+        StreamingSink(TableMetadata meta, EncodingStats streamingStats, Direction direction)
         {
-            this.command = command;
             this.meta = meta;
             this.streamingStats = streamingStats;
             this.direction = direction;
@@ -318,13 +309,13 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         boolean retainsLiveObjects()
         {
-            return fallback != null;
+            return false;
         }
 
         @Override
         boolean supportsRawPassThrough()
         {
-            return fallback == null && direction == Direction.FORWARD;
+            return direction == Direction.FORWARD;
         }
 
         @Override
@@ -343,25 +334,6 @@ abstract class TrieLiveSink implements AutoCloseable
         void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
             hasAnyOutput = true;
-            if (fallback != null)
-            {
-                if (value instanceof CellData && ((CellData<?, ?>) value).buffer().isDirect())
-                    value = ((CellData<?, ?>) value).clone(HeapCloner.instance);
-                else if (value instanceof PackedCells)
-                    value = ((PackedCells) value).onHeap();
-                fallback.put(prefix, keyBytes, keyLen, value, isLeaf);
-                return;
-            }
-            if (!fitsStreamingStats(value))
-            {
-                spillToSortedBatch();
-                if (value instanceof CellData)
-                    value = ((CellData<?, ?>) value).clone(HeapCloner.instance);
-                else if (value instanceof PackedCells)
-                    value = ((PackedCells) value).onHeap();
-                fallback.put(prefix, keyBytes, keyLen, value, isLeaf);
-                return;
-            }
             byte[] key = combineKey(prefix, keyBytes, keyLen);
             int fullLen = prefix != null ? prefix.length + keyLen : keyLen;
             try
@@ -387,7 +359,6 @@ abstract class TrieLiveSink implements AutoCloseable
         void putRaw(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, ByteBuffer raw, boolean isLeaf)
         {
             hasAnyOutput = true;
-            assert fallback == null;
             byte[] key = combineKey(prefix, keyBytes, keyLen);
             int fullLen = prefix != null ? prefix.length + keyLen : keyLen;
             try
@@ -406,7 +377,6 @@ abstract class TrieLiveSink implements AutoCloseable
         @Override
         void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
         {
-            assert fallback == null;
             if (cursor.isAtLeafWithPath())
             {
                 // a row without cells
@@ -447,81 +417,9 @@ abstract class TrieLiveSink implements AutoCloseable
             return keyBuf;
         }
 
-        private boolean fitsStreamingStats(Object value)
-        {
-            if (value instanceof CellData)
-            {
-                CellData<?, ?> cell = (CellData<?, ?>) value;
-                return fitsStreamingStats(cell.timestamp(), cell.isTombstone(), cell.ttl(), cell.localDeletionTime());
-            }
-            if (value instanceof PackedCells)
-            {
-                PackedCells cells = (PackedCells) value;
-                if (cells.onlyRowTimes() != null)
-                    return fitsStreamingStats(cells.onlyRowTimes());
-                for (PackedCells.Reader cell = cells.reader(); cell.next(); )
-                {
-                    if (!fitsStreamingStats(cell.timestamp, cell.isTombstone, cell.ttl, cell.localDeletionTime))
-                        return false;
-                }
-                return true;
-            }
-            if (value instanceof LivenessInfo && !((LivenessInfo) value).isEmpty())
-            {
-                LivenessInfo info = (LivenessInfo) value;
-                return fitsStreamingStats(info.timestamp(), false, info.ttl(), info.localExpirationTime());
-            }
-            return true;
-        }
-
-        private boolean fitsStreamingStats(long timestamp, boolean isTombstone, int ttl, long localDeletionTime)
-        {
-            boolean isExpiring = !isTombstone && ttl != CellData.NO_TTL;
-            if (timestamp < streamingStats.minTimestamp || (isExpiring && ttl < streamingStats.minTTL))
-                return false;
-            if (!isExpiring && !isTombstone)
-                return true;
-            long delta = localDeletionTime - streamingStats.minLocalDeletionTime;
-            return delta >= 0 && delta <= Integer.MAX_VALUE;
-        }
-
-        private void spillToSortedBatch()
-        {
-            ForwardOnDiskTrieWriter<Object> w = writer();
-            PooledDirectDataOutputBuffer o = out;
-            writer = null;
-            out = null;
-            SortedBatchSink batch = new SortedBatchSink(command, meta);
-            try (ForwardOnDiskTrieWriter<Object> cw = w; PooledDirectDataOutputBuffer co = o)
-            {
-                long root = cw.finish();
-                if (root > 0)
-                {
-                    // Cells that were put before their row come first here, and find its times in the serializer.
-                    OnDiskTrie<Object> written = OnDiskTrie.open(co.buffer(), serDe(), TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
-                    for (Map.Entry<ByteComparable.Preencoded, Object> entry : written.entrySet())
-                    {
-                        byte[] key = entry.getKey().asByteComparableArray(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                        Object v = entry.getValue();
-                        // The content below is encoded against the stats of the batch.
-                        if (TrieBackedPartition.isPartitionBoundary(v))
-                            v = TrieBackedPartition.PARTITION_MARKER;
-                        batch.put(null, key, key.length, v, v instanceof CellData || v instanceof PackedCells);
-                    }
-                }
-            }
-            catch (IOException e)
-            {
-                throw new IllegalStateException("Failed to spill streamed live trie entries", e);
-            }
-            this.fallback = batch;
-        }
-
         @Override
         FinishedTrie finishData()
         {
-            if (fallback != null)
-                return fallback.finishData();
             if (!hasAnyOutput)
                 return new FinishedTrie(RefCountedTrieBuffer.EMPTY, 0L, EncodingStats.NO_STATS);
             long root;
@@ -555,11 +453,6 @@ abstract class TrieLiveSink implements AutoCloseable
             {
                 out.close();
                 out = null;
-            }
-            if (fallback != null)
-            {
-                fallback.close();
-                fallback = null;
             }
         }
     }

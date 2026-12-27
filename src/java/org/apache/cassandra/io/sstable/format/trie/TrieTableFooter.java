@@ -57,7 +57,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 public final class TrieTableFooter
 {
     public static final long MAGIC = 0x5452494554424C32L; // "TRIETBL2"
-    public static final int FORMAT_VERSION = 3;
+    public static final int FORMAT_VERSION = 4;
     public static final int TRAILER_SIZE = 36;
     private static final int CHECKSUMMED_TRAILER_BYTES = 24;
 

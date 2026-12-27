@@ -163,6 +163,21 @@ public final class PackedCellsBuilder
         return new BufferCellData(value, timestamps[i], localDeletionTimes[i], ttls[i], false);
     }
 
+    public long timestamp(int i)
+    {
+        return timestamps[i];
+    }
+
+    public long localDeletionTime(int i)
+    {
+        return localDeletionTimes[i];
+    }
+
+    public int ttl(int i)
+    {
+        return ttls[i];
+    }
+
     /// The length of all paths.
     public long pathSize()
     {

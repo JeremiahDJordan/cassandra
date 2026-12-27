@@ -138,7 +138,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.currentBH = Rebufferer.EMPTY;
         this.currentBuffer = currentBH.buffer();
         this.currentBufferOffset = 0;
-        this.rdr = new SharedStream(deserializer);
+        this.rdr = new SharedStream(deserializer.forCursor());
         this.byteComparableVersion = byteComparableVersion;
         this.contentStyle = contentStyle;
         this.nodeTypes = deserializer.isCompact() ? OnDiskReadNodeType.COMPACT_TYPES : OnDiskReadNodeType.TYPES;
@@ -286,6 +286,13 @@ public class OnDiskCursor<T> implements Cursor<T>
             };
         }
 
+        /// The one for a cursor that starts where this is used, if this keeps something of what a cursor has read. It must not change
+        /// with this.
+        default DataDeserializer<T> forCursor()
+        {
+            return this;
+        }
+
         /// If this is for deletions, the deserializer for the deletion branch of a node with the given live content.
         default DataDeserializer<T> forBranchOf(@Nullable Object nodeContent)
         {
@@ -309,15 +316,6 @@ public class OnDiskCursor<T> implements Cursor<T>
     public static boolean isCrcVerified(DataInputPlus rdr)
     {
         return ((OnDiskCursor<?>.SharedStream) rdr).isCrcVerified();
-    }
-
-    /// Makes the cursor that `rdr` belongs to, and the tails taken from it, read content with `deserializer` from now on.
-    /// For a deserializer of content that says how what is below it is encoded, which a cursor reaches first unless the
-    /// trie is an ordered or range one.
-    @SuppressWarnings("unchecked")
-    public static <T> void replaceDeserializer(DataInputPlus rdr, DataDeserializer<T> deserializer)
-    {
-        ((OnDiskCursor<T>.SharedStream) rdr).deserializer = deserializer;
     }
 
     /// Copies `length` bytes that start at `position`, which [#position] gave for `rdr` before.
@@ -520,7 +518,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     }
 
     /// Moves this forward cursor to `root`, the root of another trie in the same file. The content of that root must say how
-    /// what is below it is encoded, if that depends on the trie (see [#replaceDeserializer]).
+    /// what is below it is encoded, if that depends on the trie.
     long moveToTrie(long root)
     {
         assert direction() == Direction.FORWARD;

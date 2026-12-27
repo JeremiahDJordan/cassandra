@@ -192,7 +192,7 @@ final class TrieTablePartitionChecker extends PartitionTrieChecker
 
     private void checkPartitionData() throws IOException
     {
-        LiveSummary summary = content.finish(partitionData.encodingStats);
+        LiveSummary summary = content.finish();
         if (content.rowCountIncludingStatic() != partitionData.rowCountIncludingStatic)
             throw new IOException("TrieTable partition of " + content.rowCountIncludingStatic() + " rows with the partition data " + partitionData);
         if (partitionData.liveSummary != null && !partitionData.liveSummary.equals(summary))

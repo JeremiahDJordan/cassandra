@@ -145,7 +145,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     private DeletionAwareTrie<T, D> snapshotTailTrie(@Nullable T content, long payloadStart)
     {
         boolean hasDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0;
-        return new OnDiskTailTrie<>(rdr.deserializer,
+        return new OnDiskTailTrie<>(rdr.deserializer.forCursor(),
                                     deletionDeserializer,
                                     rebuffererFactory,
                                     byteComparableVersion,

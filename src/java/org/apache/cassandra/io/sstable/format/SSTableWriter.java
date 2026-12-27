@@ -26,7 +26,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -43,9 +42,8 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
-import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
@@ -67,7 +65,6 @@ import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -210,7 +207,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     public abstract AbstractRowIndexEntry append(UnfilteredRowIterator iterator);
 
     /**
-     * Whether {@link #writeTrie} can be used.
+     * Whether {@link #appendTrie(TrieBackedPartition)} can be used.
      */
     public boolean supportsTrieWrite()
     {
@@ -218,10 +215,9 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     }
 
     /**
-     * Writes the partitions of a multi-partition deletion-aware trie without converting them to rows, stopping between
-     * partitions when {@code isAborting} returns true. Returns the number of partitions written.
+     * Writes a partition of a trie memtable from its trie, without converting it to rows.
      */
-    public long writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata, BooleanSupplier isAborting)
+    public void appendTrie(TrieBackedPartition partition)
     {
         throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write tries");
     }

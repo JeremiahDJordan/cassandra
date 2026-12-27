@@ -35,6 +35,7 @@ import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.PackedCellsBuilder;
 import org.apache.cassandra.db.rows.TrieCellCodec;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.junit.AfterClass;
 import org.junit.Test;
 
@@ -70,7 +71,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
-import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.OnDiskRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeTrie;
@@ -197,8 +197,8 @@ public class TrieTableFormatTest extends CQLTester
                                                                           .setSerializationHeader(header)
                                                                           .addDefaultComponents(Collections.emptyList())
                                                                           .build(txn, cfs);
-                // Exercise the direct writeTrie from TrieMemtable
-                assertEquals(3L, writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata()));
+                // Exercise the direct write from TrieMemtable
+                assertEquals(3, writePartitions(mt, writer));
                 reader = (TrieTableReader) writer.finish(true, null);
                 txn.finish();
             }
@@ -307,7 +307,7 @@ public class TrieTableFormatTest extends CQLTester
                                                                           .setSerializationHeader(header)
                                                                           .addDefaultComponents(Collections.emptyList())
                                                                           .build(txn, cfs);
-                writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
+                writePartitions(mt, writer);
                 reader = (TrieTableReader) writer.finish(true, null);
                 txn.finish();
             }
@@ -573,7 +573,7 @@ public class TrieTableFormatTest extends CQLTester
                                                                           .setSerializationHeader(header)
                                                                           .addDefaultComponents(Collections.emptyList())
                                                                           .build(txn, cfs);
-                writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
+                writePartitions(mt, writer);
                 reader = (TrieTableReader) writer.finish(true, null);
                 txn.finish();
             }
@@ -659,7 +659,7 @@ public class TrieTableFormatTest extends CQLTester
                                                                           .setSerializationHeader(header)
                                                                           .addDefaultComponents(Collections.emptyList())
                                                                           .build(txn, cfs);
-                writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
+                writePartitions(mt, writer);
                 reader = (TrieTableReader) writer.finish(true, null);
                 txn.finish();
             }
@@ -904,15 +904,13 @@ public class TrieTableFormatTest extends CQLTester
     public void testPackedCellsBelowTheStatsOfTheirPartition() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<int, int>)");
-        TableMetadata metadata = currentTableMetadata();
         EncodingStats stats = new EncodingStats(1_000_000L, 1_700_000_000L, 5000);
-        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
         PackedCellsBuilder cells = new PackedCellsBuilder();
         cells.add(ByteBufferUtil.bytes(1), new BufferCellData(ByteBufferUtil.bytes(10), 1000L, 1_600_000_000L, 100, false));
         cells.add(ByteBufferUtil.bytes(2), new BufferCellData(ByteBufferUtil.bytes(20), 2_000_000L, 1_700_000_100L, 6000, false));
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            TrieCellCodec.serializePackedCells(cells, null, header, out);
+            TrieCellCodec.serializePackedCells(cells, null, stats, out);
             PackedCells.Reader reader = new PackedCells(out.asNewBuffer(), stats, null, null).reader();
             for (int i = 0; i < cells.count(); i++)
             {
@@ -1163,6 +1161,18 @@ public class TrieTableFormatTest extends CQLTester
         }
     }
 
+    /// Writes the partitions of the memtable from its trie, and returns how many there are.
+    private static int writePartitions(TrieMemtable memtable, TrieTableWriter writer)
+    {
+        int count = 0;
+        try (CloseableIterator<TrieBackedPartition> partitions = TrieMemtable.partitionsForFlush(memtable.mergedSubtrie(null, null), memtable.actualMetadata()))
+        {
+            for (; partitions.hasNext(); ++count)
+                writer.appendTrie(partitions.next());
+        }
+        return count;
+    }
+
     @Test
     public void testDeletionMarkersRoundTrip() throws Throwable
     {
@@ -1172,7 +1182,7 @@ public class TrieTableFormatTest extends CQLTester
         ByteComparable.Version version = TrieBackedPartition.BYTE_COMPARABLE_VERSION;
         for (EncodingStats partitionStats : new EncodingStats[]{ EncodingStats.NO_STATS, header.stats(), new EncodingStats(1_000_000L, 1_600_000_000L, 0) })
         {
-            TrieTableSerDe.MarkerSerDe serDe = new TrieTableSerDe.MarkerSerDe(header).forPartition(partitionStats);
+            TrieTableSerDe.MarkerSerDe serDe = new TrieTableSerDe.MarkerSerDe(header).forBranchOf(new TrieTablePartitionData(null, 0, 0, 0, 0, Long.MIN_VALUE, null, partitionStats));
             for (long timestamp : new long[]{ Long.MIN_VALUE + 1, -1L, 1000L, 999_999L, 1_000_000L, Long.MAX_VALUE })
             {
                 InMemoryRangeTrie<TrieTombstoneMarker> deletions = InMemoryRangeTrie.shortLived(version);
@@ -1260,9 +1270,7 @@ public class TrieTableFormatTest extends CQLTester
             contentBuilder.complete();
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
-                OnDiskDeletionAwareTrieWriter<Object, TrieTombstoneMarker> writer =
-                    OnDiskDeletionAwareTrieWriter.create(contentSerDe, markerSerDe, out, OnDiskNodeWriter.Type.IMMEDIATE, null);
-                long root = writer.writeFrom(contentBuilder.trie());
+                long root = OnDiskDeletionAwareTrieWriter.write(contentBuilder.trie(), contentSerDe, markerSerDe, out);
                 OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> onDisk =
                     OnDiskDeletionAwareTrie.open(out.asNewBuffer(), contentSerDe, markerSerDe, TrieBackedPartition.BYTE_COMPARABLE_VERSION, root);
                 ByteComparable rowKey = cfs.metadata().comparator.asByteComparable(ck);

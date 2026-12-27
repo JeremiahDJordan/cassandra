@@ -1910,9 +1910,8 @@ public final class TrieDataResolver
             return new ExcludingBounds<>(lastPk, right);
         }
 
-        /// The lowest timestamp, local deletion time and TTL of the live data of all non-empty responses, which bound
-        /// those of surviving entries unless an older shadowed entry skews the span (in which case the streaming sink
-        /// spills to a tight-stats batch rebuild).
+        /// The lowest timestamp, local deletion time and TTL of the live data of all non-empty responses, which the
+        /// merged data is encoded against.
         private EncodingStats inputStats()
         {
             EncodingStats.Collector collector = new EncodingStats.Collector();
@@ -2208,7 +2207,7 @@ public final class TrieDataResolver
             private void add(int keyLength, Object content)
             {
                 if (sink == null)
-                    sink = TrieLiveSink.streaming(command, metadata, inputStats());
+                    sink = TrieLiveSink.streaming(metadata, inputStats());
                 sink.put(null, keyBuffer, keyLength, content, content instanceof CellData);
             }
 

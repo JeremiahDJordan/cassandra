@@ -44,7 +44,6 @@ import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
-import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
@@ -72,8 +71,8 @@ final class TrieTablePartitionWriter implements AutoCloseable
     private final DataOutputPlus out;
     private final OnDiskTrieWriter.DataSerializer<Object> contentSerializer;
     private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer;
-    /// Given the live content as it is added.
-    private final LiveSummary.Collector liveSummary;
+    /// Told what is written.
+    private final ContentStats stats;
 
     private ForwardOnDiskTrieWriter<Object> live;
     @Nullable
@@ -90,10 +89,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
     /// The table that the paths given are of, and its columns by their index in them.
     private TableMetadata metadata;
     private ColumnsByIndex columns;
-    /// Told what is written, unless null.
-    @Nullable
-    private ContentStats stats;
-
     /// The path of the last row, and whether that is the static one.
     private byte[] rowPath = new byte[64];
     private int rowLength;
@@ -129,10 +124,17 @@ final class TrieTablePartitionWriter implements AutoCloseable
         /// Adds an element of the last column, without the size of its path.
         void addElement(CellData<?, ?> cell);
 
-        /// Adds elements of the last column that have the times of their row.
+        /// Adds elements of the last column that have the times of their row, with the size of their paths.
         void addElements(LiveRowCopy cells);
 
+        /// Adds the size of the paths of elements of the last row. It depends on whether they are packed.
+        void addPathSize(long size, boolean isStaticRow);
+
+        /// Adds a column with its elements.
         void addPackedCells(PackedCells cells);
+
+        /// Adds a regular row with all that is in it.
+        void addRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells);
     }
 
     /// A complex column of the last row.
@@ -163,13 +165,13 @@ final class TrieTablePartitionWriter implements AutoCloseable
     TrieTablePartitionWriter(DataOutputPlus out,
                              OnDiskTrieWriter.DataSerializer<Object> contentSerializer,
                              OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer,
-                             LiveSummary.Collector liveSummary,
+                             ContentStats stats,
                              TableMetadata metadata,
                              ColumnsByIndex columns)
     {
         this.metadata = metadata;
         this.columns = columns;
-        this.liveSummary = liveSummary;
+        this.stats = stats;
         this.out = out;
         this.contentSerializer = contentSerializer;
         this.markerSerializer = markerSerializer;
@@ -177,16 +179,12 @@ final class TrieTablePartitionWriter implements AutoCloseable
     }
 
     /// Called before the content of a partition is added that a compaction has merged.
-    ///
-    /// @param stats what to give the statistics of the content to, which was not walked before
-    void startCompactedPartition(ContentStats stats)
+    void startCompactedPartition()
     {
-        this.stats = stats;
         movesDeletedElements = true;
     }
 
-    /// Adds content of a trie. The size of the paths of elements of complex columns is given to the summary here, as it depends
-    /// on whether they are packed.
+    /// Adds content of a trie.
     private void addLiveEntry(byte[] path, int length, Object content) throws IOException
     {
         if (content instanceof CellData && column != null && isPrefix(column.path.keyBytes, column.length, path, length))
@@ -241,8 +239,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
 
     private void writeRow(LivenessInfo liveness) throws IOException
     {
-        if (stats != null)
-            stats.addRow(rowPath, rowLength, liveness);
+        stats.addRow(rowPath, rowLength, liveness);
         live.add(rowPath, rowLength, liveness);
         rowCount++;
     }
@@ -328,8 +325,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
     {
         completeColumn();
         writeHeldRow();
-        if (stats != null)
-            stats.addSimpleCell(path, length, cell);
+        stats.addSimpleCell(path, length, cell);
         live.addLeaf(path, length, cell);
     }
 
@@ -419,9 +415,8 @@ final class TrieTablePartitionWriter implements AutoCloseable
         }
         writeHeldRow();
         writeNode(column);
-        if (stats != null)
-            stats.addElement(cell);
-        liveSummary.addPathSize(length - column.length, isStaticRow);
+        stats.addElement(cell);
+        stats.addPathSize(length - column.length, isStaticRow);
         live.addLeaf(path, length, cell);
     }
 
@@ -456,8 +451,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
     {
         if (!deletion.isLive())
             columnDeletionCount++;
-        if (stats != null)
-            stats.startColumn(deletion);
+        stats.startColumn(deletion);
     }
 
     /// Completes the last column, if any. The summary is only complete after that.
@@ -490,9 +484,9 @@ final class TrieTablePartitionWriter implements AutoCloseable
         else
         {
             startWrittenColumn(completed.deletion);
-            for (int i = 0; stats != null && i < completed.cells.count(); i++)
+            for (int i = 0; i < completed.cells.count(); i++)
                 stats.addElement(completed.cells.cell(i));
-            liveSummary.addPathSize(completed.cells.pathSize(), isStaticRow);
+            stats.addPathSize(completed.cells.pathSize(), isStaticRow);
             live.addLeaf(completed.path.keyBytes, completed.length, completed.cells);
         }
         unusedColumns.add(completed);
@@ -506,8 +500,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
         writeHeldRow();
         if (!cells.deletion().isLive())
             columnDeletionCount++;
-        if (stats != null)
-            stats.addPackedCells(cells);
+        stats.addPackedCells(cells);
         live.addLeaf(path, length, cells);
     }
 
@@ -518,7 +511,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
         columnDeletionCount += cells.columnDeletions().size();
         rowCount++;
         setRowPath(path, length);
-        liveSummary.addRow(path, length, liveness, cells);
+        stats.addRow(path, length, liveness, cells);
         live.addBranch(path, length, liveness, cells);
     }
 
@@ -567,29 +560,27 @@ final class TrieTablePartitionWriter implements AutoCloseable
     /// the deletion branch, or null if nothing is, without the deletions of columns that are written with the rows.
     ///
     /// @param deletionBranch the deletions of the content, with paths that start at the partition
-    /// @param isSummarized   whether to give the content to the summary
     @Nullable
     RangeTrie<TrieTombstoneMarker> addLive(byte[] prefix,
                                            int prefixLength,
                                            Trie<Object> trie,
-                                           @Nullable RangeTrie<TrieTombstoneMarker> deletionBranch,
-                                           boolean isSummarized) throws IOException
+                                           @Nullable RangeTrie<TrieTombstoneMarker> deletionBranch) throws IOException
     {
         if (deletionBranch == null)
         {
-            addLive(prefix, prefixLength, trie, isSummarized);
+            addLive(prefix, prefixLength, trie);
             return null;
         }
         try (ColumnDeletions deletionsOfContent = new ColumnDeletions(deletionBranch))
         {
             columnDeletions = deletionsOfContent;
-            addLive(prefix, prefixLength, trie, isSummarized);
+            addLive(prefix, prefixLength, trie);
             columnDeletions = null;
             return deletionsOfContent.remaining(metadata);
         }
     }
 
-    private void addLive(byte[] prefix, int prefixLength, Trie<Object> trie, boolean isSummarized) throws IOException
+    private void addLive(byte[] prefix, int prefixLength, Trie<Object> trie) throws IOException
     {
         if (pathBuffer.length < prefixLength)
             pathBuffer = Arrays.copyOf(pathBuffer, Math.max(prefixLength, pathBuffer.length * 2));
@@ -603,12 +594,18 @@ final class TrieTablePartitionWriter implements AutoCloseable
                 if (content != null && prefixLength + path.keyPos > 0)
                 {
                     int length = prefixLength + path.keyPos;
-                    if (pathBuffer.length < length)
-                        pathBuffer = Arrays.copyOf(pathBuffer, Math.max(length, pathBuffer.length * 2));
-                    System.arraycopy(path.keyBytes, 0, pathBuffer, prefixLength, path.keyPos);
-                    if (isSummarized)
-                        liveSummary.add(pathBuffer, length, content);
-                    addLiveEntry(pathBuffer, length, content);
+                    byte[] entryPath = path.keyBytes;
+                    if (prefixLength > 0)
+                    {
+                        if (pathBuffer.length < length)
+                            pathBuffer = Arrays.copyOf(pathBuffer, Math.max(length, pathBuffer.length * 2));
+                        System.arraycopy(path.keyBytes, 0, pathBuffer, prefixLength, path.keyPos);
+                        entryPath = pathBuffer;
+                    }
+                    if (content instanceof PackedCells)
+                        addPackedCells(entryPath, length, (PackedCells) content);
+                    else
+                        addLiveEntry(entryPath, length, content);
                 }
                 content = cursor.advanceToContent(path);
                 if (content == null)
@@ -656,26 +653,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
         return deletions;
     }
 
-    /// The number of boundaries in the deletions added so far.
-    int deletionBoundaryCount()
-    {
-        if (deletions == null)
-            return 0;
-        int count = 0;
-        try (RangeCursor<TrieTombstoneMarker> cursor = deletions.cursor(Direction.FORWARD))
-        {
-            long position = cursor.getPositionAndAssertFresh();
-            while (!Cursor.isExhausted(position))
-            {
-                TrieTombstoneMarker marker = BasicCursor.content(cursor, position);
-                if (marker != null && marker.isBoundary())
-                    ++count;
-                position = cursor.advance();
-            }
-        }
-        return count;
-    }
-
     /// Writes the deletion branch, either the deletions added or `deletionBranch` if given, and the root of the
     /// partition with the content `rootContent`. Returns the position of the root and makes the writer ready for the
     /// next partition.
@@ -715,7 +692,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
         deletions = null;
         deletionMutator = null;
         movesDeletedElements = false;
-        stats = null;
         column = null;
         heldColumns.clear();
         isRowHeld = false;

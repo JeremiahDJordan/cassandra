@@ -386,13 +386,9 @@ public final class TrieSchemaNormalizer
             // 2. Rebuild the deletion branch.
             InMemoryRangeTrie<TrieTombstoneMarker> rebuiltDel = remapDeletions(partitionTrie, staticMap, regularMap, target);
 
-            int delBranchMarkers = 0;
-            int flags = 0;
-            boolean hasMaxDelTs = false;
-            long maxDelTs = Long.MIN_VALUE;
+            DeletionBranchStats deletions = new DeletionBranchStats();
             if (rebuiltDel != null)
             {
-                flags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
                 try (RangeCursor<TrieTombstoneMarker> rc = rebuiltDel.cursor(Direction.FORWARD))
                 {
                     TriePathReconstructor rpath = new TriePathReconstructor();
@@ -401,20 +397,7 @@ public final class TrieSchemaNormalizer
                     {
                         TrieTombstoneMarker m = BasicCursor.content(rc, rpos);
                         if (m != null)
-                        {
-                            if (m.isBoundary())
-                                ++delBranchMarkers;
-                            long ts = maxTimestampOf(m);
-                            if (ts != Long.MIN_VALUE && (!hasMaxDelTs || ts > maxDelTs))
-                            {
-                                maxDelTs = ts;
-                                hasMaxDelTs = true;
-                                flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-                            }
-                            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(rpath.keyBytes, 0, rpath.keyPos);
-                            if (isPartitionOrStatic(m, isStatic))
-                                flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-                        }
+                            deletions.add(m, rpath, Cursor.isOnReturnPath(rpos));
                         long next = rc.advanceMultiple(rpath);
                         if (Cursor.isExhausted(next))
                             break;
@@ -424,6 +407,9 @@ public final class TrieSchemaNormalizer
                 }
                 mutator.delete(rebuiltDel);
             }
+            int flags = deletions.flags;
+            long maxDelTs = deletions.maxTimestamp;
+            boolean hasMaxDelTs = maxDelTs != Long.MIN_VALUE;
 
             // 3. Walk all live content entries (LivenessInfo, COMPLEX_COLUMN_MARKER, CellData) and remap/filter.
             int liveRows = 0;
@@ -582,7 +568,7 @@ public final class TrieSchemaNormalizer
             {
                 TrieTablePartitionData orig = (TrieTablePartitionData) rootContent;
                 out.putSingleton(ByteComparable.EMPTY,
-                                 new TrieTablePartitionData(flags, liveRows, orig.tombstoneCount, delBranchMarkers, maxDelTs),
+                                 new TrieTablePartitionData(flags, liveRows, orig.tombstoneCount, deletions.boundaryCount, maxDelTs),
                                  (a, b) -> b);
             }
         }
@@ -921,26 +907,5 @@ public final class TrieSchemaNormalizer
     private static boolean isColOrCell(@Nullable TrieTombstoneMarker.Covering c)
     {
         return c != null && (c.deletionKind() == TrieTombstoneMarker.Kind.COLUMN || c.deletionKind() == TrieTombstoneMarker.Kind.CELL);
-    }
-
-    private static long maxTimestampOf(TrieTombstoneMarker marker)
-    {
-        long max = Long.MIN_VALUE;
-        if (marker.leftDeletion() != null)
-            max = Math.max(max, marker.leftDeletion().markedForDeleteAt());
-        if (marker.rightDeletion() != null)
-            max = Math.max(max, marker.rightDeletion().markedForDeleteAt());
-        if (marker.pointDeletion() != null)
-            max = Math.max(max, marker.pointDeletion().markedForDeleteAt());
-        return max;
-    }
-
-    private static boolean isPartitionOrStatic(TrieTombstoneMarker marker, boolean isStatic)
-    {
-        if (isStatic)
-            return true;
-        return (marker.leftDeletion() != null && marker.leftDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION)
-               || (marker.rightDeletion() != null && marker.rightDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION)
-               || (marker.pointDeletion() != null && marker.pointDeletion().deletionKind() == TrieTombstoneMarker.Kind.PARTITION);
     }
 }

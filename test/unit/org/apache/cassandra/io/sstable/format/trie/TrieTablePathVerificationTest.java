@@ -159,8 +159,6 @@ public class TrieTablePathVerificationTest extends CQLTester
         PACKED_CELLS_SUMMARY("but its content has"),
         /// A deletion that is newer than the newest one according to the root of the partition.
         MAX_DELETION_TIMESTAMP("after the maximum of the partition data"),
-        /// Expiring data that the root of the partition does not tell of, at the timestamp that stands for none there.
-        UNFLAGGED_EXPIRING_CELL("after the maximum of the partition data"),
         /// A deletion in the static row that the root of the partition does not tell of.
         UNFLAGGED_STATIC_DELETION("in the static row that is not in the partition data"),
         UNFLAGGED_PARTITION_DELETION("in the static row that is not in the partition data");
@@ -181,7 +179,6 @@ public class TrieTablePathVerificationTest extends CQLTester
                 case LIVE_SUMMARY:
                 case PACKED_CELLS_SUMMARY:
                 case MAX_DELETION_TIMESTAMP:
-                case UNFLAGGED_EXPIRING_CELL:
                 case UNFLAGGED_STATIC_DELETION:
                 case UNFLAGGED_PARTITION_DELETION:
                 case PACKED_DOUBLES:
@@ -273,7 +270,7 @@ public class TrieTablePathVerificationTest extends CQLTester
             {
             }
         };
-        verifyStatistics(writePartitions((writer, row) -> writeRow(writer, row, new byte[]{ 0 }, cell("the value", 2000)), null, new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), withoutCells),
+        verifyStatistics(writePartitions((writer, row) -> writeRow(writer, row, new byte[]{ 0 }, cell("the value", 2000)), null, withoutCells),
                          "Timestamps of a TrieTable partition from 1000 to 2000");
 
         MetadataCollector withOtherRows = new MetadataCollector(COMPARATOR)
@@ -284,7 +281,7 @@ public class TrieTablePathVerificationTest extends CQLTester
                 super.updateClusteringValues(Clustering.make(bytes("b")));
             }
         };
-        verifyStatistics(writePartitions(VALID_ROW, null, new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), withOtherRows), "outside of");
+        verifyStatistics(writePartitions(VALID_ROW, null, withOtherRows), "outside of");
 
         MetadataCollector withoutPartitionDeletions = new MetadataCollector(COMPARATOR)
         {
@@ -296,7 +293,6 @@ public class TrieTablePathVerificationTest extends CQLTester
         };
         verifyStatistics(writePartitions(VALID_ROW,
                                          RangeTrie.branch(ByteComparable.EMPTY, TrieBackedPartition.BYTE_COMPARABLE_VERSION, TrieTombstoneMarker.covering(500, 500, TrieTombstoneMarker.Kind.PARTITION)),
-                                         new TrieTablePartitionData(TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS | TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION, 0, 0, 0, 500),
                                          withoutPartitionDeletions),
                          "without any according to its statistics");
 
@@ -310,7 +306,6 @@ public class TrieTablePathVerificationTest extends CQLTester
         };
         verifyStatistics(writePartitions((writer, row) -> writeRow(writer, row, new byte[]{ 0 }, new BufferCellData(bytes("the value"), 1000, 2_000_000_000L, 1000, false)),
                                          null,
-                                         new TrieTablePartitionData(TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS | TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING, 0, 0, 0, 1000),
                                          withoutDeletionTimes),
                          "Local deletion times of a TrieTable partition from 2000000000");
     }
@@ -668,8 +663,6 @@ public class TrieTablePathVerificationTest extends CQLTester
                     writer.startCompactedRow(new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE }, 1, LivenessInfo.create(1000L, 1000));
                     writeRow(writer, row, new byte[]{ 0 }, cell("the value", 1000));
                 });
-            case UNFLAGGED_EXPIRING_CELL:
-                return writePartitions((writer, row) -> writeRow(writer, row, new byte[]{ 0 }, new BufferCellData(bytes("the value"), Long.MIN_VALUE, 2_000_000_000L, 1000, false)));
             case DELETION_KIND:
                 return writePartitions(VALID_ROW, RangeTrie.branch(ByteComparable.EMPTY,
                                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
@@ -901,13 +894,12 @@ public class TrieTablePathVerificationTest extends CQLTester
 
     private TrieTableReader writePartitions(PartitionContent content, @Nullable RangeTrie<TrieTombstoneMarker> deletions) throws Throwable
     {
-        return writePartitions(content, deletions, new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), new MetadataCollector(COMPARATOR));
+        return writePartitions(content, deletions, new MetadataCollector(COMPARATOR));
     }
 
-    /// Writes the partition of the key 1 as [#write] does, and that of the key 0 with the given content, deletions and partition data.
+    /// Writes the partition of the key 1 as [#write] does, and that of the key 0 with the given content and deletions.
     private TrieTableReader writePartitions(PartitionContent content,
                                             @Nullable RangeTrie<TrieTombstoneMarker> deletions,
-                                            TrieTablePartitionData partitionData,
                                             MetadataCollector metadataCollector) throws Throwable
     {
         createTable(CREATE_TABLE);
@@ -926,12 +918,12 @@ public class TrieTablePathVerificationTest extends CQLTester
                                                                       .setSerializationHeader(new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), EncodingStats.NO_STATS))
                                                                       .addDefaultComponents(Collections.emptyList())
                                                                       .build(txn, cfs);
-            writer.startCompactedPartition(cfs.decorateKey(bytes(1)), EncodingStats.NO_STATS);
+            writer.startCompactedPartition(cfs.decorateKey(bytes(1)));
             writeRow(writer, row, new byte[]{ 0 }, cell("another one", 1000));
-            writer.finishCompactedPartition(new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), null);
-            writer.startCompactedPartition(cfs.decorateKey(bytes(0)), EncodingStats.NO_STATS);
+            writer.finishCompactedPartition(null);
+            writer.startCompactedPartition(cfs.decorateKey(bytes(0)));
             content.write(writer, row);
-            writer.finishCompactedPartition(partitionData, deletions);
+            writer.finishCompactedPartition(deletions);
             sstable = writer.finish(true, null);
             txn.finish();
         }

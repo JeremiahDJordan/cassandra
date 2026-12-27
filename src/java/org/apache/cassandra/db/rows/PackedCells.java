@@ -49,7 +49,7 @@ import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPAR
 /// of the value unless all have the same, and the value. There are no headers with [#HAS_ONLY_ROW_TIMES], and only the first
 /// cell has one if that has [#IS_COMMON_HEADER].
 ///
-/// The times of the deletion are encoded as differences to the timestamp of the row, or if it has none, to the minimum of the
+/// The times of the deletion are encoded as differences to the timestamp of the row, or if it has none, to that of the
 /// [EncodingStats]. So nothing in a payload with [#HAS_ONLY_ROW_TIMES] depends on the stats.
 ///
 /// A column whose cells are above the size limit, or whose paths have another order in a trie than for their type (see
@@ -498,9 +498,9 @@ public final class PackedCells
                 throw new UncheckedIOException(e);
             }
             boolean hasTimes = (header & TrieCellCodec.HAS_TIMES) != 0;
-            timestamp = cells.stats.minTimestamp + (hasTimes ? readVInt() : 0);
+            timestamp = cells.stats.minTimestamp + (hasTimes ? VIntCoding.decodeZigZag64(readVInt()) : 0);
             long deletionTime = (isTombstone || isExpiring) && hasTimes ? readVInt() : 0;
-            ttl = isExpiring ? cells.stats.minTTL + (hasTimes ? (int) readVInt() : 0) : CellData.NO_TTL;
+            ttl = isExpiring ? cells.stats.minTTL + (hasTimes ? (int) VIntCoding.decodeZigZag64(readVInt()) : 0) : CellData.NO_TTL;
             // An expiring cell without a TTL would be read as a deleted one.
             if (isExpiring && ttl <= 0)
                 throw invalid("Invalid TTL: " + ttl);
@@ -509,7 +509,7 @@ public final class PackedCells
 
         private long decodeDeletionTime(long encoded)
         {
-            return TrieCellCodec.decodeLocalDeletionTime(cells.stats.minLocalDeletionTime + (int) encoded, ttl, cells.helper);
+            return TrieCellCodec.decodeLocalDeletionTime(cells.stats.minLocalDeletionTime + VIntCoding.decodeZigZag64(encoded), ttl, cells.helper);
         }
 
         private long readVInt()

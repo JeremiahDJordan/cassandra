@@ -49,10 +49,11 @@ import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.utils.Throwables.maybeFail;
@@ -241,9 +242,12 @@ public class Flushing
                     && canDirectFlushTrie((TrieMemtable) toFlush.memtable(), currentMetadata))
                 {
                     TrieMemtable trieMemtable = (TrieMemtable) toFlush.memtable();
-                    writer.writeTrie(trieMemtable.mergedSubtrie(toFlush.from(), toFlush.to()),
-                                     trieMemtable.actualMetadata(),
-                                     () -> state.get() == FlushRunnableWriterState.ABORTING);
+                    try (CloseableIterator<TrieBackedPartition> partitions = TrieMemtable.partitionsForFlush(trieMemtable.mergedSubtrie(toFlush.from(), toFlush.to()),
+                                                                                                             trieMemtable.actualMetadata()))
+                    {
+                        while (partitions.hasNext() && state.get() != FlushRunnableWriterState.ABORTING)
+                            writer.appendTrie(partitions.next());
+                    }
                 }
                 else
                 {

@@ -1427,7 +1427,7 @@ public class TrieTableLayoutTest extends CQLTester
 
                 // Start a compacted partition and flush multiple compressed chunks while activeKey != null.
                 DecoratedKey abortedKey = keys.get(10);
-                writer.startCompactedPartition(abortedKey, EncodingStats.NO_STATS);
+                writer.startCompactedPartition(abortedKey);
                 byte[] payload = filledValue((byte) 9);
                 for (int r = 0; r < 60; r++)
                 {
@@ -1595,6 +1595,27 @@ public class TrieTableLayoutTest extends CQLTester
         assertReadFails(expected);
     }
 
+    /// The TTL of a cell is stored as the difference to the first one of the partition.
+    @Test
+    public void testExpiringCellWithoutTTL() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'enabled': false} AND crc_check_chance = 0");
+        disableCompaction();
+        execute("INSERT INTO %s (pk) VALUES (0) USING TTL 60");
+        execute("UPDATE %s USING TTL 61 SET v = 'the value' WHERE pk = 0");
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+        byte[] data = Files.readAllBytes(dataFile.toPath());
+        int ttl = new String(data, StandardCharsets.ISO_8859_1).indexOf("the value") - 1;
+        assertEquals(2 * 1, data[ttl]);
+        data[ttl] = 2 * 60 - 1; // -60
+        Files.write(dataFile.toPath(), data);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(dataFile);
+        assertReadFails("Invalid TTL: 0");
+    }
+
     /// A partition that cannot be checked with checksums is read and not only copied.
     @Test
     public void testCompactionWithoutChecksums() throws Throwable
@@ -1645,6 +1666,40 @@ public class TrieTableLayoutTest extends CQLTester
         assertTrue(e.toString(), e.getMessage().contains("in a row without any"));
     }
 
+    /// The times of the first content of a partition are what the rest is encoded against, whether it is older or newer.
+    @Test
+    public void testContentBeforeAndAfterTimesOfFirstRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        long time = 1_700_000_000_000_000L;
+        long[] offsets = { 0, -1, 1, -5_000_000_000L, 5_000_000_000L, 1 - time, -2 * time, Long.MAX_VALUE - time };
+        int[] ttls = { 100_000, 0, 50_000, 200_000, 0, 100_000, 1_000_000, 90_000 };
+        for (int ck = 0; ck < offsets.length; ck++)
+        {
+            String times = " USING TIMESTAMP " + (time + offsets[ck]) + (ttls[ck] > 0 ? " AND TTL " + ttls[ck] : "");
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)" + times, ck, ck);
+            execute("UPDATE %s" + times + " SET l = [1, 2] WHERE pk = 1 AND ck = ?", ck);
+        }
+        String[] queries = { "SELECT pk, ck, v, writetime(v) FROM %s", "SELECT ck, l FROM %s WHERE pk = 1" };
+        List<Object[][]> expected = new ArrayList<>();
+        for (String query : queries)
+            expected.add(getRows(execute(query)));
+        flush();
+        for (int i = 0; i < queries.length; i++)
+            assertRows(execute(queries[i]), expected.get(i));
+
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        try (IVerifier verifier = reader.getVerifier(getCurrentColumnFamilyStore(), new OutputHandler.LogOutput(), true,
+                                                     IVerifier.options().extendedVerification(true).validateAllRows(true).build()))
+        {
+            verifier.verify();
+        }
+        compact();
+        for (int i = 0; i < queries.length; i++)
+            assertRows(execute(queries[i]), expected.get(i));
+    }
+
     /// A column whose index takes more bytes than that of the complex column before it is not in that.
     @Test
     public void testSummaryOfSimpleColumnAfterElements()
@@ -1663,7 +1718,7 @@ public class TrieTableLayoutTest extends CQLTester
                 collector.addWritten(simple, 3, cell);
             else
                 collector.addWritten(new byte[]{ 1, 6 }, 2, cell);
-            summaries[i] = collector.finish(collector.encodingStats());
+            summaries[i] = collector.finish();
         }
         assertEquals(2, summaries[0].columnCount);
         assertEquals(summaries[1], summaries[0]);

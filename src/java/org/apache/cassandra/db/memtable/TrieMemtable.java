@@ -1278,7 +1278,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         return updater.partitionsAdded;
     }
 
-    /// The partitions of `source`, a part of [#mergedSubtrie], for flush writers that cannot take the trie directly.
+    /// The partitions of `source`, a part of [#mergedSubtrie], for flush writers.
     public static CloseableIterator<TrieBackedPartition> partitionsForFlush(DeletionAwareTrie<Object, TrieTombstoneMarker> source, TableMetadata metadata)
     {
         return new PartitionIterator(source, metadata, metadata, false, metadata.droppedColumns.isEmpty());

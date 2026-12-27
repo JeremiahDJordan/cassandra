@@ -24,7 +24,6 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 
@@ -42,6 +41,7 @@ public final class LiveSummary
     /// element of a complex column counts as it is written, which is serialized in packed cells.
     public final long dataSize;
     public final long staticDataSize;
+    public final long minTimestamp;
     public final long maxTimestamp;
     /// When the first cell or row expires, or [CellData#NO_DELETION_TIME] if none does.
     public final long minLocalExpirationTime;
@@ -52,6 +52,7 @@ public final class LiveSummary
                 long columnCount,
                 long dataSize,
                 long staticDataSize,
+                long minTimestamp,
                 long maxTimestamp,
                 long minLocalExpirationTime)
     {
@@ -61,6 +62,7 @@ public final class LiveSummary
         this.columnCount = columnCount;
         this.dataSize = dataSize;
         this.staticDataSize = staticDataSize;
+        this.minTimestamp = minTimestamp;
         this.maxTimestamp = maxTimestamp;
         this.minLocalExpirationTime = minLocalExpirationTime;
     }
@@ -94,6 +96,7 @@ public final class LiveSummary
                && columnCount == that.columnCount
                && dataSize == that.dataSize
                && staticDataSize == that.staticDataSize
+               && minTimestamp == that.minTimestamp
                && maxTimestamp == that.maxTimestamp
                && minLocalExpirationTime == that.minLocalExpirationTime;
     }
@@ -101,14 +104,14 @@ public final class LiveSummary
     @Override
     public int hashCode()
     {
-        return Objects.hash(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
+        return Objects.hash(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, minTimestamp, maxTimestamp, minLocalExpirationTime);
     }
 
     @Override
     public String toString()
     {
-        return String.format("LiveSummary{rows=%d, static=%s, cells=%d, columns=%d, dataSize=%d, staticDataSize=%d, maxTimestamp=%d, minLocalExpirationTime=%d}",
-                             rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
+        return String.format("LiveSummary{rows=%d, static=%s, cells=%d, columns=%d, dataSize=%d, staticDataSize=%d, minTimestamp=%d, maxTimestamp=%d, minLocalExpirationTime=%d}",
+                             rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, minTimestamp, maxTimestamp, minLocalExpirationTime);
     }
 
     /// Whether a row can have `liveness` where only live data is expected. Neither the expired liveness of a view row nor one
@@ -122,16 +125,15 @@ public final class LiveSummary
                    && liveness.localExpirationTime() <= CellData.MAX_DELETION_TIME);
     }
 
-    /// Makes the summary of a partition from its live content, given in ascending order of paths, and the stats to encode
-    /// that content against.
+    /// Makes the summary of a partition from its live content, given in ascending order of paths.
     static final class Collector
     {
-        private EncodingStats.Collector encodingStats;
         private boolean summarizable;
         private int rowCount;
         private boolean hasStaticRow;
         private long cellCount;
         private long columnCount;
+        private long minTimestamp;
         private long maxTimestamp;
         private long dataSize;
         private long staticDataSize;
@@ -149,12 +151,12 @@ public final class LiveSummary
 
         void start()
         {
-            encodingStats = new EncodingStats.Collector();
             summarizable = true;
             rowCount = 0;
             hasStaticRow = false;
             cellCount = 0;
             columnCount = 0;
+            minTimestamp = Long.MAX_VALUE;
             maxTimestamp = Long.MIN_VALUE;
             dataSize = 0;
             staticDataSize = 0;
@@ -175,8 +177,8 @@ public final class LiveSummary
             {
                 finishRow();
                 LivenessInfo liveness = (LivenessInfo) content;
-                encodingStats.update(liveness);
-                maxTimestamp = Math.max(maxTimestamp, liveness.timestamp());
+                if (!liveness.isEmpty())
+                    addTimestamp(liveness.timestamp());
                 inRow = true;
                 inStaticRow = TrieBackedPartition.isExactStaticClusteringPath(path, 0, length);
                 rowHasLiveContent = !liveness.isEmpty();
@@ -259,10 +261,15 @@ public final class LiveSummary
             }
         }
 
+        private void addTimestamp(long timestamp)
+        {
+            minTimestamp = Math.min(minTimestamp, timestamp);
+            maxTimestamp = Math.max(maxTimestamp, timestamp);
+        }
+
         private void addTimes(LivenessInfo times)
         {
-            encodingStats.update(times);
-            maxTimestamp = Math.max(maxTimestamp, times.timestamp());
+            addTimestamp(times.timestamp());
             if (!isLiveOrExpiring(times))
                 summarizable = false;
             if (times.isExpiring())
@@ -298,8 +305,7 @@ public final class LiveSummary
 
         private void addCell(CellData<?, ?> cell)
         {
-            encodingStats.update(cell);
-            maxTimestamp = Math.max(maxTimestamp, cell.timestamp());
+            addTimestamp(cell.timestamp());
             ++cellCount;
             if (!inRow || cell.isTombstone() || cell.isCounterCell() || cell.hasInvalidDeletions())
                 summarizable = false;
@@ -309,10 +315,9 @@ public final class LiveSummary
                 minLocalExpirationTime = Math.min(minLocalExpirationTime, cell.localDeletionTime());
         }
 
-        /// Adds a regular row with cells that have its times.
-        void addRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells)
+        /// Adds the cells of the current row, which have its times.
+        void addCells(LiveRowCopy cells)
         {
-            add(path, length, liveness);
             cellCount += cells.cellCount();
             columnCount += cells.columnCount();
             rowDataSize += cells.cellDataSize();
@@ -340,27 +345,19 @@ public final class LiveSummary
         }
 
         /// The summary of the content added since [#start], or null if the partition cannot have one.
-        /// `encodedAgainst` is what the partition is encoded against. As compactions that copy the partition take the minimum
-        /// timestamp from it, there is no summary if it is above the timestamp of some of the content.
         @Nullable
-        LiveSummary finish(EncodingStats encodedAgainst)
+        LiveSummary finish()
         {
             finishRow();
-            if (!summarizable || rowCount == 0 || encodedAgainst.minTimestamp > encodingStats.get().minTimestamp)
+            if (!summarizable || rowCount == 0)
                 return null;
-            return new LiveSummary(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
+            return new LiveSummary(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, minTimestamp, maxTimestamp, minLocalExpirationTime);
         }
 
         /// The number of rows added since [#start], after [#finish].
         int rowCountIncludingStatic()
         {
             return hasStaticRow ? rowCount + 1 : rowCount;
-        }
-
-        /// The stats of the content added since [#start].
-        EncodingStats encodingStats()
-        {
-            return encodingStats.get();
         }
     }
 }

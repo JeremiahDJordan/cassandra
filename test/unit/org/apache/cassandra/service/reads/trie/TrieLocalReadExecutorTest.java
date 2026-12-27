@@ -855,7 +855,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
-    public void testLiveEncodingStatsBoundEveryValue() throws Throwable
+    public void testTimestampBelowThatOfTheMemtable() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
@@ -879,7 +879,6 @@ public class TrieLocalReadExecutorTest extends CQLTester
         {
             rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
         }
-        assertTrue(rsp.liveEncodingStats.minTimestamp <= epoch);
         ColumnMetadata vCol = meta.getColumn(ByteBuffer.wrap("v".getBytes()));
         long[] expectedTimestamps = { epoch + 10, epoch };
         int rowIndex = 0;
@@ -3023,7 +3022,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
-    public void testReversedReadSpillsWithinRow() throws Throwable
+    public void testReversedReadOfRowWithLowerTTL() throws Throwable
     {
         for (String write : new String[]{ "INSERT INTO %s (pk, ck, a, b, c) VALUES (1, 2, 'a', 'b', 'c') USING TIMESTAMP 2000",
                                           "UPDATE %s USING TIMESTAMP 2000 SET a = 'a', b = 'b', c = 'c' WHERE pk = 1 AND ck = 2" })
@@ -3048,12 +3047,12 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
-    public void testStreamingSinkSpillsWhenMemtableTTLIsBelowSSTableMinTTL() throws Throwable
+    public void testMemtableTTLBelowSSTableMinTTL() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
         execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 'sstable_row') USING TTL 3600");
         flush();
-        // Memtable does not expose minTTL to streamingStats, so StreamingSink must detect ttl < minTTL and spill.
+        // Memtables do not have a minimum TTL, so this one is below what the response is encoded against.
         execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 'memtable_row') USING TTL 60");
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();

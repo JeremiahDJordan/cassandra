@@ -110,7 +110,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
         if (!leaveBranch())
             return false;
         if (source.contentDeserializer() == this)
-            source.setContentDeserializer(rowSerDe.partition());
+            source.setContentDeserializer(rowSerDe);
         return true;
     }
 
@@ -162,8 +162,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     {
         if (source.leaveBranch(this, this))
             return true;
-        // not that of rowSerDe, as going back to a row reads it again, which replaces the deserializer
-        ((TrieTableSerDe.ContentSerDe) source.contentDeserializer()).uncopiedPosition = contentStart;
+        rowSerDe.uncopiedPosition = contentStart;
         return false;
     }
 
@@ -214,7 +213,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
                 return packedCells.onlyRowTimes() != null ? PACKED_CELLS : OTHER_CELL;
             default:
                 // the position after the row
-                return rowSerDe.partition().deserialize(first, in, position, length);
+                return rowSerDe.deserialize(first, in, position, length);
         }
     }
 

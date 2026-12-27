@@ -1379,30 +1379,6 @@ public class OnDiskDeletionAwareTrieTest
         return points;
     }
 
-    @Test
-    public void testCompletionHookReplacesContentBeforeSerialization() throws IOException
-    {
-        DeletionAwareTrie<LivePoint, DeletionMarker> trie = DataPoint.fromList(points(live("p1", 1), live("p1c1", 2), live("p2", 3)), false, false);
-
-        List<LivePoint> completed = new ArrayList<>();
-        try (DataOutputBuffer out = new DataOutputBuffer())
-        {
-            long root = OnDiskDeletionAwareTrieWriter.write(trie, LIVE, MARKER, out, OnDiskNodeWriter.Type.IMMEDIATE,
-                                                            (content, path, length) -> {
-                                                                if (content == null)
-                                                                    return null;
-                                                                completed.add(content);
-                                                                return content.timestamp == 1 ? new LivePoint(content.position, 100) : content;
-                                                            });
-            assertEquals(3, completed.size());
-
-            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> loaded = OnDiskDeletionAwareTrie.open(out.asNewBuffer(), LIVE, MARKER, VERSION, root);
-            assertEquals(100, loaded.get(TrieUtil.comparable("p1")).timestamp);
-            assertEquals(2, loaded.get(TrieUtil.comparable("p1c1")).timestamp);
-            assertEquals(3, loaded.get(TrieUtil.comparable("p2")).timestamp);
-        }
-    }
-
     private static void assertApplicableDeletionEqual(DeletionAwareTrie<LivePoint, DeletionMarker> expected,
                                                       DeletionAwareTrie<LivePoint, DeletionMarker> actual,
                                                       ByteComparable key)
