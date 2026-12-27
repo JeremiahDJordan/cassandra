@@ -97,6 +97,11 @@ New features
 
 Upgrading
 ---------
+    - nodetool consensus_admin finish-migration now completes the migration of ranges that only one node replicates, for
+      example with a replication factor of 1 or in a cluster of one node. Before, it reported success without migrating them,
+      and transactions that read could not be used on such a table. Repairs skip these ranges, so run the command on every
+      node. It no longer reports the migration as finished while other ranges of the tables are still migrating.
+      (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
