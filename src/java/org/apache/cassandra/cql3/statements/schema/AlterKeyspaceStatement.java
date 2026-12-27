@@ -42,17 +42,20 @@ import org.apache.cassandra.locator.ReplicationFactor;
 import org.apache.cassandra.locator.SimpleStrategy;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.accord.topology.AccordDecommission;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_ALTER_RF_DURING_RANGE_MOVEMENT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_TRANSIENT_CHANGES;
@@ -140,6 +143,14 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement implement
         }
 
         return schema.withAddedOrUpdated(newKeyspace);
+    }
+
+    @Override
+    protected Pair<ClusterMetadata, KeyspacesDiff> commit(ClusterMetadata metadata)
+    {
+        if (!allow_alter_rf_during_range_movement && attrs.hasOption(KeyspaceParams.Option.REPLICATION))
+            AccordDecommission.prepareToAlterReplication(keyspaceName, this);
+        return super.commit(metadata);
     }
 
     SchemaChange schemaChangeEvent(KeyspacesDiff diff)
