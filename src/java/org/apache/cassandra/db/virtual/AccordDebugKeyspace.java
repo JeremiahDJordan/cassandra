@@ -1696,6 +1696,9 @@ public class AccordDebugKeyspace extends VirtualKeyspace
         void collect(PartitionsCollector collector, AccordService accord, JournalKey key)
         {
             AccordCommandStore commandStore = (AccordCommandStore) accord.node().commandStores().forId(key.commandStoreId);
+            if (commandStore == null)
+                return;
+
             collector.partition(key.commandStoreId, key.id.toString()).collect(rows -> {
                 for (AccordJournal.DebugEntry e : commandStore.debugCommand(key.id))
                 {

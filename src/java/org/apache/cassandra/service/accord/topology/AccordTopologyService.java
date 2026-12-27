@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import accord.api.TopologyListener;
 import accord.api.TopologyService;
 import accord.local.Node;
+import accord.primitives.Range;
 import accord.topology.Topology;
 import accord.topology.TopologyRetiredException;
 import accord.utils.Invariants;
@@ -49,6 +50,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.SharedContext;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -146,6 +148,13 @@ public class AccordTopologyService implements TopologyService, TopologyListener
             previouslyRemovedIds = topology.removedIds().with(previouslyRemovedIds);
         }
         syncPropagator.onNodesRemoved(newlyRemoved);
+    }
+
+    @Override
+    public boolean isRemoved(Range range, long epoch)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        return metadata.epoch.getEpoch() >= epoch && metadata.schema.getTableMetadata(((TokenRange) range).table()) == null;
     }
 
     @Override

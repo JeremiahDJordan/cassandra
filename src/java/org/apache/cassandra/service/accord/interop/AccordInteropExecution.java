@@ -120,7 +120,7 @@ import static accord.api.ProtocolModifiers.sendMinimal;
 import static accord.coordinate.CoordinationAdapter.Factory.Kind.Standard;
 import static accord.messages.ReadData.CommitOrReadNack.InsufficientAndWaiting;
 import static accord.primitives.Txn.Kind.Write;
-import static accord.topology.SelectShards.LIVE;
+import static accord.topology.SelectShards.ALL;
 import static accord.utils.Invariants.illegalState;
 import static accord.utils.Invariants.requireArgument;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.accordReadMetrics;
@@ -188,9 +188,9 @@ public class AccordInteropExecution implements ReadCoordinator
 
         // TODO (required): compare this to latest logic in Accord, make sure it makes sense
         ActiveEpochs epochs = node.topology().active();
-        this.executes = epochs.forEpoch(route, executeAt.epoch(), LIVE);
+        this.executes = epochs.forEpoch(route, executeAt.epoch(), ALL);
         this.allTopologies = txnId.epoch() != executeAt.epoch()
-                             ? epochs.preciseEpochs(route, txnId.epoch(), executeAt.epoch(), LIVE)
+                             ? epochs.preciseEpochs(route, txnId.epoch(), executeAt.epoch(), ALL)
                              : executes;
         this.executeTopology = executes.getEpoch(executeAt.epoch());
         this.coordinateTopology = allTopologies.getEpoch(txnId.epoch());
