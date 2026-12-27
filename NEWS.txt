@@ -60,6 +60,10 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - nodetool rebuild_index flushes the table before it rebuilds the indexes, also when they were already writable,
+      so that the rebuild covers the writes that are still in the memtable. A custom index can miss such a write if its
+      indexer fails after the memtable applied it. If that happens while the rebuild runs, another rebuild can be
+      needed. On a memtable that doesn't flush for index builds, a rebuild may not repair such a row.
 
 Deprecation
 ---------
