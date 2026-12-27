@@ -36,9 +36,13 @@ import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeIn
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos.Status;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 // essential AccordNodeInfos enriched with address, and indexed by both Id and address
 public class AccordEndpointInfos implements AccordEndpointMap
@@ -47,12 +51,14 @@ public class AccordEndpointInfos implements AccordEndpointMap
     {
         public final Node.Id id;
         public final InetAddressAndPort endpoint;
+        final long updatedMillis;
 
-        AccordEndpointInfo(Node.Id id, InetAddressAndPort endpoint, AccordNodeInfo nodeInfo)
+        AccordEndpointInfo(Node.Id id, InetAddressAndPort endpoint, AccordNodeInfo nodeInfo, long updatedMillis)
         {
             super(nodeInfo);
             this.id = id;
             this.endpoint = endpoint;
+            this.updatedMillis = updatedMillis;
         }
     }
 
@@ -160,8 +166,13 @@ public class AccordEndpointInfos implements AccordEndpointMap
                 return NodeStatus.REMOVED;
 
             case SHUTDOWN:
-            case MAYBE_DOWN:
                 return NodeStatus.UNAVAILABLE;
+
+            case MAYBE_DOWN:
+                // recorded by a single node, which can be wrong
+                if (!isUpSince(info.endpoint, info.updatedMillis))
+                    return NodeStatus.UNAVAILABLE;
+                break;
 
             case UNKNOWN_STATUS:
             case NORMAL:
@@ -183,6 +194,21 @@ public class AccordEndpointInfos implements AccordEndpointMap
             return NodeStatus.UNKNOWN;
 
         return epState.isAlive() ? NodeStatus.HEALTHY : NodeStatus.UNAVAILABLE;
+    }
+
+    /**
+     * Whether the node is up and we have heard from it since. The time is that of another node, but a node that has crashed was
+     * last heard from many seconds before it is recorded as down.
+     */
+    private static boolean isUpSince(InetAddressAndPort endpoint, long sinceMillis)
+    {
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return true;
+
+        EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        if (epState == null || !epState.isAlive())
+            return false;
+        return currentTimeMillis() - NANOSECONDS.toMillis(nanoTime() - epState.getUpdateTimestamp()) > sinceMillis;
     }
 
     public static class Builder
@@ -222,7 +248,7 @@ public class AccordEndpointInfos implements AccordEndpointMap
         private Builder add(InetAddressAndPort endpoint, Node.Id id, AccordNodeInfo nodeInfo)
         {
             Invariants.requireArgument(!byId.containsKey(id.id), "Mapping already exists for Node.Id %s", id);
-            AccordEndpointInfo info = new AccordEndpointInfo(id, endpoint, nodeInfo);
+            AccordEndpointInfo info = new AccordEndpointInfo(id, endpoint, nodeInfo, nodeInfos.getOrDefault(id).updated);
             if (byAddress.containsKey(endpoint))
             {
                 AccordEndpointInfo existing = byAddress.get(endpoint);
