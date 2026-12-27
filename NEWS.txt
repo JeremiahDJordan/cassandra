@@ -457,6 +457,11 @@ New features
 
 Upgrading
 ---------
+    - A node that gets a SIGTERM while it joins the ring stops, instead of finishing the join first. The next start
+      continues as after a crash during the join. If the bootstrap had already received some of its ranges, it is
+      usually refused until cassandra.reset_bootstrap_progress is set to true or false, but it can also go on and use
+      the ranges of the first attempt. To stream all ranges again, delete the data files of the first attempt and set
+      the property to true. nodetool drain still waits for the join.
     - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
       of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
       To load new SSTables from the data directory of the table itself, use nodetool refresh.
