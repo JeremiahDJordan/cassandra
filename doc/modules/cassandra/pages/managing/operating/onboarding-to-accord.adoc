@@ -603,8 +603,8 @@ added, replaced or removed since the start with the dump, run a full repair of t
 is done, reads of these tables can miss rows.
 
 If the file lacked a table, the node that was started with the file still has the flushed data of the table in its data directories. The
-other nodes have dropped the table. They have its data in a snapshot named `<time>-dropped-<table>`, or not at all if `auto_snapshot` was
-disabled. Rows that were only in the commit log of a killed node can be missing in both.
+other nodes have dropped the table. They have its data in a snapshot named `<time>-dropped-<table>`, also if `auto_snapshot` is disabled.
+Rows that were only in the commit log of a killed node can be missing in both.
 
 To restore the table, create its keyspace with the old replication if that is missing too. Then run all statements in the `schema.cql` of
 such a snapshot, which create the table with its old ID, and create its materialized views again. On each node that has a snapshot, run

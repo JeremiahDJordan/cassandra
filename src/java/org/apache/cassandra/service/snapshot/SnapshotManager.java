@@ -525,7 +525,7 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
         {
             TableDroppedNotification tableDroppedNotification = (TableDroppedNotification) notification;
             ColumnFamilyStore cfs = tableDroppedNotification.cfs;
-            if (cfs.isAutoSnapshotEnabled())
+            if (tableDroppedNotification.takeSnapshot)
             {
                 SnapshotOptions opts = SnapshotOptions.systemSnapshot(cfs.name, SnapshotType.DROP, cfs.getKeyspaceTableName())
                                                       .cfs(cfs).ttl(tableDroppedNotification.ttl).build();
