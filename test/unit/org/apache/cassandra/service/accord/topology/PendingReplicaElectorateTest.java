@@ -41,9 +41,9 @@ import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeIn
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos.Status;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.AccordChangeNodeInfo;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
-import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.cql3.statements.schema.CreateTableStatement.parse;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.addr;
@@ -145,13 +145,13 @@ public class PendingReplicaElectorateTest
     }
 
     /**
-     * A version without this rule can have calculated the electorate of the epoch
+     * A node without this rule can have calculated the electorate of the epoch, also one with the same release version
      */
     @Test
     public void testJoinWithOlderVersionInCluster() throws Throwable
     {
         Topology before = start(3, 4);
-        ClusterMetadataTestHelper.register(addr(5), "dc0", "rack0", new NodeVersion(new CassandraVersion("6.0-alpha2"), NodeVersion.CURRENT_METADATA_VERSION));
+        ClusterMetadataTestHelper.register(addr(5), "dc0", "rack0", new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.V10));
         ClusterMetadataTestHelper.lazyJoin(5, 1500).prepareJoin().startJoin();
         assertElectorate(before, false);
     }

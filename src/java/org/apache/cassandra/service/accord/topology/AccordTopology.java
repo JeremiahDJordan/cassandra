@@ -92,7 +92,7 @@ import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.Move;
 import org.apache.cassandra.tcm.sequences.UnbootstrapAndLeave;
-import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
@@ -106,9 +106,6 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 public class AccordTopology
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordTopology.class);
-
-    /** Introduces pending replicas without a vote on the fast path, which all nodes have to treat alike */
-    private static final CassandraVersion MIN_VERSION_PENDING_REPLICAS = new CassandraVersion("6.0-alpha3-SNAPSHOT");
 
     public static Id tcmIdToAccord(NodeId nodeId)
     {
@@ -363,7 +360,7 @@ public class AccordTopology
      */
     private static List<PlacementDeltas> pendingDeltas(Directory directory, InProgressSequences sequences)
     {
-        if (directory.clusterMinVersion.cassandraVersion.compareTo(MIN_VERSION_PENDING_REPLICAS) < 0)
+        if (directory.commonSerializationVersion.isBefore(Version.V128))
             return Collections.emptyList();
 
         List<PlacementDeltas> deltas = new ArrayList<>();

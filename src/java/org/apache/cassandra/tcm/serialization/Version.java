@@ -88,6 +88,11 @@ public enum Version
      * - SchemaTransformation CQL serialized as raw bytes to avoid utf string limit
      */
     V10(10),
+    /**
+     * - No change of the serialization. Pending replicas aren't in the electorate of Accord, which all nodes have to treat alike
+     * The versions in between are left to later versions of Cassandra.
+     */
+    V128(128),
 
     UNKNOWN(Integer.MAX_VALUE);
 
