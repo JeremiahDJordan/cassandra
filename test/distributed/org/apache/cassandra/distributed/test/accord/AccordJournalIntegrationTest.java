@@ -150,6 +150,31 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void slowCatchupIsNotRepeated() throws IOException
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withoutVNodes()
+                                           .withConfig(c -> {
+                                               c.with(GOSSIP).with(NETWORK);
+                                               c.set("accord.catchup_on_start", "false");
+                                           })
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            insertData(cluster, TABLE);
+
+            IInvokableInstance restartNode = cluster.get(2);
+            restartNode.config().set("accord.catchup_on_start", "true");
+            restartNode.config().set("accord.catchup_on_start_success_latency", "0s");
+            restartNode.config().set("accord.catchup_on_start_on_timeout", "EXIT");
+            ClusterUtils.stopUnchecked(restartNode);
+            restartNode.startup();
+
+            Assert.assertEquals(1, restartNode.logs().grep("Finished catchup with all quorums").getResult().size());
+        }
+    }
+
     private void insertData(Cluster cluster, String TABLE) {
         for (int j = 0; j < 1_000; j++)
         {

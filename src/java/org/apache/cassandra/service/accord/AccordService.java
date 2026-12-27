@@ -871,15 +871,12 @@ public class AccordService implements IAccordService, Shutdownable
                         if (result == null)
                         {
                             logger.info("Finished catchup with all quorums. {}s elapsed.", String.format("%.2f", seconds));
-                            if (seconds <= config.catchup_on_start_success_latency.toSeconds())
+                            if (seconds <= config.catchup_on_start_success_latency.toSeconds() || attempts >= config.catchup_on_start_max_slow_attempts)
                                 return;
 
-                            if (attempts < config.catchup_on_start_max_slow_attempts)
-                            {
-                                logger.info("Catchup was slow, so we may behind again; retrying");
-                                ++attempts;
-                                continue;
-                            }
+                            logger.info("Catchup was slow, so we may be behind again; retrying");
+                            ++attempts;
+                            continue;
                         }
                     }
 
@@ -887,16 +884,16 @@ public class AccordService implements IAccordService, Shutdownable
                     {
                         default: throw new UnhandledEnum(onTimeout);
                         case EXIT:
-                            if (result == null) logger.error("Catchup was slow; aborting after {} attempts and shutting down", attempts);
+                            if (result == null) logger.error("Catchup timed out; aborting after {} attempts and shutting down", attempts);
                             else logger.error("Catchup was incomplete for {}; aborting after {} attempts and shutting down", result.ranges, attempts);
                             throw new RuntimeException("Could not catchup with peers");
                         case IGNORE:
-                            if (result == null) logger.info("Catchup was slow, continuing to startup after {} attempts", attempts);
+                            if (result == null) logger.info("Catchup timed out, continuing to startup after {} attempts", attempts);
                             else logger.info("Catchup was incomplete for {}, continuing to startup after {} attempts", result.ranges, attempts);
                             return;
                         case REBOOTSTRAP:
                         case REBOOTSTRAP_AND_CATCHUP:
-                            if (result == null) logger.info("Catchup was slow, rebootstrapping after {} attempts", attempts);
+                            if (result == null) logger.info("Catchup timed out, rebootstrapping after {} attempts", attempts);
                             else logger.info("Catchup was incomplete for {}, rebootstrapping after {} attempts", result.ranges, attempts);
                             getBlocking(rebootstrap(CATCHUP, result == null ? null : result.ranges, false)); // see above
                             if (onTimeout == REBOOTSTRAP)

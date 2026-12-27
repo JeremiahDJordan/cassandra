@@ -366,8 +366,9 @@ public class AccordConfig
     public int commands_for_key_prune_interval = 64;
     public DurationSpec.IntSecondsBound max_conflicts_prune_delta = new DurationSpec.IntSecondsBound(1);
 
-    // number of times we will try to catch up if the catchup was slow (we do not retry if we fail for some other reason)
-    public int catchup_on_start_max_slow_attempts = 5;
+    // number of times we will catch up if it was slow (we do not retry if we fail for some other reason);
+    // each takes about as long as the first, even if we have missed little
+    public int catchup_on_start_max_slow_attempts = 1;
     public boolean catchup_on_start = true;
     public DurationSpec.IntSecondsBound catchup_on_start_success_latency = new DurationSpec.IntSecondsBound(60);
     public DurationSpec.IntSecondsBound catchup_on_start_fail_latency = new DurationSpec.IntSecondsBound(900);
