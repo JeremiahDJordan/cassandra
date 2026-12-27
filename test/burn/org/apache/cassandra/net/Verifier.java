@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
@@ -429,6 +430,7 @@ public class Verifier
     private final BytesInFlightController controller;
     private final AtomicLong sequenceId = new AtomicLong();
     private final EventSequence events = new EventSequence();
+    private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final InboundMessageHandlers inbound;
     private final OutboundConnection outbound;
 
@@ -449,15 +451,27 @@ public class Verifier
         fail(message, params);
     }
 
+    /**
+     * @return the first failure of the verification, or null
+     */
+    Throwable failure()
+    {
+        return failure.get();
+    }
+
     private void fail(String message, Object ... params)
     {
-        logger.error("{}", String.format(message, params));
+        String description = String.format(message, params);
+        failure.compareAndSet(null, new AssertionError(description));
+        logger.error("{}", description);
         logger.error("Connection: {}", currentConnection);
     }
 
     private void fail(String message, Throwable t, Object ... params)
     {
-        logger.error("{}", String.format(message, params), t);
+        String description = String.format(message, params);
+        failure.compareAndSet(null, new AssertionError(description, t));
+        logger.error("{}", description, t);
         logger.error("Connection: {}", currentConnection);
     }
 
@@ -657,10 +671,12 @@ public class Verifier
                         &&  currentConnection.deserializingOnEventLoop.isEmpty()
                         &&  currentConnection.deserializingOffEventLoop.isEmpty()
                         &&  currentConnection.framesInFlight.isEmpty()
+                        &&  currentConnection.framesInFlight.retiredWithoutStatus.isEmpty()
                         &&  enqueueing.isEmpty()
                         &&  processingOutOfOrder.isEmpty()
                         &&  messages.isEmpty()
-                        &&  controller.inFlight() == 0;
+                        &&  controller.inFlight() == 0
+                        &&  !outbound.hasPending(); // a large message is counted after it was sent
 
                         //outbound.pendingCount() > 0 ? 5L : 2L
                         if (!done && now - lastEventAt > SECONDS.toNanos(5L))
@@ -693,7 +709,7 @@ public class Verifier
                                            .expired(outboundExpiredCount, outboundExpiredBytes)
                                            .overload(outboundOverloadedCount, outboundOverloadedBytes)
                                            .sent(outboundSentCount, outboundSentBytes)
-                                           .check((message, expect, actual) -> fail("%s: expect %d, actual %d", message, expect, actual));
+                                           .check((message, expect, actual) -> fail("%s: expect %d, actual %d", message, expect, actual.get()));
 
                             sync.onCompletion.run();
                             sync = null;
@@ -1103,7 +1119,9 @@ public class Verifier
                                 break;
                             case ON_PROCESSED:
                                 m = maybeRemove(e);
-                                m.require(e.type, this, DESERIALIZE);
+                                // a large message expires before it is deserialized, unless one frame holds all of it
+                                if (m.processOnEventLoop) m.require(e.type, this, DESERIALIZE);
+                                else m.require(e.type, this, ARRIVE, DESERIALIZE);
                                 break;
                             default:
                                 throw new IllegalStateException();
@@ -1140,7 +1158,8 @@ public class Verifier
                                 }
                                 break;
                             case ON_PROCESSED:
-                                (m.processOnEventLoop ? m.sentOn.deserializingOnEventLoop : m.sentOn.deserializingOffEventLoop).remove(m);
+                                if (m.is(ARRIVE)) m.sentOn.arriving.remove(m);
+                                else (m.processOnEventLoop ? m.sentOn.deserializingOnEventLoop : m.sentOn.deserializingOffEventLoop).remove(m);
                                 break;
                         }
 
@@ -1176,7 +1195,12 @@ public class Verifier
         catch (Throwable t)
         {
             logger.error("Unexpected error:", t);
+            failure.compareAndSet(null, t);
             onFailure.run();
+        }
+        finally
+        {
+            events.stopReading();
         }
     }
 
@@ -1287,14 +1311,28 @@ public class Verifier
 
         long readerWaitingFor;
         volatile Thread readerWaiting;
+        volatile boolean readerStopped;
 
         EventSequence()
         {
             chunkList.put(0L, writerChunk);
         }
 
+        /**
+         * Releases the writers that wait for the reader, and drops later events. An event loop that kept waiting could
+         * never close its connections.
+         */
+        void stopReading()
+        {
+            readerStopped = true;
+            writerWaiting.signalAll();
+        }
+
         public void put(long sequenceId, Event event)
         {
+            if (readerStopped)
+                return;
+
             long chunkSequenceId = sequenceId & -CHUNK_SIZE;
             Chunk chunk = writerChunk;
             if (chunk.sequenceId != chunkSequenceId)
@@ -1323,10 +1361,10 @@ public class Verifier
             if (chunk == null)
             {
                 Map.Entry<Long, Chunk> e;
-                while ( null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
+                while (!readerStopped && null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
                 {
                     WaitQueue.Signal signal = writerWaiting.register();
-                    if (null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
+                    if (!readerStopped && null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
                         signal.await();
                     else
                         signal.cancel();
