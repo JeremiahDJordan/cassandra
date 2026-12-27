@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.net;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.Set;
@@ -56,7 +57,16 @@ public interface MessageDelivery
 
     static <REQ, RSP> Collection<Pair<InetAddressAndPort, RSP>> fanoutAndWait(MessageDelivery messaging, Set<InetAddressAndPort> sendTo, Verb verb, REQ payload, long timeout, TimeUnit timeUnit)
     {
-        Accumulator<Pair<InetAddressAndPort, RSP>> responses = new Accumulator<>(sendTo.size());
+        Collection<Message<RSP>> messages = fanoutAndWaitForMessages(messaging, sendTo, verb, payload, timeout, timeUnit);
+        Collection<Pair<InetAddressAndPort, RSP>> responses = new ArrayList<>(messages.size());
+        for (Message<RSP> message : messages)
+            responses.add(Pair.create(message.from(), message.payload));
+        return responses;
+    }
+
+    static <REQ, RSP> Collection<Message<RSP>> fanoutAndWaitForMessages(MessageDelivery messaging, Set<InetAddressAndPort> sendTo, Verb verb, REQ payload, long timeout, TimeUnit timeUnit)
+    {
+        Accumulator<Message<RSP>> responses = new Accumulator<>(sendTo.size());
         CountDownLatch cdl = CountDownLatch.newCountDownLatch(sendTo.size());
         RequestCallback<RSP> callback = new RequestCallbackWithFailure<>()
         {
@@ -64,7 +74,7 @@ public interface MessageDelivery
             public void onResponse(Message<RSP> msg)
             {
                 logger.debug("Received a {} response from {}: {}", msg.verb(), msg.from(), msg.payload);
-                responses.add(Pair.create(msg.from(), msg.payload));
+                responses.add(msg);
                 cdl.decrement();
             }
 

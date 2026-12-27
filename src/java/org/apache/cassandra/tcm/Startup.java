@@ -429,7 +429,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * it is aware of. After discovery, the node with a smallest ip address will move to propose itself as
      * a CMS initiator, and attempt to establish a CMS in via two-phase commit protocol.
      */
-    public static void initializeForDiscovery(Runnable initMessaging)
+    public static void initializeForDiscovery(Runnable initMessaging) throws StartupException
     {
         initMessaging.run();
         logger.debug("Discovering other nodes in the system");
@@ -437,6 +437,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         if (candidates.kind() == Discovery.DiscoveredNodes.Kind.KNOWN_PEERS)
         {
             logger.debug("Got candidates: " + candidates);
+            checkNoGossipModePeers();
             Optional<InetAddressAndPort> option = candidates.nodes().stream().min(InetAddressAndPort::compareTo);
             InetAddressAndPort min;
             if (!option.isPresent())
@@ -472,12 +473,30 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             {
                 CMSInitializationRequest.Initiator initiator = Election.instance.initiator();
                 candidates = Discovery.instance.discoverOnce(initiator == null ? null : initiator.endpoint);
+                if (candidates.kind() == Discovery.DiscoveredNodes.Kind.KNOWN_PEERS)
+                    checkNoGossipModePeers();
             }
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
         }
 
         assert ClusterMetadata.current().epoch.isAfter(Epoch.FIRST);
         Election.instance.migrated();
+    }
+
+    private static void checkNoGossipModePeers() throws StartupException
+    {
+        Set<InetAddressAndPort> peers = Discovery.instance.gossipModePeers();
+        if (peers.isEmpty())
+            return;
+
+        String address = getBroadcastAddressAndPort().getHostAddressAndPort();
+        throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                   String.format("This node isn't part of the cluster's metadata yet, and the cluster hasn't run `nodetool cms initialize` (seen from %s). " +
+                                                 "If this is a new node, start it again after the initialization. " +
+                                                 "If it is a node of the cluster that has lost its data, run `nodetool cms initialize --ignore %s` on another node once all others are upgraded, " +
+                                                 "and then replace this node with -D%s=%s and without its own address in its seeds. " +
+                                                 "With Accord enabled, the replacement needs a new address.",
+                                                 peers, address, CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT.getKey(), address));
     }
 
     private static void updateSystemSchemaTables()

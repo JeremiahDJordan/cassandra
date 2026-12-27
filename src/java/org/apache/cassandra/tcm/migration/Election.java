@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
@@ -56,6 +57,7 @@ import org.apache.cassandra.tcm.ownership.TokenMap;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import static org.apache.cassandra.tcm.membership.NodeState.JOINED;
 import static org.apache.cassandra.tcm.membership.NodeState.LEFT;
 
 /**
@@ -119,7 +121,8 @@ public class Election
             Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(diff, FBUtilities.timestampMicros());
             SchemaKeyspace.applyChanges(mutations);
 
-            ClusterMetadataService.instance().log().unsafeSetCommittedFromGossip(priorState);
+            if (priorState.epoch.is(Epoch.UPGRADE_GOSSIP))
+                ClusterMetadataService.instance().log().unsafeSetCommittedFromGossip(priorState);
             throw e;
         }
     }
@@ -131,7 +134,7 @@ public class Election
         if (metadatas.size() != sendTo.size())
         {
             Set<InetAddressAndPort> responded = metadatas.stream().map(p -> p.left).collect(Collectors.toSet());
-            String msg = String.format("Did not get response from %s - not continuing with migration. Ignore down hosts with --ignore <host>", Sets.difference(sendTo, responded));
+            String msg = String.format("Did not get response from %s, or the request was refused (see the log there) - not continuing with migration. Ignore down hosts with --ignore <host>", Sets.difference(sendTo, responded));
             logger.warn(msg);
             throw new IllegalStateException(msg);
         }
@@ -222,6 +225,14 @@ public class Election
         public void doVerb(Message<CMSInitializationRequest> message) throws IOException
         {
             logger.info("Received election initiation message {} from {}", message.payload, message.from());
+            if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP
+                && !isSameJoinedNode(ClusterMetadata.current().directory, message.payload.directory, message.from()))
+            {
+                logger.warn("Refusing election initiation message from {}, as it isn't a joined node of this cluster with the same host id", message.from());
+                messaging.respondWithFailure(RequestFailureReason.UNKNOWN, message);
+                return;
+            }
+
             if (!updateInitiator(null, message.payload.initiator))
                 throw new IllegalStateException(String.format("Got duplicate initiate migration message from %s, migration is already started by %s", message.from(), initiator()));
 
@@ -251,6 +262,18 @@ public class Election
             }
             messaging.send(message.responseWith(new CMSInitializationResponse(message.payload.initiator, match)), message.from());
         }
+    }
+
+    /**
+     * A node that has lost its data still has its address in the directory of the others, but not its host id
+     */
+    private static boolean isSameJoinedNode(Directory left, Directory right, InetAddressAndPort endpoint)
+    {
+        NodeId leftId = left.peerId(endpoint);
+        NodeId rightId = right.peerId(endpoint);
+        return leftId != null && rightId != null
+               && left.peerState(leftId) == JOINED && right.peerState(rightId) == JOINED
+               && left.hostId(leftId).equals(right.hostId(rightId));
     }
 
     public class AbortHandler implements IVerbHandler<CMSInitializationRequest.Initiator>
