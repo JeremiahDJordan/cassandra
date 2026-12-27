@@ -954,15 +954,22 @@ public class AccordService implements IAccordService, Shutdownable
         nodeStatusCoordinator.start();
         checkRebuildNotRequired();
 
-        // we write the start marker before starting durability service because
-        // even though we have not initialised the request handler we can self deliver
-        // and count our self response to any global durability decision
-        journal.writeStartMarker();
-        AccordKeyspace.setStarted();
+        synchronized (this)
+        {
+            // a drain by the shutdown hook doesn't wait for the start of the node
+            if (state != State.STARTING)
+                throw new IllegalStateException("Unable to start Accord because the node is shutting down.");
 
-        // we set ourselves to STARTED before starting progress logs as this is the condition we use to decide if we
-        // start the progress log on command store initialisation (so creates a synchronisation point)
-        state = State.STARTED;
+            // we write the start marker before starting durability service because
+            // even though we have not initialised the request handler we can self deliver
+            // and count our self response to any global durability decision
+            journal.writeStartMarker();
+            AccordKeyspace.setStarted();
+
+            // we set ourselves to STARTED before starting progress logs as this is the condition we use to decide if we
+            // start the progress log on command store initialisation (so creates a synchronisation point)
+            state = State.STARTED;
+        }
 
         // TODO (required): we need to refuse self-delivery of messages until rebootstrap starts (from progress log)
         // durability requires TCM registration so we learn of new epochs that could block agreement of new sync points
