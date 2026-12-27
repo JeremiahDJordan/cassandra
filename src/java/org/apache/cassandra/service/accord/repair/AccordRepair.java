@@ -46,12 +46,14 @@ import org.apache.cassandra.service.accord.TimeOnlyRequestBookkeeping.LatencyReq
 import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.topology.AccordEndpointMap;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
+import org.apache.cassandra.service.paxos.cleanup.PaxosUpdateLowBallot;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
@@ -148,6 +150,22 @@ public class AccordRepair
             }
         });
         return future;
+    }
+
+    /**
+     * Propagates the HLC discovered during the repair to Paxos, so Paxos doesn't use ballots < Accord has already used
+     */
+    public Future<AccordRepairResult> repairAndUpdatePaxos(Collection<InetAddressAndPort> allEndpoints, Executor executor)
+    {
+        return repair(executor).flatMap(result -> {
+            if (result.maxHlc != IAccordService.NO_HLC)
+            {
+                PaxosUpdateLowBallot paxosLowBallot = new PaxosUpdateLowBallot(ctx, allEndpoints, result.maxHlc);
+                paxosLowBallot.start();
+                return paxosLowBallot.map(ignored -> result);
+            }
+            return ImmediateFuture.success(result);
+        }, executor);
     }
 
     protected void abort(@Nullable Throwable reason)

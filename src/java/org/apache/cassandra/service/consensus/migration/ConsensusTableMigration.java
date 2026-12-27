@@ -32,13 +32,16 @@ import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.FutureCallback;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.NormalizedRanges;
 import org.apache.cassandra.dht.Range;
@@ -48,33 +51,43 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.repair.RepairParallelism;
 import org.apache.cassandra.repair.RepairResult;
+import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.TokenRange;
+import org.apache.cassandra.service.accord.repair.AccordRepair;
+import org.apache.cassandra.service.accord.repair.AccordRepair.AccordRepairResult;
 import org.apache.cassandra.service.paxos.Paxos;
+import org.apache.cassandra.service.paxos.cleanup.PaxosCleanup;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
+import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.BeginConsensusMigrationForTableAndRange;
 import org.apache.cassandra.tcm.transformations.MaybeFinishConsensusMigrationForTableAndRange;
+import org.apache.cassandra.utils.FBUtilities;
 
+import static accord.local.durability.DurabilityService.SyncRemote.All;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.lang.String.format;
 import static java.util.Collections.emptyList;
+import static java.util.Collections.singleton;
 import static org.apache.cassandra.dht.NormalizedRanges.normalizedRanges;
 import static org.apache.cassandra.dht.Range.normalize;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeList;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeCollection;
 import static org.apache.cassandra.utils.CollectionSerializers.serializedCollectionSize;
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 /**
  * Track and update the migration state of individual table and ranges within those tables
@@ -221,7 +234,6 @@ public abstract class ConsensusTableMigration
         Map<TableId, TableMigrationState> allTableMigrationStates = ClusterMetadata.current().consensusMigrationState.tableStates;
         List<TableId> tableIds = keyspacesAndTablesToTableIds(cm, ImmutableList.of(keyspace), maybeTables, Optional.of(allTableMigrationStates::containsKey));
 
-        checkState(tableIds.stream().allMatch(allTableMigrationStates::containsKey), "All tables need to be migrating");
         List<TableMigrationState> tableMigrationStates = new ArrayList<>();
         tableIds.forEach(table -> {
             TableMetadata tm = cm.schema.getTableMetadata(table);
@@ -252,7 +264,7 @@ public abstract class ConsensusTableMigration
                 // All ranges are already repaired and ready for Paxos repair
                 // so kick that off instead
                 if (accordDataRepairCmd == null)
-                    return finishMigrationToAccordPaxosRepair(keyspace, migratingToAccord, ranges);
+                    return finishMigrationToAccordPaxosRepair(keyspace, currentMigrationStates(migratingToAccord), ranges);
                 return accordDataRepairCmd;
             case paxos:
                 List<TableMigrationState> migratingToPaxos = tableMigrationStates.stream().filter(tms -> tms.targetProtocol == ConsensusMigrationTarget.paxos).collect(toImmutableList());;
@@ -262,12 +274,34 @@ public abstract class ConsensusTableMigration
         }
     }
 
+    // ranges without other replicas don't need a data repair, so they can have become ready for Paxos repair
+    private static List<TableMigrationState> currentMigrationStates(List<TableMigrationState> tables)
+    {
+        Map<TableId, TableMigrationState> states = ClusterMetadata.current().consensusMigrationState.tableStates;
+        List<TableMigrationState> current = new ArrayList<>(tables.size());
+        for (TableMigrationState table : tables)
+        {
+            TableMigrationState state = states.get(table.tableId);
+            if (state != null && state.targetProtocol == table.targetProtocol)
+                current.add(state);
+        }
+        return current;
+    }
+
     private interface MigrationFinisher
     {
         Integer finish(Collection<TableMigrationState> tables, List<Range<Token>> ranges);
     }
 
-    private static Integer finishMigrationTo(String name, List<TableMigrationState> tableMigrationStates, List<Range<Token>> requestedRanges, Function<TableMigrationState, List<Range<Token>>> migratingRanges, MigrationFinisher migrationFinisher)
+    /**
+     * Does what the repair would do for ranges that have no other replica, as a repair skips them
+     */
+    private interface UnreplicatedMigrationFinisher
+    {
+        ConsensusMigrationRepairResult finish(ColumnFamilyStore cfs, List<Range<Token>> ranges, Epoch minEpoch);
+    }
+
+    private static Integer finishMigrationTo(String name, String keyspace, List<TableMigrationState> tableMigrationStates, List<Range<Token>> requestedRanges, Function<TableMigrationState, List<Range<Token>>> migratingRanges, MigrationFinisher migrationFinisher, UnreplicatedMigrationFinisher unreplicatedFinisher)
     {
         logger.info("Begin finish migration to {} for ranges {} and tables {}", name, requestedRanges, tableMigrationStates);
         List<Range<Token>> intersectingRangesList = new ArrayList<>();
@@ -290,7 +324,85 @@ public abstract class ConsensusTableMigration
                 intersectionsForGroup.addAll(r.intersectionWith(intersectedRange));
             intersectingRangesGrouped.addAll(normalize(intersectionsForGroup));
         }
-        return migrationFinisher.finish(tableMigrationStates, intersectingRangesGrouped);
+
+        List<Range<Token>> unreplicatedRanges = unreplicatedRanges(keyspace, intersectingRangesGrouped);
+        if (!unreplicatedRanges.isEmpty())
+        {
+            for (TableMigrationState tms : tableMigrationStates)
+            {
+                List<Range<Token>> ranges = normalizedRanges(migratingRanges.apply(tms)).intersection(normalizedRanges(unreplicatedRanges));
+                if (!ranges.isEmpty())
+                    finishUnreplicated(tms, ranges, unreplicatedFinisher);
+            }
+            intersectingRangesGrouped.removeAll(unreplicatedRanges);
+            if (intersectingRangesGrouped.isEmpty())
+                return null;
+        }
+
+        Integer cmd = migrationFinisher.finish(tableMigrationStates, intersectingRangesGrouped);
+        checkState(cmd > 0, "Ranges %s of keyspace %s were not repaired, so their migration can't finish", intersectingRangesGrouped, keyspace);
+        return cmd;
+    }
+
+    /**
+     * @return those of the given local ranges that no other node replicates
+     */
+    private static List<Range<Token>> unreplicatedRanges(String keyspace, List<Range<Token>> localRanges)
+    {
+        List<Range<Token>> unreplicated = new ArrayList<>();
+        ReplicaGroups knownReads = placement(ClusterMetadata.current(), keyspace).reads;
+        if (!Iterables.any(localRanges, range -> hasPartWithOneReplica(knownReads, range)))
+            return unreplicated;
+
+        // this node may not know yet that another one takes over a range
+        DataPlacement placement = placement(ClusterMetadataService.instance().processor().fetchLogAndWait(), keyspace);
+        for (Range<Token> range : localRanges)
+        {
+            if (!hasPartWithOneReplica(placement.reads, range))
+                continue;
+
+            // the other node would not take part
+            if (!onlyLocalReplica(placement.reads, range) || !onlyLocalReplica(placement.writes, range))
+                throw new IllegalStateException(format("Can't finish the migration of range %s of keyspace %s while its replicas are changing. " +
+                                                       "Try again once the topology change has finished.", range, keyspace));
+            unreplicated.add(range);
+        }
+        return unreplicated;
+    }
+
+    private static DataPlacement placement(ClusterMetadata metadata, String keyspace)
+    {
+        return metadata.placements().get(metadata.schema.getKeyspaceMetadata(keyspace).params.replication);
+    }
+
+    // a node can take over only a part of the range
+    private static boolean hasPartWithOneReplica(ReplicaGroups groups, Range<Token> range)
+    {
+        for (int i = 0; i < groups.ranges.size(); i++)
+        {
+            if (groups.ranges.get(i).intersects(range) && groups.endpoints.get(i).size() < 2)
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean onlyLocalReplica(ReplicaGroups groups, Range<Token> range)
+    {
+        for (int i = 0; i < groups.ranges.size(); i++)
+        {
+            if (groups.ranges.get(i).intersects(range) && !groups.endpoints.get(i).get().endpoints().equals(singleton(FBUtilities.getBroadcastAddressAndPort())))
+                return false;
+        }
+        return true;
+    }
+
+    private static void finishUnreplicated(TableMigrationState tms, List<Range<Token>> ranges, UnreplicatedMigrationFinisher finisher)
+    {
+        ColumnFamilyStore cfs = Keyspace.open(tms.keyspaceName).getColumnFamilyStore(tms.tableId);
+        logger.info("Finishing the migration of ranges {} of {}.{} without a repair, as no other node replicates them", ranges, tms.keyspaceName, tms.tableName);
+        ConsensusMigrationRepairResult result = finisher.finish(cfs, ranges, ClusterMetadata.current().epoch);
+        checkState(unreplicatedRanges(tms.keyspaceName, ranges).size() == ranges.size(), "The replicas of ranges %s of keyspace %s have changed. Try again.", ranges, tms.keyspaceName);
+        completedRepairJobHandler.onSuccess(new RepairResult(new RepairJobDesc(nextTimeUUID(), nextTimeUUID(), tms.keyspaceName, tms.tableName, ranges), emptyList(), result));
     }
 
     /*
@@ -306,10 +418,10 @@ public abstract class ConsensusTableMigration
      */
     private static Integer finishMigrationToAccordDataRepair(String keyspace, List<TableMigrationState> migratingToAccord, List<Range<Token>> requestedRanges)
     {
-        return finishMigrationTo("Accord Data Repair", migratingToAccord, requestedRanges, TableMigrationState::repairPendingRanges, (tables, intersectingRanges) -> {
+        return finishMigrationTo("Accord Data Repair", keyspace, migratingToAccord, requestedRanges, TableMigrationState::repairPendingRanges, (tables, intersectingRanges) -> {
             RepairOption repairOption = getRepairOption(tables, intersectingRanges, true, false, false);
             return StorageService.instance.repair(keyspace, repairOption, emptyList()).left;
-        });
+        }, (cfs, ranges, minEpoch) -> ConsensusMigrationRepairResult.fromRepair(minEpoch, null, true, false, false, false, false));
     }
 
     /*
@@ -318,9 +430,14 @@ public abstract class ConsensusTableMigration
      */
     private static Integer finishMigrationToAccordPaxosRepair(String keyspace, List<TableMigrationState> migratingToAccord, List<Range<Token>> requestedRanges)
     {
-        return finishMigrationTo("Accord Paxos Repair", migratingToAccord, requestedRanges, tms -> tms.migratingRanges.subtract(tms.repairPendingRanges), (tables, intersectingRanges) -> {
+        return finishMigrationTo("Accord Paxos Repair", keyspace, migratingToAccord, requestedRanges, tms -> tms.migratingRanges.subtract(tms.repairPendingRanges), (tables, intersectingRanges) -> {
             RepairOption repairOption = getRepairOption(tables, intersectingRanges, true, true, false);
             return StorageService.instance.repair(keyspace, repairOption, emptyList()).left;
+        }, (cfs, ranges, minEpoch) -> {
+            checkState(Paxos.useV2(), "Can't do any consensus migrations to/from PaxosV1, switch to V2 first");
+            checkState(DatabaseDescriptor.paxosRepairEnabled(), "Can't finish the migration to Accord while Paxos repair is disabled");
+            FBUtilities.waitOnFuture(PaxosCleanup.cleanup(SharedContext.Global.instance, ImmutableList.of(FBUtilities.getBroadcastAddressAndPort()), cfs.metadata(), ranges, false, ImmediateExecutor.INSTANCE));
+            return ConsensusMigrationRepairResult.fromRepair(minEpoch, null, true, true, false, false, false);
         });
     }
 
@@ -331,9 +448,13 @@ public abstract class ConsensusTableMigration
      */
     private static Integer finishMigrationToPaxos(String keyspace, List<TableMigrationState> migratingToPaxos, List<Range<Token>> requestedRanges)
     {
-        return finishMigrationTo("Paxos", migratingToPaxos, requestedRanges, TableMigrationState::migratingRanges, (tables, intersectingRanges) -> {
+        return finishMigrationTo("Paxos", keyspace, migratingToPaxos, requestedRanges, TableMigrationState::migratingRanges, (tables, intersectingRanges) -> {
             RepairOption repairOption = getRepairOption(tables, intersectingRanges, false, false, true);
             return StorageService.instance.repair(keyspace, repairOption, emptyList()).left;
+        }, (cfs, ranges, minEpoch) -> {
+            AccordRepair repair = new AccordRepair(SharedContext.Global.instance, cfs, nextTimeUUID(), ranges, All, null);
+            AccordRepairResult result = FBUtilities.waitOnFuture(repair.repairAndUpdatePaxos(ImmutableList.of(FBUtilities.getBroadcastAddressAndPort()), ImmediateExecutor.INSTANCE));
+            return ConsensusMigrationRepairResult.fromRepair(minEpoch, result, false, false, true, false, false);
         });
     }
 
