@@ -205,6 +205,22 @@ public class AccordFilteringReadTest extends TestBaseImpl
     }
 
     /**
+     * Range reads with an index leave its files usable for the next reads and flushes.
+     */
+    @Test
+    public void testRepeatedRangeReadsWithIndex()
+    {
+        String table = createIndexedTable("indexed_range", " WITH transactional_mode = 'full'");
+        for (int k = 1; k <= 3; k++)
+        {
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, a) VALUES (?, 1, 1)", ConsistencyLevel.QUORUM, k);
+            cluster.forEach(node -> node.flush(KEYSPACE));
+            for (int i = 0; i < 3; i++)
+                assertEquals(k, cluster.coordinator(1).execute("SELECT k FROM " + table + " WHERE a = 1", ConsistencyLevel.QUORUM).length);
+        }
+    }
+
+    /**
      * Only one replica has applied an update. The coordinators read from different replicas.
      */
     @Test

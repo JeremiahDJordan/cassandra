@@ -47,6 +47,7 @@ public class KeyRangeTermIterator extends KeyRangeIterator
 
     private final KeyRangeIterator union;
     private final Set<SSTableIndex> referencedIndexes;
+    private boolean isClosed;
 
     private KeyRangeTermIterator(KeyRangeIterator union, Set<SSTableIndex> referencedIndexes, QueryContext queryContext)
     {
@@ -183,6 +184,11 @@ public class KeyRangeTermIterator extends KeyRangeIterator
 
     public void close()
     {
+        // an index that is released twice can't be used by later queries
+        if (isClosed)
+            return;
+
+        isClosed = true;
         FileUtils.closeQuietly(union);
         referencedIndexes.forEach(KeyRangeTermIterator::releaseQuietly);
     }
