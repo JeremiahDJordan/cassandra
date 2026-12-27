@@ -46,7 +46,6 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
-import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -372,8 +371,7 @@ public class TxnNamedRead extends AbstractParameterisedVersionedSerialized<ReadC
             public Data call()
             {
                 try (ReadExecutionController controller = read.executionController();
-                     UnfilteredPartitionIterator partition = read.executeLocally(controller);
-                     PartitionIterator iterator = UnfilteredPartitionIterators.filter(partition, read.nowInSec()))
+                     PartitionIterator iterator = UnfilteredPartitionIterators.filter(read.executeLocally(controller), read.nowInSec()))
                 {
                     TxnData result = new TxnData();
                     TxnDataRangeValue value = new TxnDataRangeValue();
