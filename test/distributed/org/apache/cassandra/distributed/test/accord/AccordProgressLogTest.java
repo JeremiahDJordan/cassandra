@@ -167,7 +167,8 @@ public class AccordProgressLogTest extends TestBaseImpl
                                            // without the dynamic snitch node 1 is always asked last
                                            .withConfig(c -> c.with(Feature.NETWORK, Feature.GOSSIP)
                                                              .set("dynamic_snitch", false)
-                                                             .set("read_request_timeout", "30s"))
+                                                             .set("read_request_timeout", "30s")
+                                                             .set("accord.expire_txn", "20s"))
                                            .start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH " + TransactionalMode.full.asCqlParam()));
