@@ -165,7 +165,7 @@ public class StorageServiceDrainTest
         obsoleteSSTableRefs = Refs.ref(obsoleteSSTables);
         cfs.forceMajorCompaction();
         Injections.inject(Injections.newCustom("release_obsolete_sstables_after_write_barrier")
-                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("doDrain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
                                     .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("releaseObsoleteSSTables").args()))
                                     .build());
 
@@ -175,7 +175,7 @@ public class StorageServiceDrainTest
                                     .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("captureReadMeterSync").args(Expression.THIS)))
                                     .build(),
                           Injections.newCustom("run_read_meter_sync_after_write_barrier")
-                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("doDrain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
                                     .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("runReadMeterSync").args()))
                                     .build());
         new RowUpdateBuilder(cfs.metadata.get(), 0, "flushedkey")
