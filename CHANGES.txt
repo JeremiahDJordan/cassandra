@@ -1,4 +1,5 @@
 4.0.22
+ * Fail the build of a secondary index if a flush during it has failed (CASSANDRA-XXXXX)
  * Mark secondary indexes as built only after their entries are flushed (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
