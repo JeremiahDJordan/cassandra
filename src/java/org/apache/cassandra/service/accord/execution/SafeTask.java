@@ -1973,7 +1973,12 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                         logUnsafeToRead((RoutingKey) entry.key(), fail);
                     entry.setUnsafeToRead();
                 }
-                else entry.setInconsistent();
+                else
+                {
+                    entry.setInconsistent();
+                    // the mark goes away with the entry
+                    commandStore.exclusiveExecutor().onFailedConsequence();
+                }
             }
 
             safeState.setAbandoned();
