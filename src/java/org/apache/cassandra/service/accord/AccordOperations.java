@@ -41,12 +41,15 @@ import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.topology.AccordDecommission;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeInfo.Delta;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.transformations.AccordChangeNodeInfo;
 import org.apache.cassandra.tcm.transformations.AccordMarkHardRemoved;
 import org.apache.cassandra.tcm.transformations.AccordMarkStale;
 import org.apache.cassandra.tcm.transformations.AccordUnmarkStale;
@@ -55,6 +58,8 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.cassandra.service.accord.topology.AccordNodeInfos.Ready.UNABLE_TO_CALCULATE_DEPS;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
 public class AccordOperations implements AccordOperationsMBean
 {
@@ -309,8 +314,23 @@ public class AccordOperations implements AccordOperationsMBean
                                                                   "Stop it, unmark it, empty its accord.journal_directory, and start it once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
                                                                   "Force it only if it was up and connected to the others all the time since it was marked.", nodeId));
             }
+
+            // before we unmark them, so that a node is never without both
+            if (AccordNodeInfos.supportsExtendedNodeInfo(metadata))
+                nodeIds.forEach(nodeId -> requireRebuild(metadata, nodeId));
         }
 
         cms.commit(new AccordUnmarkStale(nodeIds));
+    }
+
+    /**
+     * A node declares this itself while it rebuilds its state. If it finds it when it starts it refuses to start without a rebuild.
+     */
+    private void requireRebuild(ClusterMetadata metadata, NodeId nodeId)
+    {
+        Node.Id id = AccordTopology.tcmIdToAccord(nodeId);
+        Delta delta = Delta.ready(UNABLE_TO_CALCULATE_DEPS);
+        if (!delta.hasNoEffectUpon(metadata.accordNodeInfos.getOrDefault(id)))
+            cms.commit(new AccordChangeNodeInfo(id, delta, currentTimeMillis()));
     }
 }
