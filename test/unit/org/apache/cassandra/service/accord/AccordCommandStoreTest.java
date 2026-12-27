@@ -21,6 +21,7 @@ package org.apache.cassandra.service.accord;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -41,6 +42,7 @@ import accord.impl.DefaultLocalListeners;
 import accord.local.CheckedCommands;
 import accord.local.Command;
 import accord.local.ExecutionContext;
+import accord.local.LoadKeys;
 import accord.local.Node;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
@@ -60,6 +62,7 @@ import accord.primitives.SaveStatus;
 import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
+import accord.primitives.Unseekables;
 import accord.primitives.Writes;
 import accord.utils.ImmutableBitSet;
 import accord.utils.LargeBitSet;
@@ -303,6 +306,114 @@ public class AccordCommandStoreTest
         assertTrue(earlierSavePoint.tryCreateDirectories());
         assertFalse(getBlocking(commandStore.saveState(Descriptor.fromFile(new File(DatabaseDescriptor.getAccordJournalDirectory(), "log-2-1-1-1.data")))));
         assertFalse(earlierSavePoint.exists());
+    }
+
+    /**
+     * The changes of the failed task are discarded, so there is nothing to register
+     */
+    @Test
+    public void failureOfTaskLosesNoUpdate()
+    {
+        AccordCommandStore commandStore = createAccordCommandStore(new AtomicLong(0)::incrementAndGet, "ks", "tbl");
+        commandStore.execute((Unstoppable) () -> "Test", (Consumer<SafeCommandStore>) safeStore -> {
+            commandStore.execute(waiting(txnId(1, 1, 1)), (Consumer<SafeCommandStore>) ignore -> {}, commandStore.agent());
+            throw new RuntimeException("Test");
+        }, commandStore.agent());
+        assertFalse(hasLostUpdate(commandStore));
+    }
+
+    /**
+     * The journal has the change of the failed task, but what it started is cancelled
+     */
+    @Test
+    public void failureOfPersistedTaskLosesUpdate()
+    {
+        PartialTxn txn = createPartialTxn(0);
+        FullRoute<?> route = txn.keys().toRoute(((Key) txn.keys().get(0)).toUnseekable());
+        TxnId txnId = txnId(1, 1, 1);
+        assertTrue(hasLostUpdateAfterFailureAtEnd(ExecutionContext.unsequencedReadWrite(txnId, route, "Test"),
+                                                  safeStore -> CheckedCommands.preaccept(safeStore, txnId, txn, route)));
+    }
+
+    /**
+     * A calculation of dependencies changes nothing, also not in the last batch of its keys
+     */
+    @Test
+    public void failureOfCalculationLosesNoUpdate()
+    {
+        RoutingKeys keys = RoutingKeys.of(((Key) createPartialTxn(0).keys().get(0)).toUnseekable());
+        ExecutionContext calculation = new ExecutionContext()
+        {
+            @Override public TxnId primaryTxnId() { return null; }
+            @Override public Unseekables<?> keys() { return keys; }
+            @Override public LoadKeys loadKeys() { return LoadKeys.INCR; }
+            @Override public boolean abandonPartialSuccess() { return true; }
+            @Override public String reason() { return "Test"; }
+        };
+        assertFalse(hasLostUpdateAfterFailureAtEnd(calculation, safeStore -> {}));
+    }
+
+    /**
+     * Runs a task that fails when it notifies the progress log, after its changes were written to the journal
+     */
+    private static boolean hasLostUpdateAfterFailureAtEnd(ExecutionContext context, Consumer<SafeCommandStore> run)
+    {
+        AtomicBoolean isFailing = new AtomicBoolean();
+        ProgressLog progressLog = new ProgressLog.NoOpProgressLog()
+        {
+            @Override
+            public void maybeNotify()
+            {
+                if (isFailing.compareAndSet(true, false))
+                    throw new RuntimeException("Test");
+            }
+        };
+        AccordAgent agent = new AccordAgent();
+        agent.setup(Node.Id.NONE);
+        AccordCommandStore commandStore = createAccordCommandStore(new AtomicLong(1)::incrementAndGet, "ks", "tbl", agent, ignore -> progressLog);
+        commandStore.execute(context, (Consumer<SafeCommandStore>) safeStore -> {
+            run.accept(safeStore);
+            isFailing.set(true);
+        }, agent);
+        boolean hasLostUpdate = hasLostUpdate(commandStore);
+        assertFalse(isFailing.get());
+        return hasLostUpdate;
+    }
+
+    @Test
+    public void failureOfFollowUpLosesUpdate()
+    {
+        AccordCommandStore commandStore = createAccordCommandStore(new AtomicLong(0)::incrementAndGet, "ks", "tbl");
+        failFollowUp(commandStore, txnId(1, 1, 1, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range));
+        assertTrue(hasLostUpdate(commandStore));
+    }
+
+    /**
+     * An ephemeral read isn't in the journal, so a replay couldn't repeat its registration
+     */
+    @Test
+    public void failureOfEphemeralReadLosesNoUpdate()
+    {
+        AccordCommandStore commandStore = createAccordCommandStore(new AtomicLong(0)::incrementAndGet, "ks", "tbl");
+        failFollowUp(commandStore, txnId(1, 1, 1, Txn.Kind.EphemeralRead, Routable.Domain.Key));
+        assertFalse(hasLostUpdate(commandStore));
+    }
+
+    private static ExecutionContext waiting(TxnId txnId)
+    {
+        return ExecutionContext.unstoppable(ExecutionContext.unsequenced(txnId, "Test"));
+    }
+
+    private static void failFollowUp(AccordCommandStore commandStore, TxnId txnId)
+    {
+        commandStore.execute((Unstoppable) () -> "Test", (Consumer<SafeCommandStore>) safeStore ->
+            commandStore.execute(waiting(txnId), (Consumer<SafeCommandStore>) ignore -> { throw new RuntimeException("Test"); }, commandStore.agent()), commandStore.agent());
+    }
+
+    private static boolean hasLostUpdate(AccordCommandStore commandStore)
+    {
+        commandStore.executor().waitForQuiescence();
+        return getBlocking(commandStore.chain((Unstoppable) () -> "Test", (Function<SafeCommandStore, Boolean>) safeStore -> commandStore.exclusiveExecutor().hasRejectedConsequence()));
     }
 
     private static PartialDeps dependsOn(PartialTxn txn, RoutingKey key, TxnId rangeTxnId)
