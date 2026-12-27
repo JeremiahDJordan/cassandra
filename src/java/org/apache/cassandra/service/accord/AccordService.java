@@ -697,7 +697,8 @@ public class AccordService implements IAccordService, Shutdownable
                     case EXIT:
                         throw new RuntimeException(incomplete + ", so cannot assume we have a complete log of our votes in any consensus groups. " +
                                                    "To rebuild our state from the other replicas, start once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
-                                                   "This waits until enough of them are up. See NEWS.txt if they have lost their journals too. Exiting.");
+                                                   "This waits until enough of them are up, which is never the case if a keyspace with Accord tables has a " +
+                                                   "replication factor of 1 or 2. See NEWS.txt if they have lost their journals too. Exiting.");
 
                     case ALLOW_UNSAFE_STARTUP:
                     case UNSAFE_STARTUP:
