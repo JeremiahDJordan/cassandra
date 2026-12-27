@@ -22,15 +22,19 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.consensus.TransactionalMode;
 
 public class AccordIntegrationTest extends AccordTestBase
 {
@@ -48,6 +52,31 @@ public class AccordIntegrationTest extends AccordTestBase
         AccordTestBase.setupCluster(Function.identity(), 2);
     }
     
+    /**
+     * The rows of a range read are counted once. A node that is slow to answer can make the other one read them too.
+     */
+    @Test
+    public void testRowsOfRangeRead()
+    {
+        SHARED_CLUSTER.schemaChange("CREATE TABLE " + qualifiedAccordTableName + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH " + TransactionalMode.full.asCqlParam());
+        for (int k = 1; k <= 3; k++)
+            SHARED_CLUSTER.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, c, v) VALUES (?, 1, 1)", ConsistencyLevel.QUORUM, k);
+
+        long[] before = { totalRowsRead(1), totalRowsRead(2) };
+        Assert.assertEquals(3, SHARED_CLUSTER.coordinator(1).execute("SELECT k FROM " + qualifiedAccordTableName, ConsistencyLevel.QUORUM).length);
+        for (int node = 1; node <= 2; node++)
+        {
+            long rows = totalRowsRead(node) - before[node - 1];
+            Assert.assertTrue("Node " + node + " counted " + rows + " rows", rows <= 3);
+        }
+    }
+
+    private long totalRowsRead(int node)
+    {
+        String table = accordTableName;
+        return SHARED_CLUSTER.get(node).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metric.totalRowsRead.getCount());
+    }
+
     @Test
     public void testRecovery() throws Exception
     {
