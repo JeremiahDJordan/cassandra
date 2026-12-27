@@ -31,9 +31,12 @@ import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 @NotThreadSafe
 abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
@@ -104,6 +107,24 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
         }
         currentPagerTransformation = pagerTransformation;
         return Transformation.apply(readQuery.execute(consistency, clientState, requestTime), pagerTransformation);
+    }
+
+    @Override
+    public Future<PartitionIterator> fetchPageAsync(PageSize pageSize, ConsistencyLevel consistency, ClientState clientState, Dispatcher.RequestTime requestTime)
+    {
+        assert currentPagerTransformation == null;
+
+        DataLimits updatedQueryLimits = nextPageLimits();
+        ReadQuery readQuery = isExhausted() ? null : nextPageReadQuery(pageSize, updatedQueryLimits);
+        if (readQuery == null)
+        {
+            exhausted = true;
+            return ImmediateFuture.success(EmptyIterators.partition());
+        }
+        RowPagerTransformation pagerTransformation = new RowPagerTransformation(updatedQueryLimits.forPaging(pageSize), query.nowInSec());
+        currentPagerTransformation = pagerTransformation;
+        return AsyncRequest.map(readQuery.executeAsync(consistency, clientState, requestTime),
+                                partitions -> Transformation.apply(partitions, pagerTransformation));
     }
 
     @Override

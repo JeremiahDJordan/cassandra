@@ -34,6 +34,8 @@ import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 /**
  * Generic abstraction for read queries.
@@ -165,6 +167,15 @@ public interface ReadQuery
      * @return the result of the query.
      */
     public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException;
+
+    /**
+     * As {@link #execute}, but the returned future may be an {@link org.apache.cassandra.service.AsyncRequest} that the
+     * caller has to start. Otherwise it is complete.
+     */
+    default Future<PartitionIterator> executeAsync(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime)
+    {
+        return ImmediateFuture.success(execute(consistency, state, requestTime));
+    }
 
     /**
      * Execute the query for internal queries (that is, it basically executes the query locally).

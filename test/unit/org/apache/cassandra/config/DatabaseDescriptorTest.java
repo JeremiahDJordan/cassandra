@@ -631,6 +631,20 @@ public class DatabaseDescriptorTest
     }
 
     @Test
+    public void testNegativeAsyncCompletionLimits()
+    {
+        Config conf = new Config();
+        conf.native_transport_max_concurrent_async_reads = 0;
+        DatabaseDescriptor.applyAsyncCompletionLimits(conf);
+        assertThat(conf.native_transport_max_concurrent_async_reads).isZero();
+
+        conf.native_transport_max_concurrent_async_reads = -1;
+        assertThatThrownBy(() -> DatabaseDescriptor.applyAsyncCompletionLimits(conf))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("native_transport_max_concurrent_async_reads must not be negative");
+    }
+
+    @Test
     public void testRepairCommandPoolSize()
     {
         Config conf = new Config();

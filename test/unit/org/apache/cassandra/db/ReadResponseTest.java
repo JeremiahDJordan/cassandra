@@ -64,6 +64,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.metrics.ReadResponseMetrics;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -91,6 +92,22 @@ public class ReadResponseTest
     public static void setupClass()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    @Test
+    public void largeResponseIsRecognizedWithoutMemoryLimit()
+    {
+        int key = key();
+        ReadCommand command = command(key, metadataWithStatic);
+        StubRepairedDataInfo rdi = new StubRepairedDataInfo(ByteBufferUtil.EMPTY_BYTE_BUFFER, true);
+        PartitionUpdate small = buildMultiRowUpdate(metadataWithStatic, key, 2);
+        PartitionUpdate large = buildMultiRowUpdate(metadataWithStatic, key, 2000);
+
+        ReadResponse smallResponse = ReadResponse.createInMemoryDataResponse(readIterator(small, command), command, rdi, 0, 0);
+        assertFalse(smallResponse.hasMoreDataThan(OutboundConnections.LARGE_MESSAGE_THRESHOLD));
+        ReadResponse largeResponse = ReadResponse.createInMemoryDataResponse(readIterator(large, command), command, rdi, 0, 0);
+        assertTrue(largeResponse.inMemoryUnfilteredCount() > 0);
+        assertTrue(largeResponse.hasMoreDataThan(OutboundConnections.LARGE_MESSAGE_THRESHOLD));
     }
 
     @Before

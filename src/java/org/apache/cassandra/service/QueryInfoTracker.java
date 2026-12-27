@@ -153,7 +153,8 @@ public interface QueryInfoTracker
     /**
      * A tracker for a specific query.
      *
-     * <p>For the tracked query, exactly one of its method should be called.
+     * <p>For the tracked query, exactly one of its method should be called. It may be called on a thread other than
+     * the one that started the query, such as the thread of the replica response completing it, and must not block.
      */
     interface Tracker
     {

@@ -878,6 +878,7 @@ public class DatabaseDescriptor
 
         applyConcurrentValidations(conf);
         applyRepairCommandPoolSize(conf);
+        applyAsyncCompletionLimits(conf);
         applyReadThresholdsValidations(conf);
 
         if (conf.concurrent_materialized_view_builders <= 0)
@@ -1213,6 +1214,15 @@ public class DatabaseDescriptor
             throw new ConfigurationException("To set concurrent_validations > concurrent_compactors, " +
                                              "set the system property -D" + ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS.getKey() + "=true");
         }
+    }
+
+    @VisibleForTesting
+    static void applyAsyncCompletionLimits(Config config)
+    {
+        if (config.native_transport_max_concurrent_async_reads == null)
+            config.native_transport_max_concurrent_async_reads = 128 * FBUtilities.getAvailableProcessors();
+        else if (config.native_transport_max_concurrent_async_reads < 0)
+            throw new ConfigurationException("native_transport_max_concurrent_async_reads must not be negative, but was " + config.native_transport_max_concurrent_async_reads, false);
     }
 
     @VisibleForTesting
@@ -3740,6 +3750,16 @@ public class DatabaseDescriptor
     public static boolean getNativeTransportRateLimitingEnabled()
     {
         return conf.native_transport_rate_limiting_enabled;
+    }
+
+    public static boolean getNativeTransportAsyncReadCompletionEnabled()
+    {
+        return conf.native_transport_async_read_completion_enabled;
+    }
+
+    public static int getNativeTransportMaxConcurrentAsyncReads()
+    {
+        return conf.native_transport_max_concurrent_async_reads;
     }
 
     public static int getCommitLogSyncPeriod()

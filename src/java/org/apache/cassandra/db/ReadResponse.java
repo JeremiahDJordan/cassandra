@@ -19,6 +19,7 @@ package org.apache.cassandra.db;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.util.Iterator;
 
 import javax.annotation.Nullable;
 
@@ -205,6 +206,14 @@ public abstract class ReadResponse
     public boolean supportsResponseSizeTracking()
     {
         return true;
+    }
+
+    /**
+     * Whether the rows of this response, serialized or on the heap, have more than the given number of bytes.
+     */
+    public boolean hasMoreDataThan(long bytes)
+    {
+        return false;
     }
 
     /**
@@ -515,6 +524,12 @@ public abstract class ReadResponse
             return data;
         }
 
+        @Override
+        public boolean hasMoreDataThan(long bytes)
+        {
+            return data.remaining() > bytes;
+        }
+
         public UnfilteredPartitionIterator makeIterator(ReadCommand command)
         {
             try (DataInputBuffer in = new DataInputBuffer(data, true))
@@ -686,6 +701,19 @@ public abstract class ReadResponse
         {
             super(null, repairedDataDigest, isRepairedDigestConclusive, MessagingService.current_version, DeserializationHelper.Flag.LOCAL);
             this.partition = partition;
+        }
+
+        @Override
+        public boolean hasMoreDataThan(long bytes)
+        {
+            if (partition == null)
+                return false;
+
+            long size = partition.deletionInfo().unsharedHeapSize() + partition.staticRow().unsharedHeapSize();
+            Iterator<Row> rows = partition.rowIterator();
+            while (size <= bytes && rows.hasNext())
+                size += rows.next().unsharedHeapSize();
+            return size > bytes;
         }
 
         @Override

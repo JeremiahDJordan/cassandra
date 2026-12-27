@@ -144,6 +144,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -161,6 +162,8 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
@@ -223,6 +226,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      * The comparator used to orders results when multiple keys are selected (using IN).
      */
     private final ColumnComparator<List<ByteBuffer>> orderingComparator;
+
+    // whether the statement calls user-defined functions, set by the first executeAsync
+    private volatile Boolean usesUserFunctions;
 
     // Used by forSelection below
     private static final Parameters defaultParameters = new Parameters(Collections.emptyList(),
@@ -465,6 +471,46 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     }
 
     /**
+     * As {@link #executeForClient}, but the returned future may be an {@link AsyncRequest} that the caller has to start.
+     */
+    @Override
+    public Future<ResultMessage> executeAsync(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        // UDFs, including those of column masks, may wait for their own threads, so the thread that completes the read
+        // must not run them. Aggregates and reads with an offset read page after page.
+        if (usesUserFunctions() || table.hasMaskedColumns() || aggregationSpecFactory != null || offset != null)
+            return ImmediateFuture.success(executeForClient(state, options, requestTime));
+
+        ConsistencyLevel cl = validateConsistency(options);
+        validateQueryOptions(state, options);
+
+        long nowInSec = options.getNowInSeconds(state);
+        int userLimit = getLimit(options);
+        int userPerPartitionLimit = getPerPartitionLimit(options);
+        Selectors selectors = selection.newSelectors(options);
+        ClientState clientState = state.getClientState();
+        ReadQuery query = getQuery(options, clientState, selectors.getColumnFilter(), nowInSec, userLimit, userPerPartitionLimit, NO_OFFSET, null);
+        if (options.isReadThresholdsEnabled())
+            query.trackWarnings();
+
+        PageSize pageSize = options.getPageSize();
+        TrieReadPlan.NativePlan nativePlan = planNativeRead(query, selectors, state, options, userLimit, userPerPartitionLimit, NO_OFFSET);
+        // a read with a row filter may be read again (see executeRead)
+        if (nativePlan != null || !query.rowFilter().isEmpty())
+            return ImmediateFuture.success(executeRead(state, options, cl, null, query, selectors, null, nativePlan, nowInSec, userLimit, NO_OFFSET, true, requestTime, true));
+
+        // a top-K query reads at the consistency level getQuery set in the options
+        if (canSkipPaging(query.limits(), pageSize, query.isTopK()))
+            return AsyncRequest.map(query.executeAsync(options.getConsistency(), clientState, requestTime),
+                                    partitions -> recordResponseMetrics(resultOf(partitions, options, selectors, nowInSec, userLimit, NO_OFFSET, null, true, clientState)));
+
+        checkPaging(state, pageSize, null);
+        QueryPager pager = getPager(query, options);
+        return AsyncRequest.map(pager.fetchPageAsync(pageSize, cl, clientState, requestTime),
+                                partitions -> recordResponseMetrics(pageOf(pager, partitions, options, selectors, nowInSec, userLimit, NO_OFFSET, null, true, clientState)));
+    }
+
+    /**
      * Common implementation of {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} and
      * {@link #executeWithReadQuery(QueryState, QueryOptions, ReadQuery, Dispatcher.RequestTime)}: the two differ
      * only in where the {@link ReadQuery} to read comes from.
@@ -486,17 +532,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                              Dispatcher.RequestTime requestTime,
                                              boolean forClient)
     {
-        ConsistencyLevel cl = options.getConsistency();
-        checkNotNull(cl, "Invalid empty consistency level");
-
-        cl.validateForRead();
+        ConsistencyLevel cl = validateConsistency(options);
         validateQueryOptions(state, options);
 
         long nowInSec = options.getNowInSeconds(state);
         int userLimit = getLimit(options);
         int userPerPartitionLimit = getPerPartitionLimit(options);
         int userOffset = getOffset(options);
-        PageSize pageSize = options.getPageSize();
         boolean unmask = !table.hasMaskedColumns() || state.getClientState().hasTablePermission(table, Permission.UNMASK);
 
         Selectors selectors = selection.newSelectors(options);
@@ -520,29 +562,80 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
 
+        TrieReadPlan.NativePlan nativePlan = null;
         if (forClient && externalQuery == null && aggregationSpec == null)
+            nativePlan = planNativeRead(query, selectors, state, options, userLimit, userPerPartitionLimit, userOffset);
+
+        return executeRead(state, options, cl, externalQuery, query, selectors, aggregationSpec, nativePlan, nowInSec, userLimit, userOffset, unmask, requestTime, forClient);
+    }
+
+    private boolean usesUserFunctions()
+    {
+        Boolean uses = usesUserFunctions;
+        if (uses == null)
+            usesUserFunctions = uses = Iterables.any(getFunctions(), f -> !f.isNative());
+        return uses;
+    }
+
+    private static ConsistencyLevel validateConsistency(QueryOptions options)
+    {
+        ConsistencyLevel cl = options.getConsistency();
+        checkNotNull(cl, "Invalid empty consistency level");
+        cl.validateForRead();
+        return cl;
+    }
+
+    @Nullable
+    private TrieReadPlan.NativePlan planNativeRead(ReadQuery query,
+                                                   Selectors selectors,
+                                                   QueryState state,
+                                                   QueryOptions options,
+                                                   int userLimit,
+                                                   int userPerPartitionLimit,
+                                                   int userOffset)
+    {
+        return TrieReadPlan.planNativeRead(table,
+                                           selection,
+                                           selectors,
+                                           restrictions,
+                                           query,
+                                           needsPostQueryOrdering(),
+                                           state,
+                                           options,
+                                           userLimit,
+                                           userPerPartitionLimit,
+                                           userOffset != NO_OFFSET);
+    }
+
+    /**
+     * Executes the given query, with the given plan for the native trie read path if there is one.
+     *
+     * @param cl the consistency level of the request, which {@code getQuery(...)} can change in the options
+     */
+    private ResultMessage<?> executeRead(QueryState state,
+                                         QueryOptions options,
+                                         ConsistencyLevel cl,
+                                         @Nullable ReadQuery externalQuery,
+                                         ReadQuery query,
+                                         Selectors selectors,
+                                         @Nullable AggregationSpecification aggregationSpec,
+                                         @Nullable TrieReadPlan.NativePlan nativePlan,
+                                         long nowInSec,
+                                         int userLimit,
+                                         int userOffset,
+                                         boolean unmask,
+                                         Dispatcher.RequestTime requestTime,
+                                         boolean forClient)
+    {
+        if (nativePlan != null)
         {
-            TrieReadPlan.NativePlan nativePlan = TrieReadPlan.planNativeRead(table,
-                                                                             selection,
-                                                                             selectors,
-                                                                             restrictions,
-                                                                             query,
-                                                                             needsPostQueryOrdering(),
-                                                                             state,
-                                                                             options,
-                                                                             userLimit,
-                                                                             userPerPartitionLimit,
-                                                                             userOffset != NO_OFFSET);
-            if (nativePlan != null)
+            ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);
+            if (result instanceof ResultMessage.Rows)
+                checkReadSize(((ResultMessage.Rows) result).result, options);
+            if (result != null)
             {
-                ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);
-                if (result instanceof ResultMessage.Rows)
-                    checkReadSize(((ResultMessage.Rows) result).result, options);
-                if (result != null)
-                {
-                    addSensors(result, options);
-                    return result;
-                }
+                addSensors(result, options);
+                return result;
             }
         }
 
@@ -559,6 +652,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
 
+        PageSize pageSize = options.getPageSize();
         ResultMessage.Rows rows;
 
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
@@ -589,9 +683,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                 userLimit, userOffset, getAggregationSpec(options), requestTime, unmask);
         }
 
+        return recordResponseMetrics(rows);
+    }
+
+    private ResultMessage.Rows recordResponseMetrics(ResultMessage.Rows rows)
+    {
         if (!SchemaConstants.isSystemKeyspace(table.keyspace))
             ClientRequestSizeMetrics.recordReadResponseMetrics(rows, restrictions, selection);
-
         return rows;
     }
 
@@ -609,8 +707,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                             boolean unmask)
     {
         if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
-            return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
-                           requestTime, unmask);
+            return resultOf(query.execute(options.getConsistency(), state.getClientState(), requestTime),
+                            options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
 
         QueryPager pager = getPager(query, options);
         return execute(state,
@@ -881,19 +979,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         return false;
     }
 
-    private ResultMessage.Rows execute(ReadQuery query,
-                                       QueryOptions options,
-                                       ClientState state,
-                                       Selectors selectors,
-                                       long nowInSec,
-                                       int userLimit,
-                                       int userOffset,
-                                       AggregationSpecification aggregationSpec,
-                                       Dispatcher.RequestTime requestTime,
-                                       boolean unmask)
+    private ResultMessage.Rows resultOf(PartitionIterator partitions,
+                                        QueryOptions options,
+                                        Selectors selectors,
+                                        long nowInSec,
+                                        int userLimit,
+                                        int userOffset,
+                                        AggregationSpecification aggregationSpec,
+                                        boolean unmask,
+                                        ClientState state)
     {
         ResultMessage.Rows msg;
-        try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
+        try (PartitionIterator data = partitions)
         {
             msg = processResults(data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
@@ -1004,6 +1101,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        Dispatcher.RequestTime requestTime,
                                        boolean unmask)
     {
+        checkPaging(state, pageSize, aggregationSpec);
+
+        // If the query has an offset we silently ignore user-facing paging and return all the rows specified by the
+        // limit/offset constraints in one go, since regular key-based paging is not supported when using limit/offest
+        // paging. However, we still use the query fetch size to internally page the rows. We do that to avoid loading
+        // in memory all the rows that will be discarded by the offset. Key-based paging is also disabled if the offset
+        // is explicitly set to zero.
+        PartitionIterator partitions = userOffset == NO_OFFSET
+                                       ? pager.fetchPage(pageSize, requestTime)
+                                       : pager.readAll(pageSize, requestTime);
+        return pageOf(pager.pager, partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
+    }
+
+    private void checkPaging(QueryState state, PageSize pageSize, @Nullable AggregationSpecification aggregationSpec)
+    {
         pageSize.guard(table(), state.getClientState());
 
         if (aggregationSpecFactory != null)
@@ -1027,26 +1139,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkFalse(pageSize.isDefined() && needsPostQueryOrdering(),
                   "Cannot page queries with both ORDER BY and a IN restriction on the partition key;"
                   + " you must either remove the ORDER BY or the IN and sort client side, or disable paging for this query");
+    }
 
-        // If the query has an offset we silently ignore user-facing paging and return all the rows specified by the
-        // limit/offset constraints in one go, since regular key-based paging is not supported when using limit/offest
-        // paging. However, we still use the query fetch size to internally page the rows. We do that to avoid loading
-        // in memory all the rows that will be discarded by the offset. Key-based paging is also disabled if the offset
-        // is explicitly set to zero.
-        ResultMessage.Rows msg;
-        try (PartitionIterator partitions = userOffset == NO_OFFSET
-                                          ? pager.fetchPage(pageSize, requestTime)
-                                          : pager.readAll(pageSize, requestTime))
-        {
-            msg = processResults(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
-        }
-        // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
-        // have fired and sensor values are fully populated before we read them below.
-        addSensors(msg, options);
+    private ResultMessage.Rows pageOf(QueryPager pager,
+                                      PartitionIterator partitions,
+                                      QueryOptions options,
+                                      Selectors selectors,
+                                      long nowInSec,
+                                      int userLimit,
+                                      int userOffset,
+                                      AggregationSpecification aggregationSpec,
+                                      boolean unmask,
+                                      ClientState state)
+    {
+        ResultMessage.Rows msg = resultOf(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
 
         // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
-        // shouldn't be moved inside the 'try' above.
-        if (!pager.isExhausted() && !pager.pager.isTopK())
+        // shouldn't be done before resultOf closes it.
+        if (!pager.isExhausted() && !pager.isTopK())
             msg.result.metadata.setHasMorePages(pager.state());
 
         return msg;

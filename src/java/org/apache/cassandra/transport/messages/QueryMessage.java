@@ -30,6 +30,7 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryEvents;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -175,6 +176,13 @@ public class QueryMessage extends Message.Request
                                                    }
                                                });
             }
+            else if (AsyncStatements.executesAsync(queryHandler, statement, traceRequest))
+            {
+                CQLStatement finalStatement = statement;
+                return AsyncStatements.respond(((QueryProcessor) queryHandler).processAsync(statement, state, options, getCustomPayload(), requestTime),
+                                               response -> afterProcess(state, finalStatement, requestStartMillisTime, response),
+                                               e -> handleException(state, finalStatement, e));
+            }
             else
                 return ImmediateFuture.success(handleRequest(state, queryHandler, requestTime, statement, requestStartMillisTime));
         }
@@ -190,12 +198,7 @@ public class QueryMessage extends Message.Request
         try
         {
             response = queryHandler.process(statement, queryState, options, getCustomPayload(), requestTime);
-            QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
-
-            if (options.skipMetadata() && response instanceof ResultMessage.Rows)
-                ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
-
-            return response;
+            return afterProcess(queryState, statement, requestStartMillisTime, response);
         }
         catch (Exception ex)
         {
@@ -213,6 +216,16 @@ public class QueryMessage extends Message.Request
         {
             Tracing.trace("Executing query completed");
         }
+    }
+
+    private Response afterProcess(QueryState queryState, CQLStatement statement, long requestStartMillisTime, Response response)
+    {
+        QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
+
+        if (options.skipMetadata() && response instanceof ResultMessage.Rows)
+            ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
+
+        return response;
     }
 
     private ErrorMessage handleException(QueryState queryState, CQLStatement statement, Exception exception)

@@ -28,6 +28,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.BatchQueryOptions;
@@ -218,6 +219,23 @@ public class MessagePayloadTest extends CQLTester
             Message.Response batchResponse = client.execute(batchMessage);
             payloadEquals(reqMap, requestPayload);
             payloadEquals(respMap, batchResponse.getCustomPayload());
+        }
+    }
+
+    @Test
+    public void testMessagePayloadWithAsyncCompletion() throws Throwable
+    {
+        // a custom query handler still gets all requests
+        Config config = DatabaseDescriptor.getRawConfig();
+        boolean asyncReads = config.native_transport_async_read_completion_enabled;
+        config.native_transport_async_read_completion_enabled = true;
+        try
+        {
+            testMessagePayload();
+        }
+        finally
+        {
+            config.native_transport_async_read_completion_enabled = asyncReads;
         }
     }
 

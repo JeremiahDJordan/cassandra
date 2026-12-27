@@ -26,6 +26,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.transform.DuplicateRowChecker;
@@ -41,6 +42,7 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy.LocalReadRunnable;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
@@ -52,6 +54,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static com.google.common.collect.Iterables.all;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.service.AsyncRequest.NO_SPECULATION;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 /**
@@ -185,7 +188,15 @@ public abstract class AbstractReadExecutor
      * by the subclass.
      * May block while it waits to see if the original requests are answered first.
      */
-    public abstract void maybeTryAdditionalReplicas();
+    public void maybeTryAdditionalReplicas()
+    {
+        maybeTryAdditionalReplicas(shouldSpeculateAndMaybeWait());
+    }
+
+    /**
+     * @param speculate whether the speculation time passed before the original requests were answered
+     */
+    abstract void maybeTryAdditionalReplicas(boolean speculate);
 
     /**
      * send the initial set of requests
@@ -254,10 +265,28 @@ public abstract class AbstractReadExecutor
     }
 
     /**
+     * Whether this node is the only replica the read contacts, as long as it doesn't speculate.
+     */
+    public boolean contactsOnlySelf()
+    {
+        EndpointsForToken contacts = replicaPlan().contacts();
+        return contacts.size() == 1 && contacts.get(0).isSelf();
+    }
+
+    /**
      *  Returns true if speculation should occur and if it should then block until it is time to
      *  send the speculative reads
      */
     boolean shouldSpeculateAndMaybeWait()
+    {
+        long speculationTime = speculationTime();
+        return speculationTime != NO_SPECULATION && !handler.awaitUntil(speculationTime);
+    }
+
+    /**
+     * Returns when to speculate if the read hasn't completed, or {@code NO_SPECULATION}.
+     */
+    long speculationTime()
     {
         long now = preciseTime.now();
         long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
@@ -265,13 +294,13 @@ public abstract class AbstractReadExecutor
         if (sampleLatencyNanos > command.getTimeout(NANOSECONDS))
         {
             logger.trace("Decided not to speculate as {}ns > {}ns", sampleLatencyNanos, command.getTimeout(NANOSECONDS));
-            return false;
+            return NO_SPECULATION;
         }
 
         if (now + sampleLatencyNanos > requestTime.clientDeadline())
         {
             logger.trace("Decided not to speculate as native transport timeout will be reached before speculating");
-            return false;
+            return NO_SPECULATION;
         }
 
         // We track latency based on request processing time, since the amount of time that request spends in the queue
@@ -279,7 +308,7 @@ public abstract class AbstractReadExecutor
         if (logger.isTraceEnabled())
             logger.trace("Awaiting {}ns before speculating", sampleLatencyNanos);
 
-        return !handler.awaitUntil(requestTime.startedAtNanos() + sampleLatencyNanos);
+        return requestTime.startedAtNanos() + sampleLatencyNanos;
     }
 
     ReplicaPlan.ForTokenRead replicaPlan()
@@ -304,9 +333,16 @@ public abstract class AbstractReadExecutor
             this.logFailedSpeculation = logFailedSpeculation;
         }
 
-        public void maybeTryAdditionalReplicas()
+        @Override
+        long speculationTime()
         {
-            if (shouldSpeculateAndMaybeWait() && logFailedSpeculation)
+            return logFailedSpeculation ? super.speculationTime() : NO_SPECULATION;
+        }
+
+        @Override
+        void maybeTryAdditionalReplicas(boolean speculate)
+        {
+            if (speculate)
             {
                 cfs.metric.speculativeInsufficientReplicas.inc();
             }
@@ -329,9 +365,10 @@ public abstract class AbstractReadExecutor
             super(cfs, command, replicaPlan, replicaPlan.readQuorum() < replicaPlan.contacts().size() ? 2 : 1, true, requestTime, readTracker);
         }
 
-        public void maybeTryAdditionalReplicas()
+        @Override
+        void maybeTryAdditionalReplicas(boolean speculate)
         {
-            if (shouldSpeculateAndMaybeWait())
+            if (speculate)
             {
                 //Handle speculation stats first in case the callback fires immediately
                 cfs.metric.speculativeRetries.inc();
@@ -390,10 +427,9 @@ public abstract class AbstractReadExecutor
         @Override
         void onReadTimeout()
         {
-            //Shouldn't be possible to get here without first attempting to speculate even if the
-            //timing is bad
-            assert speculated;
-            cfs.metric.speculativeFailedRetries.inc();
+            // a read that completes asynchronously doesn't speculate if its deadline comes first
+            if (speculated)
+                cfs.metric.speculativeFailedRetries.inc();
         }
     }
 
@@ -410,7 +446,14 @@ public abstract class AbstractReadExecutor
             super(cfs, command, replicaPlan, replicaPlan.contacts().size() > 1 ? 2 : 1, false, requestTime, readTracker);
         }
 
-        public void maybeTryAdditionalReplicas()
+        @Override
+        long speculationTime()
+        {
+            return NO_SPECULATION;
+        }
+
+        @Override
+        void maybeTryAdditionalReplicas(boolean speculate)
         {
             // no-op
         }
@@ -445,6 +488,15 @@ public abstract class AbstractReadExecutor
      */
     public void awaitResponses(boolean logBlockingReadRepairAttempt) throws ReadTimeoutException
     {
+        if (!awaitMatchingResponses())
+            startRepair(logBlockingReadRepairAttempt);
+    }
+
+    /**
+     * Waits for the CL to be satisfied by responses, and sets the result and returns true if they match.
+     */
+    boolean awaitMatchingResponses() throws ReadTimeoutException
+    {
         try
         {
             handler.awaitResults();
@@ -462,23 +514,37 @@ public abstract class AbstractReadExecutor
             }
         }
 
-        // return immediately, or begin a read repair
-        if (digestResolver.responsesMatch())
+        if (!digestResolver.responsesMatch())
+            return false;
+
+        setResult(digestResolver.getData());
+        return true;
+    }
+
+    void startRepair(boolean logBlockingReadRepairAttempt)
+    {
+        Tracing.trace("Digest mismatch: Mismatch for key {}", getKey());
+        readRepair.startRepair(digestResolver, this::setResult);
+        if (logBlockingReadRepairAttempt)
         {
-            setResult(digestResolver.getData());
+            logger.info("Blocking Read Repair triggered for query [{}] at CL.{} with endpoints {}",
+                        command.toRedactedCQLString(),
+                        replicaPlan().consistencyLevel(),
+                        replicaPlan().contacts());
         }
-        else
+    }
+
+    /**
+     * Whether a replica sent a response that the messaging service treats as large.
+     */
+    boolean hasLargeResponse()
+    {
+        for (Message<ReadResponse> response : digestResolver.getMessages().snapshot())
         {
-            Tracing.trace("Digest mismatch: Mismatch for key {}", getKey());
-            readRepair.startRepair(digestResolver, this::setResult);
-            if (logBlockingReadRepairAttempt)
-            {
-                logger.info("Blocking Read Repair triggered for query [{}] at CL.{} with endpoints {}",
-                            command.toRedactedCQLString(),
-                            replicaPlan().consistencyLevel(),
-                            replicaPlan().contacts());
-            }
+            if (response.payload.hasMoreDataThan(OutboundConnections.LARGE_MESSAGE_THRESHOLD))
+                return true;
         }
+        return false;
     }
 
     public void awaitReadRepair() throws ReadTimeoutException
