@@ -195,7 +195,7 @@ public class Rebuild
 
     /**
      * @param keyspace the keyspace to rebuild, or null for all
-     * @return the tables that a rebuild leaves out, as they use Accord
+     * @return the tables that a rebuild leaves out, as they use Accord and aren't migrating
      */
     public static List<String> accordTables(String keyspace)
     {
@@ -207,7 +207,7 @@ public class Rebuild
 
             for (TableMetadata table : ksm.tables)
             {
-                if (table.requiresAccordSupport())
+                if (!table.supportsPaxosOperations())
                     tables.add(table.toString());
             }
         }

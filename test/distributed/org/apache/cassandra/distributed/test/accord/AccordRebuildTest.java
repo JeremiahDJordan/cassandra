@@ -34,10 +34,12 @@ public class AccordRebuildTest extends TestBaseImpl
     @Test
     public void testTablesLeftOut() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)).start()))
+        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK).set("paxos_variant", "v2")).start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.with_accord (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.without_accord (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.migrating (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.migrating WITH transactional_mode = 'full'"));
             cluster.schemaChange("CREATE KEYSPACE other WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
             cluster.schemaChange("CREATE TABLE other.t (k int PRIMARY KEY, v int)");
 
