@@ -37,7 +37,7 @@ import org.apache.cassandra.tcm.serialization.Version;
  */
 public class ForceSnapshot implements Transformation
 {
-    protected final ClusterMetadata baseState;
+    public final ClusterMetadata baseState;
 
     public ForceSnapshot(ClusterMetadata baseState)
     {
