@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import org.junit.Test;
 
@@ -36,12 +37,15 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.net.Verb.ACCORD_BEGIN_RECOVER_RSP;
 import static org.apache.cassandra.net.Verb.ACCORD_PRE_ACCEPT_RSP;
+import static org.apache.cassandra.net.Verb.ACCORD_READ_RSP;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -89,14 +93,62 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         }
     }
 
+    /**
+     * The transaction is decided, but its read never reaches its coordinator
+     */
+    @Test
+    public void testRestartWithTransactionThatReads() throws Throwable
+    {
+        try (Cluster cluster = startCluster(3, 2))
+        {
+            createTable(cluster);
+            write(cluster, 1);
+            int key = keyOnNodes2And3(cluster);
+
+            CountDownLatch read = new CountDownLatch(1);
+            cluster.filters().verbs(ACCORD_READ_RSP.id).to(1).messagesMatching((from, to, message) -> {
+                read.countDown();
+                return true;
+            }).drop();
+            cluster.filters().verbs(ACCORD_BEGIN_RECOVER_RSP.id).drop();
+            cluster.coordinator(1).asyncExecuteWithResult("BEGIN TRANSACTION\n" +
+                                                          "  LET r = (SELECT v FROM " + KEYSPACE + ".tbl WHERE k = " + key + ");\n" +
+                                                          "  IF r.v = 1 THEN\n" +
+                                                          "    INSERT INTO " + KEYSPACE + ".tbl (k, v) VALUES (" + key + ", 2);\n" +
+                                                          "  END IF\n" +
+                                                          "COMMIT TRANSACTION", ConsistencyLevel.QUORUM);
+            assertTrue(read.await(1, TimeUnit.MINUTES));
+
+            restart(cluster, 2, 3);
+            for (int i = 1; i <= 3; i++)
+                assertEquals(2, (int) read(cluster, i).get(key));
+        }
+    }
+
+    private static int keyOnNodes2And3(Cluster cluster)
+    {
+        return cluster.get(1).callOnInstance(() -> {
+            String self = FBUtilities.getBroadcastAddressAndPort().getHostAddressAndPort();
+            return IntStream.range(0, KEYS)
+                            .filter(k -> !StorageService.instance.getNaturalEndpointsWithPort(KEYSPACE, "tbl", String.valueOf(k)).contains(self))
+                            .findFirst()
+                            .getAsInt();
+        });
+    }
+
     private static Cluster startCluster(int replicas) throws IOException
     {
-        return init(Cluster.build(replicas)
+        return startCluster(replicas, replicas);
+    }
+
+    private static Cluster startCluster(int nodes, int replicas) throws IOException
+    {
+        return init(Cluster.build(nodes)
                            .withoutVNodes()
                            .withConfig(c -> c.with(NETWORK, GOSSIP)
                                              .set("accord.recover_syncpoint", "5s")
                                              .set("accord.catchup_on_start_fail_latency", "90s"))
-                           .start());
+                           .start(), replicas);
     }
 
     private static void restart(Cluster cluster, int... nodes) throws Exception
