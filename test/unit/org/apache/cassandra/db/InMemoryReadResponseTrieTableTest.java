@@ -27,6 +27,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -37,7 +38,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 @RunWith(Parameterized.class)
 public class InMemoryReadResponseTrieTableTest extends InMemoryReadResponseOffheapObjectsTest
 {
-    private static final String SAVED_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static SSTableFormat<?, ?> savedFormat;
 
     @Parameterized.Parameters(name = "{0}")
@@ -49,7 +51,6 @@ public class InMemoryReadResponseTrieTableTest extends InMemoryReadResponseOffhe
     @BeforeClass
     public static void setUpClass()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         ServerTestUtils.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(TrieTableFormat.NAME));
@@ -60,6 +61,6 @@ public class InMemoryReadResponseTrieTableTest extends InMemoryReadResponseOffhe
     public static void restoreModeAndFormat()
     {
         DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_MODE);
+        PROPERTIES.close();
     }
 }

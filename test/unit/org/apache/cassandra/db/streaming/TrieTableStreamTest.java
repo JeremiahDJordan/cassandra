@@ -38,6 +38,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -56,13 +57,9 @@ import static org.junit.Assert.assertTrue;
 /// Streams of parts of trie sstables, whose partitions are sent as they are.
 public class TrieTableStreamTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static final int PARTITIONS = 40;
-
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
 
     private SSTableFormat<?, ?> previousFormat;
     private DataStorageSpec.LongBytesBound previousFailThreshold;
@@ -70,8 +67,7 @@ public class TrieTableStreamTest extends CQLTester
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Before

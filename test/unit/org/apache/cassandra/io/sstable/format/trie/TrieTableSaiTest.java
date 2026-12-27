@@ -54,6 +54,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
@@ -84,20 +85,15 @@ import static org.junit.Assert.assertTrue;
 
 public class TrieTableSaiTest extends SAITester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
-
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
 
     private SSTableFormat<?, ?> previousFormat;
 
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Before

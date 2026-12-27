@@ -68,6 +68,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -108,12 +109,8 @@ import static org.junit.Assert.fail;
 /// sstable format.
 public class TrieSaiReadTest extends SAITester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
-
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
 
     private static final String ANN = "SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
     private static final String ANN_WITH_VECTOR = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
@@ -133,8 +130,7 @@ public class TrieSaiReadTest extends SAITester
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Before

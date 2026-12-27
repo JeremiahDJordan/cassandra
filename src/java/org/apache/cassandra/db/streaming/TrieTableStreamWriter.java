@@ -20,6 +20,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.rows.SerializationHelper;
@@ -44,9 +47,11 @@ import org.apache.cassandra.utils.memory.BufferPools;
 /// chunks: the numbers of the static and of the regular columns, the version of [BigFormat] that rows are in, and then the
 /// partitions. Each starts with a byte that says how it is given, [#FRAME] with its length and the frame that `Data.db` has it
 /// in up to the trailer, or [#ROWS] with the partition as [TrieTableLegacyStreamWriter] has it. The peer holds a frame in
-/// memory, so large ones are given as rows. After the last one comes [#END].
+/// memory, so large ones are given as rows, as are those whose checksums can't be checked. After the last one comes [#END].
 final class TrieTableStreamWriter
 {
+    private static final Logger logger = LoggerFactory.getLogger(TrieTableStreamWriter.class);
+
     static final int END = 0;
     static final int FRAME = 1;
     static final int ROWS = 2;
@@ -103,6 +108,8 @@ final class TrieTableStreamWriter
         SerializationHelper helper = new SerializationHelper(rowsHeader);
         try (TrieTableReader.Scan scan = sstable.openVerifyingScan())
         {
+            if (!scan.isVerifying())
+                logger.warn("Damaged values of {} can be streamed, as its checksums are missing or incomplete", sstable.getFilename());
             for (Range<Token> range : normalizedRanges)
             {
                 Range<PartitionPosition> bounds = Range.makeRowRange(range);
@@ -110,14 +117,17 @@ final class TrieTableStreamWriter
                 {
                     while (partitions.advance())
                     {
-                        long root = partitions.root();
-                        long start = scan.frameStart(root);
-                        if (root - start <= MAX_FRAME_LENGTH)
+                        if (scan.isVerifying())
                         {
-                            out.writeByte(FRAME);
-                            out.writeUnsignedVInt32((int) (root - start));
-                            scan.copyTo(start, root, out);
-                            continue;
+                            long root = partitions.root();
+                            long start = scan.frameStart(root);
+                            if (root - start <= MAX_FRAME_LENGTH)
+                            {
+                                out.writeByte(FRAME);
+                                out.writeUnsignedVInt32((int) (root - start));
+                                scan.copyTo(start, root, out);
+                                continue;
+                            }
                         }
                         out.writeByte(ROWS);
                         try (UnfilteredRowIterator rows = scan.partition(partitions, metadata).unfilteredIterator())

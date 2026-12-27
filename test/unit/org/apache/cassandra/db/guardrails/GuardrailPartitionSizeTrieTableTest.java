@@ -17,10 +17,12 @@
 package org.apache.cassandra.db.guardrails;
 
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Before;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -30,12 +32,16 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  */
 public class GuardrailPartitionSizeTrieTableTest extends GuardrailPartitionSizeTest
 {
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
 
     private SSTableFormat<?, ?> previousFormat;
+
+    @AfterClass
+    public static void restoreStorageCompatMode()
+    {
+        PROPERTIES.close();
+    }
 
     @Before
     public void selectTrieFormat()

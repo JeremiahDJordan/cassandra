@@ -142,7 +142,7 @@ public class OnDiskRangeTrieTest
     private void testWideNode(int prefixLength, int[] transitions, int suffixLength) throws IOException
     {
         InMemoryRangeTrie<TestRangeState> expected = TestRangeState.fromList(markers(prefixLength, transitions, suffixLength));
-        File file = OnDiskTrieWriter.write(expected, RANGE_SERDE, new File(java.io.File.createTempFile("rangetrie", ".trie")), kind.nodeWriterType);
+        File file = OnDiskTrieWriter.write(expected, RANGE_SERDE, TrieUtil.tempFile("rangetrie"), kind.nodeWriterType);
 
         try (FileTries.Range<TestRangeState> actual = FileTries.openRange(file, RANGE_SERDE))
         {
@@ -246,7 +246,7 @@ public class OnDiskRangeTrieTest
         final int prefixLength = 2;
         final int suffixLength = 4;
         InMemoryRangeTrie<TestRangeState> expected = TestRangeState.fromList(markers(prefixLength, BITMAP_TRANSITIONS, suffixLength));
-        File file = OnDiskTrieWriter.write(expected, RANGE_SERDE, new File(java.io.File.createTempFile("rangetrie", ".trie")), kind.nodeWriterType);
+        File file = OnDiskTrieWriter.write(expected, RANGE_SERDE, TrieUtil.tempFile("rangetrie"), kind.nodeWriterType);
 
         ChannelProxy channel = new ChannelProxy(file);
         TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(FileTries.openChunkReader(channel));

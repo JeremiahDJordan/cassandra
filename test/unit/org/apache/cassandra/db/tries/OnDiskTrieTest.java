@@ -441,7 +441,7 @@ public class OnDiskTrieTest
         InMemoryTrie<String> source = isOrdered ? InMemoryTrie.shortLivedOrdered(VERSION) : InMemoryTrie.shortLived(VERSION);
         for (String key : new String[]{ "a", "ab", "abc", "abd", "b", "bb", "bbc", "c" })
             source.putSingleton(TrieUtil.directComparable(key), key, (x, y) -> y);
-        File file = OnDiskTrieWriter.write(source, isOrdered, TrieUtil.STRING_SERDE, new File(java.io.File.createTempFile("release", ".trie")), kind.nodeWriterType);
+        File file = OnDiskTrieWriter.write(source, isOrdered, TrieUtil.STRING_SERDE, TrieUtil.tempFile("release"), kind.nodeWriterType);
 
         ChannelProxy channel = new ChannelProxy(file);
         TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(FileTries.openChunkReader(channel));

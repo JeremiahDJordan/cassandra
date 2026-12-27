@@ -410,31 +410,32 @@ New features
       mode other than `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
       `storage_compatibility_mode: NONE`. A node that writes `trie` SSTables writes the partitions it receives from
       peers that do not send whole `trie` SSTables in the `trie` format as well. If only some ranges of a `trie` SSTable
-      are streamed, its partitions are sent as they are, unless they take more than 4 MiB. Scrub finds the partitions of a `trie`
-      SSTable from `Data.db` alone and skips those that are damaged or whose key is not after the previous
-      partition's. The offline scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is missing
-      or cannot be read, on which the other offline tools fail. If the footer of `Partitions.db` cannot be read, the
-      scrub takes the columns of the SSTable to be numbered as in the current table, which is only right if no column
-      was added or dropped since the SSTable was written. Scrub checks the structure of the partitions, and leaves out
-      those that cannot be read reliably. What is only wrong in the summaries that an SSTable has of its partitions is
-      written anew. nodetool verify checks the digest of a `trie` SSTable, the footer of `Partitions.db`, the
-      statistics, the Bloom filter and the storage-attached indexes, and with -e, or if the SSTable has no digest, also
-      the index in `Partitions.db` and the checksums of all the data. Only with -e -v (--validate-all-rows) does it
-      check the structure and the content of the partitions, and that the summaries of the partitions and the statistics
-      of the SSTable are right. `trie` SSTables from outside of the cluster are checked in the same way, and refused if
-      they are malformed, by nodetool import, by sstableloader before it streams them, and by the nodes that receive a
-      bulk load. -Dcassandra.sstable.trie.verify_external_paths=false skips that, for sstableloader if it is set there.
+      are streamed to a peer that accepts `trie` SSTables, its partitions are sent as they are, unless they take more
+      than 4 MiB, their checksums are missing or the table has counters. Scrub finds the partitions of a `trie` SSTable
+      from `Data.db` alone and skips those that are damaged or whose key is not after the previous partition's. The
+      offline scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is missing or cannot be read,
+      on which the other offline tools fail. If the footer of `Partitions.db` cannot be read, the scrub takes the
+      columns of the SSTable to be numbered as in the current table, which is only right if no column was added or
+      dropped since the SSTable was written. Scrub checks the structure of the partitions, and leaves out those that
+      cannot be read reliably. What is only wrong in the summaries that an SSTable has of its partitions is written
+      anew. nodetool verify checks the digest of a `trie` SSTable, the footer of `Partitions.db`, the statistics, the
+      Bloom filter and the storage-attached indexes, and with -e, or if the SSTable has no digest, also the index in
+      `Partitions.db` and the checksums of all the data. Only with -e -v (--validate-all-rows) does it check the
+      structure and the content of the partitions, and that the summaries of the partitions and the statistics of the
+      SSTable are right. `trie` SSTables from outside of the cluster are checked in the same way, and refused if they
+      are malformed, by nodetool import, by sstableloader before it streams them, and by the nodes that receive a bulk
+      load. -Dcassandra.sstable.trie.verify_external_paths=false skips that, for sstableloader if it is set there.
       nodetool import skips it with --no-verify or --quick, and always does it with -e. The disk_failure_policy does not
       apply to a refused bulk load, and SSTables that are streamed between nodes for other reasons are not checked in
       this way. nodetool verify with -e checks all the checksums of the data, whatever the table's `crc_check_chance`
       is, also if it is memory-mapped. So does scrub. The checksums of a `trie` SSTable without compression are in its
       `CRC.db`. If that is missing or has too few checksums, nodetool verify with -e fails, and SSTables from outside of
-      the cluster are refused. Scrub and the compactions below log a warning then, and can keep damaged values.
-      Compactions that merge `trie` SSTables directly, which includes those of tables whose indexes are all
-      storage-attached, also check the checksums of all the chunks they read. They hold the deletions of a partition in
-      memory, and fail with an IllegalStateException if those of its rows and ranges take more than about 2 GiB there.
-      Others, such as those of tables with other indexes or counters or with inputs in another format, use the iterators
-      and follow `crc_check_chance`.
+      the cluster are refused. Scrub, such streams of only some ranges and the compactions below log a warning then, and
+      can keep damaged values. Compactions that merge `trie` SSTables directly, which includes those of tables whose
+      indexes are all storage-attached, also check the checksums of all the chunks they read. They hold the deletions of
+      a partition in memory, and fail with an IllegalStateException if those of its rows and ranges take more than about
+      2 GiB there. Others, such as those of tables with other indexes or counters or with inputs in another format, use
+      the iterators and follow `crc_check_chance`.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived

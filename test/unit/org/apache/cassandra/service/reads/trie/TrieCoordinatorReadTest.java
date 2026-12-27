@@ -66,7 +66,8 @@ import static org.junit.Assert.assertTrue;
 
 public class TrieCoordinatorReadTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static SSTableFormat<?, ?> savedFormat;
     private static boolean savedTrieReadEnabled;
     private static int savedBudget;
@@ -74,7 +75,6 @@ public class TrieCoordinatorReadTest extends CQLTester
     @BeforeClass
     public static void setupClass()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         DatabaseDescriptor.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         savedTrieReadEnabled = DatabaseDescriptor.isTrieReadPathEnabled();
@@ -114,8 +114,7 @@ public class TrieCoordinatorReadTest extends CQLTester
         DatabaseDescriptor.setTrieReadExactTombstoneBudget(savedBudget);
         if (savedFormat != null)
             DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Test

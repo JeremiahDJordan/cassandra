@@ -53,6 +53,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.WrappingRebufferer;
@@ -1166,10 +1167,16 @@ public class TrieUtil
         return kinds.stream().map(kind -> new Object[]{ kind }).collect(Collectors.toList());
     }
 
+    /// A new temporary file for a trie, deleted when the JVM exits.
+    static File tempFile(String prefix)
+    {
+        return FileUtils.createDeletableTempFile(prefix, ".trie");
+    }
+
     /// Puts what was written to the given output in a new temporary file.
     public static File toFile(DataOutputBuffer out) throws IOException
     {
-        File file = new File(java.io.File.createTempFile("ondisk", ".trie"));
+        File file = tempFile("ondisk");
         java.nio.file.Files.write(file.toPath(), out.toByteArray());
         return file;
     }
@@ -1219,7 +1226,7 @@ public class TrieUtil
     {
         try
         {
-            File file = OnDiskTrieWriter.write(trie, isOrdered, serializer, new File(java.io.File.createTempFile("intersection", ".trie")));
+            File file = OnDiskTrieWriter.write(trie, isOrdered, serializer, tempFile("intersection"));
             return FileTries.open(file, deserializer, isOrdered);
         }
         catch (IOException e)
@@ -1237,7 +1244,7 @@ public class TrieUtil
     {
         try
         {
-            File file = OnDiskTrieWriter.write(trie, serializer, new File(java.io.File.createTempFile("intersection", ".trie")));
+            File file = OnDiskTrieWriter.write(trie, serializer, tempFile("intersection"));
             return FileTries.openRange(file, deserializer);
         }
         catch (IOException e)

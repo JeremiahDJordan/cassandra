@@ -55,6 +55,7 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -76,7 +77,8 @@ import static org.junit.Assert.fail;
 
 public class TrieDataResolverTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static final String SCHEMA = "CREATE TABLE %s (pk int, ck int, s text static, v text, w int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'";
     private static final int PARTITIONS = 4;
     private static final int CLUSTERINGS = 12;
@@ -86,7 +88,6 @@ public class TrieDataResolverTest extends CQLTester
     @BeforeClass
     public static void configureTrieTable()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         DatabaseDescriptor.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         savedBudget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
@@ -100,8 +101,7 @@ public class TrieDataResolverTest extends CQLTester
         DatabaseDescriptor.setTrieReadExactTombstoneBudget(savedBudget);
         if (savedFormat != null)
             DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     /// Splits random writes between two replicas and checks that merging their responses, with short read protection

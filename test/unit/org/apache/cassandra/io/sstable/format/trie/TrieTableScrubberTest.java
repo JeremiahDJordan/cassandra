@@ -52,6 +52,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.Component;
@@ -88,7 +89,8 @@ import static org.junit.Assert.assertTrue;
 @RunWith(BMUnitRunner.class)
 public class TrieTableScrubberTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static final int PARTITIONS = 20;
 
     private static final int SCAN_BUFFER_SIZE = 4096;
@@ -98,18 +100,12 @@ public class TrieTableScrubberTest extends CQLTester
     private static volatile boolean failWrites;
     private static volatile int scanReads;
 
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
-
     private SSTableFormat<?, ?> previousFormat;
 
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     public static boolean failWrites()

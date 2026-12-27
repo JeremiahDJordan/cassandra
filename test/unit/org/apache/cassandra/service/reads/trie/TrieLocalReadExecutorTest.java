@@ -130,13 +130,13 @@ import static org.mockito.Mockito.when;
 
 public class TrieLocalReadExecutorTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static SSTableFormat<?, ?> savedFormat;
 
     @BeforeClass
     public static void configureTrieTable()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         DatabaseDescriptor.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(TrieTableFormat.NAME));
@@ -147,8 +147,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     {
         if (savedFormat != null)
             DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Test

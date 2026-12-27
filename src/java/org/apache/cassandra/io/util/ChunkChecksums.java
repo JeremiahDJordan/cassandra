@@ -94,7 +94,7 @@ class ChunkChecksums implements AutoCloseable
             }
             boolean isOfLongerFile = !slice.exists() && length > expectedLength;
             if (isOfLongerFile)
-                logger.warn("{} is shorter than the data that {} has checksums of. They are only checked by what checks all of it, such as a scrub",
+                logger.warn("{} is shorter than the data that {} has checksums of. Reads don't use them, and scans that verify a trie sstable, such as those of a scrub, check the chunks they read",
                             dataFile.filePath(), crcFile.file);
             checksums = new ChunkChecksums(handle, chunkSize, isOfLongerFile);
             return checksums;

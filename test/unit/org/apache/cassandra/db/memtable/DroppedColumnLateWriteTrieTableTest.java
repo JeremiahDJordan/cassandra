@@ -33,6 +33,7 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
@@ -45,7 +46,8 @@ import static org.junit.Assert.assertEquals;
 @RunWith(Parameterized.class)
 public class DroppedColumnLateWriteTrieTableTest extends DroppedColumnLateWriteTest
 {
-    private static final String SAVED_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static SSTableFormat<?, ?> savedFormat;
 
     @Parameterized.Parameters(name = "memtable={0}, kind={1}")
@@ -61,7 +63,6 @@ public class DroppedColumnLateWriteTrieTableTest extends DroppedColumnLateWriteT
     @BeforeClass
     public static void setUpClass()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         ServerTestUtils.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(TrieTableFormat.NAME));
@@ -72,7 +73,7 @@ public class DroppedColumnLateWriteTrieTableTest extends DroppedColumnLateWriteT
     public static void restoreModeAndFormat()
     {
         DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_MODE);
+        PROPERTIES.close();
     }
 
     /**

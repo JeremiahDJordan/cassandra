@@ -50,6 +50,7 @@ import org.apache.cassandra.db.marshal.ShortType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -72,7 +73,8 @@ import static org.junit.Assert.assertTrue;
 /// keys with the server, so that a change of the format that clients would have to follow fails here.
 public class TrieRowsWireFormatTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static SSTableFormat<?, ?> savedFormat;
     private static boolean savedTrieReadPath;
     private static boolean savedTrieNativeProtocol;
@@ -80,7 +82,6 @@ public class TrieRowsWireFormatTest extends CQLTester
     @BeforeClass
     public static void setupClass()
     {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
         DatabaseDescriptor.daemonInitialization();
         savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         savedTrieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
@@ -101,8 +102,7 @@ public class TrieRowsWireFormatTest extends CQLTester
     {
         if (savedFormat != null)
             DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Test

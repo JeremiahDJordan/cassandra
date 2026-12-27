@@ -89,7 +89,6 @@ public final class DseStreamTestUtil
         try
         {
             StreamSession session = StreamReaderTest.setupStreamingSessionForTest(operation);
-            session.prepareReceiving(new StreamSummary(cfs.metadata.id, 1, source.bytesOnDisk()));
             StorageCompatibilityMode receiverMode = DatabaseDescriptor.getStorageCompatibilityMode();
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
             try
@@ -100,6 +99,8 @@ public final class DseStreamTestUtil
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(receiverMode);
             }
+            // this starts a transaction, which only the receiver ends
+            session.prepareReceiving(new StreamSummary(cfs.metadata.id, 1, source.bytesOnDisk()));
             receive(cfs, session, serialized, entire);
         }
         finally

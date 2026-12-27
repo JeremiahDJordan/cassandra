@@ -39,7 +39,6 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebufferingInputStream;
@@ -118,7 +117,7 @@ public class OnDiskCursorTest
         int chunkSize = PageAware.PAGE_SIZE;
         InMemoryTrie<String> trie = InMemoryTrie.shortLived(VERSION);
         String spanning = "x".repeat(chunkSize);
-        File file = FileUtils.createTempFile("verified", ".trie");
+        File file = TrieUtil.tempFile("verified");
         long root;
         try (SequentialWriter out = new SequentialWriter(file, SequentialWriterOption.newBuilder().finishOnClose(true).build()))
         {

@@ -163,7 +163,7 @@ public class OnDiskDeletionAwareTrieTest
     {
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> source = DataPoint.fromList(points);
 
-        File file = new File(java.io.File.createTempFile("deletionaware", ".trie"));
+        File file = TrieUtil.tempFile("deletionaware");
         try (SequentialWriter writer = new SequentialWriter(file))
         {
             OnDiskDeletionAwareTrieWriter.write(source, LIVE, MARKER, writer, kind.nodeWriterType);
@@ -575,14 +575,14 @@ public class OnDiskDeletionAwareTrieTest
             plain.putSingleton(TrieUtil.comparable(key), point, (x, y) -> y);
         }
 
-        File deletionAwareFile = new File(java.io.File.createTempFile("deletionawarelive", ".trie"));
+        File deletionAwareFile = TrieUtil.tempFile("deletionawarelive");
         try (SequentialWriter writer = new SequentialWriter(deletionAwareFile))
         {
             OnDiskDeletionAwareTrieWriter.write(DataPoint.fromList(points), LIVE, MARKER, writer, kind.nodeWriterType);
             writer.finish();
         }
 
-        File plainFile = new File(java.io.File.createTempFile("plainlive", ".trie"));
+        File plainFile = TrieUtil.tempFile("plainlive");
         OnDiskTrieWriter.write(plain, false, LIVE, plainFile, kind.nodeWriterType);
 
         assertArrayEquals("Live-only data must serialize identically with and without deletion awareness",
@@ -878,7 +878,7 @@ public class OnDiskDeletionAwareTrieTest
         List<DataPoint> points = largeMixedPoints(4000);
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> source = DataPoint.fromList(points);
 
-        File file = new File(java.io.File.createTempFile("deletionawarelarge", ".trie"));
+        File file = TrieUtil.tempFile("deletionawarelarge");
         try (SequentialWriter writer = new SequentialWriter(file))
         {
             OnDiskDeletionAwareTrieWriter.write(source, LIVE, MARKER, writer, kind.nodeWriterType);
@@ -908,7 +908,7 @@ public class OnDiskDeletionAwareTrieTest
         List<DataPoint> points = largeMixedPoints(600);
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> source = DataPoint.fromList(points);
 
-        File file = new File(java.io.File.createTempFile("deletionawaretails", ".trie"));
+        File file = TrieUtil.tempFile("deletionawaretails");
         try (SequentialWriter writer = new SequentialWriter(file))
         {
             OnDiskDeletionAwareTrieWriter.write(source, LIVE, MARKER, writer, kind.nodeWriterType);
@@ -982,7 +982,7 @@ public class OnDiskDeletionAwareTrieTest
         List<DataPoint> points = points(live("aa", 1), marker("abc", -1, 5), marker("abd", 5, -1), live("abz", 3),
                                         marker("xbc", -1, 6), marker("xbd", 6, -1), live("xyz", 3));
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> source = DataPoint.fromList(points);
-        File file = new File(java.io.File.createTempFile("deletionawarerelease", ".trie"));
+        File file = TrieUtil.tempFile("deletionawarerelease");
         try (SequentialWriter writer = new SequentialWriter(file))
         {
             OnDiskDeletionAwareTrieWriter.write(source, LIVE, MARKER, writer, kind.nodeWriterType);

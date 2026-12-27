@@ -85,6 +85,7 @@ import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.streaming.DseStreamTestUtil;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
@@ -142,22 +143,17 @@ import static org.junit.Assert.assertTrue;
 
 public class TrieTableLayoutTest extends CQLTester
 {
-    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
     private static final String ENCRYPTION = "{'class': 'Encryptor', 'cipher_algorithm': 'AES/CBC/PKCS5Padding', 'secret_key_strength': 128, "
                                              + "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}";
-
-    static
-    {
-        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
-    }
 
     private SSTableFormat<?, ?> previousFormat;
 
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        if (SAVED_STORAGE_COMPAT_MODE != null)
-            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+        PROPERTIES.close();
     }
 
     @Before
@@ -1668,12 +1664,8 @@ public class TrieTableLayoutTest extends CQLTester
     {
         for (int flag : new int[]{ 0, 0x10 })
         {
-            TrieTableReader written = writeInvalidCellHeader("{'enabled': false}", flag);
-            assertTrue(written.descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
+            SSTableReader reader = writeWithoutChecksums(flag);
             ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-            cfs.clearUnsafe();
-            SSTableReader reader = SSTableReader.open(cfs, written.descriptor, written.descriptor.discoverComponents(), cfs.metadata);
-            cfs.getTracker().addInitialSSTables(Collections.singleton(reader));
             if (flag == 0)
             {
                 compact();
@@ -1684,6 +1676,55 @@ public class TrieTableLayoutTest extends CQLTester
             assertTrue(Throwables.getStackTraceAsString(failure), Throwables.getStackTraceAsString(failure).contains("Invalid trie cell flags"));
             assertTrue(reader.isMarkedSuspect());
         }
+    }
+
+    /// As above, for streams of a part of the sstable.
+    @Test
+    public void testStreamWithoutChecksums() throws Throwable
+    {
+        boolean streamEntireSSTables = DatabaseDescriptor.streamEntireSSTables();
+        DatabaseDescriptor.setStreamEntireSSTables(false);
+        try
+        {
+            for (int flag : new int[]{ 0, 0x10 })
+            {
+                SSTableReader reader = writeWithoutChecksums(flag);
+                ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+                if (flag == 0)
+                {
+                    Ref<SSTableReader> ref = reader.ref();
+                    try
+                    {
+                        cfs.getTracker().unloadSSTables();
+                        DseStreamTestUtil.streamToThisNode(cfs, reader, false);
+                    }
+                    finally
+                    {
+                        ref.release();
+                    }
+                    assertRows(execute("SELECT v FROM %s"), row("the value"));
+                    continue;
+                }
+                Throwable failure = assertThrows(Throwable.class, () -> DseStreamTestUtil.streamToThisNode(cfs, reader, false));
+                assertTrue(Throwables.getStackTraceAsString(failure), Throwables.getStackTraceAsString(failure).contains("Invalid trie cell flags"));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStreamEntireSSTables(streamEntireSSTables);
+        }
+    }
+
+    /// As [#writeInvalidCellHeader], of an sstable without `CRC.db`.
+    private SSTableReader writeWithoutChecksums(int flag) throws Throwable
+    {
+        TrieTableReader written = writeInvalidCellHeader("{'enabled': false}", flag);
+        assertTrue(written.descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.getTracker().unloadSSTables();
+        SSTableReader reader = SSTableReader.open(cfs, written.descriptor, written.descriptor.discoverComponents(), cfs.metadata);
+        cfs.getTracker().addInitialSSTables(Collections.singleton(reader));
+        return reader;
     }
 
     private void assertReadFails(String expected)
