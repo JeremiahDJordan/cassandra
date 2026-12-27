@@ -516,7 +516,7 @@ removal of the state needs it.
 quorums` in this start and is up. Then go on with the next node, until all have logged it.
 
 This line is the only sign that a node has applied all earlier transactions. Accord does this catch-up at a start, and it often can't
-finish while all nodes start together. A node also starts without it, and logs `Catchup was slow, continuing to startup` or `Catchup
+finish while all nodes start together. A node also starts without it, and logs `Catchup timed out, continuing to startup` or `Catchup
 was incomplete`, for example. In this case, check that all other nodes are up and that `accord.catchup_on_start` isn't disabled, and
 restart the node again. Don't go on without the line, except in the two cases of the next section. With a replication factor of 1 or 2,
 it can be missing although no node is lost. This procedure doesn't cover that. Keep the state of Accord, and don't go on.

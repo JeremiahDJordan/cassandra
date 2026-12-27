@@ -204,6 +204,24 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testSlowCatchupIsNotRepeated() throws Throwable
+    {
+        try (Cluster cluster = startCluster(2))
+        {
+            createTable(cluster);
+            write(cluster, 1);
+
+            IInvokableInstance node = cluster.get(2);
+            node.config().set("accord.catchup_on_start_success_latency", "0s");
+            node.config().set("accord.catchup_on_start_on_timeout", "EXIT");
+            restart(cluster, Collections.emptyList(), 2);
+
+            assertEquals(1, node.logs().grep("Finished catchup with all quorums").getResult().size());
+            assertEquals(Collections.nCopies(KEYS, 1), read(cluster, 2));
+        }
+    }
+
     private static boolean isAboutWrite(Cluster cluster, IMessage message)
     {
         return cluster.get(1).callOnInstance(() -> {
