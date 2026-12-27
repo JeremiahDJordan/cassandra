@@ -457,7 +457,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!data.getView().liveMemtables.isEmpty())
         {
             Memtable currentMemtable = data.getView().getCurrentMemtable();
-            if (currentMemtable.shouldSwitch(FlushReason.SCHEMA_CHANGE))
+            // An index table is switched together with its base table. If it was flushed alone and that failed, the flush of
+            // the base table would mark the writes as persisted without their index entries.
+            if (!isIndex() && currentMemtable.shouldSwitch(FlushReason.SCHEMA_CHANGE))
                 switchMemtableIfCurrent(currentMemtable, FlushReason.SCHEMA_CHANGE);
             else
                 currentMemtable.metadataUpdated();
