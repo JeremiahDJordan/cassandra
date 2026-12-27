@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Don't purge tombstones that Accord hasn't applied everywhere while a table migrates from Accord (CASSANDRA-XXXXX)
  * Keep the data of tables that disappear through a snapshot of the cluster metadata (CASSANDRA-XXXXX)
  * Let compaction strategies find expired data and tombstones of tables with a transactional mode (CASSANDRA-XXXXX)
  * Don't let sstableupgrade treat live data with a TTL as expired (CASSANDRA-XXXXX)
