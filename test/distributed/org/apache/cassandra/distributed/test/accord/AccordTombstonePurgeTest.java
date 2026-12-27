@@ -19,7 +19,10 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import org.awaitility.Awaitility;
 import org.junit.BeforeClass;
@@ -32,9 +35,13 @@ import accord.local.Node;
 import accord.primitives.Ranges;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.AccordService;
@@ -111,6 +118,100 @@ public class AccordTombstonePurgeTest extends AccordTestBase
     }
 
     /**
+     * Nothing else compacts the sstables of older windows. An expired sstable stays if it hides a value in another one.
+     */
+    @Test
+    public void testExpiredSSTableIsDropped() throws Exception
+    {
+        testExpiredSSTableIsDropped("TimeWindowCompactionStrategy");
+    }
+
+    @Test
+    public void testExpiredSSTableIsDroppedWithUnifiedCompactionStrategy() throws Exception
+    {
+        testExpiredSSTableIsDropped("UnifiedCompactionStrategy");
+    }
+
+    private void testExpiredSSTableIsDropped(String strategy) throws Exception
+    {
+        String keyspace = KEYSPACE;
+        String table = accordTableName;
+        test(createTable("{'class': '" + strategy + "', 'expired_sstable_check_frequency_seconds': 1}"), cluster -> {
+            cluster.get(1).nodetoolResult("disableautocompaction", KEYSPACE, table).asserts().success();
+            writeSSTable(cluster, "(k, v) VALUES (2, 2) USING TTL 1");
+            String expired = cluster.get(1).callOnInstance(() -> ColumnFamilyStore.getIfExists(keyspace, table).getLiveSSTables().iterator().next().getFilename());
+            writeSSTable(cluster, "(k, v) VALUES (1, 1)");
+            writeSSTable(cluster, "(k, v) VALUES (1, 2) USING TTL 1");
+            cluster.get(1).nodetoolResult("enableautocompaction", KEYSPACE, table).asserts().success();
+
+            Awaitility.await().atMost(3, TimeUnit.MINUTES).until(() -> !compactAndGetSSTables(cluster).contains(expired));
+            assertRows(cluster.get(1).executeInternal("SELECT k, v FROM " + qualifiedAccordTableName));
+        });
+    }
+
+    @Test
+    public void testExpiredSSTableIsKeptUntilAppliedAndPastGcGrace() throws Exception
+    {
+        String keyspace = KEYSPACE;
+        String table = accordTableName;
+        test(createTable("{'class': 'TimeWindowCompactionStrategy', 'expired_sstable_check_frequency_seconds': 1}"), cluster -> {
+            int[] accordVerbs = Arrays.stream(Verb.values()).filter(verb -> verb.name().startsWith("ACCORD_")).mapToInt(verb -> verb.id).toArray();
+            IMessageFilters.Filter filter = cluster.filters().verbs(accordVerbs).to(3).drop();
+            writeSSTable(cluster, "(k, v) VALUES (1, 1) USING TTL 1");
+            Awaitility.await().during(20, TimeUnit.SECONDS).atMost(1, TimeUnit.MINUTES).until(() -> compactAndGetSSTables(cluster).size() == 1);
+
+            cluster.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " WITH gc_grace_seconds = 86400");
+            filter.off();
+            long expired = TimeUnit.MILLISECONDS.toMicros(Clock.Global.currentTimeMillis());
+            Awaitility.await().atMost(3, TimeUnit.MINUTES).until(() -> cluster.get(1).callOnInstance(() -> appliedBefore(keyspace, table)) > expired);
+            Awaitility.await().during(5, TimeUnit.SECONDS).atMost(1, TimeUnit.MINUTES).until(() -> compactAndGetSSTables(cluster).size() == 1);
+
+            cluster.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " WITH gc_grace_seconds = 0");
+            Awaitility.await().atMost(3, TimeUnit.MINUTES).until(() -> compactAndGetSSTables(cluster).isEmpty());
+        });
+    }
+
+    @Test
+    public void testTombstoneCompaction() throws Exception
+    {
+        test(createTable("{'class': 'SizeTieredCompactionStrategy', 'tombstone_compaction_interval': 1}"), cluster -> {
+            cluster.get(1).nodetoolResult("disableautocompaction", KEYSPACE, accordTableName).asserts().success();
+            writeSSTable(cluster, "(k, v) VALUES (1, 1) USING TTL 1");
+            cluster.get(1).nodetoolResult("enableautocompaction", KEYSPACE, accordTableName).asserts().success();
+            Awaitility.await().atMost(3, TimeUnit.MINUTES).until(() -> compactAndGetSSTables(cluster).isEmpty());
+        });
+    }
+
+    private String createTable(String compaction)
+    {
+        return "CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int) WITH transactional_mode = 'full' AND gc_grace_seconds = 0 AND compaction = " + compaction;
+    }
+
+    private void writeSSTable(Cluster cluster, String values)
+    {
+        String keyspace = KEYSPACE;
+        String table = accordTableName;
+        SerializableCallable<Integer> count = () -> ColumnFamilyStore.getIfExists(keyspace, table).getLiveSSTables().size();
+        int sstables = cluster.get(1).callOnInstance(count);
+        cluster.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + ' ' + values, ConsistencyLevel.QUORUM);
+        Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> {
+            cluster.get(1).flush(KEYSPACE);
+            return cluster.get(1).callOnInstance(count) > sstables;
+        });
+    }
+
+    private Set<String> compactAndGetSSTables(Cluster cluster)
+    {
+        String keyspace = KEYSPACE;
+        String table = accordTableName;
+        return cluster.get(1).callOnInstance(() -> {
+            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(keyspace, table);
+            CompactionManager.instance.submitBackground(cfs);
+            return cfs.getLiveSSTables().stream().map(SSTableReader::getFilename).collect(Collectors.toSet());
+        });
+    }
+
+    /**
      * The time in microseconds up to which this node and all other replicas have applied the transactions
      */
     private static long appliedBefore(String keyspace, String table)
@@ -120,7 +221,7 @@ public class AccordTombstonePurgeTest extends AccordTestBase
         Node node = AccordService.unsafeInstance().node();
         long universal = node.durableBefore().foldlWithDefault(ranges, (e, v) -> e == null ? 0L : Math.min(e.universal.hlc(), v), null, Long.MAX_VALUE);
         return node.commandStores().mapReduceUnsafe(StoreFinder.selector(ranges, Long.MIN_VALUE, Long.MAX_VALUE),
-                                                    (ignore, store) -> ((AccordCommandStore) store).safeGetRedundantBefore().foldl(ranges, (bounds, v) -> bounds.maxBound(LOCALLY_APPLIED).hlc(), Long.MAX_VALUE),
+                                                    (ignore, store) -> ((AccordCommandStore) store).safeGetRedundantBefore().foldl(ranges, (bounds, v) -> Math.min(v, bounds.maxBound(LOCALLY_APPLIED).hlc()), Long.MAX_VALUE),
                                                     Math::min, universal);
     }
 }
