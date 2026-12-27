@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -871,7 +872,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * cascade through to failing the containing operation that actuates the build. (ex. streaming and SSTable import)
      * <p>
      * It does not update index build status or queryablility on failure or success and does not call
-     * {@link #flushIndexesBlocking(Set, FutureCallback)}, as this is an artifact of the legacy non-SSTable-attached
+     * {@link #flushIndexesBlocking(Set, FutureCallback, Set)}, as this is an artifact of the legacy non-SSTable-attached
      * index implementation.
      *
      * @param sstables the SSTables for which indexes must be built
@@ -1001,6 +1002,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
         byType.forEach((buildingSupport, groupedIndexes) ->
                        {
+                           Set<Memtable> switchedBefore = getSwitchedMemtables(groupedIndexes);
                            List<SecondaryIndexBuilder> builders;
                            try
                            {
@@ -1084,7 +1086,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                    try
                                    {
                                        // first, because the entries of a failed flush are lost at a restart
-                                       flushBuiltIndexesBlocking(groupedIndexes);
+                                       flushBuiltIndexesBlocking(groupedIndexes, switchedBefore);
                                    }
                                    catch (Throwable t)
                                    {
@@ -1179,7 +1181,36 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }
     }
 
-    private void flushBuiltIndexesBlocking(Set<Index> indexes)
+    /**
+     * The memtables of the index tables that have been switched out and wait for their flush, are being flushed, or
+     * couldn't be flushed. The set doesn't keep them in memory after their flush.
+     */
+    public Set<Memtable> getSwitchedMemtables(Set<Index> indexes)
+    {
+        Set<Memtable> memtables = Collections.newSetFromMap(new WeakHashMap<>());
+        synchronized (baseCfs.getTracker())
+        {
+            for (Index index : indexes)
+                index.getBackingTable().ifPresent(cfs -> {
+                    synchronized (cfs.getTracker())
+                    {
+                        View view = cfs.getTracker().getView();
+                        // the last one is the current memtable
+                        memtables.addAll(view.liveMemtables.subList(0, Math.max(0, view.liveMemtables.size() - 1)));
+                        memtables.addAll(view.flushingMemtables);
+                    }
+                });
+        }
+        return memtables;
+    }
+
+    /**
+     * Flushes the indexes at the end of their build. Also fails if an earlier flush has failed, because it can have
+     * had entries of the build.
+     *
+     * @param switchedBefore the result of {@link #getSwitchedMemtables(Set)} before the build
+     */
+    public void flushBuiltIndexesBlocking(Set<Index> indexes, Set<Memtable> switchedBefore)
     {
         // Flush the indexes with an asynchronous callback to log the success or failure of the flush
         flushIndexesBlocking(indexes, new FutureCallback()
@@ -1199,7 +1230,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             {
                 logger.info("Index flush of {} completed", indexNames);
             }
-        });
+        }, switchedBefore);
     }
 
     /**
@@ -1569,7 +1600,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public void flushIndexesBlocking(Set<Index> indexes)
     {
-        flushIndexesBlocking(indexes, null);
+        flushIndexesBlocking(indexes, null, null);
     }
 
     /**
@@ -1584,13 +1615,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }, null);
     }
 
-    private void flushIndexesBlocking(Set<Index> indexes, FutureCallback<Object> callback)
+    private void flushIndexesBlocking(Set<Index> indexes, FutureCallback<Object> callback,
+                                      Set<Memtable> switchedBefore)
     {
         if (indexes.isEmpty())
             return;
 
         List<Future<?>> wait = new ArrayList<>();
         List<Index> nonCfsIndexes = new ArrayList<>();
+        Set<Memtable> earlier = new HashSet<>();
 
         // for each CFS backed index, submit a flush task which we'll wait on for completion
         // for the non-CFS backed indexes, we'll flush those while we wait.
@@ -1598,12 +1631,29 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         {
             indexes.forEach(index ->
                             index.getBackingTable()
-                                 .map(cfs -> wait.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED)))
+                                 .map(cfs -> {
+                                     // together, so that no other flush comes in between
+                                     synchronized (cfs.getTracker())
+                                     {
+                                         earlier.addAll(getSwitchedMemtables(Collections.singleton(index)));
+                                         return wait.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED));
+                                     }
+                                 })
                                  .orElseGet(() -> nonCfsIndexes.add(index)));
         }
 
         executeAllBlocking(nonCfsIndexes.stream(), Index::getBlockingFlushTask, callback);
         FBUtilities.waitOnFutures(wait);
+
+        if (switchedBefore != null)
+        {
+            // the earlier flushes have ended too, and a memtable that couldn't be flushed is still there
+            earlier.removeAll(switchedBefore);
+            earlier.removeIf(Memtable::isClean);
+            earlier.retainAll(getSwitchedMemtables(indexes));
+            if (!earlier.isEmpty())
+                throw new IllegalStateException("A flush failed during the build of " + Index.joinNames(indexes));
+        }
     }
 
     /**
