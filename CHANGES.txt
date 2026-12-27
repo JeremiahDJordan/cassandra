@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Read the size limit of trie memtables from cassandra.trie_size_limit_mb (CASSANDRA-XXXXX)
  * Don't flush the table of a legacy secondary index on its own after memtable_flush_period_in_ms (CASSANDRA-XXXXX)
  * Finish the migration to or from Accord of ranges that only one node replicates (CASSANDRA-XXXXX)
  * Notify the other nodes of an Accord epoch if one of them rebuilds its Accord state (CASSANDRA-XXXXX)
