@@ -849,7 +849,9 @@ public class TableMetadata implements SchemaElement
 
     public TableMetadata updateIndexTableMetadata(TableParams baseTableParams)
     {
-        TableParams.Builder builder = baseTableParams.unbuild().gcGraceSeconds(0);
+        // The index table is flushed together with its base table, not by a period of its own. If such a flush failed, a
+        // later one of the base table would mark the writes as persisted without their index entries.
+        TableParams.Builder builder = baseTableParams.unbuild().gcGraceSeconds(0).memtableFlushPeriodInMs(0);
 
         // Depends on parent's cache setting, turn on its index table's cache.
         // Row caching is never enabled; see CASSANDRA-5732
