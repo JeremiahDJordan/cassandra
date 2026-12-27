@@ -268,11 +268,11 @@ public class AccordCommandStore extends CommandStore
         if (this.progressLog instanceof DefaultProgressLog)
             ((DefaultProgressLog)this.progressLog).unsafeSetConfig(DatabaseDescriptor.getAccordProgressLogConfig());
 
-        maybeLoadRangesForEpoch(journal.loadRangesForEpoch(id()));
+        loadSavedRangesForEpoch(journal.loadRangesForEpoch(id()));
         maybeLoadRedundantBefore(journal.loadRedundantBefore(id()));
         maybeLoadBootstrapBeganAt(journal.loadBootstrapBeganAt(id()));
         maybeLoadSafeToRead(journal.loadSafeToRead(id()));
-        maybeLoadRangesForEpoch(journal.loadRangesForEpoch(id()));
+        loadSavedRangesForEpoch(journal.loadRangesForEpoch(id()));
         RangesForEpoch ranges = this.rangesForEpoch;
         Invariants.require(ranges != null && !ranges.all().isEmpty(), "CommandStore %d created with no ranges", id);
         tableId = (TableId)ranges.all().stream().map(r -> r.start().prefix()).reduce((a, b) -> {
@@ -872,10 +872,10 @@ public class AccordCommandStore extends CommandStore
             loadSafeToRead(safeToRead);
     }
 
-    void maybeLoadRangesForEpoch(RangesForEpoch rangesForEpoch)
+    void loadSavedRangesForEpoch(@Nullable RangesForEpoch saved)
     {
-        if (rangesForEpoch != null)
-            loadRangesForEpoch(rangesForEpoch);
+        // the first ranges may not have been saved yet, and the later ones are then missing as well, see CommandStores.repeatLostUnbootstraps
+        loadRangesForEpoch(saved == null ? rangesForEpoch.prefix(1) : saved);
     }
 
     public <T> AsyncChain<T> recordFailedApply(TxnId txnId, AsyncChain<T> apply)
