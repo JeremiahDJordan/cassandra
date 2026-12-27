@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.partitions;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -28,9 +29,13 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.RowIterators;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.MorePartitions;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.schema.TableMetadata;
@@ -100,6 +105,29 @@ public abstract class PartitionIterators
     public static PartitionIterator singletonIterator(RowIterator iterator)
     {
         return new SingletonPartitionIterator(iterator);
+    }
+
+    /**
+     * Reads the whole result into memory, so that the returned iterator doesn't ask replicas for more data.
+     */
+    public static PartitionIterator readFully(PartitionIterator result, long nowInSec)
+    {
+        // replica filtering protection can return a partition in several parts
+        List<PartitionIterator> parts = new ArrayList<>();
+        try (PartitionIterator partitions = result)
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    UnfilteredRowIterator copy = FilteredPartition.create(rows).unfilteredIterator(ColumnFilter.all(rows.metadata()),
+                                                                                                   Slices.ALL,
+                                                                                                   rows.isReverseOrder());
+                    parts.add(singletonIterator(UnfilteredRowIterators.filter(copy, nowInSec)));
+                }
+            }
+        }
+        return concat(parts);
     }
 
     public static void consume(PartitionIterator iterator)

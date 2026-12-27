@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -37,7 +38,9 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
@@ -47,7 +50,9 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.paxos.PaxosRepair;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
@@ -96,6 +101,18 @@ public abstract class CASTestBase extends TestBaseImpl
             }
         });
         filter.off();
+    }
+
+    static void promiseNewerBallot(IInvokableInstance instance, String tableName, int pk)
+    {
+        instance.runOnInstance(() -> {
+            TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata.get();
+            DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+            try (PaxosState state = PaxosState.get(key, metadata))
+            {
+                state.promiseIfNewer(Paxos.newBallot(state.currentSnapshot().promised, SERIAL), true);
+            }
+        });
     }
 
     static int pk(Cluster cluster, int lb, int ub)
@@ -198,6 +215,18 @@ public abstract class CASTestBase extends TestBaseImpl
         peer.runOnInstance(() -> {
             ClusterMetadataTestHelper.leave(FBUtilities.getBroadcastAddressAndPort());
             ClusterMetadataTestHelper.unregister(FBUtilities.getBroadcastAddressAndPort());
+        });
+    }
+
+    /**
+     * Whether a read request asks for some of the rows of a partition of a test table, as the requests for more data of a
+     * read of the partition do. Background tasks can read other tables at the same time.
+     */
+    static boolean isFollowUpRead(IInvokableInstance instance, IMessage message)
+    {
+        return instance.callOnInstance(() -> {
+            SinglePartitionReadCommand command = (SinglePartitionReadCommand) Instance.deserializeMessage(message).payload;
+            return command.metadata().keyspace.equals(KEYSPACE) && !command.clusteringIndexFilter().selectsAllPartition();
         });
     }
 

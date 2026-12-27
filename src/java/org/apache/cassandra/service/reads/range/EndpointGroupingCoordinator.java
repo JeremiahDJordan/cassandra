@@ -25,8 +25,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
-import javax.annotation.Nullable;
-
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.MultiRangeReadCommand;
@@ -426,7 +424,7 @@ public class EndpointGroupingCoordinator
         }
 
         @Override
-        protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, DataResolver.ResolveContext context, @Nullable Runnable onShortRead)
+        protected UnfilteredPartitionIterator shortReadProtectedResponse(int i, DataResolver.ResolveContext context, Runnable followUpReadCallback)
         {
             UnfilteredPartitionIterator originalResponse = responses.get(i).payload.makeIterator(command);
 
@@ -438,7 +436,8 @@ public class EndpointGroupingCoordinator
                                                   new EndpointShortReadResponseProtection(command,
                                                                                           context.replicas.get(i),
                                                                                           originalResponse,
-                                                                                          () -> { responses.clearUnsafe(i); if (onShortRead != null) onShortRead.run(); },
+                                                                                          () -> responses.clearUnsafe(i),
+                                                                                          followUpReadCallback,
                                                                                           singleResultCounter,
                                                                                           context.mergedResultCounter(),
                                                                                           requestTime),
@@ -459,11 +458,12 @@ public class EndpointGroupingCoordinator
                                                        Replica source,
                                                        UnfilteredPartitionIterator firstResponse,
                                                        Runnable preFetchCallback,
+                                                       Runnable followUpReadCallback,
                                                        DataLimits.Counter singleResultCounter,
                                                        DataLimits.Counter mergedResultCounter,
                                                        Dispatcher.RequestTime requestTime)
             {
-                super(readCoordinator, command, source, firstResponse, preFetchCallback, singleResultCounter, mergedResultCounter, requestTime);
+                super(readCoordinator, command, source, firstResponse, preFetchCallback, followUpReadCallback, singleResultCounter, mergedResultCounter, requestTime);
             }
 
             @Override
