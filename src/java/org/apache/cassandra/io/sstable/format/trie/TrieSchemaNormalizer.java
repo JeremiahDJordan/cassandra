@@ -36,6 +36,7 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.ColumnsByIndex;
+import org.apache.cassandra.db.rows.CurrentCellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -536,6 +537,8 @@ public final class TrieSchemaNormalizer
                                                          (a, b) -> b);
                                         pendingComplexColEmitted = true;
                                     }
+                                    if (cell instanceof CurrentCellData)
+                                        cell = ((CurrentCellData) cell).copy();
                                     out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath),
                                                      cell,
                                                      (a, b) -> b);

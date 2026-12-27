@@ -550,7 +550,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
 
     /// Whether more deletions can be moved to the deletion branch, which is built in memory. If not, they are written as live
     /// content.
-    private boolean hasSpaceForDeletions()
+    boolean hasSpaceForDeletions()
     {
         return deletions == null || !deletions.reachedAllocatedSizeThreshold();
     }

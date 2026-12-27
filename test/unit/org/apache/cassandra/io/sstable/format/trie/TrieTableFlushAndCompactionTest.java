@@ -18,6 +18,7 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -82,6 +83,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableTxnWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -95,6 +97,7 @@ import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -1153,9 +1156,14 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         try
         {
             String value = "x".repeat(2 * 1024 * 1024 + 10);
-            SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping("USING TIMESTAMP 1", value));
-            DatabaseDescriptor.setMaxValueSize(2 * 1024 * 1024);
-            assertCompactionBlames(sstable);
+            // The merge can have either sstable first.
+            for (int i = 0; i < 5; i++)
+            {
+                SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping("USING TIMESTAMP 1", value));
+                DatabaseDescriptor.setMaxValueSize(2 * 1024 * 1024);
+                assertCompactionBlames(sstable);
+                DatabaseDescriptor.setMaxValueSize(maxValueSize);
+            }
         }
         finally
         {
@@ -1188,6 +1196,88 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        }
+    }
+
+    /// Partitions and rows are copied if an sstable only has some of the columns of the others.
+    @Test
+    public void testCompactionOfSSTablesWithDifferentColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b text, m map<int, text>, s text static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        String[] columns = { "b", "a", "m", "s" };
+        Object[] values = { "text", 5, map(1, "one", 2, "two"), "static" };
+        for (int i = 0; i < columns.length; i++)
+        {
+            for (int ck = 0; ck < 50; ck++)
+            {
+                if (columns[i].equals("s"))
+                    execute("INSERT INTO %s (pk, s) VALUES (?, ?)", i, values[i]);
+                else
+                    execute("INSERT INTO %s (pk, ck, " + columns[i] + ") VALUES (?, ?, ?)", i, ck, values[i]);
+                if (!columns[i].equals("s"))
+                    execute("INSERT INTO %s (pk, ck, " + columns[i] + ") VALUES (100, ?, ?)", 100 * i + ck, values[i]);
+            }
+            flush();
+            if (i == 1)
+                execute("ALTER TABLE %s ADD aa int");
+        }
+        execute("INSERT INTO %s (pk, ck, aa) VALUES (1, 7, 8)");
+        flush();
+        Object[][] expected = getRows(execute("SELECT * FROM %s"));
+        assertEquals(301, expected.length);
+        compact();
+        assertRows(execute("SELECT * FROM %s"), expected);
+        SSTableReader compacted = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        try (IVerifier verifier = compacted.getVerifier(getCurrentColumnFamilyStore(), new OutputHandler.LogOutput(), true,
+                                                        IVerifier.options().extendedVerification(true).validateAllRows(true).build()))
+        {
+            verifier.verify();
+        }
+    }
+
+    /// The rows of small partitions are held for the index, and those of large ones are read back.
+    @Test
+    public void testIndexOfCompactedPartitionsOfAllSizes() throws Throwable
+    {
+        for (String compression : new String[]{ "{'enabled': false}", "{'class': 'LZ4Compressor'}" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, b blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = " + compression);
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+            disableCompaction();
+            int[] rowCounts = { 1, 40, 3, 300, 2, 40, 40 };
+            Random random = new Random(1);
+            byte[] value = new byte[1 << 16];
+            for (int round = 0; round < 2; round++)
+            {
+                for (int pk = 0; pk < rowCounts.length; pk++)
+                {
+                    for (int ck = round; ck < rowCounts[pk]; ck += 2)
+                    {
+                        random.nextBytes(value);
+                        execute("INSERT INTO %s (pk, ck, v, b) VALUES (?, ?, ?, ?)", pk, ck, ck, ByteBuffer.wrap(value));
+                    }
+                }
+                flush();
+            }
+            compact();
+            assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+            for (int ck : new int[]{ 0, 1, 2, 3, 39, 40, 200, 299 })
+            {
+                Set<Integer> expected = new HashSet<>();
+                for (int pk = 0; pk < rowCounts.length; pk++)
+                {
+                    if (ck < rowCounts[pk])
+                        expected.add(pk);
+                }
+                Set<Integer> found = new HashSet<>();
+                for (Object[] row : getRows(execute("SELECT pk, ck FROM %s WHERE v = ?", ck)))
+                {
+                    assertEquals(ck, row[1]);
+                    assertTrue(found.add((Integer) row[0]));
+                }
+                assertEquals(expected, found);
+            }
         }
     }
 

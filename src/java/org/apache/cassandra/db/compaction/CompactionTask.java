@@ -1034,7 +1034,7 @@ public class CompactionTask extends AbstractCompactionTask
                     ++totalKeysWritten;
 
                 long bytesRead = merger.bytesRead();
-                if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, bytesRead, lastBytesRead, 1.0))
+                if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, bytesRead, lastBytesRead, merger.compressionRatio()))
                     lastBytesRead = bytesRead;
 
                 maybeStopOrUpdateState();

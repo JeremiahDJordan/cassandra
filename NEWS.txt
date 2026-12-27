@@ -430,8 +430,10 @@ New features
       `CRC.db`. If that is missing or has too few checksums, nodetool verify with -e fails, and SSTables from outside of
       the cluster are refused. Scrub and the compactions below log a warning then, and can keep damaged values.
       Compactions that merge `trie` SSTables directly, which includes those of tables whose indexes are all
-      storage-attached, also check the checksums of all the chunks they read. Others, such as those of tables with other
-      indexes or counters or with inputs in another format, use the iterators and follow `crc_check_chance`.
+      storage-attached, also check the checksums of all the chunks they read. They hold the deletions of a partition in
+      memory, and fail with an IllegalStateException if those of its rows and ranges take more than about 2 GiB there.
+      Others, such as those of tables with other indexes or counters or with inputs in another format, use the iterators
+      and follow `crc_check_chance`.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived

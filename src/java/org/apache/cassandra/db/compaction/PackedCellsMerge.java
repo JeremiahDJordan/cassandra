@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.compaction;
 
+import java.util.Collection;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
@@ -59,6 +60,26 @@ final class PackedCellsMerge
         copySources(a, sources, 0);
         copySources(b, sources, countOfA);
         return new PackedCellsMerge(sources, hasBranch(a) || hasBranch(b));
+    }
+
+    /// The merge of all `contents` of a column, as above.
+    static PackedCellsMerge of(Collection<Object> contents)
+    {
+        int count = 0;
+        boolean hasBranch = false;
+        for (Object content : contents)
+        {
+            count += count(content);
+            hasBranch |= hasBranch(content);
+        }
+        PackedCells[] sources = new PackedCells[count];
+        int offset = 0;
+        for (Object content : contents)
+        {
+            copySources(content, sources, offset);
+            offset += count(content);
+        }
+        return new PackedCellsMerge(sources, hasBranch);
     }
 
     /// The content of a column in a merge of which only one source has it.

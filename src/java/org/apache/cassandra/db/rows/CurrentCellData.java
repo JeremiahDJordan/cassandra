@@ -46,6 +46,12 @@ public final class CurrentCellData extends AbstractBufferCellData
         return this;
     }
 
+    /// The cell as it is now, with its value.
+    public CellData<?, ?> copy()
+    {
+        return new BufferCellData(value(), timestamp, localDeletionTime(), ttl, false);
+    }
+
     @Override
     public ByteBuffer value()
     {
