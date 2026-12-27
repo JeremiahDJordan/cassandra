@@ -244,7 +244,12 @@ public class CQL3CasRequest implements CASRequest
             upd.applyUpdates(current, updateBuilder, clientState);
 
         PartitionUpdate partitionUpdate = updateBuilder.build();
-        IndexRegistry.obtain(metadata).validate(partitionUpdate, clientState);
+        if (!metadata.indexes.isEmpty())
+        {
+            // the timestamps are those of the ballot, with which the deletions come before the rows of the same request
+            PartitionUpdate withTimestamps = partitionUpdate.deletionInfo().isLive() ? partitionUpdate : partitionUpdate.withUpdatedTimestamps(ballot.unixMicros());
+            IndexRegistry.obtain(metadata).validate(withTimestamps, clientState);
+        }
 
         return partitionUpdate;
     }
