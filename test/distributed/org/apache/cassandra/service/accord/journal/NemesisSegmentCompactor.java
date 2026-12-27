@@ -40,7 +40,8 @@ public class NemesisSegmentCompactor<V> extends AbstractSegmentCompactor<V>
 {
     private final RandomSource randomSource;
     private final SSTableTxnWriter[] writers;
-    private final Set<SSTableTxnWriter> written = new HashSet<>();
+    // the writers of the current partition, and of all
+    private final Set<SSTableTxnWriter> written = new HashSet<>(), used = new HashSet<>();
 
     public NemesisSegmentCompactor(Version userVersion, ColumnFamilyStore cfs, RandomSource randomSource)
     {
@@ -81,7 +82,10 @@ public class NemesisSegmentCompactor<V> extends AbstractSegmentCompactor<V>
         {
             SSTableTxnWriter writer = writers[randomSource.nextInt(writers.length)];
             if (written.add(writer))
+            {
+                used.add(writer);
                 return writer;
+            }
         }
         throw new IllegalStateException(String.format("Could not pick an sstable from %s. Written: %s", Arrays.asList(writers), written));
     }
@@ -91,9 +95,11 @@ public class NemesisSegmentCompactor<V> extends AbstractSegmentCompactor<V>
     {
         for (SSTableTxnWriter writer : writers)
         {
-            cfs.addSSTables(writer.finish(true));
+            if (used.contains(writer)) cfs.addSSTables(writer.finish(true));
+            else writer.abort();
             writer.close();
         }
+        used.clear();
         Arrays.fill(writers, null);
     }
 
