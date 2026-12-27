@@ -147,7 +147,7 @@ public class AccordDecommissionUnavailableReplicaTest extends AccordDecommission
             cluster.get(1).nodetoolResult("accord", "mark_stale", id).asserts().success();
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
             assertRefused(cluster, 2, "too few other Accord replicas");
-            cluster.get(1).nodetoolResult("accord", "mark_rejoining", id).asserts().success();
+            cluster.get(1).nodetoolResult("accord", "mark_rejoining", "--force", id).asserts().success();
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
             cluster.get(2).nodetoolResult("decommission").asserts().success();
         }
