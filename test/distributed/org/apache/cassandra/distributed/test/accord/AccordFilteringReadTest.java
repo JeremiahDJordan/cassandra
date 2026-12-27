@@ -19,6 +19,10 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
@@ -30,6 +34,8 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -46,6 +52,7 @@ import static org.apache.cassandra.net.Verb.ACCORD_APPLY_AND_WAIT_REQ;
 import static org.apache.cassandra.net.Verb.ACCORD_APPLY_REQ;
 import static org.apache.cassandra.net.Verb.ACCORD_INTEROP_APPLY_REQ;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 
 /**
  * Reads of a partition with filters, by Accord.
@@ -271,5 +278,43 @@ public class AccordFilteringReadTest extends TestBaseImpl
     private static Object[][] executeTransaction(String select, ConsistencyLevel cl)
     {
         return cluster.coordinator(1).execute("BEGIN TRANSACTION " + select + "; COMMIT TRANSACTION", cl);
+    }
+
+    /**
+     * The coordinator gets the partition in several parts, which all have the static row.
+     */
+    @Test
+    public void testPagesInBytesWithStaticRow()
+    {
+        String table = KEYSPACE + ".byte_pages";
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, s text static, v int, t text, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
+        String text = "x".repeat(100);
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, s) VALUES (1, ?)", ALL, "s".repeat(200));
+        for (int c = 1; c <= 20; c++)
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, t) VALUES (1, ?, 1, ?)", ALL, c, text);
+        migrateKey("byte_pages");
+        for (int node : new int[]{ 2, 3 })
+        {
+            for (int c = 1; c <= 20; c += 3)
+                cluster.get(node).executeInternal("UPDATE " + table + " SET v = 2 WHERE k = 1 AND c = ?", c);
+        }
+
+        Iterator<Object[]> rows = cluster.coordinator(1).executeWithPagingInBytes("SELECT c, s, t FROM " + table + " WHERE k = 1 AND v = 1 ALLOW FILTERING", SERIAL, 1000);
+        List<Integer> clusterings = new ArrayList<>();
+        while (rows.hasNext())
+            clusterings.add((Integer) rows.next()[0]);
+        assertEquals(Arrays.asList(2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20), clusterings);
+
+        // an aggregation reads its pages in bytes too
+        int subPageBytes = cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getAggregationSubPageSize().bytes());
+        cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(1000)));
+        try
+        {
+            assertRows(cluster.coordinator(1).execute("SELECT count(s), count(t) FROM " + table + " WHERE k = 1 AND v = 1 ALLOW FILTERING", SERIAL), row(13L, 13L));
+        }
+        finally
+        {
+            cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(subPageBytes)));
+        }
     }
 }
