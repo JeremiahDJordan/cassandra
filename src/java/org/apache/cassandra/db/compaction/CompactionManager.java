@@ -65,6 +65,8 @@ import net.openhft.chronicle.core.util.ThrowingSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.primitives.Ranges;
+
 import org.apache.cassandra.cache.AutoSavingCache;
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.concurrent.WrappedExecutorPlus;
@@ -117,6 +119,8 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
@@ -362,6 +366,19 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         executor.awaitTermination(timeout, unit);
     }
 
+    /**
+     * @return the time in seconds that the compaction strategies use to find expired data and droppable tombstones
+     */
+    static long getGcBeforeForStrategy(ColumnFamilyStore cfs)
+    {
+        TableMetadata metadata = cfs.metadata();
+        long nowInSeconds = FBUtilities.nowInSeconds();
+        if (!metadata.isAccordEnabled() || metadata.isIndex() || !AccordService.isStarted())
+            return cfs.getDefaultGcBefore(nowInSeconds);
+
+        return CompactionTask.getAccordGcBefore(metadata, Ranges.of(TokenRange.fullRange(metadata.id, cfs.getPartitioner())), nowInSeconds);
+    }
+
     // the actual sstables to compact are not determined until we run the BCT; that way, if new sstables
     // are created between task submission and execution, we execute against the most up-to-date information
     @VisibleForTesting
@@ -394,7 +411,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                 }
 
                 CompactionStrategyManager strategy = cfs.getCompactionStrategyManager();
-                tasks = strategy.getNextBackgroundTasks(cfs.getDefaultGcBefore(FBUtilities.nowInSeconds()));
+                tasks = strategy.getNextBackgroundTasks(getGcBeforeForStrategy(cfs));
                 if (tasks == null || tasks.isEmpty())
                 {
                     if (DatabaseDescriptor.automaticSSTableUpgrade())
