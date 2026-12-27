@@ -33,6 +33,7 @@ import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -296,6 +297,12 @@ public class LogState
 
         public void doVerb(Message<LogState> message) throws IOException
         {
+            if (!log.accepts(message.payload))
+            {
+                MessagingService.instance().respondWithFailure(RequestFailureReason.UNKNOWN, message);
+                return;
+            }
+
             // If another node (CMS or otherwise) is sending log notifications then
             // we can infer that the post-upgrade enablement of CMS has completed
             if (ClusterMetadataService.instance().isMigrating())
