@@ -506,8 +506,9 @@ First check whether a range has lost its quorum, as described in the next sectio
 . Run `nodetool snapshot` and then `nodetool drain` on the nodes that are up, and stop all nodes.
 . Start the node that is a member of the CMS in the file with `-Dcassandra.unsafe_boot_with_clustermetadata=<file>`. Start the
 other nodes without waiting for it, because its start only finishes when they are up. The catch-up of Accord can keep the nodes
-waiting for `accord.catchup_on_start_fail_latency`, 15 minutes by default. If the start fails with `Unexpected error deserializing
-mutation`, the file lacks a table that the node still has writes to in its commit log. Use a dump that has the table.
+waiting for `accord.catchup_on_start_fail_latency`, 15 minutes by default. If it logs a warning with `mutations from
+unknown (probably removed) CF`, the file lacks a table that the node still has writes to in its commit log. The start skips them, but
+keeps these commit log files. Use a dump that has the table.
 . Remove `-Dcassandra.unsafe_boot_with_clustermetadata` from the options of that node. Otherwise it starts with the file again.
 . Set `accord.enable_virtual_debug_only_keyspace` to `true` on all nodes. It takes effect with the next restarts, and the check before the
 removal of the state needs it.
