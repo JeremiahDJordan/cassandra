@@ -78,10 +78,21 @@ public class AccordAdmin extends AbstractCommand
         @Parameters(arity = "1", description = "One or more node IDs to mark no longer stale")
         public List<String> nodeIds;
 
+        @Option(names = { "--force" }, description = "Unmark a node that is up. Use it only if the node was up and connected to the others all the time since it was marked")
+        private boolean force = false;
+
         @Override
         protected void execute(NodeProbe probe)
         {
+            if (force)
+            {
+                probe.getAccordOperationsProxy().accordForceMarkRejoining(nodeIds);
+                return;
+            }
+
             probe.getAccordOperationsProxy().accordMarkRejoining(nodeIds);
+            output.out.printf("Before you start the node again, empty its accord.journal_directory, and set accord.journal.replay to REBOOTSTRAP_INCOMPLETE for one start, " +
+                              "so that it rebuilds its Accord state from the other replicas. This needs a replication factor of at least 3 in all keyspaces with Accord tables.%n");
         }
     }
 

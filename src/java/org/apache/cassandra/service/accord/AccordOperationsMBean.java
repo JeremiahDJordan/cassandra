@@ -37,4 +37,6 @@ public interface AccordOperationsMBean
     void accordForceMarkHardRemoved(List<String> nodeIds);
 
     void accordMarkRejoining(List<String> nodeIds);
+
+    void accordForceMarkRejoining(List<String> nodeIds);
 }
