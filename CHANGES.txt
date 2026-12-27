@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Count the reply of an Accord replica that needed the transaction sent again with the commit (CASSANDRA-XXXXX)
  * Don't count an Accord coordinator that refused a commit as having the transaction stable (CASSANDRA-XXXXX)
  * Don't increment client metrics on messaging service connection unpause (CASSANDRA-21491)
  * Flush the table of a legacy secondary index together with its base table after a schema change (CASSANDRA-XXXXX)
