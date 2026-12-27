@@ -176,13 +176,16 @@ Upgrading
       finished starting, otherwise it does this at each start. Don't use the old journal again after that, for instance
       by mounting its disk again: empty its directory first. With auto_snapshot, the node takes a snapshot of its old
       tables in system_accord, which can be removed afterwards.
+      If all keyspaces with Accord tables have a replication factor of 1, start the node once with
+      accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP instead. Writes that were only in the
+      journal are lost then. For a replication factor of 2 no way is known to bring the node back.
       If all replicas have lost their journals, for instance in a cluster that was restored from snapshots, which don't
       contain it, stop all clients and start all nodes once with accord.journal.stop_marker_failure_policy set to
       ALLOW_UNSAFE_STARTUP instead. The replicas can differ then, as writes that one of them had not applied yet were
       only in its journal. So run nodetool repair --full on the tables with Accord transactions before the clients
-      connect again. Don't do this for a single node: it would start without its votes. Otherwise leave this setting
-      at EXIT, its default. With the other policies, a start without the disk of the journal removes what is left of
-      the Accord state at once.
+      connect again. Don't do this for a single node with a higher replication factor than 1: it would start without its
+      votes. Otherwise leave this setting at EXIT, its default. With the other policies, a start without the disk of the
+      journal removes what is left of the Accord state at once.
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
