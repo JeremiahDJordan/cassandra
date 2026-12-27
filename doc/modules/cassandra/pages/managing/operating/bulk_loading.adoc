@@ -299,6 +299,8 @@ consideration are:
 version being loaded into.
 * Repairing tables that have been loaded into a different cluster does
 not repair the source tables.
+* With `--ignore`, or if a load fails for some nodes, some replicas don't get the data. If the table has a `transactional_mode` other than `off`,
+run `nodetool repair --full` for it on all nodes before clients use it, because such a table can read from a single replica.
 * Sstableloader makes use of port 7000 for internode communication.
 * Before restoring incremental backups, run `nodetool flush` to backup
 any data in memtables.
@@ -382,6 +384,10 @@ Because the keyspace and table are specified on the command line for
 When importing snapshots or incremental backups with
 `nodetool import`, the SSTables don’t need to be copied to another
 directory.
+
+A table with a `transactional_mode` other than `off`, or one that is still migrating from such a mode, can read from a single replica.
+A write that one replica had missed is then missing in reads through this replica, although a quorum of the imported SSTables has it.
+After the import on all nodes, run `nodetool repair --full` for the table on all nodes before clients use it.
 
 === Importing Data from an Incremental Backup
 
