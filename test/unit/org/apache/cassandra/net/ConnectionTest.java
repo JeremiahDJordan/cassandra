@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -575,6 +576,45 @@ public class ConnectionTest
 
                 Assert.assertTrue(delivered.await(10, SECONDS));
                 Awaitility.await().atMost(10, SECONDS).until(() -> handlers.count() == 0);
+            });
+        }
+        finally
+        {
+            handlers.releaseMetrics();
+        }
+    }
+
+    @Test
+    public void testDeliveryAfterPause() throws Throwable
+    {
+        // The inbound handler pauses, because it has no global reserve capacity for the message. Once there is capacity,
+        // the same connection goes on, also if the native transport and its metrics haven't been started.
+        InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
+        ResourceLimits.Concurrent globalReserve = new ResourceLimits.Concurrent(0);
+        InboundMessageHandlers.GlobalResourceLimits globalLimits = new InboundMessageHandlers.GlobalResourceLimits(globalReserve);
+        InboundMessageHandlers handlers = new InboundMessageHandlers(endpoint, endpoint, 0, 1 << 20, globalLimits,
+                                                                     MessagingService.instance().metrics,
+                                                                     MessagingService.instance().inboundSink);
+        AtomicInteger connections = new AtomicInteger();
+        try
+        {
+            doTestManual(Settings.SMALL.inbound(inbound -> inbound.withHandlers(from -> {
+                connections.incrementAndGet();
+                return handlers;
+            })), (settings, inbound, outbound, ignore) -> {
+                Semaphore delivered = new Semaphore(0);
+                unsafeSetHandler(Verb._TEST_1, () -> msg -> delivered.release());
+                inbound.open().sync();
+                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                Awaitility.await().atMost(10, SECONDS).until(() -> handlers.count() == 1 && handlers.throttledCount() == 1);
+
+                globalReserve.setLimit(1 << 20);
+                globalLimits.waitQueue.signal();
+                Assert.assertTrue(delivered.tryAcquire(10, SECONDS));
+
+                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                Assert.assertTrue(delivered.tryAcquire(10, SECONDS));
+                Assert.assertEquals(1, connections.get());
             });
         }
         finally
