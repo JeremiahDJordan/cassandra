@@ -242,6 +242,13 @@ Upgrading
       such tables waits up to 2 seconds for the other nodes to confirm which epochs are retired, and is refused if
       Accord has not caught up with the cluster metadata within accord.expire_epoch_wait. A node that is started with
       -Dcassandra.allow_alter_rf_during_range_movement=true makes the change without waiting.
+    - Tables with a transactional_mode keep their tombstones, and the values of expired cells, for gc_grace_seconds. Until
+      now compaction purged them as soon as Accord had applied everything up to their time on all replicas. If a replica
+      had missed a delete from before the table was altered, a repair brought the deleted rows back. Tables with many
+      deletes, such as queues, or with a short TTL need more disk space than before. Reads don't skip the tombstones, so
+      they can reach tombstone_warn_threshold and tombstone_failure_threshold. gc_grace_seconds can be lowered for tables
+      that are repaired often enough, but not to 0, as the hints of replayed batches are dropped then. Raise it again
+      before a table is migrated to or from Accord, and finish the repairs of the migration within it.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs

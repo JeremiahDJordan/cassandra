@@ -154,6 +154,12 @@ table:
 ALTER TABLE foo WITH transactional_mode = 'full'
 ....
 
+Deletes from before the `ALTER` did not go through Accord. As for any other
+table, a replica that has missed one needs a repair within
+`gc_grace_seconds`, or the deleted rows can come back.
+Finish the repairs of the migration within this time, and do not lower
+`gc_grace_seconds` before.
+
 After the table is altered it is required to run
 `nodetool consensus++_++admin begin-migration` on ranges in the table
 unless `accord.range++_++migration=auto`.
