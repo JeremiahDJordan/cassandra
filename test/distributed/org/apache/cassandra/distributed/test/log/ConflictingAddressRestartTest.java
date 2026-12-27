@@ -21,7 +21,6 @@ package org.apache.cassandra.distributed.test.log;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
 
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
@@ -33,6 +32,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ConflictingAddressRestartTest extends TestBaseImpl
 {
@@ -48,11 +48,12 @@ public class ConflictingAddressRestartTest extends TestBaseImpl
             cluster.get(2).shutdown().get();
 
             IInstanceConfig config = cluster.newInstanceConfig();
-            config.set("listen_address", cluster.get(2).config().get("listen_address"));
+            setNativeAddress(config, cluster.get(2).config());
             IInvokableInstance newInstance = cluster.bootstrap(config);
             try
             {
                 newInstance.startup();
+                fail("The node should not start");
             }
             catch (Exception e)
             {
@@ -63,7 +64,6 @@ public class ConflictingAddressRestartTest extends TestBaseImpl
     }
 
     @Test
-    @Ignore //todo; fails due to not being able to restart nodes, figure that out
     public void testStartupWithConflictingAddress() throws IOException, ExecutionException, InterruptedException
     {
         try (Cluster cluster = init(builder()
@@ -71,15 +71,22 @@ public class ConflictingAddressRestartTest extends TestBaseImpl
                                     .withNodes(2).start()))
         {
             cluster.get(2).shutdown().get();
-            cluster.get(2).config().set("listen_address", cluster.get(1).config().get("listen_address"));
+            setNativeAddress(cluster.get(2).config(), cluster.get(1).config());
             try
             {
                 cluster.get(2).startup();
+                fail("The node should not start");
             }
             catch (Exception e)
             {
                 assertTrue(e.getMessage().contains("conflicts with existing node"));
             }
         }
+    }
+
+    private static void setNativeAddress(IInstanceConfig config, IInstanceConfig other)
+    {
+        for (String option : new String[]{ "broadcast_rpc_address", "native_transport_port" })
+            config.set(option, other.get(option));
     }
 }

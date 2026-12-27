@@ -323,11 +323,11 @@ public abstract class AccordTestBase extends TestBaseImpl
         return Ints.checkedCast(sum);
     }
 
-    protected int getReadsRejectedOnWrongSystemCount()
+    protected int getReadsRejectedOnWrongSystemCount(int... nodes)
     {
         long sum = 0;
-        for (IInvokableInstance instance : SHARED_CLUSTER)
-            sum += instance.metrics().getCounter("org.apache.cassandra.metrics.Table.ReadsRejectedOnWrongSystem." + qualifiedAccordTableName);
+        for (int node : nodes)
+            sum += SHARED_CLUSTER.get(node).metrics().getCounter("org.apache.cassandra.metrics.Table.ReadsRejectedOnWrongSystem." + qualifiedAccordTableName);
         return Ints.checkedCast(sum);
     }
 

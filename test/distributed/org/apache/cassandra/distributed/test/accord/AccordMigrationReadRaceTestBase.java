@@ -31,6 +31,7 @@ import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -492,7 +493,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  ICoordinator coordinator = outOfSyncInstance.coordinator();
                  int startMigrationRejectCount = getAccordReadMigrationRejects(3);
                  int startRetryCount = getReadRetryOnDifferentSystemCount(outOfSyncInstance);
-                 int startRejectedCount = getReadsRejectedOnWrongSystemCount();
+                 int startRejectedCount = getReadsRejectedOnWrongSystemCount(1, 2);
                  logger.info("Executing reads " + readCQL + " expect retry " + expectRetry);
                  List<Future<SimpleQueryResult>> results = readCQL.stream()
                                                                   .map(read -> coordinator.asyncExecuteWithResult(read, ALL))
@@ -515,7 +516,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  }
 
                  if (!migrateAwayFromAccord && expectRetry)
-                     spinAssertEquals(readCQL.size() * 2, 10, () -> getReadsRejectedOnWrongSystemCount() - startRejectedCount);
+                     spinAssertEquals(readCQL.size() * 2, 10, () -> getReadsRejectedOnWrongSystemCount(1, 2) - startRejectedCount);
 
                  // Accord can't finish the transaction without unpausing
                  if (expectRetry || migrateAwayFromAccord)
@@ -556,7 +557,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  }
 
                  int endRetryCount = getReadRetryOnDifferentSystemCount(outOfSyncInstance);
-                 int endRejectedCount = getReadsRejectedOnWrongSystemCount();
+                 int endRejectedCount = getReadsRejectedOnWrongSystemCount(1, 2);
                  int endMigrationRejects = getAccordReadMigrationRejects(3);
                  if (expectRetry)
                  {
@@ -568,7 +569,8 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                      else
                      {
                          assertEquals(1 * readCQL.size(), endRetryCount - startRetryCount);
-                         // Expect only two nodes to reject since they enacted the new epoch
+                         // Expect only two nodes to reject since they enacted the new epoch. The local reads of the third one
+                         // aren't counted, as it rejects those that it starts after it has enacted the epoch too.
                          assertEquals(2 * readCQL.size(), endRejectedCount - startRejectedCount);
                      }
                  }
@@ -601,9 +603,10 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
         long afterMigrationStart = getNextEpoch(i1).getEpoch();
         logger.info("Epoch after migration start {}", afterMigrationStart);
         long waitFori1Andi2ToEnact = afterMigrationStart;
+        Callable<?> beforeEnacted = null;
         // Migrating away from Accord need i3 to pause before enacting
         if (migrateAwayFromAccord)
-            pauseBeforeEnacting(i3, Epoch.create(afterMigrationStart));
+            beforeEnacted = pauseBeforeEnacting(i3, Epoch.create(afterMigrationStart));
         // Reads are allowed until Accord thinks it owns the range and can start doing async commit and ignoring consistency levels
         nodetool(coordinator, "consensus_admin", "begin-migration", "-st", migratingRange.left.toString(), "-et", migratingRange.right.toString(), KEYSPACE, accordTableName);
 
@@ -622,7 +625,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
             logger.info("Epoch after repair completion handler {}", afterRepairCompletionHandler);
             waitFori1Andi2ToEnact = afterRepairCompletionHandler;
             // Node 3 will coordinate the query and not be aware that the migration has begun
-            pauseBeforeEnacting(i3, Epoch.create(afterRepairCompletionHandler));
+            beforeEnacted = pauseBeforeEnacting(i3, Epoch.create(afterRepairCompletionHandler));
 
             // Unfortunately can't run real repair because it can't complete with i3 not responding because it's stuck waiting
             // on TCM so fake the completion of the repair by invoking the completion handler directly
@@ -652,6 +655,8 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
             int instanceIndex = i;
             Util.spinUntilTrue(() -> cluster.get(instanceIndex).callOnInstance(() -> ClusterMetadata.current().epoch.equals(Epoch.create(waitFori1Andi2ToEnactFinal))), 10);
         }
+        // unpauseEnactment does nothing for a node that isn't paused yet
+        beforeEnacted.call();
 
         return i3;
     }
