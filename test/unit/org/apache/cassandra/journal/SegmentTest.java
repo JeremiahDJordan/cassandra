@@ -34,6 +34,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
 import static org.apache.cassandra.journal.Params.RecoverableCrcFailurePolicy.FAIL;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -188,6 +189,23 @@ public class SegmentTest
         assertEquals(record4, reader.record());
 
         assertFalse(reader.advance());
+    }
+
+    @Test
+    public void testRecordBehindEndOfFile() throws IOException
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        directory.deleteRecursiveOnExit();
+
+        Descriptor descriptor = Descriptor.create(directory, System.currentTimeMillis(), 1);
+        ActiveSegment<TimeUUID, ByteBuffer> activeSegment = ActiveSegment.create(descriptor, params(), TimeUUIDKeySupport.INSTANCE);
+
+        ByteBuffer record = ByteBufferUtil.bytes("sample record");
+        activeSegment.allocate(record.remaining()).write(nextTimeUUID(), record);
+        activeSegment.allocate(record.remaining()).consumeBufferUnsafe(buffer -> buffer.putInt(buffer.position(), Integer.MAX_VALUE));
+
+        for (Params.RecoverableCrcFailurePolicy policy : Params.RecoverableCrcFailurePolicy.values())
+            assertThatThrownBy(() -> StaticSegment.open(descriptor, TimeUUIDKeySupport.INSTANCE, policy)).isInstanceOf(JournalReadError.class);
     }
 
     @Test
