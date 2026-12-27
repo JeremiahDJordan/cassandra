@@ -846,7 +846,11 @@ public class TableMetadata implements SchemaElement
 
     public TableMetadata updateIndexTableMetadata(TableParams baseTableParams)
     {
-        TableParams.Builder builder = baseTableParams.unbuild().gcGraceSeconds(0);
+        // Accord doesn't manage index tables, they are local to the node
+        TableParams.Builder builder = baseTableParams.unbuild()
+                                                     .gcGraceSeconds(0)
+                                                     .transactionalMode(TransactionalMode.off)
+                                                     .transactionalMigrationFrom(TransactionalMigrationFromMode.none);
 
         // Depends on parent's cache setting, turn on its index table's cache.
         // Row caching is never enabled; see CASSANDRA-5732
