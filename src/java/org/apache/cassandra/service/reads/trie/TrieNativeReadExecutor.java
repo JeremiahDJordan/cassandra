@@ -68,6 +68,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
@@ -104,17 +105,72 @@ public final class TrieNativeReadExecutor
                    : new ResultMessage.Rows(new ResultSet(resultMetadata(plan)));
         }
 
-        TableMetadata table = plan.table;
-        ConsistencyLevel cl = plan.consistencyLevel;
-        ReadQuery query = plan.query;
-        boolean isSingle = plan.isSingle;
-
-        if (isSingle)
-            StorageProxy.checkSinglePartitionReadGates((SinglePartitionReadCommand.Group) query, cl);
-        else
-            StorageProxy.checkRangeReadGates((PartitionRangeReadCommand) query);
-
+        checkReadGates(plan);
         RequestSensors previousSensors = RequestTracker.instance.get();
+        RequestSensors requestSensors = registerSensors(plan.table);
+        return execute(plan, requestTime, null, previousSensors, requestSensors, startTracking(plan), Clock.Global.nanoTime());
+    }
+
+    /// As [#execute(TrieReadPlan.NativePlan, Dispatcher.RequestTime)], but without waiting for the replicas. Returns `null`,
+    /// without having read anything, if the plan has to be executed with that method. The request has a `null` result where
+    /// that method returns `null`, but only on the request executor.
+    @Nullable
+    public static AsyncRequest<ResultMessage<?>> executeAsync(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
+    {
+        if (plan.mode != TrieReadPlan.NativeMode.SINGLE_PARTITION_GROUP
+            || !readsPartitionsAtOnce(plan)
+            || !StorageProxy.canCompleteAsync((SinglePartitionReadCommand.Group) plan.query, plan.consistencyLevel)
+            || !AsyncTrieRead.tryStart(plan.singlePartitionPlans))
+            return null;
+
+        try
+        {
+            checkReadGates(plan);
+            RequestSensors previousSensors = RequestTracker.instance.get();
+            RequestSensors requestSensors = registerSensors(plan.table);
+            QueryInfoTracker.ReadTracker readTracker = startTracking(plan);
+            long startNanos = Clock.Global.nanoTime();
+            TrieCoordinatorExecutor.AsyncSinglePartitionRead[] reads;
+            try
+            {
+                reads = TrieCoordinatorExecutor.startSinglePartitions(plan.singlePartitionPlans, requestTime, readTracker);
+            }
+            catch (Throwable t)
+            {
+                readTracker.onError(t);
+                throw t;
+            }
+            return new AsyncTrieRead<>(reads, () -> execute(plan, requestTime, reads, previousSensors, requestSensors, readTracker, startNanos));
+        }
+        catch (Throwable t)
+        {
+            StorageProxy.asyncReads.release(plan.singlePartitionPlans.size());
+            throw t;
+        }
+    }
+
+    /// Whether the limits let a read of several partitions start with all of them, as they do without a row limit or page
+    /// size, or if the partitions can't have more rows than it.
+    private static boolean readsPartitionsAtOnce(TrieReadPlan.NativePlan plan)
+    {
+        int partitions = plan.singlePartitionPlans.size();
+        return partitions > 0
+               && computeConcurrentPartitionBatchSize(partitions,
+                                                      plan.effectiveLimits.count(),
+                                                      plan.table.comparator.size() == 0,
+                                                      plan.userPerPartitionLimit) == partitions;
+    }
+
+    private static void checkReadGates(TrieReadPlan.NativePlan plan)
+    {
+        if (plan.isSingle)
+            StorageProxy.checkSinglePartitionReadGates((SinglePartitionReadCommand.Group) plan.query, plan.consistencyLevel);
+        else
+            StorageProxy.checkRangeReadGates((PartitionRangeReadCommand) plan.query);
+    }
+
+    private static RequestSensors registerSensors(TableMetadata table)
+    {
         RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(table.keyspace));
         Context tableContext = Context.from(table);
         requestSensors.registerSensor(tableContext, Type.READ_BYTES);
@@ -123,13 +179,31 @@ public final class TrieNativeReadExecutor
         requestSensors.registerSensor(requestContext, Type.READ_COST);
         requestSensors.registerSensor(requestContext, Type.TOTAL_COST);
         RequestTracker.instance.set(requestSensors);
+        return requestSensors;
+    }
 
-        QueryInfoTracker.ReadTracker readTracker = isSingle
-            ? StorageProxy.queryTracker().onRead(plan.state.getClientState(), table, ((SinglePartitionReadCommand.Group) query).queries, cl)
-            : StorageProxy.queryTracker().onRangeRead(plan.state.getClientState(), table, (PartitionRangeReadCommand) query, cl);
+    private static QueryInfoTracker.ReadTracker startTracking(TrieReadPlan.NativePlan plan)
+    {
+        return plan.isSingle
+            ? StorageProxy.queryTracker().onRead(plan.state.getClientState(), plan.table, ((SinglePartitionReadCommand.Group) plan.query).queries, plan.consistencyLevel)
+            : StorageProxy.queryTracker().onRangeRead(plan.state.getClientState(), plan.table, (PartitionRangeReadCommand) plan.query, plan.consistencyLevel);
+    }
 
+    /// @param startedReads the reads of the partitions, if they have been started
+    @Nullable
+    private static ResultMessage<?> execute(TrieReadPlan.NativePlan plan,
+                                            Dispatcher.RequestTime requestTime,
+                                            @Nullable TrieCoordinatorExecutor.AsyncSinglePartitionRead[] startedReads,
+                                            RequestSensors previousSensors,
+                                            RequestSensors requestSensors,
+                                            QueryInfoTracker.ReadTracker readTracker,
+                                            long startNanos)
+    {
+        TableMetadata table = plan.table;
+        ConsistencyLevel cl = plan.consistencyLevel;
+        ReadQuery query = plan.query;
+        boolean isSingle = plan.isSingle;
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(table.keyspace);
-        long startNanos = Clock.Global.nanoTime();
         boolean fellBack = false;
         boolean errored = false;
         List<TrieReadResponse.TrieDataResponse> rawSegments = null;
@@ -168,7 +242,9 @@ public final class TrieNativeReadExecutor
                     return new ResultMessage.Rows(result);
                 }
                 case SINGLE_PARTITION_GROUP:
-                    rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
+                    rawSegments = startedReads == null
+                                  ? executeSinglePartitionGroup(plan, requestTime, readTracker)
+                                  : awaitSinglePartitions(startedReads);
                     break;
                 case RANGE:
                     rawSegments = executeRange(plan, requestTime, readTracker);
@@ -414,6 +490,34 @@ public final class TrieNativeReadExecutor
                                                              TrieBackedPartition.BYTE_COMPARABLE_VERSION);
     }
 
+    /// Returns the response of each partition in order, or `null` if one requires legacy execution.
+    @Nullable
+    private static List<TrieReadResponse.TrieDataResponse> awaitSinglePartitions(TrieCoordinatorExecutor.AsyncSinglePartitionRead[] reads)
+    {
+        List<TrieReadResponse.TrieDataResponse> out = new ArrayList<>(reads.length);
+        try
+        {
+            for (int i = 0; i < reads.length; i++)
+            {
+                TrieDataResolver.ResolvedRead resolved = reads[i].awaitResolved(false);
+                if (resolved == null)
+                {
+                    cancelSingleBatch(reads, i + 1);
+                    releaseDataResponses(out);
+                    return null;
+                }
+                out.add(resolved.response);
+            }
+            return out;
+        }
+        catch (Throwable t)
+        {
+            cancelSingleBatch(reads, 0);
+            releaseDataResponses(out);
+            throw t;
+        }
+    }
+
     @Nullable
     private static List<TrieReadResponse.TrieDataResponse> executeSinglePartitionGroup(TrieReadPlan.NativePlan plan,
                                                                                        Dispatcher.RequestTime requestTime,
@@ -475,18 +579,17 @@ public final class TrieNativeReadExecutor
                     }
                     for (int b = 0; b < batchSize; b++)
                         batch[b].maybeSpeculate();
-                    for (int b = 0; b < batchSize; b++)
+                    List<TrieReadResponse.TrieDataResponse> responses = awaitSinglePartitions(batch);
+                    if (responses == null)
                     {
-                        TrieDataResolver.ResolvedRead resolved = batch[b].awaitResolved(false);
-                        if (resolved == null)
-                        {
-                            cancelSingleBatch(batch, b + 1);
-                            releaseDataResponses(out);
-                            return null;
-                        }
-                        out.add(resolved.response);
-                        if (remainingRows != DataLimits.NO_LIMIT)
-                            remainingRows -= resolved.response.rowCount;
+                        releaseDataResponses(out);
+                        return null;
+                    }
+                    out.addAll(responses);
+                    if (remainingRows != DataLimits.NO_LIMIT)
+                    {
+                        for (int b = 0; b < batchSize; b++)
+                            remainingRows -= responses.get(b).rowCount;
                     }
                 }
                 catch (Throwable t)

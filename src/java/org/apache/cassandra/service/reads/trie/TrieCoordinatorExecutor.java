@@ -44,6 +44,7 @@ import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Throwables;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
@@ -62,19 +63,42 @@ public final class TrieCoordinatorExecutor
     {
         private final TrieReadPlan.SinglePartitionPlan plan;
         private final Dispatcher.RequestTime requestTime;
-        private final long deadlineNanos;
-        private final TrieReadRequest initialRequest;
+        final long deadlineNanos;
+        final TrieReadRequest initialRequest;
         private boolean consumed;
+        @Nullable
+        private InitialResponses initialResponses;
+        @Nullable
+        private Throwable initialFailure;
 
-        private AsyncSinglePartitionRead(TrieReadPlan.SinglePartitionPlan plan,
-                                         Dispatcher.RequestTime requestTime,
-                                         long deadlineNanos,
-                                         TrieReadRequest initialRequest)
+        AsyncSinglePartitionRead(TrieReadPlan.SinglePartitionPlan plan,
+                                 Dispatcher.RequestTime requestTime,
+                                 long deadlineNanos,
+                                 TrieReadRequest initialRequest)
         {
             this.plan = plan;
             this.requestTime = requestTime;
             this.deadlineNanos = deadlineNanos;
             this.initialRequest = initialRequest;
+        }
+
+        /// Whether [#awaitResolved(boolean)] will neither wait for replicas again nor take long. For a decided request, whose
+        /// responses this takes unless they are large.
+        boolean hasUsableResponses()
+        {
+            if (initialRequest.hasLargeResponses())
+                return false;
+            try
+            {
+                initialResponses = new InitialResponses(plan, initialRequest);
+                return initialResponses.isUsable;
+            }
+            catch (Throwable t)
+            {
+                // awaitResolved throws it
+                initialFailure = t;
+                return true;
+            }
         }
 
         /// Awaits completion, runs digest/data reconciliation, and retries once on transient write contention.
@@ -83,14 +107,19 @@ public final class TrieCoordinatorExecutor
         public TrieDataResolver.ResolvedRead awaitResolved(boolean deferRepair)
         {
             consumed = true;
+            if (initialFailure != null)
+                throw Throwables.throwAsUncheckedException(initialFailure);
+
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 if (attempt > 0 && !TrieReadEligibility.allReplicasEligible(plan.replicaPlan.readCandidates()))
                     return null;
                 try
                 {
-                    TrieReadRequest req = attempt == 0 ? initialRequest : startSinglePartitionRequest(plan, requestTime, deadlineNanos, true);
-                    return resolveSinglePartitionRequest(plan, req, requestTime, deadlineNanos, deferRepair);
+                    InitialResponses responses = attempt == 0 ? initialResponses : null;
+                    if (responses == null)
+                        responses = new InitialResponses(plan, attempt == 0 ? initialRequest : startSinglePartitionRequest(plan, requestTime, deadlineNanos, true));
+                    return resolveSinglePartitionRequest(plan, responses, requestTime, deadlineNanos, deferRepair);
                 }
                 catch (TrieDataResolver.TrieReadRetryException retry)
                 {
@@ -115,6 +144,8 @@ public final class TrieCoordinatorExecutor
             {
                 consumed = true;
                 initialRequest.cancelAndRelease();
+                if (initialResponses != null)
+                    releaseAllBut(null, initialResponses.payloads);
             }
         }
     }
@@ -209,6 +240,25 @@ public final class TrieCoordinatorExecutor
         return resolved == null ? null : TrieReadResult.single(plan.command, plan.command.metadata(), resolved.response);
     }
 
+    /// Starts reads of partitions concurrently, of which only the last may run a local read on the calling thread.
+    public static AsyncSinglePartitionRead[] startSinglePartitions(List<TrieReadPlan.SinglePartitionPlan> plans,
+                                                                   Dispatcher.RequestTime requestTime,
+                                                                   QueryInfoTracker.ReadTracker readTracker)
+    {
+        AsyncSinglePartitionRead[] reads = new AsyncSinglePartitionRead[plans.size()];
+        try
+        {
+            for (int i = 0; i < reads.length; i++)
+                reads[i] = startSinglePartition(plans.get(i), requestTime, readTracker, i == reads.length - 1);
+            return reads;
+        }
+        catch (Throwable t)
+        {
+            cancelRemaining(reads, 0);
+            throw t;
+        }
+    }
+
     /// Convenience entrypoint that plans and executes a single-partition read if eligible.
     @Nullable
     public static TrieReadResult tryExecuteSinglePartition(SinglePartitionReadCommand command,
@@ -245,20 +295,29 @@ public final class TrieCoordinatorExecutor
             return single == null ? null : single.toPartitionIterator(readTracker);
         }
 
-        AsyncSinglePartitionRead[] inFlight = new AsyncSinglePartitionRead[cmdCount];
+        return resolveSinglePartitionGroup(groupPlan, startSinglePartitions(plans, requestTime, readTracker), readTracker);
+    }
+
+    /// Awaits and reconciles the reads of a group in partition order. The returned iterator sends the repairs of a partition,
+    /// and waits for them, when it reaches the partition.
+    @Nullable
+    public static PartitionIterator resolveSinglePartitionGroup(TrieReadPlan.SinglePartitionGroupPlan groupPlan,
+                                                                AsyncSinglePartitionRead[] inFlight,
+                                                                QueryInfoTracker.ReadTracker readTracker)
+    {
+        List<TrieReadPlan.SinglePartitionPlan> plans = groupPlan.plans;
+        int cmdCount = inFlight.length;
+        boolean isGroup = cmdCount > 1;
         TrieReadResult[] resolvedResults = new TrieReadResult[cmdCount];
         TrieBlockingReadRepair[] deferredRepairs = new TrieBlockingReadRepair[cmdCount];
         try
         {
             for (int i = 0; i < cmdCount; i++)
-                inFlight[i] = startSinglePartition(plans.get(i), requestTime, readTracker, i == cmdCount - 1);
-
-            for (int i = 0; i < cmdCount; i++)
                 inFlight[i].maybeSpeculate();
 
             for (int i = 0; i < cmdCount; i++)
             {
-                TrieDataResolver.ResolvedRead resolved = inFlight[i].awaitResolved(true);
+                TrieDataResolver.ResolvedRead resolved = inFlight[i].awaitResolved(isGroup);
                 if (resolved == null)
                 {
                     cancelRemaining(inFlight, i + 1);
@@ -447,51 +506,85 @@ public final class TrieCoordinatorExecutor
         return TrieReadEligibility.isProjected(command) ? ResponseUse.COMPARED : ResponseUse.MERGED;
     }
 
+    /// The responses that satisfied a read of one partition. They belong to this until they are released, and if this can't be
+    /// made, they are released.
+    private static final class InitialResponses
+    {
+        private final List<Replica> replicas;
+        private final List<TrieReadResponse> payloads;
+        private final Replica dataReplica;
+        private final TrieReadResponse.TrieDataResponse data;
+        private final boolean areProjected;
+        /// Whether only one response was needed.
+        private final boolean isSingle;
+        /// Whether `data` can be used as it is.
+        private final boolean isUsable;
+
+        /// Waits for the responses if the request isn't decided.
+        private InitialResponses(TrieReadPlan.SinglePartitionPlan plan, TrieReadRequest request)
+        {
+            TrieReadRequest.ParallelReadResult result = request.await();
+            boolean hasSchema;
+            try
+            {
+                TrieReadResponse.TrieDataResponse dataRsp = null;
+                Replica dataReplica = null;
+                replicas = new ArrayList<>(result.replicas.size());
+                payloads = new ArrayList<>(result.replicas.size());
+                for (int i = 0; i < result.responses.length; i++)
+                {
+                    TrieReadResponse rsp = result.responses[i];
+                    if (rsp == null)
+                        continue;
+                    replicas.add(result.replicas.get(i));
+                    payloads.add(rsp);
+                    if (dataRsp == null && !rsp.isDigestResponse())
+                    {
+                        dataRsp = (TrieReadResponse.TrieDataResponse) rsp;
+                        dataReplica = result.replicas.get(i);
+                    }
+                }
+
+                assert dataRsp != null : "Parallel single-partition read completed without a data response";
+                this.data = dataRsp;
+                this.dataReplica = dataReplica;
+                this.areProjected = request.isProjected();
+                this.isSingle = payloads.size() == 1 || plan.replicaPlan.readQuorum() == 1;
+                hasSchema = hasSchemaOf(plan.command, dataRsp);
+            }
+            catch (Throwable t)
+            {
+                TrieReadRequest.releaseArray(result.responses);
+                throw t;
+            }
+            // areEqual releases the responses if it fails
+            this.isUsable = hasSchema && (isSingle || areEqual(request, data, payloads, plan.command));
+        }
+    }
+
     private static TrieDataResolver.ResolvedRead resolveSinglePartitionRequest(TrieReadPlan.SinglePartitionPlan plan,
-                                                                               TrieReadRequest initialRequest,
+                                                                               InitialResponses initial,
                                                                                Dispatcher.RequestTime requestTime,
                                                                                long deadlineNanos,
                                                                                boolean deferRepair)
     {
-        TrieReadRequest.ParallelReadResult initialResult = initialRequest.await();
-
-        TrieReadResponse.TrieDataResponse dataRsp = null;
-        Replica dataReplica = null;
-        List<Replica> respondingReplicas = new ArrayList<>(initialResult.replicas.size());
-        List<TrieReadResponse> respondingPayloads = new ArrayList<>(initialResult.replicas.size());
-        for (int i = 0; i < initialResult.responses.length; i++)
+        if (initial.isUsable)
         {
-            TrieReadResponse rsp = initialResult.responses[i];
-            if (rsp == null)
-                continue;
-            respondingReplicas.add(initialResult.replicas.get(i));
-            respondingPayloads.add(rsp);
-            if (dataRsp == null && !rsp.isDigestResponse())
-            {
-                dataRsp = (TrieReadResponse.TrieDataResponse) rsp;
-                dataReplica = initialResult.replicas.get(i);
-            }
+            releaseAllBut(initial.data, initial.payloads);
+            return new TrieDataResolver.ResolvedRead(initial.data, null);
         }
 
-        assert dataRsp != null : "Parallel single-partition read completed without a data response";
-        if (respondingPayloads.size() == 1 || plan.replicaPlan.readQuorum() == 1)
+        if (initial.isSingle)
         {
-            boolean isUsable = hasSchemaOf(plan.command, dataRsp);
-            releaseAllBut(isUsable ? dataRsp : null, respondingPayloads);
-            if (!isUsable)
-                dataRsp = sendSingleRequest(dataReplica, plan.command, Verb.TRIE_READ_REQ, plan.consistencyLevel, 1, requestTime, deadlineNanos);
-            return new TrieDataResolver.ResolvedRead(dataRsp, null);
-        }
-
-        if (areEqual(initialRequest, dataRsp, respondingPayloads, plan.command))
-        {
-            releaseAllBut(dataRsp, respondingPayloads);
-            return new TrieDataResolver.ResolvedRead(dataRsp, null);
+            releaseAllBut(null, initial.payloads);
+            return new TrieDataResolver.ResolvedRead(sendSingleRequest(initial.dataReplica, plan.command, Verb.TRIE_READ_REQ, plan.consistencyLevel, 1, requestTime, deadlineNanos), null);
         }
 
         // The data cannot be used as it is. Fetch full data from every responding replica that did not send it and run
         // TrieDataResolver.
-        if (initialRequest.isProjected())
+        List<Replica> respondingReplicas = initial.replicas;
+        List<TrieReadResponse> respondingPayloads = initial.payloads;
+        if (initial.areProjected)
             releaseAllBut(null, respondingPayloads);
         List<TrieDataResolver.ReplicaResponse> allData = new ArrayList<>(respondingReplicas.size());
         List<Replica> needDataReplicas = new ArrayList<>(respondingReplicas.size());
@@ -500,7 +593,7 @@ public final class TrieCoordinatorExecutor
         {
             Replica r = respondingReplicas.get(i);
             TrieReadResponse rsp = respondingPayloads.get(i);
-            if (!rsp.isDigestResponse() && !initialRequest.isProjected())
+            if (!rsp.isDigestResponse() && !initial.areProjected)
             {
                 allData.add(new TrieDataResolver.ReplicaResponse(r, (TrieReadResponse.TrieDataResponse) rsp));
             }

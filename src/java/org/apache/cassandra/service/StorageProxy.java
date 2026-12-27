@@ -155,6 +155,7 @@ import org.apache.cassandra.service.reads.AsyncRead;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.service.reads.trie.AsyncTrieRead;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
 import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
@@ -2687,11 +2688,11 @@ public class StorageProxy implements StorageProxyMBean
     /**
      * Whether {@link #readAsync} may complete the given read without waiting for the replicas.
      */
-    private static boolean canCompleteAsync(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel)
+    public static boolean canCompleteAsync(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel)
     {
         if (!DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled()
             || consistencyLevel.isSerialConsistency()
-            || group.queries.size() != 1)
+            || group.queries.isEmpty())
             return false;
 
         SinglePartitionReadCommand command = group.queries.get(0);
@@ -2721,7 +2722,23 @@ public class StorageProxy implements StorageProxyMBean
         try
         {
             TrieReadPlan.SinglePartitionGroupPlan triePlan = TrieReadPlan.planSinglePartitionGroup(group.queries, consistencyLevel);
-            if (triePlan != null)
+            if (triePlan != null && AsyncTrieRead.tryStart(triePlan.plans))
+            {
+                try
+                {
+                    TrieCoordinatorExecutor.AsyncSinglePartitionRead[] reads = TrieCoordinatorExecutor.startSinglePartitions(triePlan.plans, requestTime, readTracker);
+                    return new AsyncTrieRead<>(reads, () -> completeRead(() -> afterTrieRead(TrieCoordinatorExecutor.resolveSinglePartitionGroup(triePlan, reads, readTracker),
+                                                                                             group, consistencyLevel, requestTime, readTracker),
+                                                                         group, consistencyLevel, start, requestTime, requestSensors, readTracker));
+                }
+                catch (Throwable t)
+                {
+                    asyncReads.release(triePlan.plans.size());
+                    throw t;
+                }
+            }
+            // only the trie read path reads several partitions without waiting for them
+            else if (triePlan != null || group.queries.size() > 1)
             {
                 partitions = readPlanned(triePlan, group, consistencyLevel, requestTime, readTracker);
             }

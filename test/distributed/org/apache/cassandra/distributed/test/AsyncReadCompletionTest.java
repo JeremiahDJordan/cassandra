@@ -394,8 +394,13 @@ public class AsyncReadCompletionTest extends TestBaseImpl
      */
     static long countOverLimit(Runnable reads)
     {
+        return countOverLimit(0, reads);
+    }
+
+    static long countOverLimit(long maxPartitions, Runnable reads)
+    {
         long overLimit = cluster.get(1).callOnInstance(() -> StorageMetrics.asyncReadsOverLimit.getCount());
-        long limit = cluster.get(1).callOnInstance(() -> StorageProxy.asyncReads.setLimit(0));
+        long limit = cluster.get(1).callOnInstance(() -> StorageProxy.asyncReads.setLimit(maxPartitions));
         try
         {
             reads.run();

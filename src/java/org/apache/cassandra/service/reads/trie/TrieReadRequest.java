@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
 import javax.annotation.Nullable;
 
@@ -53,6 +54,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.RequestCallback;
@@ -62,6 +64,7 @@ import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -76,13 +79,15 @@ import org.apache.cassandra.utils.MonotonicClock;
 
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.service.AsyncRequest.NO_SPECULATION;
 
 /// Stateful coordinator request tracker for one parallel trie read RPC wave.
 ///
 /// Supports separate asynchronous [#start(boolean)] and blocking [#await()] phases so single-partition `IN`
-/// groups and multi-range queries can dispatch multiple requests concurrently, handles local and remote callbacks,
+/// groups and multi-range queries can dispatch multiple requests concurrently, or a task that runs once the responses
+/// decide the request ([#whenDecided(Runnable)]), handles local and remote callbacks,
 /// speculative read retries, coordinator warning aggregation, and clean release of pooled off-heap responses.
-final class TrieReadRequest
+final class TrieReadRequest implements AsyncRequest.Part
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieReadRequest.class);
 
@@ -91,10 +96,11 @@ final class TrieReadRequest
     private static final List<MessageFlag> READ_FLAGS_WITH_WARNINGS =
         Collections.unmodifiableList(Arrays.asList(MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_WARNINGS));
 
-    // Packed state layout: [63: finished][48..62: activeWriters][32..47: received][16..31: dataReceived][0..15: failed]
+    // Packed state layout: [63: finished][62: taken][48..61: activeWriters][32..47: received][16..31: dataReceived][0..15: failed]
     private static final long FINISHED_BIT = 1L << 63;
+    private static final long TAKEN_BIT = 1L << 62;
     private static final int ACTIVE_SHIFT = 48;
-    private static final long ACTIVE_MASK = 0x7FFFL;
+    private static final long ACTIVE_MASK = 0x3FFFL;
     private static final long ACTIVE_ONE = 1L << ACTIVE_SHIFT;
     private static final int RECEIVED_SHIFT = 32;
     private static final long RECEIVED_MASK = 0xFFFFL;
@@ -107,6 +113,8 @@ final class TrieReadRequest
 
     private static final AtomicLongFieldUpdater<TrieReadRequest> STATE_UPDATER =
         AtomicLongFieldUpdater.newUpdater(TrieReadRequest.class, "state");
+    private static final AtomicReferenceFieldUpdater<TrieReadRequest, Runnable> ON_DECIDED_UPDATER =
+        AtomicReferenceFieldUpdater.newUpdater(TrieReadRequest.class, Runnable.class, "onDecided");
 
     enum SpeculationMode
     {
@@ -161,16 +169,21 @@ final class TrieReadRequest
     private final long deadlineNanos;
 
     // Each slot is written at most once by its callback while activeWriters > 0, and drained once after
-    // finished is set and activeWriters reaches 0.
+    // finished is set and activeWriters reaches 0, by the thread that sets taken.
     private final TrieReadResponse[] results;
     private volatile long state;
     private volatile int dispatched;
     /// The coordinator thread while it is in [#awaitUntil]. No other thread waits there.
     @Nullable
     private volatile Thread waiter;
-    /// The thread that marked the request finished, while it waits for the active writers.
+    /// The thread that uses the responses of the finished request, while it waits for the active writers.
     @Nullable
     private volatile Thread drainWaiter;
+    /// The task of [#whenDecided(Runnable)]. The thread that takes it from here runs it.
+    @Nullable
+    private volatile Runnable onDecided;
+    /// Whether a speculative retry that a caller of [#speculate()] can still send may make up for a failure.
+    private volatile boolean speculationPending;
 
     // Entered only on failures or coordinator warnings, never on the normal success path.
     private final Object errorLock = new Object();
@@ -181,8 +194,9 @@ final class TrieReadRequest
     @Nullable
     private WarningContext warningContext;
 
-    // Accessed only by the single coordinator thread.
+    // Written by the thread that speculates, while it is an active writer.
     private boolean speculated;
+    // Accessed only by the single coordinator thread.
     private boolean speculationChecked;
 
     @Nullable
@@ -204,7 +218,7 @@ final class TrieReadRequest
     {
         int initialCount = initialReplicas.size();
         int maxSlots = initialCount + (speculationMode == SpeculationMode.DYNAMIC ? 1 : 0);
-        assert maxSlots <= ACTIVE_MASK : "Too many replicas for TrieReadRequest: " + maxSlots;
+        assert maxSlots < ACTIVE_MASK : "Too many replicas for TrieReadRequest: " + maxSlots;
         this.replicas = new ArrayList<>(maxSlots);
         this.replicas.addAll(initialReplicas);
         this.initialCommands = initialCommands;
@@ -275,15 +289,92 @@ final class TrieReadRequest
         }
     }
 
-    /// Cancels this request and releases any pooled responses already received.
+    /// Cancels this request and releases the pooled responses it still holds.
     void cancelAndRelease()
     {
-        if (!tryMarkFinished())
+        if (!tryTakeResults())
             return;
+        onDecided = null;
         awaitWritersDrained();
         TrieReadResponse[] toRelease = Arrays.copyOf(results, results.length);
         Arrays.fill(results, null);
         releaseArray(toRelease);
+    }
+
+    /// Leaves speculation to a caller that waits with [#whenDecided(Runnable)]. If it `speculates`, failures that a
+    /// speculative retry can make up for don't decide the request before [#speculate()].
+    void leaveSpeculationToCaller(boolean speculates)
+    {
+        speculationChecked = true;
+        speculationPending = speculates && speculationMode == SpeculationMode.DYNAMIC;
+    }
+
+    /// Runs the task once the request is satisfied, has failed or has expired, without holding a lock. Responses that
+    /// arrive later are not kept, and [#await()] doesn't wait for replicas.
+    @Override
+    public boolean whenDecided(Runnable task)
+    {
+        if (!isFinishedOrDecided())
+        {
+            // Publish the task before re-reading state for Dekker store-load ordering.
+            onDecided = task;
+            if (!isFinishedOrDecided() || !ON_DECIDED_UPDATER.compareAndSet(this, task, null))
+                return true;
+        }
+        tryMarkFinished();
+        return false;
+    }
+
+    @Override
+    public boolean hasFailed()
+    {
+        // a response that is being stored can still satisfy an expired request
+        return !isSatisfied(awaitWritersDrained());
+    }
+
+    @Override
+    public void expire()
+    {
+        endIfDecided(true);
+    }
+
+    private void endIfDecided(boolean expired)
+    {
+        if (!expired && (onDecided == null || !isDecided(state)))
+            return;
+        if (!tryMarkFinished())
+            return;
+        Runnable task = ON_DECIDED_UPDATER.getAndSet(this, null);
+        if (task != null)
+            task.run();
+    }
+
+    private boolean isFinishedOrDecided()
+    {
+        long s = state;
+        return s < 0L || isDecided(s);
+    }
+
+    private boolean isDecided(long s)
+    {
+        if (isSatisfied(s))
+            return true;
+        // Read before dispatched, which counts the retry before this is cleared.
+        int pending = speculationPending ? 1 : 0;
+        return dispatched + pending - failed(s) < required;
+    }
+
+    /// Whether the responses of this finished request have more than what the messaging service treats as a large message.
+    boolean hasLargeResponses()
+    {
+        awaitWritersDrained();
+        long bytes = 0;
+        for (TrieReadResponse response : results)
+        {
+            if (response != null && !response.isDigestResponse())
+                bytes += ((TrieReadResponse.TrieDataResponse) response).dataSize();
+        }
+        return bytes > OutboundConnections.LARGE_MESSAGE_THRESHOLD;
     }
 
     /// Evaluates dynamic speculation before blocking for full quorum completion, so a batch of
@@ -293,8 +384,7 @@ final class TrieReadRequest
         if (speculationChecked)
             return;
         speculationChecked = true;
-        if (!isSatisfied(state) && cfs != null
-            && (speculationMode == SpeculationMode.DYNAMIC || speculationMode == SpeculationMode.LOG_INSUFFICIENT))
+        if (!isSatisfied(state))
         {
             try
             {
@@ -325,7 +415,7 @@ final class TrieReadRequest
             throw t;
         }
 
-        if (!tryMarkFinished())
+        if (!tryTakeResults())
         {
             long s = state;
             throw new ReadTimeoutException(cl, received(s), blockFor, dataReceived(s) > 0);
@@ -376,18 +466,56 @@ final class TrieReadRequest
 
     private void maybeSpeculate()
     {
+        long speculationTime = speculationTime();
+        if (speculationTime == NO_SPECULATION)
+            return;
+
+        awaitUntil(Math.min(speculationTime, deadlineNanos), speculationMode == SpeculationMode.DYNAMIC);
+        speculateIfNeeded();
+    }
+
+    private boolean waitsToSpeculate()
+    {
+        return cfs != null
+               && (speculationMode == SpeculationMode.DYNAMIC || speculationMode == SpeculationMode.LOG_INSUFFICIENT);
+    }
+
+    /// Returns when to speculate if the request isn't satisfied, or [AsyncRequest#NO_SPECULATION].
+    long speculationTime()
+    {
+        if (!waitsToSpeculate())
+            return NO_SPECULATION;
+
         long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
         long nowPrecise = MonotonicClock.Global.preciseTime.now();
         if (sampleLatencyNanos > baseCommand.getTimeout(NANOSECONDS)
             || nowPrecise + sampleLatencyNanos > requestTime.clientDeadline())
         {
-            return;
+            return NO_SPECULATION;
         }
 
-        long specDeadline = requestTime.startedAtNanos() + sampleLatencyNanos;
-        boolean dynamic = speculationMode == SpeculationMode.DYNAMIC;
-        awaitUntil(Math.min(specDeadline, deadlineNanos), dynamic);
+        return requestTime.startedAtNanos() + sampleLatencyNanos;
+    }
 
+    /// Speculates for a request that isn't decided yet (see [#leaveSpeculationToCaller]), after which its failures can be
+    /// final. Other requests of the same read may wait to speculate when this one doesn't.
+    void speculate()
+    {
+        try
+        {
+            if (waitsToSpeculate())
+                speculateIfNeeded();
+        }
+        finally
+        {
+            speculationPending = false;
+            endIfDecided(false);
+        }
+    }
+
+    private void speculateIfNeeded()
+    {
+        boolean dynamic = speculationMode == SpeculationMode.DYNAMIC;
         long s = state;
         boolean needMore = s >= 0L && !isSatisfied(s);
         boolean haveData = dataReceived(s) > 0;
@@ -414,13 +542,24 @@ final class TrieReadRequest
             return;
         }
 
-        cfs.metric.speculativeRetries.inc();
-        speculated = true;
         ReadCommand retryCmd = haveData
                                ? (extra.isTransient() ? baseCommand.copyAsTransientQuery(extra) : baseCommand.copyAsDigestQuery(extra))
                                : baseCommand;
-        int extraSlot = replicas.size();
-        replicas.add(extra);
+        // As a writer, so that a thread that finishes the request meanwhile waits for the new replica.
+        if (!beginWrite())
+            return;
+        int extraSlot;
+        try
+        {
+            extraSlot = replicas.size();
+            replicas.add(extra);
+            speculated = true;
+        }
+        finally
+        {
+            endWrite(0L);
+        }
+        cfs.metric.speculativeRetries.inc();
         dispatchSlot(extraSlot, extra, retryCmd, false);
     }
 
@@ -461,14 +600,27 @@ final class TrieReadRequest
         }
     }
 
+    /// Returns true if this call finished the request.
     private boolean tryMarkFinished()
+    {
+        return trySet(FINISHED_BIT, FINISHED_BIT);
+    }
+
+    /// Finishes the request if it isn't yet, and returns true for the one call that may take the responses.
+    private boolean tryTakeResults()
+    {
+        return trySet(TAKEN_BIT, FINISHED_BIT | TAKEN_BIT);
+    }
+
+    /// Sets the given bits unless `unlessSet` is set.
+    private boolean trySet(long unlessSet, long bits)
     {
         while (true)
         {
             long s = state;
-            if (s < 0L)
+            if ((s & unlessSet) != 0L)
                 return false;
-            if (STATE_UPDATER.compareAndSet(this, s, s | FINISHED_BIT))
+            if (STATE_UPDATER.compareAndSet(this, s, s | bits))
             {
                 Thread w = waiter;
                 if (w != null)
@@ -511,6 +663,12 @@ final class TrieReadRequest
             if (interrupted)
                 current.interrupt();
         }
+    }
+
+    /// Ends what [#beginWrite()] began, and adds the counts in `delta`.
+    private void endWrite(long delta)
+    {
+        maybeSignal(STATE_UPDATER.addAndGet(this, delta - ACTIVE_ONE));
     }
 
     private void maybeSignal(long s)
@@ -570,7 +728,16 @@ final class TrieReadRequest
 
         if (replica.isSelf())
         {
-            Runnable task = () -> executeLocalSlot(slot, cmd);
+            Runnable task = () -> {
+                try
+                {
+                    executeLocalSlot(slot, cmd);
+                }
+                finally
+                {
+                    endIfDecided(false);
+                }
+            };
             if (allowInlineLocal && verb == Verb.TRIE_READ_REQ)
                 Stage.READ.maybeExecuteImmediately(task);
             else
@@ -589,12 +756,14 @@ final class TrieReadRequest
             public void onResponse(Message<TrieReadResponse> response)
             {
                 recordSuccess(slot, response.from(), response.payload, response.header.params(), true);
+                endIfDecided(false);
             }
 
             @Override
             public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
             {
                 recordFailure(from, failureReason, null);
+                endIfDecided(false);
             }
 
             @Override
@@ -697,7 +866,7 @@ final class TrieReadRequest
         if (!beginWrite())
             return false;
 
-        long delta = -ACTIVE_ONE;
+        long delta = 0L;
         try
         {
             if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
@@ -726,8 +895,7 @@ final class TrieReadRequest
         }
         finally
         {
-            long next = STATE_UPDATER.addAndGet(this, delta);
-            maybeSignal(next);
+            endWrite(delta);
         }
     }
 
@@ -736,7 +904,7 @@ final class TrieReadRequest
         if (!beginWrite())
             return;
 
-        long delta = -ACTIVE_ONE;
+        long delta = 0L;
         try
         {
             synchronized (errorLock)
@@ -749,8 +917,7 @@ final class TrieReadRequest
         }
         finally
         {
-            long next = STATE_UPDATER.addAndGet(this, delta);
-            maybeSignal(next);
+            endWrite(delta);
         }
     }
 
@@ -759,7 +926,7 @@ final class TrieReadRequest
         if (!beginWrite())
             return;
 
-        long delta = -ACTIVE_ONE;
+        long delta = 0L;
         try
         {
             boolean hasWarnings = !params.isEmpty() && WarningContext.isSupported(params.keySet());
@@ -772,8 +939,7 @@ final class TrieReadRequest
         }
         finally
         {
-            long next = STATE_UPDATER.addAndGet(this, delta);
-            maybeSignal(next);
+            endWrite(delta);
         }
     }
 
@@ -817,7 +983,7 @@ final class TrieReadRequest
         }
     }
 
-    private static void releaseArray(TrieReadResponse[] responses)
+    static void releaseArray(TrieReadResponse[] responses)
     {
         for (int i = 0; i < responses.length; i++)
         {

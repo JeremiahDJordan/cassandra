@@ -51,10 +51,14 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.net.ResourceLimits;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -72,6 +76,7 @@ import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -900,6 +905,30 @@ public class TrieNativeProtocolReadTest extends CQLTester
         assertFalse(changedTrie.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
         assertFalse("Clustering direction change must change TRIE_ROWS resultMetadataId", trieId1.equals(changedTrie.metadata.getResultMetadataId()));
         assertTrue(changedTrie.layout.clusteringComponents.get(0).reversed);
+    }
+
+    @Test
+    public void testFailureAfterProcessingReleasesSegments() throws Throwable
+    {
+        RefCountedTrieBuffer buffer;
+        try (DataInputBuffer in = new DataInputBuffer(new byte[]{ 1 }))
+        {
+            buffer = RefCountedTrieBuffer.readPooled(in, 1);
+        }
+        ResultMessage rows = new ResultMessage.TrieRows(new ResultSet.ResultMetadata(Collections.emptyList()), null, Collections.singletonList(
+            new ResultMessage.TrieRows.Segment((byte) 0, 1, null, null, null, buffer, null)));
+        Message.Response error = ErrorMessage.fromException(new InvalidRequestException("failed"), e -> false).message;
+        AsyncRequest<ResultMessage> read = new AsyncRequest<ResultMessage>(Collections.emptyList(), 0, new ResourceLimits.Concurrent(0))
+        {
+            @Override
+            protected Object resolve()
+            {
+                return rows;
+            }
+        };
+        Future<Message.Response> response = AsyncStatements.respond(read, result -> { throw new IllegalStateException(); }, e -> error);
+        assertEquals(error, response.getNow());
+        assertEquals(0, buffer.refCount());
     }
 
     private static QueryState trieQueryState()

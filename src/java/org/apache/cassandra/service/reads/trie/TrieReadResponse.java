@@ -625,6 +625,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             return (flags & FLAG_SCHEMA_MATCHED) != 0;
         }
 
+        /// The size of the live trie and the serialized deletion summary.
+        long dataSize()
+        {
+            return liveTrieLength() + deletionSummary.serializedSize();
+        }
+
         /// Whether the live trie can have static rows.
         public boolean hasStaticRow()
         {

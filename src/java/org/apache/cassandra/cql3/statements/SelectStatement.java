@@ -495,6 +495,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         PageSize pageSize = options.getPageSize();
         TrieReadPlan.NativePlan nativePlan = planNativeRead(query, selectors, state, options, userLimit, userPerPartitionLimit, NO_OFFSET);
+        if (nativePlan != null)
+        {
+            AsyncRequest<ResultMessage<?>> request = TrieNativeReadExecutor.executeAsync(nativePlan, requestTime);
+            if (request != null)
+                return AsyncRequest.map(request, result -> result != null
+                                                           ? afterNativeRead(result, options)
+                                                           : executeRead(state, options, cl, null, query, selectors, null, null, nowInSec, userLimit, NO_OFFSET, true, requestTime, true));
+        }
+
         // a read with a row filter may be read again (see executeRead)
         if (nativePlan != null || !query.rowFilter().isEmpty())
             return ImmediateFuture.success(executeRead(state, options, cl, null, query, selectors, null, nativePlan, nowInSec, userLimit, NO_OFFSET, true, requestTime, true));
@@ -630,13 +639,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (nativePlan != null)
         {
             ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);
-            if (result instanceof ResultMessage.Rows)
-                checkReadSize(((ResultMessage.Rows) result).result, options);
             if (result != null)
-            {
-                addSensors(result, options);
-                return result;
-            }
+                return afterNativeRead(result, options);
         }
 
         if (forClient && externalQuery == null && aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING
@@ -684,6 +688,25 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
 
         return recordResponseMetrics(rows);
+    }
+
+    /**
+     * Checks the size of a result encoded from the responses of trie reads, and adds the sensors of the request to it.
+     */
+    private ResultMessage<?> afterNativeRead(ResultMessage<?> result, QueryOptions options)
+    {
+        try
+        {
+            if (result instanceof ResultMessage.Rows)
+                checkReadSize(((ResultMessage.Rows) result).result, options);
+            addSensors(result, options);
+            return result;
+        }
+        catch (Throwable t)
+        {
+            result.release();
+            throw t;
+        }
     }
 
     private ResultMessage.Rows recordResponseMetrics(ResultMessage.Rows rows)

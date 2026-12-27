@@ -437,17 +437,18 @@ New features
       2 GiB there. Others, such as those of tables with other indexes or counters or with inputs in another format, use
       the iterators and follow `crc_check_chance`.
     - With `native_transport_async_read_completion_enabled` and `native_transport_async_write_completion_enabled` (both
-      default `false`), a native protocol read of one partition or a write without conditions doesn't hold a native
-      transport request thread while it waits for replicas. `native_transport_max_concurrent_async_reads` (default 128
-      per available processor) and `native_transport_max_concurrent_async_writes` (default 32 per available processor)
-      bound the partitions and mutations that such requests wait for, and requests above them wait on a request thread
-      as before. `native_transport_max_threads` and the request thread metrics then don't show how many requests are in
-      progress. The gauges `AsyncReadsInFlight` and `AsyncWritesInFlight` have the numbers of these partitions and
-      mutations, and the counters `AsyncReadsOverLimit` and `AsyncWritesOverLimit` those of the requests that waited on
-      a request thread because of the bounds. See cassandra.yaml for the requests that aren't affected, among them reads
-      on the trie read path. The callbacks of a `QueryInfoTracker` then run on the threads that receive replica
-      responses, so they must not block. The coordinator read latency then includes the time that a read waits for a
-      request thread to make a large result or to repair it.
+      default `false`), a native protocol read of one partition, or of several with `IN` on the trie read path, or a
+      write without conditions doesn't hold a native transport request thread while it waits for replicas.
+      `native_transport_max_concurrent_async_reads` (default 128 per available processor) and
+      `native_transport_max_concurrent_async_writes` (default 32 per available processor) bound the partitions and
+      mutations that such requests wait for, and requests above them wait on a request thread as before.
+      `native_transport_max_threads` and the request thread metrics then don't show how many requests are in progress.
+      The gauges `AsyncReadsInFlight` and `AsyncWritesInFlight` have the numbers of these partitions and mutations, and
+      the counters `AsyncReadsOverLimit` and `AsyncWritesOverLimit` those of the requests that waited on a request
+      thread because of the bounds. See cassandra.yaml for the requests that aren't affected. The callbacks of a
+      `QueryInfoTracker` then run on the threads that receive replica responses, so they must not block. The coordinator
+      read latency then includes the time that a read waits for a request thread to make a large result, to repair it,
+      or to combine several partitions.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived

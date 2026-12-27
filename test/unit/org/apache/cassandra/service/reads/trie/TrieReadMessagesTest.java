@@ -550,7 +550,7 @@ public class TrieReadMessagesTest
         acc.add(null, c2, c2.length, liveCell(101L, ByteBuffer.wrap(v2)));
     }
 
-    private static TrieReadResponse roundTrip(TrieReadResponse rsp, int version) throws IOException
+    static TrieReadResponse roundTrip(TrieReadResponse rsp, int version) throws IOException
     {
         byte[] bytes;
         try (DataOutputBuffer out = new DataOutputBuffer())
@@ -565,7 +565,7 @@ public class TrieReadMessagesTest
         }
     }
 
-    private static byte[] partitionMarkerTrie()
+    static byte[] partitionMarkerTrie()
     {
         try (DataOutputBuffer out = new DataOutputBuffer();
              ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, (o, v) -> o.writeByte(TrieTableSerDe.TYPE_PARTITION_MARKER)))
