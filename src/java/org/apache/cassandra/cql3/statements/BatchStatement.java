@@ -73,6 +73,7 @@ import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -81,6 +82,8 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static java.util.function.Predicate.isEqual;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
@@ -455,9 +458,59 @@ public class BatchStatement implements CQLStatement
 
     public ResultMessage execute(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        long timestamp = options.getTimestamp(queryState);
-        long nowInSeconds = options.getNowInSeconds(queryState);
+        validateExecution(queryState, options);
 
+        ResultMessage<?> result;
+        if (hasConditions)
+            result = executeWithConditions(options, queryState, requestTime);
+        else
+        {
+            if (updatesVirtualTables)
+                executeInternalWithoutCondition(queryState, options, requestTime);
+            else
+                executeWithoutConditions(getMutations(queryState, options, requestTime), queryState.getClientState(), options.getConsistency(), requestTime);
+            result = new ResultMessage.Void();
+        }
+
+        return addSensors(result, options);
+    }
+
+    @Override
+    public Future<ResultMessage> executeAsync(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        return executeAsync(queryState, BatchQueryOptions.withoutPerStatementVariables(options), requestTime);
+    }
+
+    /**
+     * As {@link #execute(QueryState, BatchQueryOptions, Dispatcher.RequestTime)}, but the returned future may be an
+     * {@link AsyncRequest} that the caller has to start.
+     */
+    public Future<ResultMessage> executeAsync(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        if (hasConditions || updatesVirtualTables)
+            return ImmediateFuture.success(execute(queryState, options, requestTime));
+
+        validateExecution(queryState, options);
+        ClientState clientState = queryState.getClientState();
+        List<? extends IMutation> mutations = getMutations(queryState, options, requestTime);
+        if (mutations.isEmpty())
+            return ImmediateFuture.success(addSensors(new ResultMessage.Void(), options));
+
+        beforeWrite(mutations, clientState);
+        return AsyncRequest.map(StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), isAtomic(mutations), requestTime, clientState),
+                                ignored -> {
+                                    ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+                                    return addSensors(new ResultMessage.Void(), options);
+                                });
+    }
+
+    private List<? extends IMutation> getMutations(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        return getMutations(queryState.getClientState(), options, false, options.getTimestamp(queryState), options.getNowInSeconds(queryState), requestTime, recordsRows());
+    }
+
+    private void validateExecution(QueryState queryState, BatchQueryOptions options)
+    {
         ConsistencyLevel cl = options.getConsistency();
         if (cl == null)
             throw new InvalidRequestException("Invalid empty consistency level");
@@ -475,20 +528,10 @@ public class BatchStatement implements CQLStatement
             statement.validateConsistency(cl, clientState);
             statement.validateDiskUsage(options.forStatement(i), clientState);
         }
+    }
 
-        ResultMessage<?> result;
-        if (hasConditions)
-            result = executeWithConditions(options, queryState, requestTime);
-        else
-        {
-            if (updatesVirtualTables)
-                executeInternalWithoutCondition(queryState, options, requestTime);
-            else
-                executeWithoutConditions(getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, recordsRows()),
-                                         clientState, options.getConsistency(), requestTime);
-            result = new ResultMessage.Void();
-        }
-
+    private ResultMessage<?> addSensors(ResultMessage<?> result, BatchQueryOptions options)
+    {
         Map<TableId, TableMetadata> tableMetadataById = statements.stream()
                                                                   .map(ModificationStatement::metadata)
                                                                   .collect(Collectors.toMap(metadata -> metadata.id, Function.identity(), (existing, replacement) -> existing));
@@ -528,14 +571,22 @@ public class BatchStatement implements CQLStatement
         if (mutations.isEmpty())
             return;
 
+        beforeWrite(mutations, clientState);
+        StorageProxy.mutateWithTriggers(mutations, cl, isAtomic(mutations), requestTime, clientState);
+        ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+    }
+
+    private void beforeWrite(List<? extends IMutation> mutations, ClientState clientState)
+    {
         verifyBatchSize(mutations, clientState);
         verifyBatchType(mutations, clientState);
 
         updatePerBatchMetrics(mutations);
+    }
 
-        boolean mutateAtomic = (isLogged() && mutations.size() > 1);
-        StorageProxy.mutateWithTriggers(mutations, cl, mutateAtomic, requestTime, clientState);
-        ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+    private boolean isAtomic(List<? extends IMutation> mutations)
+    {
+        return isLogged() && mutations.size() > 1;
     }
 
     private void updatePerBatchMetrics(Collection<? extends IMutation> mutations)

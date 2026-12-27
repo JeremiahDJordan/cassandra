@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.StringJoiner;
 import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.HashMultiset;
 import com.google.common.collect.Iterables;
@@ -108,6 +109,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -122,6 +124,8 @@ import org.apache.cassandra.triggers.TriggerExecutor;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNull;
@@ -582,15 +586,49 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     public ResultMessage execute(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     throws RequestExecutionException, RequestValidationException
     {
+        validateConsistencyLevels(queryState, options);
+
+        return afterExecute(hasConditions()
+                            ? executeWithCondition(queryState, options, requestTime)
+                            : executeWithoutCondition(queryState, options, requestTime), options);
+    }
+
+    /**
+     * As {@link #execute}, but the returned future may be an {@link AsyncRequest} that the caller has to start.
+     */
+    @Override
+    public Future<ResultMessage> executeAsync(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        if (hasConditions() || isVirtual())
+            return ImmediateFuture.success(execute(queryState, options, requestTime));
+
+        validateConsistencyLevels(queryState, options);
+        List<? extends IMutation> mutations = getMutationsWithoutCondition(queryState, options, requestTime);
+        if (mutations.isEmpty())
+            return ImmediateFuture.success(afterExecute(null, options));
+
+        return AsyncRequest.map(StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), false, requestTime, queryState.getClientState()),
+                                ignored -> {
+                                    recordWriteMetrics(mutations);
+                                    return afterExecute(null, options);
+                                });
+    }
+
+    /**
+     * Returns the response to the client, given the result of the write, which is {@code null} for one without conditions.
+     */
+    protected ResultMessage afterExecute(@Nullable ResultMessage result, QueryOptions options)
+    {
+        return result == null ? new ResultMessage.Void() : result;
+    }
+
+    private void validateConsistencyLevels(QueryState queryState, QueryOptions options)
+    {
         if (options.getConsistency() == null)
             throw new InvalidRequestException("Invalid empty consistency level");
 
         Guardrails.writeConsistencyLevels.guard(EnumSet.of(options.getConsistency(), options.getSerialConsistency(queryState)),
                                                 queryState.getClientState());
-
-        return hasConditions()
-             ? executeWithCondition(queryState, options, requestTime)
-             : executeWithoutCondition(queryState, options, requestTime);
     }
 
     private ResultMessage executeWithoutCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
@@ -599,29 +637,36 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         if (isVirtual())
             return executeInternalWithoutCondition(queryState, options, requestTime);
 
-        ConsistencyLevel cl = options.getConsistency();
-        validateConsistency(cl, queryState.getClientState());
+        List<? extends IMutation> mutations = getMutationsWithoutCondition(queryState, options, requestTime);
+        if (!mutations.isEmpty())
+        {
+            StorageProxy.mutateWithTriggers(mutations, options.getConsistency(), false, requestTime, queryState.getClientState());
+            recordWriteMetrics(mutations);
+        }
+
+        return null;
+    }
+
+    private List<? extends IMutation> getMutationsWithoutCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        validateConsistency(options.getConsistency(), queryState.getClientState());
 
         validateDiskUsage(options, queryState.getClientState());
         validateTimestamp(queryState, options);
 
-        List<? extends IMutation> mutations =
-            getMutations(queryState.getClientState(),
-                         options,
-                         false,
-                         options.getTimestamp(queryState),
-                         options.getNowInSeconds(queryState),
-                         requestTime,
-                         recordsRows());
-        if (!mutations.isEmpty())
-        {
-            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, queryState.getClientState());
+        return getMutations(queryState.getClientState(),
+                            options,
+                            false,
+                            options.getTimestamp(queryState),
+                            options.getNowInSeconds(queryState),
+                            requestTime,
+                            recordsRows());
+    }
 
-            if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
-                ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
-        }
-
-        return null;
+    private void recordWriteMetrics(List<? extends IMutation> mutations)
+    {
+        if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
+            ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
     }
 
     public void validateConsistency(ConsistencyLevel cl, ClientState clientState)

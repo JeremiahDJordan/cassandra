@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3.statements;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
@@ -55,8 +56,6 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.Type;
-import org.apache.cassandra.service.QueryState;
-import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
@@ -135,12 +134,9 @@ public class UpdateStatement extends ModificationStatement
     }
 
     @Override
-    public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    protected ResultMessage afterExecute(@Nullable ResultMessage writeResult, QueryOptions options)
     {
-        ResultMessage result = super.execute(state, options, requestTime);
-
-        if (result == null)
-            result = new ResultMessage.Void();
+        ResultMessage result = super.afterExecute(writeResult, options);
 
         RequestSensors sensors = RequestTracker.instance.get();
         Context context = Context.from(this.metadata());

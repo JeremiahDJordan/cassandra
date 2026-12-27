@@ -278,6 +278,14 @@ public class BatchMessage extends Message.Request
                                                    }
                                                });
             }
+            else if (AsyncStatements.executesAsync(handler, batch, traceRequest))
+            {
+                // no query listener is registered, so there is no success to notify
+                List<QueryHandler.Prepared> finalPrepared = prepared;
+                return AsyncStatements.respond(((QueryProcessor) handler).processBatchAsync(batch, state, batchOptions, getCustomPayload(), requestTime),
+                                               response -> response,
+                                               e -> handleException(state, finalPrepared, e));
+            }
             else
                 return ImmediateFuture.success(handleRequest(state, requestTime, handler, batch, batchOptions, queries, statements, prepared, requestStartMillisTime));
         }

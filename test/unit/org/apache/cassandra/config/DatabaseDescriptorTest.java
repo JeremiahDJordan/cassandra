@@ -51,6 +51,7 @@ import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
+import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
 import org.mockito.MockedStatic;
 import org.apache.cassandra.io.util.File;
@@ -637,11 +638,18 @@ public class DatabaseDescriptorTest
         conf.native_transport_max_concurrent_async_reads = 0;
         DatabaseDescriptor.applyAsyncCompletionLimits(conf);
         assertThat(conf.native_transport_max_concurrent_async_reads).isZero();
+        assertThat(conf.native_transport_max_concurrent_async_writes).isEqualTo(32 * FBUtilities.getAvailableProcessors());
 
         conf.native_transport_max_concurrent_async_reads = -1;
         assertThatThrownBy(() -> DatabaseDescriptor.applyAsyncCompletionLimits(conf))
             .isInstanceOf(ConfigurationException.class)
             .hasMessageContaining("native_transport_max_concurrent_async_reads must not be negative");
+
+        conf.native_transport_max_concurrent_async_reads = 0;
+        conf.native_transport_max_concurrent_async_writes = -1;
+        assertThatThrownBy(() -> DatabaseDescriptor.applyAsyncCompletionLimits(conf))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("native_transport_max_concurrent_async_writes must not be negative");
     }
 
     @Test

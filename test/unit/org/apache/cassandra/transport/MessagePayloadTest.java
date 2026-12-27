@@ -228,7 +228,9 @@ public class MessagePayloadTest extends CQLTester
         // a custom query handler still gets all requests
         Config config = DatabaseDescriptor.getRawConfig();
         boolean asyncReads = config.native_transport_async_read_completion_enabled;
+        boolean asyncWrites = config.native_transport_async_write_completion_enabled;
         config.native_transport_async_read_completion_enabled = true;
+        config.native_transport_async_write_completion_enabled = true;
         try
         {
             testMessagePayload();
@@ -236,6 +238,7 @@ public class MessagePayloadTest extends CQLTester
         finally
         {
             config.native_transport_async_read_completion_enabled = asyncReads;
+            config.native_transport_async_write_completion_enabled = asyncWrites;
         }
     }
 

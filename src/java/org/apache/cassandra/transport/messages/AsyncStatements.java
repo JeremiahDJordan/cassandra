@@ -23,6 +23,8 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryEvents;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.BatchStatement;
+import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.transport.Message;
@@ -44,7 +46,10 @@ final class AsyncStatements
     {
         if (traceRequest || handler.getClass() != QueryProcessor.class || QueryEvents.instance.hasListeners())
             return false;
-        return statement instanceof SelectStatement && DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled();
+        if (statement instanceof SelectStatement)
+            return DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled();
+        return (statement instanceof ModificationStatement || statement instanceof BatchStatement)
+               && DatabaseDescriptor.getNativeTransportAsyncWriteCompletionEnabled();
     }
 
     /**

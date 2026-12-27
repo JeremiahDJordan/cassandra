@@ -1223,6 +1223,10 @@ public class DatabaseDescriptor
             config.native_transport_max_concurrent_async_reads = 128 * FBUtilities.getAvailableProcessors();
         else if (config.native_transport_max_concurrent_async_reads < 0)
             throw new ConfigurationException("native_transport_max_concurrent_async_reads must not be negative, but was " + config.native_transport_max_concurrent_async_reads, false);
+        if (config.native_transport_max_concurrent_async_writes == null)
+            config.native_transport_max_concurrent_async_writes = 32 * FBUtilities.getAvailableProcessors();
+        else if (config.native_transport_max_concurrent_async_writes < 0)
+            throw new ConfigurationException("native_transport_max_concurrent_async_writes must not be negative, but was " + config.native_transport_max_concurrent_async_writes, false);
     }
 
     @VisibleForTesting
@@ -3760,6 +3764,16 @@ public class DatabaseDescriptor
     public static int getNativeTransportMaxConcurrentAsyncReads()
     {
         return conf.native_transport_max_concurrent_async_reads;
+    }
+
+    public static boolean getNativeTransportAsyncWriteCompletionEnabled()
+    {
+        return conf.native_transport_async_write_completion_enabled;
+    }
+
+    public static int getNativeTransportMaxConcurrentAsyncWrites()
+    {
+        return conf.native_transport_max_concurrent_async_writes;
     }
 
     public static int getCommitLogSyncPeriod()
