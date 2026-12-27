@@ -18,6 +18,7 @@
 package org.apache.cassandra.service.accord;
 
 import java.nio.file.Files;
+import java.util.EnumSet;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.assertj.core.api.SoftAssertions;
@@ -31,9 +32,11 @@ import accord.local.Cleanup;
 import accord.local.Command;
 import accord.local.DurableBefore;
 import accord.local.RedundantBefore;
+import accord.local.RedundantStatus.SomeStatus;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
 import accord.primitives.SaveStatus;
+import accord.primitives.Status;
 import accord.primitives.Timestamp;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
@@ -51,11 +54,17 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.execution.SaferCommand;
 import org.apache.cassandra.service.accord.journal.AccordJournal;
 import org.apache.cassandra.service.accord.journal.CommandChanges;
+import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.utils.AccordGenerators;
 import org.apache.cassandra.utils.AccordGenerators.CommandBuilder;
 
 import static accord.local.Cleanup.Input.FULL;
+import static accord.local.Cleanup.Input.FULL_UNSAFE;
+import static accord.local.Cleanup.Input.PARTIAL;
 import static accord.local.RedundantStatus.SomeStatus.GC_BEFORE_AND_LOCALLY_DURABLE;
+import static accord.local.RedundantStatus.SomeStatus.LOG_INCOMPLETE_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.LOG_UNAVAILABLE_ONLY;
+import static accord.local.RedundantStatus.SomeStatus.SHARD_APPLIED_ONLY;
 import static accord.primitives.Routable.Domain.Range;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.utils.Property.qt;
@@ -151,6 +160,47 @@ public class AccordExpungeTest
                 journal.closeCurrentSegmentForTestingIfNonEmpty();
                 loadAndValidate(before, journal, rb, db);
             });
+        }
+        finally
+        {
+            journal.stop();
+        }
+    }
+
+    /**
+     * The decision may have been lost with the journal. Compaction can store that the record is to be truncated, but the
+     * record must not be loaded as decided then.
+     */
+    @Test
+    public void undecidedIsNotLoadedAsDecidedAfterRebuildAndCompaction()
+    {
+        AccordJournal journal = newJournal();
+        try
+        {
+            journal.start(null);
+            Gen<SaveStatus> undecided = Gens.enums().all(SaveStatus.class).filter(status -> status.hasBeen(Status.PreAccepted) && !status.hasBeen(Status.PreCommitted));
+            EnumSet<Cleanup> compacted = EnumSet.noneOf(Cleanup.class);
+            qt().forAll(commands().map((rs, b) -> b.build(undecided.next(rs))).filter(c -> c.participants.hasFullRoute() && !c.participants.touches().isEmpty()))
+                .check(before -> {
+                    journal.saveCommand(COMMAND_STORE_ID, new Journal.CommandUpdate(null, before), null);
+                    Ranges ranges = before.participants.touches().toRanges();
+                    TxnId bound = gcBoundStrictlyAfter(before);
+                    for (SomeStatus fault : new SomeStatus[] { LOG_INCOMPLETE_ONLY, LOG_UNAVAILABLE_ONLY })
+                    {
+                        for (SomeStatus applied : new SomeStatus[] { SHARD_APPLIED_ONLY, GC_BEFORE_AND_LOCALLY_DURABLE })
+                        {
+                            RedundantBefore rb = RedundantBefore.merge(RedundantBefore.create(ranges, bound, applied), RedundantBefore.create(ranges, bound, fault));
+                            CommandChanges builder = journal.debugCommand(COMMAND_STORE_ID, before.txnId()).get(0).builder;
+                            compacted.add(builder.maybeCleanup(false, PARTIAL, rb, DurableBefore.EMPTY));
+
+                            CommandChanges loading = new CommandChanges(before.txnId());
+                            loading.deserializeNext(builder.asByteBuffer(Version.LATEST), Version.LATEST);
+                            loading.maybeCleanup(true, FULL_UNSAFE, rb, DurableBefore.EMPTY);
+                            Assert.assertEquals(SaveStatus.Vestigial, loading.construct(rb).saveStatus());
+                        }
+                    }
+                });
+            Assert.assertTrue(compacted.toString(), compacted.contains(Cleanup.TRUNCATE_WITH_OUTCOME));
         }
         finally
         {
