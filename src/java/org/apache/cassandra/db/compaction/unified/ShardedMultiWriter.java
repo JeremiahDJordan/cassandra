@@ -40,6 +40,7 @@ import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
@@ -160,17 +161,13 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     @Override
     public void appendTrie(TrieBackedPartition partition)
     {
-        SSTableWriter writer = writerFor(partition.partitionKey());
-        // An index created since the first writer was opened may need the rows of this shard.
-        if (writer.supportsTrieWrite())
-        {
-            writer.appendTrie(partition);
-            return;
-        }
-        try (UnfilteredRowIterator rows = partition.unfilteredIterator())
-        {
-            writer.append(rows);
-        }
+        writerFor(partition.partitionKey()).appendTrie(partition);
+    }
+
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        writerFor(frame.partition().partitionKey()).appendFrame(frame);
     }
 
     private SSTableWriter writerFor(DecoratedKey key)
@@ -200,12 +197,21 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     public Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler storageHandler)
     {
         List<SSTableReader> sstables = new ArrayList<>(writers.length);
-        for (SSTableWriter writer : writers)
-            if (writer != null)
+        for (int i = 0; i < writers.length; i++)
+        {
+            SSTableWriter writer = writers[i];
+            if (writer == null)
+                continue;
+            if (writer.getFilePointer() == 0)
             {
-                boundaries.applyTokenSpaceCoverage(writer);
-                sstables.add(writer.finish(openResult, storageHandler));
+                // It was only given partitions that nothing is written of.
+                writers[i] = null;
+                Throwables.maybeFail(writer.abort(Throwables.perform((Throwable) null, () -> lifecycleNewTracker.untrackNew(writer))));
+                continue;
             }
+            boundaries.applyTokenSpaceCoverage(writer);
+            sstables.add(writer.finish(openResult, storageHandler));
+        }
         return sstables;
     }
 

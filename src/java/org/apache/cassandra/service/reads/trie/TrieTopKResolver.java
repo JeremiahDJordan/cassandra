@@ -451,6 +451,7 @@ public final class TrieTopKResolver
         int rowCount = 0;
         float[] scores = rsp.hasRowScores() ? new float[paths.length] : null;
         boolean hasStaticRow = false;
+        long dataSize = 0;
         if (paths.length > 0 && rsp.rowCount > 0)
         {
             int size = (int) Math.min(rsp.liveTrieLength(), 256 + 2L * rsp.liveTrieLength() * paths.length / rsp.rowCount);
@@ -480,6 +481,7 @@ public final class TrieTopKResolver
                         }
                         ++rowCount;
                         walk.copyRow(writer);
+                        dataSize += walk.readDataSize(rsp.columnsByIndex());
                     }
                     else if (walk.isInPartitionOf(paths[next]))
                     {
@@ -492,6 +494,8 @@ public final class TrieTopKResolver
                         {
                             walk.copyRow(writer);
                             hasStaticRow = true;
+                            if (c == 0)
+                                dataSize += walk.readDataSize(rsp.columnsByIndex());
                         }
                     }
                     else if (walk.isPartition() && (scores == null || hasOneRowPerPartition()))
@@ -513,7 +517,7 @@ public final class TrieTopKResolver
         return rsp.toBuilder()
                   .flags(hasStaticRow ? flags | TrieReadResponse.FLAG_HAS_STATIC_ROW : flags)
                   .rowCount(rowCount)
-                  .logicalLiveDataSize(rsp.rowCount == 0 ? 0 : rsp.logicalLiveDataSize * rowCount / rsp.rowCount)
+                  .logicalLiveDataSize(dataSize)
                   .lastRow(null, null)
                   .truncatedPartitions(Collections.emptyList())
                   .liveTrie(liveTrie, root)

@@ -49,6 +49,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieWriteEncoder;
 import org.apache.cassandra.dsecompat.Dse51Fixtures;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
@@ -719,8 +720,8 @@ public class DseBatchlogReplayTest extends CQLTester
             Mutation.serializer.serialize(decoded, out, MessagingService.current_version);
             byte[] bytes = out.toByteArray();
             assertEquals("partition updates of a fixture mutation", 1, bytes[0]);
-            ByteBuffer.wrap(bytes, 1, 16).putLong(tableId.getMostSignificantBits())
-                                         .putLong(tableId.getLeastSignificantBits());
+            ByteBuffer.wrap(bytes, TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET, 16).putLong(tableId.getMostSignificantBits())
+                                                                          .putLong(tableId.getLeastSignificantBits());
             try (DataInputBuffer in = new DataInputBuffer(bytes))
             {
                 return Mutation.serializer.deserialize(in, MessagingService.current_version);

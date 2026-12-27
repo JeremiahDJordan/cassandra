@@ -17,8 +17,12 @@
 package org.apache.cassandra.db.compaction.unified;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 
+import com.google.common.collect.Iterables;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -27,7 +31,16 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.commitlog.IntervalSet;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.ShardManager;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
 
@@ -35,6 +48,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.INITIAL_TO
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_L0_SHARDS_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 @RunWith(Parameterized.class)
 public class ShardedMultiWriterTest extends CQLTester
@@ -92,6 +106,40 @@ public class ShardedMultiWriterTest extends CQLTester
 
         // there should be only 3 shards if there is minSSTableSize * 3 data
         testShardedCompactionWriter(numShards, totSizeBytes, 3);
+    }
+
+    /// There is no sstable for a shard with only partitions that nothing is written of.
+    @Test
+    public void testShardWithoutData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " +
+                    "{'class':'UnifiedCompactionStrategy', 'base_shard_count' : '4', 'min_sstable_size' : '0B'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.metric.flushSizeOnDisk().update(100L << 20); // for several shards
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int k = 0; k < 1000; k++)
+            keys.add(cfs.decorateKey(Int32Type.instance.decompose(k)));
+        Collections.sort(keys);
+
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata))
+        {
+            SerializationHeader header = new SerializationHeader(false, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS);
+            SSTableMultiWriter writer = cfs.createSSTableMultiWriter(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                                                                     keys.size(), 0, null, false, IntervalSet.empty(), 0, header, txn);
+            assertTrue(writer instanceof ShardedMultiWriter);
+            for (int i = 0; i < keys.size(); i++)
+            {
+                PartitionUpdate.SimpleBuilder update = PartitionUpdate.simpleBuilder(cfs.metadata(), keys.get(i));
+                if (i == 0)
+                    update.row().add("v", 1);
+                writer.append(update.build().unfilteredIterator());
+            }
+            assertEquals(2, writer.getSegmentCount());
+            SSTableReader sstable = Iterables.getOnlyElement(writer.finish(true, cfs.getStorageHandler()));
+            assertEquals(keys.get(0), sstable.getFirst());
+            assertEquals(keys.get(0), sstable.getLast());
+            sstable.selfRef().release();
+        }
     }
 
     private void testShardedCompactionWriter(int numShards, long totSizeBytes, int numOutputSSTables) throws Throwable

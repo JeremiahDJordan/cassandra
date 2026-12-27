@@ -307,6 +307,52 @@ public class TrieTableLayoutTest extends CQLTester
         }
     }
 
+    /// A partition of another node, which has a column that was added after the writer was made.
+    @Test
+    public void testFrameWithOtherColumnNumbers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, b text, d text) WITH compression = {'enabled': false}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        File dir = new File(Files.createTempDirectory("trietable-frame-"));
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+        {
+            TrieTableWriter writer = newWriter(cfs, dir, txn);
+            // The added column sorts before the existing ones.
+            execute("ALTER TABLE %s ADD a text");
+            execute("INSERT INTO %s (pk, b, d) VALUES (1, 'b', 'd')");
+            flush();
+            TrieTableReader source = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+            long root;
+            try (TrieTablePartitions partitions = source.partitions(null, false))
+            {
+                assertTrue(partitions.advance());
+                root = partitions.root();
+            }
+            ByteBuffer data = ByteBuffer.wrap(Files.readAllBytes(source.getDataFile().toPath()), 0, (int) root);
+            TableMetadata after = cfs.metadata();
+            writer.appendFrame(new TrieTablePartitionFrame.Reader(after, source.header, source.descriptor.version,
+                                                                  source.footer().staticIndexes, source.footer().regularIndexes).read(data));
+            SSTableReader reader = writer.finish(true, null);
+            txn.finish();
+            try (UnfilteredRowIterator it = reader.rowIterator(source.getFirst(), Slices.ALL, ColumnFilter.all(after), false, SSTableReadsListener.NOOP_LISTENER))
+            {
+                Row row = (Row) it.next();
+                assertNull(row.getCell(after.getColumn(ByteBufferUtil.bytes("a"))));
+                assertEquals("b", value(row.getCell(after.getColumn(ByteBufferUtil.bytes("b")))));
+                assertEquals("d", value(row.getCell(after.getColumn(ByteBufferUtil.bytes("d")))));
+            }
+            finally
+            {
+                reader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
     private static UnfilteredRowIterator partition(TableMetadata metadata, DecoratedKey key)
     {
         int pk = Int32Type.instance.compose(key.getKey());

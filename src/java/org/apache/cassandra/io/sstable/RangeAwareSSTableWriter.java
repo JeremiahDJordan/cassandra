@@ -30,10 +30,12 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
@@ -110,6 +112,20 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
     {
         maybeSwitchWriter(partition.partitionKey());
         currentWriter.append(partition);
+    }
+
+    @Override
+    public void appendTrie(TrieBackedPartition partition)
+    {
+        maybeSwitchWriter(partition.partitionKey());
+        currentWriter.appendTrie(partition);
+    }
+
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        maybeSwitchWriter(frame.partition().partitionKey());
+        currentWriter.appendFrame(frame);
     }
 
     @Override

@@ -80,14 +80,21 @@ public final class TrieWriteEncoder
     {
     }
 
-    /// Where the update starts in [TriePartitionUpdate#serializedAsMutation], after the count of updates.
-    public static final int SERIALIZED_UPDATE_OFFSET = TypeSizes.sizeofUnsignedVInt(1);
+    /// Where the update starts in the serialization of a mutation of a single update, after the count of updates and the length
+    /// of the update as an int (see `Mutation.MutationSerializer`).
+    public static final int SERIALIZED_UPDATE_OFFSET = TypeSizes.sizeofUnsignedVInt(1) + TypeSizes.INT_SIZE;
 
     /// Whether a serialization of a mutation of a single update at the given version can be taken from
     /// [TriePartitionUpdate#serializedAsMutation].
     public static boolean hasEncoding(int version)
     {
         return version == MessagingService.VERSION_DS_21 || version == MessagingService.VERSION_DS_23;
+    }
+
+    /// Sets the length of the update in `mutation`, the serialization of one of a single update.
+    public static void setLengthOfSingleUpdate(ByteBuffer mutation)
+    {
+        mutation.putInt(TypeSizes.sizeofUnsignedVInt(1), mutation.limit() - SERIALIZED_UPDATE_OFFSET);
     }
 
     /// The serialization of a mutation of only the given update at the given version, if the update was built with
@@ -497,6 +504,7 @@ public final class TrieWriteEncoder
                 ByteBuffer trieStart = ByteBuffer.wrap(serialized, headerLength, serialized.length - headerLength);
                 VIntCoding.writeUnsignedVInt32(trieLength, trieStart);
                 written.get(serialized, trieStart.position(), trieLength);
+                setLengthOfSingleUpdate(ByteBuffer.wrap(serialized));
             }
             catch (IOException e)
             {
@@ -583,10 +591,11 @@ public final class TrieWriteEncoder
 
         /// Writes the serialization of a mutation of only this update, as `Mutation.MutationSerializer` gives it, with
         /// the update as [PartitionUpdate.PartitionUpdateSerializer] and [TriePartitionUpdateSerializer] write it, up to
-        /// the length of its trie.
+        /// the length of its trie, and without that of the update.
         private void serializeHeader(int rowCount, int dataSize, SerializationHeader header, DataOutputPlus out) throws IOException
         {
             out.writeUnsignedVInt32(1);
+            out.writeInt(0);
             metadata.id.serialize(out);
             out.writeByte(1);
             ByteBufferUtil.writeWithVIntLength(key.getKey(), out);

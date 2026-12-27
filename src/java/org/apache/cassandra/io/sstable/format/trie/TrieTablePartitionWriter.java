@@ -178,6 +178,12 @@ final class TrieTablePartitionWriter implements AutoCloseable
         this.live = new ForwardOnDiskTrieWriter<>(out, contentSerializer);
     }
 
+    void setColumns(TableMetadata metadata, ColumnsByIndex columns)
+    {
+        this.metadata = metadata;
+        this.columns = columns;
+    }
+
     /// Called before the content of a partition is added that a compaction has merged.
     void startCompactedPartition()
     {
@@ -602,7 +608,10 @@ final class TrieTablePartitionWriter implements AutoCloseable
                         System.arraycopy(path.keyBytes, 0, pathBuffer, prefixLength, path.keyPos);
                         entryPath = pathBuffer;
                     }
-                    if (content instanceof PackedCells)
+                    // Without cells, the ones of the column can be below its node.
+                    if (content instanceof PackedCells && ((PackedCells) content).count() == 0)
+                        startColumn(entryPath, length, ((PackedCells) content).deletion());
+                    else if (content instanceof PackedCells)
                         addPackedCells(entryPath, length, (PackedCells) content);
                     else
                         addLiveEntry(entryPath, length, content);
@@ -613,13 +622,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
             }
         }
         completeRow();
-    }
-
-    /// Sets the table and the columns that the paths given from now on are of.
-    void setColumns(TableMetadata metadata, ColumnsByIndex columns)
-    {
-        this.metadata = metadata;
-        this.columns = columns;
     }
 
     /// Adds deletions to the deletion branch of the partition.

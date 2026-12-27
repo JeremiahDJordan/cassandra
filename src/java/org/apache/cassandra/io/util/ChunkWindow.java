@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.io.util;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
@@ -156,6 +157,27 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
                 evicted.release();
         }
         return chunk;
+    }
+
+    /// Writes the data from `start` to `end` to `out`, which is the only one that can throw the exception.
+    public void copyTo(long start, long end, DataOutputPlus out) throws IOException
+    {
+        for (long position = start; position < end; )
+        {
+            BufferHolder chunk = rebuffer(position);
+            try
+            {
+                ByteBuffer buffer = chunk.buffer();
+                buffer.position((int) (position - chunk.offset()));
+                buffer.limit((int) Math.min(buffer.limit(), end - chunk.offset()));
+                position += buffer.remaining();
+                out.write(buffer);
+            }
+            finally
+            {
+                chunk.release();
+            }
+        }
     }
 
     @Override

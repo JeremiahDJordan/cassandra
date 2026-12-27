@@ -409,7 +409,8 @@ New features
       refused, and so is selecting `trie` while `cassandra.sai.latest.version` is `aa`. Nodes in a storage compatibility
       mode other than `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
       `storage_compatibility_mode: NONE`. A node that writes `trie` SSTables writes the partitions it receives from
-      peers that do not send whole `trie` SSTables in the `trie` format as well. Scrub finds the partitions of a `trie`
+      peers that do not send whole `trie` SSTables in the `trie` format as well. If only some ranges of a `trie` SSTable
+      are streamed, its partitions are sent as they are, unless they take more than 4 MiB. Scrub finds the partitions of a `trie`
       SSTable from `Data.db` alone and skips those that are damaged or whose key is not after the previous
       partition's. The offline scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is missing
       or cannot be read, on which the other offline tools fail. If the footer of `Partitions.db` cannot be read, the

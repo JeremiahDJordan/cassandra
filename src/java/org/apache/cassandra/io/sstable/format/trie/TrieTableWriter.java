@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -26,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -35,6 +35,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Ints;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -65,7 +67,9 @@ import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
@@ -99,17 +103,13 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
-import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.RandomAccessReader;
-import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SequentialWriter;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -146,7 +146,7 @@ import static org.apache.cassandra.io.util.FileHandle.Builder.NO_LENGTH_OVERRIDE
 /// holds the rows of a small partition until then, and reads the ones of a larger partition back.
 ///
 /// The writer uses the table metadata as it is when the writer is created for all it writes, as it numbers the
-/// columns in the footer with it.
+/// columns in the footer with it. Only a trie whose columns have other numbers changes that, if it is written first.
 public class TrieTableWriter extends SSTableWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieTableWriter.class);
@@ -158,7 +158,7 @@ public class TrieTableWriter extends SSTableWriter
     /// How much of the data whose rows the observers have not been given yet is held. A partition that is larger is read back.
     private static final int MAX_UNOBSERVED_BYTES = 16 * MAX_HELD_ROWS_BYTES;
 
-    private final TableMetadata writeMetadata;
+    private TableMetadata writeMetadata;
     private final boolean isInternalKeyspace;
     private final SequentialWriter dataWriter;
     private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
@@ -173,9 +173,15 @@ public class TrieTableWriter extends SSTableWriter
     private final LiveStats liveStats = new LiveStats();
     private final TrieTableSerDe.ContentSerDe contentSerDe;
     private final TrieTableSerDe.MarkerSerDe markerSerDe;
-    /// The table that the columns of the tries given to [#appendTrie(TrieBackedPartition)] are numbered as in.
+    /// The table of the last partition given to [#appendTrie(TrieBackedPartition)], and whether its columns have the numbers that they have
+    /// in this sstable.
     @Nullable
     private TableMetadata trieMetadata;
+    private boolean isNumberedAsTrie;
+    /// The last header given to [#hasColumnsOf], and whether this sstable has its columns.
+    @Nullable
+    private SerializationHeader comparedHeader;
+    private boolean hasComparedColumns;
     private IFilter bloomFilter;
 
     private int[] staticIndexes;
@@ -310,7 +316,8 @@ public class TrieTableWriter extends SSTableWriter
         return ColumnsByIndex.of(header.columns(), staticIndexes, regularIndexes);
     }
 
-    /// The table metadata this writer encodes with, as it was when the writer was created.
+    /// The table metadata this writer encodes with, as it was when the writer was created unless [#appendTrie(TrieBackedPartition)]
+    /// changed it.
     public TableMetadata writeMetadata()
     {
         return writeMetadata;
@@ -337,21 +344,20 @@ public class TrieTableWriter extends SSTableWriter
         return true;
     }
 
-    /// Writes a partition of a memtable from its trie, without converting it to rows.
+    /// Writes a partition from its trie without converting it to rows, if the observers and the numbers of its columns allow that.
     @Override
     public void appendTrie(TrieBackedPartition partition)
     {
-        checkState(supportsTrieWrite(), "Writing a trie requires observers that accept primary keys only");
         checkState(activeKey == null, "A partition is already being written");
         TableMetadata metadata = partition.metadata();
-        if (metadata != trieMetadata)
+        if (!isNumberedAs(metadata) && partitionCount == 0)
+            numberColumnsAs(metadata);
+        if (!isNumberedAs(metadata) || !supportsTrieWrite())
         {
-            checkState(partitionCount == 0, "The partitions of an sstable must have the same columns");
-            trieMetadata = metadata;
-            staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(metadata, header.columns().statics);
-            regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(metadata, header.columns().regulars);
-            partitionWriter.setColumns(metadata, columnsByIndex());
+            super.appendTrie(partition);
+            return;
         }
+        notifyObserversOfWrittenPartitions();
         DecoratedKey key = partition.partitionKey();
         checkKeyOrder(key);
         DeletionAwareTrie<Object, TrieTombstoneMarker> trie = partition.trie();
@@ -374,7 +380,15 @@ public class TrieTableWriter extends SSTableWriter
                 partitionWriter.addDeletion(remaining);
                 remaining = null;
             }
-            finishPartition(remaining, metadata.comparator);
+            if (partitionWriter.rowCount() == 0 && remaining == null && partitionWriter.deletions() == null)
+            {
+                // All of its data was of columns that the table does not have any more.
+                partitionWriter.abort();
+                liveStats.start();
+                clearActive();
+                return;
+            }
+            finishPartition(remaining);
         }
         catch (IOException e)
         {
@@ -387,6 +401,32 @@ public class TrieTableWriter extends SSTableWriter
         if (!observers.isEmpty() && !notifiesRowsAsWritten)
             notifyObserversOfPrimaryKeys(key, trie, metadata);
         clearActive();
+    }
+
+    /// Whether the columns of `metadata` have the same numbers in this sstable.
+    private boolean isNumberedAs(TableMetadata metadata)
+    {
+        if (metadata != trieMetadata)
+        {
+            trieMetadata = metadata;
+            isNumberedAsTrie = Arrays.equals(staticIndexes, TrieSchemaNormalizer.staticColumnIndexesFor(metadata, header.columns().statics))
+                               && Arrays.equals(regularIndexes, TrieSchemaNormalizer.regularColumnIndexesFor(metadata, header.columns().regulars));
+        }
+        return isNumberedAsTrie;
+    }
+
+    /// Numbers the columns as `metadata` does if that has all of them. A memtable also has numbers for dropped columns.
+    private void numberColumnsAs(TableMetadata metadata)
+    {
+        int[] statics = TrieSchemaNormalizer.staticColumnIndexesFor(metadata, header.columns().statics);
+        int[] regulars = TrieSchemaNormalizer.regularColumnIndexesFor(metadata, header.columns().regulars);
+        if (Ints.contains(statics, TrieSchemaNormalizer.MISSING_COLUMN_INDEX) || Ints.contains(regulars, TrieSchemaNormalizer.MISSING_COLUMN_INDEX))
+            return;
+        writeMetadata = metadata;
+        staticIndexes = statics;
+        regularIndexes = regulars;
+        partitionWriter.setColumns(metadata, columnsByIndex());
+        isNumberedAsTrie = true;
     }
 
     private void notifyObserversOfPrimaryKeys(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie, TableMetadata sourceMetadata)
@@ -603,10 +643,9 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         public void addRow(byte[] path, int length, LivenessInfo liveness)
         {
-            ClusteringComparator rowComparator = trieMetadata != null ? trieMetadata.comparator : writeMetadata.comparator;
-            add(path, length, liveness, rowComparator);
+            add(path, length, liveness, writeMetadata.comparator);
             if (keyToNotify != null)
-                notifyObserversOfPrimaryKey(keyToNotify, TrieBackedPartition.clusteringFromPath(rowComparator, path, 0, length));
+                notifyObserversOfPrimaryKey(keyToNotify, TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, 0, length));
         }
 
         @Override
@@ -1019,7 +1058,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             DecoratedKey key = activeKey;
             long frameStart = activeFrameStart;
-            long root = finishPartition(deletionBranch, writeMetadata.comparator);
+            long root = finishPartition(deletionBranch);
             clearActive();
             maybeCompleteEarlyOpen();
             observeLater(key, frameStart, root);
@@ -1032,7 +1071,7 @@ public class TrieTableWriter extends SSTableWriter
 
     /// Writes what is left of the partition, with the given deletion branch or the one that was added if that is null. Returns the
     /// position of its root.
-    private long finishPartition(@Nullable RangeTrie<TrieTombstoneMarker> deletionBranch, ClusteringComparator comparator) throws IOException
+    private long finishPartition(@Nullable RangeTrie<TrieTombstoneMarker> deletionBranch) throws IOException
     {
         partitionWriter.completeRow();
         RangeTrie<TrieTombstoneMarker> branch = deletionBranch != null ? deletionBranch : partitionWriter.deletions();
@@ -1041,7 +1080,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             try (RangeCursor<TrieTombstoneMarker> cursor = branch.cursor(Direction.FORWARD))
             {
-                branchStats = collectDeletionBranchStats(cursor, comparator);
+                branchStats = collectDeletionBranchStats(cursor, writeMetadata.comparator);
             }
         }
         int columnDeletions = partitionWriter.columnDeletionCount();
@@ -1119,15 +1158,18 @@ public class TrieTableWriter extends SSTableWriter
     /// sstable must have them all, with the same types.
     public boolean canCopyPartitionsOf(TrieTableReader source)
     {
-        if (source.needsSchemaNormalization(writeMetadata))
-            return false;
-        Set<ColumnMetadata> columns = Sets.newHashSet(header.columns());
-        for (ColumnMetadata column : source.header.columns())
+        return !source.needsSchemaNormalization(writeMetadata) && hasColumnsOf(source.header);
+    }
+
+    /// The partitions of a stream all have the same header.
+    private boolean hasColumnsOf(SerializationHeader sourceHeader)
+    {
+        if (sourceHeader != comparedHeader)
         {
-            if (!columns.contains(column))
-                return false;
+            hasComparedColumns = Sets.newHashSet(header.columns()).containsAll(Sets.newHashSet(sourceHeader.columns()));
+            comparedHeader = sourceHeader;
         }
-        return true;
+        return hasComparedColumns;
     }
 
     /// Copies what is below the root of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot` and has
@@ -1144,24 +1186,66 @@ public class TrieTableWriter extends SSTableWriter
         if (sourceRoot <= 0)
             throw source.corrupt(new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + sourceRoot),
                                                              source.dataFileHandle().path()));
-        long frameStart = beginFrame(key);
-        ChunkWindow data = scan.data();
-        try (FileDataInput in = data.createReader())
+        long sourceStart;
+        try
         {
-            collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary);
-            in.seek(sourceRoot);
-            long sourceStart = FrameTrailer.readStart(in, sourceRoot);
+            sourceStart = scan.frameStart(sourceRoot);
             if (sourceChildrenEnd <= sourceStart || sourceChildrenEnd >= sourceRoot)
                 throw new IOException("Invalid TrieTable partition frame trailer at " + sourceRoot);
-            for (long position = sourceStart; position < sourceChildrenEnd; )
-                position += copyChunk(data, position, sourceChildrenEnd);
         }
         catch (IOException | CorruptSSTableException e)
         {
             throw source.corrupt(e);
         }
+        long frameStart = beginFrame(key);
         try
         {
+            collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary);
+        }
+        catch (CorruptSSTableException | UncheckedIOException e)
+        {
+            throw source.corrupt(e);
+        }
+        writeCopy(key, frameStart, partitionData, out -> {
+            try
+            {
+                scan.copyTo(sourceStart, sourceChildrenEnd, out);
+            }
+            catch (CorruptSSTableException | UncheckedIOException e)
+            {
+                throw source.corrupt(e);
+            }
+        });
+    }
+
+    /// Writes a partition of an sstable of another node, copying what is below its root if possible.
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        checkState(activeKey == null, "A partition is being written");
+        TrieBackedPartition partition = frame.partition();
+        if (frame.childrenEnd == OnDiskCursor.NO_CHILD || writeMetadata.isCounter() || !isNumberedAs(partition.metadata()) || !hasColumnsOf(frame.header))
+        {
+            appendTrie(partition);
+            return;
+        }
+        checkKeyOrder(partition.partitionKey());
+        ByteBuffer children = frame.data.duplicate();
+        children.limit(children.position() + (int) frame.childrenEnd);
+        long frameStart = beginFrame(partition.partitionKey());
+        collectCopiedPartitionStats(partition.trie(), frame.partitionData.liveSummary);
+        writeCopy(partition.partitionKey(), frameStart, frame.partitionData, out -> out.write(children));
+    }
+
+    /// Writes the partition `key`, whose frame starts at `frameStart`, with what `children` writes below a new root.
+    private void writeCopy(DecoratedKey key,
+                           long frameStart,
+                           TrieTablePartitionData partitionData,
+                           ForwardOnDiskTrieWriter.BranchWriter children)
+    {
+        try
+        {
+            children.writeTo(dataWriter);
             contentSerDe.startPartition(key.getKey(), partitionData.encodingStats);
             long root = partitionWriter.writeRootOfCopy(partitionData);
             endFrame(key, frameStart, root, partitionData);
@@ -1211,29 +1295,6 @@ public class TrieTableWriter extends SSTableWriter
             }
         }
         throw new IllegalStateException("No row in a partition with a summary");
-    }
-
-    /// Writes the data from `position` on that is in one chunk, up to `end`, and returns the length of it.
-    private int copyChunk(ChunkWindow data, long position, long end)
-    {
-        Rebufferer.BufferHolder chunk = data.rebuffer(position);
-        try
-        {
-            ByteBuffer buffer = chunk.buffer();
-            buffer.position((int) (position - chunk.offset()));
-            buffer.limit((int) Math.min(buffer.limit(), end - chunk.offset()));
-            int length = buffer.remaining();
-            dataWriter.write(buffer);
-            return length;
-        }
-        catch (IOException e)
-        {
-            throw new FSWriteError(e, getFilename());
-        }
-        finally
-        {
-            chunk.release();
-        }
     }
 
     @Override
@@ -1375,7 +1436,7 @@ public class TrieTableWriter extends SSTableWriter
         DecoratedKey key = activeKey;
         long frameStart = activeFrameStart;
         List<Row> observerRows = activeObserverRows;
-        long root = finishPartition(null, writeMetadata.comparator);
+        long root = finishPartition(null);
         clearActive();
         maybeCompleteEarlyOpen();
 

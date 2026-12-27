@@ -274,7 +274,14 @@ public class CassandraStreamReader implements IStreamReader
         protected void readKey() throws IOException
         {
             key = metadata.partitioner.decorateKey(ByteBufferUtil.readWithShortLength(in));
+            checkOwnership(key);
+        }
 
+        /**
+         * Checks that the partition {@code key}, which must come after those before it, is in the ranges of this node.
+         */
+        void checkOwnership(DecoratedKey key)
+        {
             lastCheckedRangeIndex = verifyKeyInOwnedRanges(key,
                                                            ownedRanges,
                                                            lastCheckedRangeIndex,

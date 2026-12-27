@@ -106,12 +106,10 @@ public class DseHintsContentTest extends CQLTester
     }
 
     /**
-     * The DSE 6.8 layout is required, not merely accepted: DSE's partition updates carry a max timestamp after the table
-     * id that this software's own layout does not have, so read at the current messaging version, not one hint of
-     * the fixture table decodes, in either file: each fails somewhere in the rows (end of input, a vint out of range,
-     * a sanity assertion of the partition update deserializer such as the one on the reversed flag of the header).
-     * Where depends on the bytes of each hint, so the assertion accepts those three kinds of failure, and only rules
-     * out an unknown table: the table id comes before the max timestamp, so it is read right in both layouts.
+     * The DSE 6.8 layout is required, not merely accepted. DSE's partition updates carry a max timestamp after the table
+     * id, and this software's own mutations of one update have its length before the table id. So read at the current
+     * messaging version, not one hint of the fixture table decodes, in either file, as the start of the table id is taken
+     * as the length, and what follows it as the table id. Where that fails depends on the bytes of each hint.
      */
     @Test
     public void theHintsDoNotDecodeAtTheCurrentMessagingVersion() throws Throwable
@@ -133,8 +131,7 @@ public class DseHintsContentTest extends CQLTester
                         Hint.serializer.deserialize(in, MessagingService.current_version);
                     }
                 }).as("a hint of the fixture table of " + version + " read at the current messaging version")
-                  .isInstanceOfAny(IOException.class, RuntimeException.class, AssertionError.class)
-                  .isNotInstanceOf(UnknownTableException.class);
+                  .isInstanceOfAny(IOException.class, RuntimeException.class, AssertionError.class);
             }
             assertThat(fixtureHints).as("hints of the fixture table in " + version).isPositive();
             execute("DROP KEYSPACE " + FIXTURE_KEYSPACE);

@@ -874,25 +874,25 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
     }
 
     @Test
-    public void testStreamingWholeFileAndLegacyFallback() throws Throwable
+    public void testStreamingWholeFileAndPartitions() throws Throwable
     {
-        testStreamingWholeFileAndLegacyFallback("{'class': 'LZ4Compressor'}");
+        testStreamingWholeFileAndPartitions("{'class': 'LZ4Compressor'}");
     }
 
     @Test
     public void testStreamingOfEncryptedTable() throws Throwable
     {
-        testStreamingWholeFileAndLegacyFallback("{'class': 'Encryptor', 'cipher_algorithm': 'AES/CBC/PKCS5Padding', 'secret_key_strength': 128, " +
+        testStreamingWholeFileAndPartitions("{'class': 'Encryptor', 'cipher_algorithm': 'AES/CBC/PKCS5Padding', 'secret_key_strength': 128, " +
                                                 "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}");
     }
 
-    private void testStreamingWholeFileAndLegacyFallback(String compression) throws Throwable
+    private void testStreamingWholeFileAndPartitions(String compression) throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s text static, payload text, PRIMARY KEY (pk, ck)) " +
                     "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'} AND compression = " + compression);
         disableCompaction();
 
-        // Include a > 64 KiB value so TrieTableLegacyStreamWriter flushes multiple LZ4 stream chunks.
+        // Include a > 64 KiB value so that the stream of partitions has several LZ4 chunks.
         StringBuilder sb = new StringBuilder(80 * 1024);
         for (int i = 0; i < 80 * 1024; i++)
             sb.append((char) ('a' + (i % 26)));
@@ -906,7 +906,7 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         SSTableReader source = cfs.getLiveSSTables().iterator().next();
         assertTrue(source instanceof TrieTableReader);
 
-        // Verify legacy fallback (stream_entire_sstables = false -> TrieTableLegacyStreamWriter -> CassandraStreamReader).
+        // Without stream_entire_sstables, TrieTableStreamWriter sends the partitions and TrieTableStreamReader writes them.
         boolean prevEntire = DatabaseDescriptor.streamEntireSSTables();
         StorageCompatibilityMode prevMode = DatabaseDescriptor.getStorageCompatibilityMode();
         try

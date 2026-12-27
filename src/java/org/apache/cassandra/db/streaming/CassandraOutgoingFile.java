@@ -214,6 +214,21 @@ public class CassandraOutgoingFile implements OutgoingStream
                                                 filename, session.peer, version));
         if (sstable.supportsTrieAccess() && !shouldStreamEntireSSTable)
         {
+            // The counter cells of an sstable are changed when they are streamed.
+            if (peerSupportsTrieTables && MessagingService.supportsTrieReads(version) && !sstable.metadata().isCounter())
+            {
+                CassandraStreamHeader partitionsHeader = CassandraStreamHeader.builder()
+                                                                              .withSSTableVersion(sstable.descriptor.version)
+                                                                              .withSSTableLevel(header.sstableLevel)
+                                                                              .withEstimatedKeys(estimatedKeys)
+                                                                              .withSections(sections)
+                                                                              .withSerializationHeader(header.serializationHeader)
+                                                                              .withFirstKey(sstable.getFirst())
+                                                                              .withTableId(header.tableId)
+                                                                              .build();
+                new TrieTableStreamWriter((TrieTableReader) sstable, partitionsHeader, normalizedRanges, session).write(out, version);
+                return;
+            }
             TrieTableLegacyStreamWriter writer = new TrieTableLegacyStreamWriter((TrieTableReader) sstable,
                                                                                  normalizedRanges,
                                                                                  operation,

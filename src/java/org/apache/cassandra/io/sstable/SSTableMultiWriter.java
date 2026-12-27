@@ -25,6 +25,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -45,10 +46,19 @@ public interface SSTableMultiWriter extends Transactional
         return false;
     }
 
-    /// Writes a partition of a trie memtable, without row conversion if the sstable it goes to can take it.
+    /// Writes a partition that has a trie, without row conversion if the sstable it goes to can take it.
     default void appendTrie(TrieBackedPartition partition)
     {
-        throw new UnsupportedOperationException(getClass().getName() + " does not support direct trie writes");
+        try (UnfilteredRowIterator rows = partition.unfilteredIterator())
+        {
+            append(rows);
+        }
+    }
+
+    /// Writes a partition of a trie sstable of another node, copying it if the sstable it goes to can take it.
+    default void appendFrame(TrieTablePartitionFrame frame)
+    {
+        appendTrie(frame.partition());
     }
 
     Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler handler);

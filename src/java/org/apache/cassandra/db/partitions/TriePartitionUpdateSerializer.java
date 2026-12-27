@@ -48,10 +48,11 @@ import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.io.util.CountingDataOutputPlus;
-import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.LimitedDataOutputPlus;
+import org.apache.cassandra.io.util.OwnedDataInputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -299,7 +300,8 @@ public class TriePartitionUpdateSerializer
         // The trie is walked in place over these bytes rather than rebuilt, so the update holds a
         // view over the buffer. TrieBackedPartition stores a DeletionAwareTrie, not specifically an
         // in-memory one, which is what makes reading without materialising possible.
-        ByteBuffer trieBytes = ByteBufferUtil.readWithVIntLength(in);
+        ByteBuffer trieBytes = in instanceof OwnedDataInputBuffer ? ((OwnedDataInputBuffer) in).readSliceWithVIntLength()
+                                                                  : ByteBufferUtil.readWithVIntLength(in);
         // Everything else reads the bytes of the trie lazily, and a mutation keeps them, so walk those of another node once
         // here, and reject them if they are not an update's trie. The commit log's checksums cover those of this node.
         if (flag != DeserializationHelper.Flag.LOCAL)

@@ -21,8 +21,6 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
 
-import net.jpountz.lz4.LZ4Compressor;
-import net.jpountz.lz4.LZ4Factory;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.rows.Row;
@@ -40,35 +38,27 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
-import org.apache.cassandra.io.util.BufferedDataOutputStreamPlus;
 import org.apache.cassandra.io.util.CountingDataOutputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.streaming.ProgressInfo;
-import org.apache.cassandra.streaming.StreamManager;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
-import org.apache.cassandra.streaming.async.StreamCompressionSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.memory.BufferPools;
 
-/// Fallback stream writer for [TrieTableReader] when whole-SSTable streaming cannot be used (partial token ranges,
-/// `stream_entire_sstables = false`, or peers older than `VERSION_DS_23`).
+/// Stream writer for [TrieTableReader] to peers older than `VERSION_DS_23`, and for counter tables if whole-SSTable streaming
+/// cannot be used. Others use [TrieTableStreamWriter].
 ///
 /// Streams the matching partitions in standard Big-format wire encoding through LZ4 [StreamCompressionSerializer]
 /// chunks so any peer's [CassandraStreamReader] can ingest them transparently.
 public final class TrieTableLegacyStreamWriter
 {
-    private static final int CHUNK_SIZE = 64 * 1024;
-
     private final TrieTableReader sstable;
     private final List<Range<Token>> normalizedRanges;
     private final StreamOperation operation;
     private final long estimatedKeys;
     private final StreamSession session;
-    private final StreamManager.StreamRateLimiter limiter;
-    private final LZ4Compressor compressor = LZ4Factory.fastestInstance().fastCompressor();
 
     public TrieTableLegacyStreamWriter(TrieTableReader sstable,
                                        List<Range<Token>> normalizedRanges,
@@ -81,7 +71,6 @@ public final class TrieTableLegacyStreamWriter
         this.operation = operation;
         this.estimatedKeys = estimatedKeys;
         this.session = session;
-        this.limiter = StreamManager.getRateLimiter(session.peer);
     }
 
     public void write(StreamingDataOutputPlus out, int protocolVersion) throws IOException
@@ -124,10 +113,10 @@ public final class TrieTableLegacyStreamWriter
 
         // Pass 2: stream matching partitions in 64 KiB LZ4-compressed stream chunks.
         String filename = sstable.descriptor.fileFor(Components.DATA).toString();
-        ByteBuffer chunkBuf = BufferPools.forNetworking().get(CHUNK_SIZE, BufferType.OFF_HEAP);
+        ByteBuffer chunkBuf = BufferPools.forNetworking().get(ChunkedStreamOutput.CHUNK_SIZE, BufferType.OFF_HEAP);
         try
         {
-            ChunkedStreamOutput chunkOut = new ChunkedStreamOutput(chunkBuf, out, filename, totalBytes, protocolVersion);
+            ChunkedStreamOutput chunkOut = new ChunkedStreamOutput(chunkBuf, out, session, filename, totalBytes, protocolVersion);
             serializeAllPartitions(metadata, header, wireVersion, chunkOut);
             if (chunkOut.position() != totalBytes)
                 throw new IOException(String.format("Streamed %d bytes of %s, but announced %d", chunkOut.position(), filename, totalBytes));
@@ -142,7 +131,6 @@ public final class TrieTableLegacyStreamWriter
 
     private void serializeAllPartitions(TableMetadata metadata, SerializationHeader header, Version wireVersion, DataOutputPlus out) throws IOException
     {
-        int messagingVersion = wireVersion.correspondingMessagingVersion();
         SerializationHelper helper = new SerializationHelper(header);
         try (ISSTableScanner scanner = sstable.getScanner(normalizedRanges, metadata))
         {
@@ -150,81 +138,41 @@ public final class TrieTableLegacyStreamWriter
             {
                 try (UnfilteredRowIterator partition = scanner.next())
                 {
-                    if (partition.isEmpty())
-                        continue;
-
-                    long partStart = out.position();
-                    ByteBufferUtil.writeWithShortLength(partition.partitionKey().getKey(), out);
-                    DeletionTime.getSerializer(wireVersion).serialize(partition.partitionLevelDeletion(), out);
-
-                    if (header.hasStatic())
-                    {
-                        Row staticRow = partition.staticRow();
-                        UnfilteredSerializer.serializer.serializeStaticRow(staticRow != null ? staticRow : Rows.EMPTY_STATIC_ROW,
-                                                                           helper,
-                                                                           out,
-                                                                           messagingVersion);
-                    }
-
-                    long prevRowStart = out.position() - partStart;
-                    while (partition.hasNext())
-                    {
-                        Unfiltered u = partition.next();
-                        long curPos = out.position() - partStart;
-                        UnfilteredSerializer.serializer.serialize(u, helper, out, curPos - prevRowStart, messagingVersion);
-                        prevRowStart = curPos;
-                    }
-                    UnfilteredSerializer.serializer.writeEndOfPartition(out);
+                    if (!partition.isEmpty())
+                        serializePartition(partition, header, helper, wireVersion, out);
                 }
             }
         }
     }
 
-    private final class ChunkedStreamOutput extends BufferedDataOutputStreamPlus
+    static void serializePartition(UnfilteredRowIterator partition,
+                                   SerializationHeader header,
+                                   SerializationHelper helper,
+                                   Version wireVersion,
+                                   DataOutputPlus out) throws IOException
     {
-        private final StreamingDataOutputPlus target;
-        private final String filename;
-        private final long totalBytes;
-        private final int protocolVersion;
-        private long progress;
+        int messagingVersion = wireVersion.correspondingMessagingVersion();
+        long partStart = out.position();
+        ByteBufferUtil.writeWithShortLength(partition.partitionKey().getKey(), out);
+        DeletionTime.getSerializer(wireVersion).serialize(partition.partitionLevelDeletion(), out);
 
-        ChunkedStreamOutput(ByteBuffer buffer,
-                            StreamingDataOutputPlus target,
-                            String filename,
-                            long totalBytes,
-                            int protocolVersion)
+        if (header.hasStatic())
         {
-            super(null, buffer);
-            this.target = target;
-            this.filename = filename;
-            this.totalBytes = totalBytes;
-            this.protocolVersion = protocolVersion;
+            Row staticRow = partition.staticRow();
+            UnfilteredSerializer.serializer.serializeStaticRow(staticRow != null ? staticRow : Rows.EMPTY_STATIC_ROW,
+                                                               helper,
+                                                               out,
+                                                               messagingVersion);
         }
 
-        @Override
-        public boolean hasPosition()
+        long prevRowStart = out.position() - partStart;
+        while (partition.hasNext())
         {
-            return true;
+            Unfiltered u = partition.next();
+            long curPos = out.position() - partStart;
+            UnfilteredSerializer.serializer.serialize(u, helper, out, curPos - prevRowStart, messagingVersion);
+            prevRowStart = curPos;
         }
-
-        @Override
-        public long position()
-        {
-            return progress + buffer.position();
-        }
-
-        @Override
-        protected void doFlush(int count) throws IOException
-        {
-            buffer.flip();
-            int len = buffer.remaining();
-            if (len > 0)
-            {
-                target.writeToChannel(StreamCompressionSerializer.serialize(compressor, buffer, protocolVersion), limiter);
-                progress += len;
-                session.progress(filename, ProgressInfo.Direction.OUT, progress, len, totalBytes);
-            }
-            buffer.clear();
-        }
+        UnfilteredSerializer.serializer.writeEndOfPartition(out);
     }
 }

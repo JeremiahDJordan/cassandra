@@ -78,6 +78,13 @@ public final class DseStreamTestUtil
 
     public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, boolean entire, StreamOperation operation) throws Throwable
     {
+        Token min = source.getPartitioner().getMinimumToken();
+        streamToThisNode(cfs, source, List.of(new Range<>(min, min)), entire, operation);
+    }
+
+    /** As above, with only the partitions in {@code ranges}. */
+    public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, List<Range<Token>> ranges, boolean entire, StreamOperation operation) throws Throwable
+    {
         ByteBuf serialized = Unpooled.buffer();
         try
         {
@@ -87,7 +94,7 @@ public final class DseStreamTestUtil
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
             try
             {
-                send(session, source, serialized);
+                send(session, source, Range.normalize(ranges), serialized);
             }
             finally
             {
@@ -101,11 +108,9 @@ public final class DseStreamTestUtil
         }
     }
 
-    /** Writes the stream of every partition of {@code source} into {@code serialized}. */
-    private static void send(StreamSession session, SSTableReader source, ByteBuf serialized) throws Throwable
+    /** Writes the stream of the partitions of {@code source} in {@code ranges} into {@code serialized}. */
+    private static void send(StreamSession session, SSTableReader source, List<Range<Token>> ranges, ByteBuf serialized) throws Throwable
     {
-        Token min = source.getPartitioner().getMinimumToken();
-        List<Range<Token>> ranges = Range.normalize(List.of(new Range<>(min, min)));
         EmbeddedChannel channel = new EmbeddedChannel(new ChannelOutboundHandlerAdapter()
         {
             @Override

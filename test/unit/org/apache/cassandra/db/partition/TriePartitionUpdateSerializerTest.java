@@ -1441,6 +1441,31 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         new Mutation(read).apply();
     }
 
+    @Test
+    public void testMutationWithInvalidLengthOfUpdate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k text, c int, v int, PRIMARY KEY (k, c)) WITH memtable = 'trie'");
+        Mutation mutation = new Mutation(build(currentTableMetadata(), b -> b.row(1).add("v", 2)));
+        byte[] serialized;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, VERSION);
+            serialized = out.toByteArray();
+        }
+        int length = ByteBuffer.wrap(serialized).getInt(1);
+        assertEquals(serialized.length - 1 - Integer.BYTES, length);
+        for (int invalid : new int[]{ 0, -1, length - 1, length + 1 })
+        {
+            // enough bytes for each of the lengths
+            byte[] damaged = Arrays.copyOf(serialized, serialized.length + 1);
+            ByteBuffer.wrap(damaged).putInt(1, invalid);
+            try (DataInputBuffer in = new DataInputBuffer(damaged))
+            {
+                assertThrows(IOException.class, () -> Mutation.serializer.deserialize(in, VERSION, DeserializationHelper.Flag.FROM_REMOTE));
+            }
+        }
+    }
+
     private TriePartitionUpdate build(TableMetadata metadata, Consumer<PartitionUpdate.SimpleBuilder> content)
     {
         PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, "key0");

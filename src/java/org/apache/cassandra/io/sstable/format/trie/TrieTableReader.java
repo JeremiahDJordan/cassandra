@@ -435,17 +435,21 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// As above, for the frame in `data`, which reads through [RebuffererFactory#verifying].
-    static long verifyFrame(ChunkWindow data, long root) throws IOException
+    private static long frameStart(ChunkWindow data, long root) throws IOException
     {
         if (root <= 0)
             throw new IOException("Invalid TrieTable partition root position " + root);
-        long start;
         try (FileDataInput in = data.createReader())
         {
             in.seek(root);
-            start = FrameTrailer.readStart(in, root);
+            return FrameTrailer.readStart(in, root);
         }
+    }
+
+    /// As above, for the frame in `data`, which reads through [RebuffererFactory#verifying].
+    static long verifyFrame(ChunkWindow data, long root) throws IOException
+    {
+        long start = frameStart(data, root);
         for (long position = start; position < root; )
         {
             Rebufferer.BufferHolder chunk = data.rebuffer(position);
@@ -505,6 +509,24 @@ public class TrieTableReader extends SSTableReaderWithFilter
         OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie()
         {
             return indexTrie;
+        }
+
+        /// Reads from the frame of the partition whose root is at `root` where it starts.
+        public long frameStart(long root) throws IOException
+        {
+            return TrieTableReader.frameStart(data, root);
+        }
+
+        /// Writes the data from `start` to `end`.
+        public void copyTo(long start, long end, DataOutputPlus out) throws IOException
+        {
+            data.copyTo(start, end, out);
+        }
+
+        /// The current one of `partitions` with the columns of `metadata`, which must be [#storedMetadata].
+        public TrieBackedPartition partition(TrieTablePartitions partitions, TableMetadata metadata)
+        {
+            return wrapPartitionTrie(partitions.key(), partitions.partitionData(), partitions.trie(), metadata);
         }
 
         /// The chunks of `Data.db`.
@@ -754,7 +776,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                           DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
                                           TableMetadata targetMetadata)
     {
-        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(tailTrie, targetMetadata);
+        return wrapPartitionTrie(key, rootContent, tailTrie, header, remapping(targetMetadata));
+    }
+
+    /// The partition `key` of an sstable that was written with `header`, whose columns `remapping` renumbers.
+    static TrieBackedPartition wrapPartitionTrie(DecoratedKey key,
+                                                 @Nullable Object rootContent,
+                                                 DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
+                                                 SerializationHeader header,
+                                                 TrieSchemaNormalizer.Remapping remapping)
+    {
+        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = remapping.apply(tailTrie);
         Object normalizedRoot = normalized == tailTrie ? rootContent : normalized.get(ByteComparable.EMPTY);
         if (!(normalizedRoot instanceof TrieTablePartitionData))
             throw new UncheckedIOException(new IOException("No TrieTable partition for " + key));
@@ -767,7 +799,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                           partition.hasDeletionBranch(),
                                           !header.columns().statics.isEmpty(),
                                           normalized,
-                                          targetMetadata);
+                                          remapping.target());
     }
 
     public final Builder unbuildTo(Builder builder, boolean sharedCopy)

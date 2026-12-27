@@ -78,6 +78,8 @@ public class CassandraIncomingFile implements IncomingStream
             reader = new CassandraEntireSSTableStreamReader(header, streamHeader, session);
             numFiles = streamHeader.componentManifest.components().size();
         }
+        else if (streamHeader.version.format.supportsTrieAccess())
+            reader = new TrieTableStreamReader(header, streamHeader, session, version);
         else if (streamHeader.isCompressed())
             reader = new CassandraCompressedStreamReader(header, streamHeader, session);
         else

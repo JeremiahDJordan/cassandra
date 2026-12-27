@@ -19,6 +19,7 @@ package org.apache.cassandra.service.reads.trie;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.google.common.collect.Iterables;
 import org.junit.AfterClass;
 import org.junit.Test;
 
@@ -39,6 +40,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 
 public class TrieTopKResolverTest extends CQLTester
 {
@@ -87,6 +89,33 @@ public class TrieTopKResolverTest extends CQLTester
         addResponse("INSERT INTO %s (pk, ck, s, b) VALUES (1, 2, 'new', 2) USING TIMESTAMP 2");
         addResponse("INSERT INTO %s (pk, ck, s, b) VALUES (2, 1, 'other', 3) USING TIMESTAMP 1");
         assertRows(resolve(), row(1, 1, "new", 1));
+    }
+
+    @Test
+    public void testSizeOfSelectedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, m map<int, text>, b int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        startRead("SELECT * FROM %s ORDER BY b LIMIT 2");
+        String[] selected = { "INSERT INTO %s (pk, ck, s, v, m, b) VALUES (1, 1, 'static', 'short', {1: 'a', 2: 'bc'}, 1) USING TIMESTAMP 1",
+                              "INSERT INTO %s (pk, ck, v, b) VALUES (2, 1, 'also short', 2) USING TIMESTAMP 1" };
+        addResponse(selected);
+        long expected = responses.get(0).response.logicalLiveDataSize;
+
+        responses.clear();
+        String longRow = "INSERT INTO %%s (pk, ck, v, b) VALUES (%d, 2, '" + "x".repeat(1000) + "', %d) USING TIMESTAMP 1";
+        addResponse(selected[0], String.format(longRow, 1, 11));
+        addResponse(selected[1], String.format(longRow, 3, 12));
+        TrieReadResult result = TrieTopKResolver.resolve(command, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution(), responses);
+        try
+        {
+            assertEquals(2, Iterables.getOnlyElement(result.segments()).rowCount);
+            assertEquals(expected, Iterables.getOnlyElement(result.segments()).logicalLiveDataSize);
+        }
+        finally
+        {
+            result.release();
+        }
     }
 
     @Test

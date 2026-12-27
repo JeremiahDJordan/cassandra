@@ -211,7 +211,7 @@ final class TrieRowWalk implements OnDiskCursor.DataDeserializer<TrieRowWalk>, F
 
     /// The size of the current row, or of the cells of the static row, as a replica counts it for the response. Goes to the end of
     /// the row.
-    private long readDataSize(ColumnsByIndex columns) throws IOException
+    long readDataSize(ColumnsByIndex columns) throws IOException
     {
         boolean isStatic = !isRow();
         long size = isStatic ? 0 : rowLength - partitionLength + livenessSize;

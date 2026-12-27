@@ -30,6 +30,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
@@ -63,6 +64,12 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     public void appendTrie(TrieBackedPartition partition)
     {
         writer.appendTrie(partition);
+    }
+
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        writer.appendFrame(frame);
     }
 
     public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)

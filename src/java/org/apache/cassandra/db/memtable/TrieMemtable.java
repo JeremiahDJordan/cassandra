@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.memtable;
 
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -25,6 +26,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
@@ -983,7 +985,11 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         // The following fields are volatile as we have to make sure that when we
         // collect results from all sub-ranges, the thread accessing the value
-        // is guaranteed to see the changes to the values.
+        // is guaranteed to see the changes to the values. Only the holder of the write lock changes them, and what every
+        // write changes is stored without waiting for the store to complete, which the release of the lock does.
+        private static final AtomicLongFieldUpdater<MemtableShard> liveDataSizeUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "liveDataSize");
+        private static final AtomicLongFieldUpdater<MemtableShard> currentOperationsUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "currentOperations");
+        private static final AtomicLongFieldUpdater<MemtableShard> writeEpochUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "writeEpoch");
 
         // The smallest timestamp for all partitions stored in this shard
         private volatile long minTimestamp = Long.MAX_VALUE;
@@ -1131,11 +1137,14 @@ public class TrieMemtable extends AbstractShardedMemtable
             try
             {
                 // Merge columns before applying the update, because a reader may otherwise miss a column.
-                columns = columns.mergeTo(update.columns());
+                RegularAndStaticColumns mergedColumns = columns.mergeTo(update.columns());
+                if (mergedColumns != columns)
+                    columns = mergedColumns;
 
                 Throwable mergeFailure = null;
                 // Mark shard write in-flight (odd epoch) before mutating or publishing any trie data.
-                writeEpoch = writeEpoch + 1L;
+                writeEpochUpdater.lazySet(this, writeEpoch + 1L);
+                VarHandle.storeStoreFence();
                 try
                 {
                     this.cellDataBufferManager.opOrderGroup = opGroup;
@@ -1145,12 +1154,15 @@ public class TrieMemtable extends AbstractShardedMemtable
                                                       indexer,
                                                       opGroup,
                                                       updater);
-                    partitionCount += partitionsAdded;
+                    if (partitionsAdded > 0)
+                        partitionCount += partitionsAdded;
                     // A failed merge leaves the trie unchanged, so the update's effects must not be applied.
                     updateLiveDataSize(updater.dataSize);
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateCurrentOperations(update.operationCount());
-                    stats = stats.mergeWith(update.stats());
+                    EncodingStats mergedStats = stats.mergeWith(update.stats());
+                    if (!mergedStats.equals(stats))
+                        stats = mergedStats;
                 }
                 catch (Throwable t)
                 {
@@ -1172,7 +1184,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                     {
                         // Mark shard write quiescent (even epoch) only after trie mutation and partition epoch complete,
                         // whether or not they completed normally.
-                        writeEpoch = writeEpoch + 1L;
+                        writeEpochUpdater.lazySet(this, writeEpoch + 1L);
                         this.cellDataBufferManager.opOrderGroup = null;
                     }
                 }
@@ -1202,12 +1214,12 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         void updateLiveDataSize(long size)
         {
-            liveDataSize += size;
+            liveDataSizeUpdater.lazySet(this, liveDataSize + size);
         }
 
         private void updateCurrentOperations(long op)
         {
-            currentOperations += op;
+            currentOperationsUpdater.lazySet(this, currentOperations + op);
         }
 
         public int partitionCount()

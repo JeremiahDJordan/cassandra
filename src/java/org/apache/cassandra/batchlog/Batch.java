@@ -234,6 +234,10 @@ public final class Batch
             if (VIntCoding.getUnsignedVInt32(mutation, position) != 1)
                 return false;
             position += VIntCoding.computeUnsignedVIntSize(1);
+            if (Mutation.MutationSerializer.hasLengthOfUpdate(1, version))
+                position += Integer.BYTES;
+            if (mutation.limit() - position < 2 * Long.BYTES)
+                return false;
             TableMetadataRef table = Schema.instance.getTableMetadataRef(TableId.fromUUID(new UUID(mutation.getLong(position), mutation.getLong(position + 8))));
             return table != null && !SerializationHelper.serializesDifferently(table.get(), version, storageVersion);
         }
