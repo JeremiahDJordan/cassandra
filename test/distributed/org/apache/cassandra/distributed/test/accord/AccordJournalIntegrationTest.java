@@ -710,4 +710,29 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
         cluster.schemaChange("CREATE TABLE " + TABLE + " (k int, c int, v int, primary key (k, c)) WITH transactional_mode='full'");
         return TABLE;
     }
+
+    @Test
+    public void slowCatchupIsNotRepeated() throws IOException
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withoutVNodes()
+                                           .withConfig(c -> {
+                                               c.with(GOSSIP).with(NETWORK);
+                                               c.set("accord.catchup_on_start", "false");
+                                           })
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            insertData(cluster, TABLE);
+
+            IInvokableInstance restartNode = cluster.get(2);
+            restartNode.config().set("accord.catchup_on_start", "true");
+            restartNode.config().set("accord.catchup_on_start_success_latency", "0s");
+            restartNode.config().set("accord.catchup_on_start_on_timeout", "EXIT");
+            ClusterUtils.stopUnchecked(restartNode);
+            restartNode.startup();
+
+            Assert.assertEquals(1, restartNode.logs().grep("Finished catchup with all quorums").getResult().size());
+        }
+    }
 }
