@@ -205,6 +205,7 @@ import static org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode.
 import static org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode.RESET;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccord;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordGlobalDurabilityCycle;
+import static org.apache.cassandra.config.DatabaseDescriptor.getAccordJournalDirectory;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityCycle;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityMaxSplits;
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordShardDurabilityTargetSplits;
@@ -572,6 +573,9 @@ public class AccordService implements IAccordService, Shutdownable
         if (state != State.INIT)
             return;
 
+        // a rebootstrap must also be possible if the marker can't be read
+        boolean isMissing = !ReplayMarkers.startMarker().exists() && (AccordKeyspace.hasStarted() || journal.hasLostSegments());
+
         BootstrapReason rebootstrap = null;
         if (getAccord().journal.replay == REBOOTSTRAP_RESET)
         {
@@ -585,24 +589,51 @@ public class AccordService implements IAccordService, Shutdownable
         {
             long startMarker = ReplayMarkers.readStartMarker();
             long stopMarker = ReplayMarkers.readStopMarker();
-            if (stopMarker < startMarker)
+            String incomplete = null;
+            if (isMissing)
+                incomplete = "Accord has run on this node before, but its journal or the journal's start marker is missing from " + getAccordJournalDirectory() + " (is it mounted?)";
+            else if (stopMarker < startMarker)
+                incomplete = "Stop marker is older than start marker (" + stopMarker + '<' + startMarker + ')';
+
+            if (incomplete != null)
             {
                 switch (getAccord().journal.stopMarkerFailurePolicy)
                 {
                     default: throw new UnhandledEnum(getAccord().journal.stopMarkerFailurePolicy);
                     case EXIT:
-                        throw new RuntimeException("Stop marker is older than start marker (" + stopMarker + '<' + startMarker + ") , so cannot assume we have a complete log of our votes in any consensus groups. Exiting.");
+                        throw new RuntimeException(incomplete + ", so cannot assume we have a complete log of our votes in any consensus groups. " +
+                                                   "To rebuild our state from the other replicas, start once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
+                                                   "This waits until enough of them are up, which is never the case if a keyspace with Accord tables has a " +
+                                                   "replication factor of 1 or 2. See NEWS.txt if they have lost their journals too. Exiting.");
 
                     case ALLOW_UNSAFE_STARTUP:
                     case UNSAFE_STARTUP:
-                        logger.warn("Stop marker is older than start marker ({}<{}), so cannot assume we have a complete log of our votes in any consensus groups. Continuing to startup as configured.", stopMarker, startMarker);
+                        logger.warn("{}, so cannot assume we have a complete log of our votes in any consensus groups. Continuing to startup as configured.", incomplete);
                         break;
 
                     case REBOOTSTRAP:
-                        logger.info("Stop marker is older than start marker ({}<{}). Rebootstrapping.", stopMarker, startMarker);
+                        logger.info("{}. Rebootstrapping.", incomplete);
                         rebootstrap = LOG_INCOMPLETE;
                 }
             }
+        }
+
+        // our journal gets new segments before its start marker, so another start couldn't tell from it that it was lost
+        if (isMissing || rebootstrap != null)
+            AccordKeyspace.setStarted();
+
+        // New command stores mustn't load what earlier ones have saved for a key, as they don't have the bounds that go with it.
+        // Without a rebootstrap we need the compacted part of the journal, and then also what goes with it.
+        if (isMissing && journal.hasNoSegments())
+        {
+            if (rebootstrap != null)
+            {
+                AccordKeyspace.truncateJournal();
+                if (ReplayMarkers.saveDirectory().exists())
+                    ReplayMarkers.saveDirectory().deleteRecursive();
+            }
+            if (journal.maxTableDescriptor() == 0)
+                AccordKeyspace.truncateCommandsForKey();
         }
 
         logger.info("Starting background compaction of system_accord");
@@ -739,6 +770,7 @@ public class AccordService implements IAccordService, Shutdownable
         // even though we have not initialised the request handler we can self deliver
         // and count our self response to any global durability decision
         journal.writeStartMarker();
+        AccordKeyspace.setStarted();
 
         // we set ourselves to STARTED before starting progress logs as this is the condition we use to decide if we
         // start the progress log on command store initialisation (so creates a synchronisation point)
@@ -760,7 +792,6 @@ public class AccordService implements IAccordService, Shutdownable
         if (rebootstrap != null)
         {
             // rebootstrap requires durability service (which requires TCM)
-            rebootstrapOnStart = null;
             logger.info("Rebootstrapping ({}) in epoch {}", rebootstrap, node.epoch());
             EpochReady ready = node.commandStores().rebootstrap(node, null, rebootstrap);
 
@@ -779,6 +810,7 @@ public class AccordService implements IAccordService, Shutdownable
             logger.info("Rebootstrap: Coordination state has been successfully fetched from peers; now participating in quorum decisions");
 
             getBlocking(ready.reads());
+            rebootstrapOnStart = null;
             logger.info("Rebootstrap ({}) complete in epoch {}", rebootstrap, node.epoch());
         }
         else
@@ -1369,7 +1401,9 @@ public class AccordService implements IAccordService, Shutdownable
         AccordCommandStores commandStores = (AccordCommandStores)node.commandStores();
         Set<TableId> tableIds = commandStores.shutdownStores();
         commandStores.waitForQuiescence();
-        journal.writeSafeStopMarker();
+        // without the marker the next start knows that our journal is incomplete, which only a finished rebootstrap changes
+        if (rebootstrapOnStart == null)
+            journal.writeSafeStopMarker();
         scheduler.shutdownNow();
         toFuture(flushCaches()).map(ignore -> {
             return AccordColumnFamilyStores.commandsForKey.forceFlush(DRAIN);
@@ -1408,7 +1442,8 @@ public class AccordService implements IAccordService, Shutdownable
             if (lastSegment == null && safeShutdown)
                 logger.warn("Cannot write safe replay marker as no segment descriptor reported by journal");
 
-            if (safeShutdown && lastSegment != null)
+            // stores that were still to be rebootstrapped have not replayed the journal
+            if (safeShutdown && lastSegment != null && rebootstrapOnStart == null)
             {
                 Future<Boolean> save = toFuture(commandStores.saveState(lastSegment));
                 if (!save.awaitUntilThrowUncheckedOnInterrupt(deadlineNanos))

@@ -82,6 +82,7 @@ public class AllowIPChangeWithBootstrapTest extends TestBaseImpl
                 cluster.get(i).shutdown().get();
                 IInstanceConfig nodeConfig = cluster.newInstanceConfig();
                 nodeConfig.set("data_file_directories", cluster.get(i).config().get("data_file_directories"));
+                nodeConfig.set("accord.journal_directory", cluster.get(i).config().get("accord.journal_directory"));
                 cluster.bootstrap(nodeConfig, AbstractCluster.CURRENT_VERSION).startup();
             }
 
@@ -93,6 +94,7 @@ public class AllowIPChangeWithBootstrapTest extends TestBaseImpl
             bootstrapConfig.set("seed_provider", new ParameterizedClass("org.apache.cassandra.locator.SimpleSeedProvider", parameters));
             bootstrapConfig.set("auto_bootstrap", "true");
             bootstrapConfig.set("data_file_directories", cluster.get(6).config().get("data_file_directories"));
+            bootstrapConfig.set("accord.journal_directory", cluster.get(6).config().get("accord.journal_directory"));
             bootstrapped = cluster.bootstrap(bootstrapConfig, AbstractCluster.CURRENT_VERSION);
             long mark = bootstrapped.logs().mark();
             bootstrapped.startup();
