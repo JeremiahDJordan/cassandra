@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Let a node be stopped while it joins the ring (CASSANDRA-XXXXX)
  * Don't let a node without its Accord journal use what is left of its Accord state (CASSANDRA-XXXXX)
  * Don't start without the Accord journal if the node has run Accord before (CASSANDRA-XXXXX)
  * Don't take the Accord journal for complete if a node was stopped while it was rebootstrapping (CASSANDRA-XXXXX)
