@@ -642,14 +642,30 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                    @Override
                                    public void onFailure(Throwable t)
                                    {
-                                       logAndMarkIndexesFailed(groupedIndexes, t, false);
-                                       unbuiltIndexes.addAll(groupedIndexes);
-                                       build.tryFailure(t);
+                                       try
+                                       {
+                                           logAndMarkIndexesFailed(groupedIndexes, t, false);
+                                       }
+                                       finally
+                                       {
+                                           unbuiltIndexes.addAll(groupedIndexes);
+                                           build.tryFailure(t);
+                                       }
                                    }
 
                                    @Override
                                    public void onSuccess(Object o)
                                    {
+                                       try
+                                       {
+                                           // first, because the entries of a failed flush are lost at a restart
+                                           flushBuiltIndexesBlocking(groupedIndexes);
+                                       }
+                                       catch (Throwable t)
+                                       {
+                                           onFailure(t);
+                                           return;
+                                       }
                                        groupedIndexes.forEach(i -> markIndexBuilt(i, isFullRebuild));
                                        logger.info("Index build of {} completed", getIndexNames(groupedIndexes));
                                        builtIndexes.addAll(groupedIndexes);
@@ -659,7 +675,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                futures.add(build);
                            });
 
-            // Finally wait for the index builds to finish and flush the indexes that built successfully
+            // Finally wait for the index builds and their flushes to finish
             FBUtilities.waitOnFutures(futures);
         }
         catch (Exception e)
@@ -677,26 +693,6 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 {
                     logAndMarkIndexesFailed(failedIndexes, accumulatedFail, false);
                 }
-
-                // Flush all built indexes with an aynchronous callback to log the success or failure of the flush
-                flushIndexesBlocking(builtIndexes, new FutureCallback<>()
-                {
-                    final String indexNames = StringUtils.join(builtIndexes.stream()
-                                                                           .map(i -> i.getIndexMetadata().name)
-                                                                           .collect(Collectors.toList()), ',');
-
-                    @Override
-                    public void onFailure(Throwable ignored)
-                    {
-                        logger.info("Index flush of {} failed", indexNames);
-                    }
-
-                    @Override
-                    public void onSuccess(Object ignored)
-                    {
-                        logger.info("Index flush of {} completed", indexNames);
-                    }
-                });
             }
             catch (Exception e)
             {
@@ -710,6 +706,29 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 }
             }
         }
+    }
+
+    private void flushBuiltIndexesBlocking(Set<Index> indexes)
+    {
+        // Flush the indexes with an asynchronous callback to log the success or failure of the flush
+        flushIndexesBlocking(indexes, new FutureCallback<>()
+        {
+            final String indexNames = StringUtils.join(indexes.stream()
+                                                              .map(i -> i.getIndexMetadata().name)
+                                                              .collect(Collectors.toList()), ',');
+
+            @Override
+            public void onFailure(Throwable ignored)
+            {
+                logger.info("Index flush of {} failed", indexNames);
+            }
+
+            @Override
+            public void onSuccess(Object ignored)
+            {
+                logger.info("Index flush of {} completed", indexNames);
+            }
+        });
     }
 
     private String getIndexNames(Set<Index> indexes)

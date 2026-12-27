@@ -380,6 +380,34 @@ public class SecondaryIndexManagerTest extends CQLTester
     }
 
     @Test
+    public void addingSSTablesWithFlushFailure()
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        final String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+        waitForIndexBuilds(indexName);
+        assertMarkedAsBuilt(indexName);
+
+        // Build the index successfully but fail its flush, and verify it is not marked as built
+        TestingIndex.shouldFailFlush = true;
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        try (Refs<SSTableReader> sstables = Refs.ref(cfs.getSSTables(SSTableSet.CANONICAL)))
+        {
+            cfs.indexManager.handleNotification(new SSTableAddedNotification(sstables, null), cfs.getTracker());
+            fail("Should have failed!");
+        }
+        catch (Throwable ex)
+        {
+            assertTrue(ex.getMessage().contains("configured to fail"));
+        }
+        assertNotMarkedAsBuilt(indexName);
+
+        // A full rebuild marks it as built again
+        TestingIndex.shouldFailFlush = false;
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(indexName));
+        assertMarkedAsBuilt(indexName);
+    }
+
+    @Test
     public void rebuildWithFailure()
     {
         createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
@@ -686,6 +714,7 @@ public class SecondaryIndexManagerTest extends CQLTester
         static volatile boolean shouldBlockBuild = false;
         static volatile boolean shouldFailCreate = false;
         static volatile boolean shouldFailBuild = false;
+        static volatile boolean shouldFailFlush = false;
         static volatile Throwable failedCreateThrowable;
         static volatile Throwable failedBuildTrowable;
 
@@ -743,6 +772,7 @@ public class SecondaryIndexManagerTest extends CQLTester
             shouldBlockBuild = false;
             shouldFailCreate = false;
             shouldFailBuild = false;
+            shouldFailFlush = false;
             failedCreateThrowable = null;
             failedBuildTrowable = null;
         }
@@ -818,6 +848,16 @@ public class SecondaryIndexManagerTest extends CQLTester
                         throw new RuntimeException(ex);
                     }
                 }
+            };
+        }
+
+        public Callable<?> getBlockingFlushTask()
+        {
+            return () ->
+            {
+                if (shouldFailFlush)
+                    throw new IllegalStateException("Index is configured to fail.");
+                return null;
             };
         }
 
