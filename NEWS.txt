@@ -474,23 +474,36 @@ Upgrading
 ---------
     - A node that has run Accord before no longer starts if its Accord journal is missing from accord.journal_directory,
       for instance because a disk isn't mounted. Until now it started without its votes, so acknowledged writes could be
-      missing in reads. If the journal can't be restored, start the node once with accord.journal.replay set to
-      REBOOTSTRAP_INCOMPLETE, so that it rebuilds its Accord state from the other replicas. This needs a quorum of each
-      range without this node, so both others with a replication factor of 3. If a keyspace with Accord tables has a
-      replication factor of 1 or 2, this can't work, and the start waits for ever. Remove the setting once the node has
-      finished starting, otherwise it does this at each start. Don't use the old journal again after that, for instance
-      by mounting its disk again: empty its directory first. With auto_snapshot, the node takes a snapshot of its old
-      tables in system_accord, which can be removed afterwards.
-      If all keyspaces with Accord tables have a replication factor of 1, start the node once with
-      accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP instead. Writes that were only in the
-      journal are lost then. For a replication factor of 2 no way is known to bring the node back.
+      missing in reads. It doesn't start either after it was killed, as the end of the journal could be missing then.
+      The way to bring the node back depends on what happened, and on the replication factor of the keyspaces with
+      Accord tables:
+      - Only the process was killed, with a replication factor of 1 or 2. This is the case if the process was killed by
+        a signal or because of a lack of memory, the operating system or virtual machine has kept running since, and the
+        journal is still on the same mounted disk, which was neither full nor failing. The journal is complete then.
+        Start the node once with accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP, and without
+        accord.journal.replay. Remove the setting once it has started. Don't do this after a rebuild was begun, as in
+        the third case.
+      - Something else happened, with a replication factor of 2. The journal counts as lost then, also if its files are
+        there. For example, the host was restarted, the disk was full, the log has Failed to flush segments to disk, or
+        the volume of a container was moved to another host. Replace the node, and run nodetool accord mark_hard_removed
+        on another node once the new one has begun to bootstrap.
+      - A replication factor of 3 or more, whatever happened. Start the node once with accord.journal.replay set to
+        REBOOTSTRAP_INCOMPLETE. It then rebuilds its Accord state from the other replicas, for which it needs a quorum
+        of each range without itself, so both others with a replication factor of 3. Remove the setting once it has
+        started, otherwise it does this at each start. Don't use a journal again that was missing before, for instance
+        by mounting its disk again. Empty its directory first. With auto_snapshot, the node takes a snapshot of its old
+        tables in system_accord, which can be removed afterwards.
+      If all keyspaces with Accord tables have a replication factor of 1, the first way also helps if the journal is
+      lost. Writes that were only in the journal are lost then. If the journal is lost and only some have a replication
+      factor of 1, a start as in the third case waits for them and doesn't finish. The node takes part in no
+      transactions until then.
       If all replicas have lost their journals, for instance in a cluster that was restored from snapshots, which don't
       contain it, stop all clients and start all nodes once with accord.journal.stop_marker_failure_policy set to
       ALLOW_UNSAFE_STARTUP instead. The replicas can differ then, as writes that one of them had not applied yet were
       only in its journal. So run nodetool repair --full on the tables with Accord transactions before the clients
-      connect again. Don't do this for a single node with a higher replication factor than 1: it would start without its
-      votes. Otherwise leave this setting at EXIT, its default. With the other policies, a start without the disk of the
-      journal removes what is left of the Accord state at once.
+      connect again. Apart from these cases, don't use it, as the node would start without some of its votes. Leave this
+      setting at EXIT, its default. With the other policies, a start without the disk of the journal removes what is
+      left of the Accord state at once.
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
     - nodetool accord mark_rejoining, and accordMarkRejoining by JMX, is refused for a node that is up. A node that
