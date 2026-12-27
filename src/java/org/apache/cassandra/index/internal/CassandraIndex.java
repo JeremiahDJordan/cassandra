@@ -40,6 +40,7 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.*;
@@ -702,13 +703,14 @@ public abstract class CassandraIndex implements Index
                         metadata.name,
                         getSSTableNames(sstables));
 
+            Set<Memtable> switchedBefore = baseCfs.indexManager.getSwitchedMemtables(Collections.singleton(this));
             CollatedViewIndexBuilder builder = new CollatedViewIndexBuilder(baseCfs,
                                                                          Collections.singleton(this),
                                                                          new ReducingKeyIterator(sstables),
                                                                          ImmutableSet.copyOf(sstables));
             Future<?> future = CompactionManager.instance.submitIndexBuild(builder).addCallback((r, t) -> builder.close());
             FBUtilities.waitOnFuture(future);
-            indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+            baseCfs.indexManager.flushBuiltIndexesBlocking(Collections.singleton(this), switchedBefore);
         }
         logger.info("Index build of {} complete", metadata.name);
     }
