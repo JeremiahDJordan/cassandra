@@ -66,6 +66,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.CorruptFileException;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
@@ -143,6 +144,7 @@ public class BackgroundCompactionRunnerTest
         when(cfs.isAutoCompactionDisabled()).thenReturn(false);
         when(cfs.isCompactionActive()).thenReturn(true);
         when(cfs.isValid()).thenReturn(true);
+        when(cfs.metadata()).thenReturn(TableMetadata.minimal("ks", "tbl"));
         when(checkExecutor.getPendingTaskCount()).thenAnswer(i-> pendingTaskCount);
         when(cfs.getCompactionStrategy()).thenReturn(compactionStrategy);
         when(compactionStrategy.getNextBackgroundTasks(ArgumentMatchers.anyLong())).thenReturn(compactionTasks);
@@ -580,6 +582,7 @@ public class BackgroundCompactionRunnerTest
     public void handleStrategyFailure() throws Exception
     {
         ColumnFamilyStore otherCfs = mock(ColumnFamilyStore.class);
+        when(otherCfs.metadata()).thenReturn(TableMetadata.minimal("ks", "other"));
         CompactionStrategy otherStrategy = mock(CompactionStrategy.class);
         when(otherCfs.isValid()).thenReturn(true);
         when(otherCfs.isCompactionActive()).thenReturn(true);

@@ -57,7 +57,6 @@ import org.apache.cassandra.io.compress.CorruptBlockException;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.CorruptFileException;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
@@ -428,7 +427,7 @@ public class BackgroundCompactionRunner implements Runnable
             return null;
 
         Collection<AbstractCompactionTask> compactionTasks = cfs.getCompactionStrategy()
-                                                                .getNextBackgroundTasks(cfs.getDefaultGcBefore(FBUtilities.nowInSeconds()));
+                                                                .getNextBackgroundTasks(CompactionManager.getGcBeforeForStrategy(cfs));
 
         // Re-check if we are in a paused state (this status may have changed between the time the next tasks call
         // was initiated and now). If so, we shouldn't modify sstable lists until the pause is done.
