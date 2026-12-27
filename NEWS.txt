@@ -145,6 +145,11 @@ Upgrading
       upgrade also fail if their snapshot can't be written. The files of a snapshot that failed are deleted. If
       nodetool snapshot fails for some of several tables, take it again only for the tables that the error names, as
       the others have their snapshot.
+    - If tables are missing in a snapshot of the cluster metadata that a node receives, the node takes a snapshot of each
+      before it drops it, and logs a warning. It does so whatever auto_snapshot and the allow_auto_snapshot of the table
+      say, and the snapshots don't expire, also with auto_snapshot_ttl. This is the case for tables that are newer than
+      the file of a start with -Dcassandra.unsafe_boot_with_clustermetadata, and can be for tables that were dropped while
+      the node was down. Clear the snapshots of the latter with nodetool clearsnapshot.
     - DROP TABLE, DROP MATERIALIZED VIEW and DROP KEYSPACE succeed even if a node can't write the automatic snapshot.
       That node keeps the data files of the table and logs an error with their directories. Rows that weren't flushed
       can be missing from them. Restore the table from them, for example with nodetool import before you create its
