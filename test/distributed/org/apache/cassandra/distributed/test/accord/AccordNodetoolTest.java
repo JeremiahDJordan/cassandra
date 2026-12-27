@@ -61,7 +61,11 @@ public class AccordNodetoolTest extends TestBaseImpl
             // Reject the operation if the target node doesn't exist:
             cluster.get(1).nodetoolResult("accord", "mark_stale", "4").asserts().failure().errorContains("not present in the directory");
             
-            cluster.get(1).nodetoolResult("accord", "mark_rejoining", "1").asserts().success();
+            // Reject the operation if the target node is up, unless it is forced:
+            cluster.get(1).nodetoolResult("accord", "mark_rejoining", "1").asserts().failure().errorContains("it is up");
+            cluster.get(1).runOnInstance(() -> assertEquals(ImmutableSet.of(new Node.Id(1)), ClusterMetadata.current().accordNodeInfos.stale()));
+
+            cluster.get(1).nodetoolResult("accord", "mark_rejoining", "--force", "1").asserts().success();
             cluster.get(1).runOnInstance(() -> assertEquals(Collections.emptySet(), ClusterMetadata.current().accordNodeInfos.stale()));
 
             cluster.get(1).nodetoolResult("accord", "mark_rejoining", "1").asserts().failure().errorContains("it is not stale");

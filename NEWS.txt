@@ -503,6 +503,13 @@ Upgrading
       journal removes what is left of the Accord state at once.
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
+    - nodetool accord mark_rejoining, and accordMarkRejoining by JMX, is refused for a node that is up. A node that
+      was marked with mark_stale has to rebuild its Accord state when it starts again, as the other replicas can have
+      erased transactions that it has missed. Run mark_rejoining while the node is down, empty its
+      accord.journal_directory, and start it once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. This needs
+      a replication factor of at least 3 in all keyspaces with Accord tables. Until now transactions timed out through
+      such a node after mark_rejoining. Use --force only for a node that was up and connected to the others all the
+      time since it was marked.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
