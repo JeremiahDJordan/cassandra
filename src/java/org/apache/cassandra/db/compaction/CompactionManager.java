@@ -118,7 +118,6 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -372,7 +371,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     {
         TableMetadata metadata = cfs.metadata();
         long nowInSeconds = FBUtilities.nowInSeconds();
-        if (!metadata.isAccordEnabled() || metadata.isIndex() || !AccordService.isStarted())
+        if (!metadata.requiresAccordSupport() || metadata.isIndex())
             return cfs.getDefaultGcBefore(nowInSeconds);
 
         return CompactionTask.getAccordGcBefore(metadata, Ranges.of(TokenRange.fullRange(metadata.id, cfs.getPartitioner())), nowInSeconds);
