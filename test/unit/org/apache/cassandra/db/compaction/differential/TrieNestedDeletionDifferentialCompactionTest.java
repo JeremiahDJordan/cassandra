@@ -29,11 +29,17 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
  * Deletions of an element in deletions of its collection, row, a range and the partition, with all combinations of being
  * older than, newer than or of the same timestamp as each other and as the cells they are in.
  */
-public class TrieNestedDeletionDifferentialCompactionTest extends TrieDifferentialCompactionTester
+public class TrieNestedDeletionDifferentialCompactionTest extends DifferentialCompactionTester
 {
     private static final int LEVELS = 5;
     /** Every level of a partition has no deletion, one with timestamp 10 or one with timestamp 20. */
     private static final int PARTITIONS = 243;
+
+    @Override
+    protected boolean comparesTries()
+    {
+        return true;
+    }
 
     private interface Deletion
     {
@@ -104,15 +110,15 @@ public class TrieNestedDeletionDifferentialCompactionTest extends TrieDifferenti
         long latest = latestLocalDeletionTime(sstables);
         for (long gcBefore : new long[]{ 0, latest + 1 })
         {
-            assertTrieMatchesBti(cfs, sstables, DEFAULT_TASK, gcBefore);
+            assertCursorMatchesIterator(cfs, sstables, DEFAULT_TASK, gcBefore);
             for (SSTableReader sstable : sstables)
             {
-                assertTrieMatchesBti(cfs, Collections.singleton(sstable), DEFAULT_TASK, gcBefore);
+                assertCursorMatchesIterator(cfs, Collections.singleton(sstable), DEFAULT_TASK, gcBefore);
                 // What is left out keeps the deletions of its cells from being purged.
                 Set<SSTableReader> others = new HashSet<>(sstables);
                 others.remove(sstable);
                 if (!others.isEmpty())
-                    assertTrieMatchesBti(cfs, others, DEFAULT_TASK, gcBefore);
+                    assertCursorMatchesIterator(cfs, others, DEFAULT_TASK, gcBefore);
             }
         }
     }
@@ -126,7 +132,7 @@ public class TrieNestedDeletionDifferentialCompactionTest extends TrieDifferenti
         for (int pk = 0; pk < PARTITIONS; pk++)
             execute("UPDATE %s USING TIMESTAMP 15 SET m = m + {'later' : 1} WHERE pk = ? AND c1 = 1 AND c2 = 1", pk);
         flush();
-        assertTrieMatchesBti(cfs, sstables, DEFAULT_TASK, gcBefore);
+        assertCursorMatchesIterator(cfs, sstables, DEFAULT_TASK, gcBefore);
     }
 
     @Test
@@ -162,7 +168,7 @@ public class TrieNestedDeletionDifferentialCompactionTest extends TrieDifferenti
                     deletions[level].execute(pk, digit * 10L);
             }
             flush();
-            assertTrieMatchesBtiAcrossGenerations(getCurrentColumnFamilyStore());
+            assertCursorMatchesIteratorAcrossGenerations(getCurrentColumnFamilyStore());
         }
         assertPurgeOfOlderDeletionsMatches();
     }

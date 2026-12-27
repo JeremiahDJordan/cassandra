@@ -42,9 +42,11 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -56,6 +58,7 @@ import org.apache.cassandra.utils.btree.BTree;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 
 /**
  * Dropped-column scenarios. At deserialization the iterator path discards cells and complex
@@ -823,20 +826,26 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
 
             String json = allJson(assertCursorMatchesIteratorByValue(cfs));
             assertEquals("each partition keeps its one row", partitions, countOccurrences(json, "\"name\":\"v\""));
-            // The merge keeps a regular row deletion, and the newer row marker shadows a shadowable one.
-            assertEquals("each merged row with a regular row deletion keeps it", sstableCount * 4,
+            // The merge keeps a regular row deletion, and the newer row marker shadows a shadowable one.  Trie memtables
+            // and sstables hold shadowable deletions as regular ones.
+            assertEquals("each merged row with a regular row deletion keeps it", comparesTries() ? partitions : sstableCount * 4,
                          countOccurrences(json, "\"deletion_info\""));
         }
     }
 
     /** Writes straight to an sstable, as no CQL statement on this table writes a shadowable deletion. */
-    private static void writeShadowableRowDeletionAndDroppedCell(ColumnFamilyStore cfs, int pk, BigDecimal ck, long timestamp)
+    private void writeShadowableRowDeletionAndDroppedCell(ColumnFamilyStore cfs, int pk, BigDecimal ck, long timestamp)
     {
         Clustering<?> clustering = Clustering.make(DecimalType.instance.decompose(ck));
         ColumnMetadata d = cfs.metadata().getColumn(ByteBufferUtil.bytes("d"));
         Row row = BTreeRow.create(clustering, LivenessInfo.EMPTY,
                                   Row.Deletion.shadowable(DeletionTime.build(timestamp, FBUtilities.nowInSeconds())),
                                   BTree.singleton(DirectSSTableWriter.live(d, BEFORE_DROP_TS, 1)));
+        if (comparesTries())
+        {
+            new Mutation(PartitionUpdate.singleRowUpdate(cfs.metadata(), cfs.decorateKey(Int32Type.instance.decompose(pk)), row)).apply();
+            return;
+        }
         new DirectSSTableWriter(cfs).partition(cfs.decorateKey(Int32Type.instance.decompose(pk)), DeletionTime.LIVE,
                                                new RangeTombstone[0], row).write();
     }
@@ -929,6 +938,7 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
     @Test
     public void totalSourceCQLRowsLeavesOutSkippedRows() throws Exception
     {
+        assumeFalse("a statistic of the cursor path", comparesTries());
         int partitions = 10;
         int rows = 6;
         createTable("CREATE TABLE %s (pk int, ck int, v int, d int, PRIMARY KEY (pk, ck))");

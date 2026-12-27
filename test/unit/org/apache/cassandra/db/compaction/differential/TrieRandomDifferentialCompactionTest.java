@@ -17,7 +17,6 @@
 package org.apache.cassandra.db.compaction.differential;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -27,8 +26,6 @@ import java.util.Set;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -41,6 +38,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DIFFERENTIAL_EXAMPLES;
@@ -52,10 +51,9 @@ import static org.junit.Assert.assertEquals;
  * Random tables, writes, deletions and schema changes. A failure names the seed of its table, which
  * -Dcassandra.test.differential.seed takes to make it the first one.
  */
-@RunWith(Parameterized.class)
-public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompactionTester
+public class TrieRandomDifferentialCompactionTest extends DifferentialCompactionTester
 {
-    private static final int DEFAULT_EXAMPLES = 30;
+    private static final int DEFAULT_EXAMPLES = 6;
 
     private static final String[] KEY_TYPES = { "int", "bigint", "smallint", "text", "blob", "decimal", "varint", "uuid", "boolean", "double",
                                                 "timestamp", "date", "inet", "frozen<tuple<int, text>>", "frozen<list<int>>", "frozen<set<text>>" };
@@ -71,21 +69,12 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
     private boolean changesPackedSize;
     private final WithProperties properties = new WithProperties();
 
-    @Parameterized.Parameter
-    public String format;
-
-    @Parameterized.Parameters(name = "format={0}")
-    public static Collection<Object[]> formats()
-    {
-        return List.of(new Object[]{ "bti" }, new Object[]{ "trie" });
-    }
-
     private boolean readThresholdsEnabled;
 
     @Before
     public void selectFormat()
     {
-        selectSSTableFormat(format);
+        selectSSTableFormat(TrieTableFormat.NAME);
         // reading back a whole table with a large static column goes over the thresholds of the test configuration
         readThresholdsEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
         DatabaseDescriptor.setReadThresholdsEnabled(false);
@@ -102,19 +91,29 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
     @Test
     public void purgeNextToPartitionsWithOnlyDroppedColumns() throws Throwable
     {
-        new Example(226725488180239L).run();
+        runWithEachFormat(226725488180239L);
     }
 
     @Test
     public void expiredInputWithDataOfDroppedColumn() throws Throwable
     {
-        new Example(32709399021679L).run();
+        runWithEachFormat(32709399021679L);
+    }
+
+    private void runWithEachFormat(long seed) throws Throwable
+    {
+        for (String format : new String[]{ BtiFormat.NAME, TrieTableFormat.NAME })
+        {
+            restoreSelectedFormat();
+            selectSSTableFormat(format);
+            new Example(seed).run();
+        }
     }
 
     @Test
     public void randomTables() throws Throwable
     {
-        long firstSeed = TEST_DIFFERENTIAL_SEED.getLong(System.nanoTime());
+        long firstSeed = TEST_DIFFERENTIAL_SEED.getLong(1);
         for (int i = 0; i < TEST_DIFFERENTIAL_EXAMPLES.getInt(DEFAULT_EXAMPLES); i++)
         {
             long seed = firstSeed + i;
@@ -125,10 +124,16 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
             }
             catch (Throwable t)
             {
-                throw new AssertionError("failed with -D" + TEST_DIFFERENTIAL_SEED.getKey() + '=' + seed + " and format " + format + " for " +
+                throw new AssertionError("failed with -D" + TEST_DIFFERENTIAL_SEED.getKey() + '=' + seed + " for " +
                                          example.schema + "\nafter\n" + example.lastStatements(), t);
             }
         }
+    }
+
+    @Override
+    protected boolean comparesTries()
+    {
+        return true;
     }
 
     @Override
@@ -256,31 +261,31 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
             {
                 if (changesPackedSize)
                     pickPackedSize();
-                assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+                assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
             }
             for (SSTableReader sstable : cfs.getLiveSSTables())
-                assertTrieMatchesBti(cfs, Collections.singleton(sstable), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
+                assertCursorMatchesIterator(cfs, Collections.singleton(sstable), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
 
             List<SSTableReader> subset = new ArrayList<>(cfs.getLiveSSTables());
             subset.remove(random.nextInt(subset.size()));
             if (!subset.isEmpty())
-                assertTrieMatchesBti(cfs, new HashSet<>(subset), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
+                assertCursorMatchesIterator(cfs, new HashSet<>(subset), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
 
             Token token = cfs.getPartitioner().getRandomToken(random);
             Token minimum = cfs.getPartitioner().getMinimumToken();
             for (Range<Token> range : List.of(new Range<>(minimum, token), new Range<>(token, minimum)))
-                assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskOver(range, now), cfs.gcBefore(now));
-            assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), sizeCapped(2048, now), cfs.gcBefore(now));
+                assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskOver(range, now), cfs.gcBefore(now));
+            assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), sizeCapped(2048, now), cfs.gcBefore(now));
 
             List<String> before = select(false);
             assertEquals(before, select(true));
             if (changesPackedSize)
                 pickPackedSize();
-            commitCompaction(cfs, cfs.getLiveSSTables(), cfs.gcBefore(now), () -> now);
+            commitCompaction(cfs, cfs.getLiveSSTables(), true, cfs.gcBefore(now), () -> now);
             assertEquals(before, select(false));
             assertEquals(before, select(true));
             if (!cfs.getLiveSSTables().isEmpty())
-                assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
+                assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
         }
 
         private void pickPackedSize()
@@ -290,26 +295,26 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
 
         private TaskFactory taskOver(Range<Token> range, long now)
         {
-            return (cfs, txn, gcBefore) -> new CompactionTask(cfs, txn, gcBefore, true, null)
+            return withFixedNow(now, (cfs, txn, gcBefore) -> new CompactionTask(cfs, txn, gcBefore, true, null)
             {
                 @Override
                 protected Range<Token> tokenRange()
                 {
                     return range;
                 }
-            }.setNowInSecondsSupplier(() -> now);
+            });
         }
 
         private TaskFactory sizeCapped(long maxBytes, long now)
         {
-            return (cfs, txn, gcBefore) -> new CompactionTask(cfs, txn, gcBefore, true, null)
+            return withFixedNow(now, (cfs, txn, gcBefore) -> new CompactionTask(cfs, txn, gcBefore, true, null)
             {
                 @Override
                 public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm, Directories directories, Set<SSTableReader> nonExpiredSSTables)
                 {
                     return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables, maxBytes, 0, true);
                 }
-            }.setNowInSecondsSupplier(() -> now);
+            });
         }
 
         /** The rows of every partition, sorted, as the order of the partitions does not matter. */

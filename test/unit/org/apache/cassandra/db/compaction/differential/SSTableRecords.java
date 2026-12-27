@@ -19,86 +19,36 @@
 package org.apache.cassandra.db.compaction.differential;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.cassandra.db.ClusteringBoundOrBoundary;
-import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.compaction.CursorReadRecords;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
-import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
-import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.io.sstable.ISSTableScanner;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.Hex;
 
-/**
- * Text records of the content of an sstable.
- * <p>
- * The records, in file order:
- * <pre>
- *   P key=&lt;hex&gt; del=&lt;ts&gt;,&lt;ldt&gt;                                     a partition
- *   SR live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; del=&lt;ts&gt;,&lt;ldt&gt;                            a static row that is not empty
- *   R ck=&lt;hex:...&gt; live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; del=&lt;ts&gt;,&lt;ldt&gt;[ shadowable]     a row
- *   TM &lt;kind&gt; ck=&lt;hex:...&gt; del=&lt;ts&gt;,&lt;ldt&gt;[ open=&lt;ts&gt;,&lt;ldt&gt;]          a range tombstone marker
- *   CPLX &lt;col&gt; del=&lt;ts&gt;,&lt;ldt&gt; n=&lt;count&gt;                                the header of a complex column
- *   CELL &lt;col&gt; path=&lt;hex|-&gt; live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; v=&lt;hex&gt;             one cell
- * </pre>
- */
+import static org.apache.cassandra.db.compaction.CursorReadRecords.cellRecord;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.clustering;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.complexRecord;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.deletion;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.partitionRecord;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.rowRecord;
+import static org.apache.cassandra.db.compaction.CursorReadRecords.staticRowRecord;
+
+/** Text records, as those of {@link CursorReadRecords}, of the content of an sstable that takes effect. */
 public final class SSTableRecords
 {
     private SSTableRecords()
     {
-    }
-
-    /** The records of all that the scanner of the sstable returns. */
-    public static List<String> records(SSTableReader sstable) throws IOException
-    {
-        List<String> out = new ArrayList<>();
-        try (ISSTableScanner scanner = sstable.getScanner(); DataOutputBuffer value = new DataOutputBuffer())
-        {
-            while (scanner.hasNext())
-            {
-                try (UnfilteredRowIterator partition = scanner.next())
-                {
-                    out.add(partitionRecord(partition.partitionKey().getKey(), partition.partitionLevelDeletion()));
-                    Row staticRow = partition.staticRow();
-                    if (!staticRow.isEmpty())
-                    {
-                        out.add(staticRowRecord(staticRow.primaryKeyLivenessInfo(), staticRow.deletion().time()));
-                        rowRecords(staticRow, value, out);
-                    }
-                    while (partition.hasNext())
-                    {
-                        Unfiltered unfiltered = partition.next();
-                        if (unfiltered.isRow())
-                        {
-                            Row row = (Row) unfiltered;
-                            out.add(rowRecord(row.clustering(), row.primaryKeyLivenessInfo(), row.deletion().time(), row.deletion().isShadowable()));
-                            rowRecords(row, value, out);
-                        }
-                        else
-                        {
-                            out.add(markerRecord((RangeTombstoneMarker) unfiltered));
-                        }
-                    }
-                }
-            }
-        }
-        return out;
     }
 
     /**
@@ -194,97 +144,5 @@ public final class SSTableRecords
         out.add(isStatic ? staticRowRecord(liveness, shown)
                          : rowRecord(row.clustering(), liveness, shown, keepsDeletion && rowDeletion.isShadowable()));
         out.addAll(data);
-    }
-
-    private static void rowRecords(Row row, DataOutputBuffer value, List<String> out) throws IOException
-    {
-        for (ColumnData cd : row)
-        {
-            if (cd.column().isComplex())
-            {
-                ComplexColumnData complex = (ComplexColumnData) cd;
-                out.add(complexRecord(cd.column(), complex.complexDeletion(), complex.cellsCount()));
-                for (Cell<?> cell : complex)
-                    out.add(cellRecord(cell, value));
-            }
-            else
-            {
-                out.add(cellRecord((Cell<?>) cd, value));
-            }
-        }
-    }
-
-    /** @param value a buffer for the cell value, cleared before use */
-    private static String cellRecord(Cell<?> cell, DataOutputBuffer value) throws IOException
-    {
-        String path = cell.path() == null ? "-" : Hex.bytesToHex(ByteBufferUtil.getArray(cell.path().get(0)));
-        String hex = "";
-        if (cell.valueSize() > 0)
-        {
-            value.clear();
-            cell.column().type.writeValue(cell.buffer(), ByteBufferAccessor.instance, value);
-            hex = Hex.bytesToHex(value.toByteArray());
-        }
-        return cellRecord(cell.column(), path, cell.timestamp(), cell.ttl(), cell.localDeletionTime(), hex);
-    }
-
-    private static String markerRecord(RangeTombstoneMarker marker)
-    {
-        if (marker.isBoundary())
-        {
-            RangeTombstoneBoundaryMarker boundary = (RangeTombstoneBoundaryMarker) marker;
-            return markerRecord(marker.clustering().kind(), marker.clustering(), boundary.endDeletionTime(), boundary.startDeletionTime());
-        }
-        return markerRecord(marker.clustering().kind(), marker.clustering(), ((RangeTombstoneBoundMarker) marker).deletionTime(), null);
-    }
-
-    public static String partitionRecord(ByteBuffer key, DeletionTime deletion)
-    {
-        return "P key=" + ByteBufferUtil.bytesToHex(key) + " del=" + deletion(deletion);
-    }
-
-    public static String rowRecord(ClusteringPrefix<?> clustering, LivenessInfo liveness, DeletionTime deletion, boolean shadowable)
-    {
-        return "R ck=" + clustering(clustering) +
-               " live=" + liveness.timestamp() + ',' + liveness.ttl() + ',' + liveness.localExpirationTime() +
-               " del=" + deletion(deletion) + (shadowable ? " shadowable" : "");
-    }
-
-    public static String staticRowRecord(LivenessInfo liveness, DeletionTime deletion)
-    {
-        return "SR live=" + liveness.timestamp() + ',' + liveness.ttl() + ',' + liveness.localExpirationTime() +
-               " del=" + deletion(deletion);
-    }
-
-    public static String markerRecord(ClusteringPrefix.Kind kind, ClusteringPrefix<?> clustering, DeletionTime deletion, DeletionTime open)
-    {
-        return "TM " + kind + " ck=" + clustering(clustering) + " del=" + deletion(deletion) +
-               (open == null ? "" : " open=" + deletion(open));
-    }
-
-    public static String complexRecord(ColumnMetadata column, DeletionTime deletion, int cells)
-    {
-        return "CPLX " + column.name + " del=" + deletion(deletion) + " n=" + cells;
-    }
-
-    public static String cellRecord(ColumnMetadata column, String path, long timestamp, int ttl, long localDeletionTime, String value)
-    {
-        return "CELL " + column.name + " path=" + path + " live=" + timestamp + ',' + ttl + ',' + localDeletionTime + " v=" + value;
-    }
-
-    private static String deletion(DeletionTime deletion)
-    {
-        return deletion.markedForDeleteAt() + "," + deletion.localDeletionTime();
-    }
-
-    private static String clustering(ClusteringPrefix<?> clustering)
-    {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < clustering.size(); i++)
-        {
-            ByteBuffer value = clustering.bufferAt(i);
-            sb.append(i == 0 ? "" : ":").append(value == null ? "null" : ByteBufferUtil.bytesToHex(value));
-        }
-        return sb.toString();
     }
 }

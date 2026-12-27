@@ -1,13 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
+ * Copyright IBM Corp.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,61 +16,22 @@
 
 package org.apache.cassandra.db.compaction.differential;
 
-import java.util.ArrayList;
 import java.util.List;
 
-import org.junit.After;
-import org.junit.Before;
-import org.junit.Test;
-import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
-
-/**
- * Runs the {@link DifferentialSchemas#matrixCorpus() matrix shapes} through the compaction differential, with input written
- * in both sstable formats, bti and trie.
- *
- * <p>The matrix leaves out the shapes that the Basic and EdgeCase differential tests already cover.
- */
-@RunWith(Parameterized.class)
-public class TrieParameterizedCompactionDifferentialTest extends TrieDifferentialCompactionTester
+/** The shapes of {@link ParameterizedCompactionDifferentialTest} with trie sstables. */
+public class TrieParameterizedCompactionDifferentialTest extends ParameterizedCompactionDifferentialTest
 {
-    /** Fast-matrix scale: base shape counts, unmultiplied. */
-    static final int MATRIX_SCALE = 1;
-
-    @Parameterized.Parameter(0)
-    public String format;
-
-    @Parameterized.Parameter(1)
-    public DifferentialSchema schema;
-
     @Parameterized.Parameters(name = "{0}-{1}")
     public static List<Object[]> parameters()
     {
-        List<Object[]> params = new ArrayList<>();
-        for (String format : new String[]{ "bti", "trie" })
-            for (DifferentialSchema schema : DifferentialSchemas.matrixCorpus())
-                params.add(new Object[]{ format, schema });
-        return params;
+        return parameters("trie");
     }
 
-    @Before
-    public void selectFormat()
+    @Override
+    protected boolean comparesTries()
     {
-        selectSSTableFormat(format);
-    }
-
-    @After
-    public void restoreFormat()
-    {
-        restoreSelectedFormat();
-    }
-
-    @Test
-    public void trieMatchesBtiForShape() throws Exception
-    {
-        ColumnFamilyStore cfs = writeAndGuardShape(schema, MATRIX_SCALE);
-        assertTrieMatchesBtiForShape(cfs, schema);
+        return true;
     }
 }

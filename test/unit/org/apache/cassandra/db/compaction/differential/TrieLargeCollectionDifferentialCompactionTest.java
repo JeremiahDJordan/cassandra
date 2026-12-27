@@ -58,12 +58,8 @@ import static org.junit.Assert.assertTrue;
  * reader's 32-byte path buffer, the compactor's 4KB copy buffer, and one 16KB compression block.
  * The sizes here pass all three limits.
  */
-public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferentialCompactionTester
+public class TrieLargeCollectionDifferentialCompactionTest extends LargeCollectionDifferentialCompactionTest
 {
-    private static final int MAP_ELEMENTS = 1200;
-    private static final int STATIC_ELEMENTS = 300;
-    private static final String KEY_PADDING = "k".repeat(110);
-
     /** The sizes of some of the collections here are on both sides of this limit. */
     private static final int PACKED_SIZE = 4096;
     private WithProperties packedSize;
@@ -80,72 +76,10 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
         packedSize.close();
     }
 
-    private static String key(int i)
+    @Override
+    protected boolean comparesTries()
     {
-        return KEY_PADDING + '_' + i;
-    }
-
-    private static Map<String, String> bigMap(int elements, int salt)
-    {
-        Map<String, String> m = new LinkedHashMap<>();
-        for (int i = 0; i < elements; i++)
-            m.put(key(i), "v" + salt + '_' + i);
-        return m;
-    }
-
-    @Test
-    public void largeCollectionsAcrossSSTables() throws Exception
-    {
-        String udt = createType("CREATE TYPE %s (a int, b text)");
-        createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, text>, l list<text>, s set<text>, " +
-                    "fu frozen<" + udt + ">, fs frozen<set<int>>, v text, " +
-                    "sm map<text, text> static, PRIMARY KEY (pk, ck)) WITH gc_grace_seconds = 864000");
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        cfs.disableAutoCompaction();
-
-        // sstable 1 holds the large collections. The empty set element gives a cell path of zero
-        // length. The 80KB map value crosses the copy buffer and the compression block.
-        List<String> bigList = new ArrayList<>();
-        for (int i = 0; i < 400; i++)
-            bigList.add("elem" + i);
-        for (long ck : new long[]{ 0, 1, 4, 5 })
-        {
-            Map<String, String> m = bigMap(MAP_ELEMENTS, (int) ck);
-            m.put("", "empty-key");
-            m.put("huge", "H".repeat(80 * 1024));
-            m.put("zero", "");
-            execute("INSERT INTO %s (pk, ck, m, l, s, fu, fs, v) VALUES (?, ?, ?, ?, ?, {a: ?, b: ?}, ?, ?)",
-                    0L, ck, m, bigList, set("", "one", "two"), (int) ck, "f" + ck, set(1, 2, 3), "v" + ck);
-        }
-        execute("UPDATE %s SET sm = ? WHERE pk = ?", bigMap(STATIC_ELEMENTS, 9), 0L);
-        execute("INSERT INTO %s (pk, ck, m, v) VALUES (?, ?, ?, ?)", 1L, 0L, bigMap(200, 7), "doomed");
-        flush();
-
-        // sstable 2 mixes live and deleted elements into the collections of pk=0. The list
-        // prepend sorts before the elements of sstable 1. The append sorts after them. The merge
-        // therefore takes cells from both sstables in turn. List cell paths are timeuuids, which
-        // sort by time, not by bytes.
-        for (int i = 0; i < MAP_ELEMENTS; i += 30)
-            execute("DELETE m[?] FROM %s WHERE pk = ? AND ck = ?", key(i), 0L, 0L);
-        for (int i = 15; i < MAP_ELEMENTS; i += 90)
-            execute("UPDATE %s SET m[?] = ? WHERE pk = ? AND ck = ?", key(i), "overwritten" + i, 0L, 0L);
-        execute("UPDATE %s SET l = ? + l WHERE pk = ? AND ck = ?", list("pre0", "pre1", "pre2"), 0L, 0L);
-        execute("UPDATE %s SET l = l + ? WHERE pk = ? AND ck = ?", list("post0", "post1"), 0L, 0L);
-        for (int i = 0; i < STATIC_ELEMENTS; i += 40)
-            execute("DELETE sm[?] FROM %s WHERE pk = ?", key(i), 0L);
-        execute("UPDATE %s SET sm[?] = ? WHERE pk = ?", key(5), "static-overwrite", 0L);
-        flush();
-
-        // sstable 3 holds the large tombstones. The map overwrite of ck=1 gives one complex
-        // deletion that shadows about 1200 cells from sstable 1. The empty set assignment gives
-        // a complex deletion with no cells.
-        execute("UPDATE %s SET m = ? WHERE pk = ? AND ck = ?", map("survivor", "yes"), 0L, 1L);
-        execute("UPDATE %s SET s = {} WHERE pk = ? AND ck = ?", 0L, 4L);
-        execute("DELETE FROM %s WHERE pk = ? AND ck >= ?", 0L, 5L);
-        execute("DELETE FROM %s WHERE pk = ?", 1L);
-        flush();
-
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        return true;
     }
 
     /**
@@ -193,7 +127,7 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
         execute("DELETE sm[1] FROM %s USING TIMESTAMP 3000 WHERE pk = 0");
         flush();
 
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
     }
 
     /** Elements that expire in rows that do not and the other way round, null and empty values, and a column dropped in between. */
@@ -246,12 +180,12 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
             execute("DELETE m[1], m[700], s[''], u.b FROM %s USING TIMESTAMP 3000 WHERE pk = ? AND ck = ?", ck % 2, ck);
         flush();
 
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
         // some are expired, and then old enough to be purged
         for (int seconds : new int[]{ 1200, 2000, 200000 })
         {
             long later = FBUtilities.nowInSeconds() + seconds;
-            assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+            assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
         }
     }
 
@@ -323,9 +257,9 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
         execute("UPDATE %s USING TIMESTAMP 3000 SET v = 'last', sm[2] = 'last' WHERE pk = 4 AND ck = 3");
         flush();
 
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
         long later = FBUtilities.nowInSeconds() + 2000;
-        assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+        assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
     }
 
     /** The statistics of large collections that are updated in several sstables and have nothing deleted, which are compared exactly. */
@@ -366,11 +300,11 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
             execute("UPDATE %s USING TIMESTAMP 2000 SET v = 'w' WHERE pk = 2 AND ck = 0");
             flush();
 
-            assertTrieMatchesBtiAcrossGenerations(cfs);
+            assertCursorMatchesIteratorAcrossGenerations(cfs);
             assertFalse(cfs.getLiveSSTables().isEmpty());
             for (SSTableReader sstable : cfs.getLiveSSTables())
             {
-                Map<DecoratedKey, LiveSummary> summaries = liveSummaries((TrieTableReader) sstable);
+                Map<DecoratedKey, LiveSummary> summaries = TrieCompactionComparison.liveSummaries((TrieTableReader) sstable);
                 assertEquals(4, summaries.size());
                 for (LiveSummary summary : summaries.values())
                 {
@@ -442,7 +376,7 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
             execute("DELETE FROM %s USING TIMESTAMP 1999 WHERE pk = 3");
             flush();
 
-            assertTrieMatchesBtiAcrossGenerations(cfs);
+            assertCursorMatchesIteratorAcrossGenerations(cfs);
         }
     }
 
@@ -464,9 +398,9 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
         execute("UPDATE %s USING TIMESTAMP 1500 SET m = m + ? WHERE pk = 1 AND ck = 1", textMap(700, 100));
         flush();
         // the later ones are not old enough to be purged by the first compaction
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
         long later = FBUtilities.nowInSeconds() + 1000;
-        assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+        assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
     }
 
     /** Of deletions with the same timestamp, the one with the later local deletion time stays. */
@@ -518,8 +452,8 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
         }
         flush();
         // the deletions of the first sstable can be purged, but not the ones that they cover
-        assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), DEFAULT_TASK, gcBefore);
-        assertTrieMatchesBtiAcrossGenerations(cfs);
+        assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), DEFAULT_TASK, gcBefore);
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
     }
 
     private void overwriteCollections(int pk, int ck, int size, long timestamp)
@@ -617,7 +551,7 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
                     execute("UPDATE %s USING TIMESTAMP ? SET sm = ? WHERE pk = ?", timestamp, textMap(2, round), pk);
             }
             flush();
-            assertTrieMatchesBtiAcrossGenerations(cfs);
+            assertCursorMatchesIteratorAcrossGenerations(cfs);
         }
     }
 
@@ -658,11 +592,11 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
                                                                           DirectSSTableWriter.complex(m, DeletionTime.LIVE, deletions)))
                                     .write();
         // this moves the deletions of the elements from the live content of the trie to its deletions
-        commitCompaction(cfs, cfs.getLiveSSTables(), 0, () -> now);
+        commitCompaction(cfs, cfs.getLiveSSTables(), true, 0, () -> now);
         new DirectSSTableWriter(cfs).partition(0, DirectSSTableWriter.row(0, LivenessInfo.EMPTY, DeletionTime.LIVE,
                                                                           DirectSSTableWriter.complex(m, DeletionTime.LIVE, written.toArray(new Cell<?>[0]))))
                                     .write();
-        CapturedOutput output = assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now), now - 50);
+        CapturedOutput output = assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now), now - 50);
         int kept = 0;
         for (int i = 0; i < elements; i++)
             kept += i % 5 == 0 && i % 3 != 0 ? 1 : 0;

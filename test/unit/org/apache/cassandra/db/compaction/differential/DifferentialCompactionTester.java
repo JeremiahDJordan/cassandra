@@ -76,6 +76,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -84,6 +85,7 @@ import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tools.JsonTransformer;
@@ -125,6 +127,31 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
 
     /** The rendered form of a cell tombstone, for absolute assertions over {@link #allJson}. */
     protected static final String CELL_TOMBSTONE = "\"deletion_info\":{\"local_delete_time\"";
+
+    /**
+     * Whether {@link #assertCursorMatchesIterator} compares compactions of trie sstables with one of BTI sstables, see
+     * {@link TrieCompactionComparison}, and not the cursor path with the iterator path.
+     */
+    protected boolean comparesTries()
+    {
+        return false;
+    }
+
+    /**
+     * Whether trie sstables have collections with the same live elements all packed, or all not. A summary counts the paths
+     * of elements as they are written, and a copied collection stays packed or not as it was in its sstable. That can have
+     * been written with another size limit, or with deleted elements that were purged since.
+     */
+    protected boolean packsSameElementsAlike()
+    {
+        return true;
+    }
+
+    /** Whether scenarios write trie sstables, which leave out what is covered by a deletion. */
+    protected static boolean writesTries()
+    {
+        return DatabaseDescriptor.getSelectedSSTableFormat() == TrieTableFormat.getInstance();
+    }
 
     /**
      * Scale mode for very large scenarios: the logical dump is streamed into a SHA-256 digest
@@ -441,6 +468,9 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
                                        TaskFactory taskFactory,
                                        long gcBefore) throws Exception
     {
+        if (comparesTries())
+            return new TrieCompactionComparison(this).compare(cfs, inputs, taskFactory, gcBefore);
+
         Path scratch = Files.createTempDirectory("differential-compaction");
 
         // scratch holds byte-for-byte copies of every captured output sstable, for both paths.
@@ -558,14 +588,17 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     protected void commitCompaction(ColumnFamilyStore cfs, Set<SSTableReader> inputs, boolean cursor, long gcBefore,
                                     LongSupplier nowInSecondsSupplier) throws Exception
     {
-        ALLOW_CURSOR_COMPACTION.setBoolean(cursor);
         LifecycleTransaction txn = cfs.getTracker().tryModify(inputs, OperationType.COMPACTION);
         assertNotNull("unable to mark inputs compacting for commit", txn);
         CompactionStatistics statistics = new CompactionStatistics();
         CompactionTask task = new CompactionTask(cfs, txn, gcBefore, false, null).setNowInSecondsSupplier(nowInSecondsSupplier);
         task.addObserver(statistics.observer());
-        task.execute();
-        statistics.assertPathRan(cursor);
+        try (WithProperties properties = new WithProperties().set(ALLOW_CURSOR_COMPACTION, cursor && !comparesTries()))
+        {
+            task.execute();
+        }
+        if (!comparesTries())
+            statistics.assertPathRan(cursor);
     }
 
     /**
@@ -618,10 +651,12 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
 
     /**
      * Asserts that two of the live sstables hold an equal clustering, bound or cell path with different bytes.  Trie
-     * memtables write equal values with the same bytes, so such scenarios need a skiplist memtable.
+     * memtables write equal values with the same bytes, so such scenarios need a skiplist memtable.  Trie sstables do too.
      */
     protected void assertEqualKeysHaveDifferentBytes(ColumnFamilyStore cfs)
     {
+        if (comparesTries())
+            return;
         Map<String, List<ByteBuffer>> bytesByValue = new HashMap<>();
         comparesValues = true;
         try
@@ -815,7 +850,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         if (expected.equals(actual))
             return "A read returns the same from the " + path + " output as from its inputs.\n";
         return "A read returns OTHER DATA from the " + path + " output than from its inputs (iterator: inputs, cursor: output):\n" +
-               firstJsonDiff(String.join("\n", expected), String.join("\n", actual)) + '\n';
+               firstDiff(String.join("\n", expected), String.join("\n", actual), "iterator", "cursor") + '\n';
     }
 
     protected static Set<Descriptor> descriptors(Iterable<SSTableReader> sstables)
@@ -955,8 +990,6 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         ColumnFilter fetchAll = ColumnFilter.all(metadata);
         // cells are only comparable when the slice's filter fetches exactly what the sequential read deserializes
         boolean cellsComparable = sstable.header.columns().equals(metadata.regularAndStaticColumns());
-        int headCap = (SLICE_READBACK_MAX_ROWS_PER_PARTITION + 1) / 2;
-        int tailCap = SLICE_READBACK_MAX_ROWS_PER_PARTITION / 2;
         int granularity = DatabaseDescriptor.getColumnIndexSize(-1);
         int indexedPartitions = 0;
 
@@ -974,7 +1007,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
                 {
                     key = partition.partitionKey();
                     partitionDeletion = partition.partitionLevelDeletion();
-                    unfiltereds = collectRowsToSlice(partition, rowsToSlice, headCap, tailCap);
+                    unfiltereds = collectRowsToSlice(partition, rowsToSlice);
                 }
 
                 AbstractRowIndexEntry entry = sstable.getRowIndexEntry(key, SSTableReader.Operator.EQ);
@@ -1025,9 +1058,9 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     }
 
     /** Reads each of {@code rowsToSlice} back through a single-row slice, in both directions. */
-    private static void assertEachRowReturnedBySlice(SSTableReader sstable, TableMetadata metadata,
-                                                     ColumnFilter fetchAll, DecoratedKey key,
-                                                     List<Row> rowsToSlice, boolean cellsComparable)
+    static void assertEachRowReturnedBySlice(SSTableReader sstable, TableMetadata metadata,
+                                             ColumnFilter fetchAll, DecoratedKey key,
+                                             List<Row> rowsToSlice, boolean cellsComparable)
     {
         for (Row expected : rowsToSlice)
         {
@@ -1037,14 +1070,15 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     }
 
     /**
-     * Collects the rows of one partition to read back through a slice: the first {@code headCap}, then the
-     * last {@code tailCap}.
+     * Collects the rows of one partition to read back through a slice: half of
+     * {@link #SLICE_READBACK_MAX_ROWS_PER_PARTITION} from its start, then half from its end.
      *
      * @return how many unfiltereds the partition held, markers included
      */
-    private static int collectRowsToSlice(UnfilteredRowIterator partition, List<Row> rowsToSlice,
-                                          int headCap, int tailCap)
+    static int collectRowsToSlice(UnfilteredRowIterator partition, List<Row> rowsToSlice)
     {
+        int headCap = (SLICE_READBACK_MAX_ROWS_PER_PARTITION + 1) / 2;
+        int tailCap = SLICE_READBACK_MAX_ROWS_PER_PARTITION / 2;
         ArrayDeque<Row> tail = new ArrayDeque<>();
         int unfiltereds = 0;
         while (partition.hasNext())
@@ -1176,17 +1210,9 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         // 1. the output really is in the format this scenario selected
         assertOutputFormatIsSelected(sstable);
 
-        // 2. structural verification of the output; the debug stream is silenced to avoid OOMing the fork
-        OutputHandler verifyOutput = new OutputHandler.LogOutput() { @Override public void debug(String msg) {} };
+        // 2. structural verification of the output
         if (verifiesOutput())
-        {
-            try (IVerifier verifier = sstable.getVerifier(cfs, verifyOutput, false,
-                                                          IVerifier.options().invokeDiskFailurePolicy(true)
-                                                                             .extendedVerification(true).build()))
-            {
-                verifier.verify();
-            }
-        }
+            verify(cfs, sstable, false);
 
         // 3. every row is retrievable through a real slice, i.e. the index routes seeks correctly; skipped in scale mode
         if (SLICE_READBACK && !scaleCapture())
@@ -1213,38 +1239,12 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         }
         else
         {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            try (ISSTableScanner scanner = sstable.getScanner())
-            {
-                JsonTransformer.toJsonLines(scanner, Util.iterToStream(scanner), true, sstable.metadata(), baos);
-            }
-            json = comparable(EXPIRED_FLAG.matcher(baos.toString(StandardCharsets.UTF_8))
-                                          .replaceAll("\"expired\":\"normalized\""));
+            json = comparable(dump(sstable));
         }
 
-        // 5. stats spot-check summary
-        StatsMetadata stats = sstable.getSSTableMetadata();
-        String statsSummary = "minTimestamp=" + stats.minTimestamp +
-                              " maxTimestamp=" + stats.maxTimestamp +
-                              " minLocalDeletionTime=" + stats.minLocalDeletionTime +
-                              " maxLocalDeletionTime=" + stats.maxLocalDeletionTime +
-                              " estimatedKeys=" + sstable.estimatedKeys() +
-                              " totalRows=" + stats.totalRows +
-                              " totalColumnsSet=" + stats.totalColumnsSet +
-                              " encodingStats=" + sstable.header.stats() +
-                              " metaEncodingStats=" + stats.encodingStats.minTimestamp + "/" + stats.encodingStats.minLocalDeletionTime + "/" + stats.encodingStats.minTTL +
-                              " tombstoneHist=" + tombstoneHistogram(stats) +
-                              " cellsPerPartition=" + stats.estimatedCellPerPartitionCount.mean() + "/" + stats.estimatedCellPerPartitionCount.count() +
-                              " partitionSize=" + stats.estimatedPartitionSize.mean() + "/" + stats.estimatedPartitionSize.count() +
-                              " sstableLevel=" + stats.sstableLevel +
-                              " coveredClustering=" + stats.coveredClustering.toString(sstable.metadata().comparator) +
-                              " tokenSpaceCoverage=" + stats.tokenSpaceCoverage +
-                              " minTTL=" + stats.minTTL + " maxTTL=" + stats.maxTTL +
-                              " hasPartitionLevelDeletions=" + stats.hasPartitionLevelDeletions;
-
-        // 6. copy components for byte comparison
+        // 5. copy components for byte comparison
         Files.createDirectories(dir);
-        CapturedSSTable captured = new CapturedSSTable(dir, json, comparable(statsSummary), stats.totalRows);
+        CapturedSSTable captured = new CapturedSSTable(dir, json, comparable(statsSummary(sstable)), sstable.getSSTableMetadata().totalRows);
         for (Component c : sstable.descriptor.discoverComponents())
         {
             Path source = sstable.descriptor.fileFor(c).toPath();
@@ -1253,6 +1253,52 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
             captured.componentSizes.put(c.name(), Files.size(target));
         }
         return captured;
+    }
+
+    /** Extended verification; the debug stream is silenced to avoid OOMing the fork. */
+    static void verify(ColumnFamilyStore cfs, SSTableReader sstable, boolean validateAllRows)
+    {
+        OutputHandler verifyOutput = new OutputHandler.LogOutput() { @Override public void debug(String msg) {} };
+        try (IVerifier verifier = sstable.getVerifier(cfs, verifyOutput, false,
+                                                      IVerifier.options().invokeDiskFailurePolicy(true)
+                                                                         .extendedVerification(true)
+                                                                         .validateAllRows(validateAllRows).build()))
+        {
+            verifier.verify();
+        }
+    }
+
+    /** The logical dump of an sstable, without the "expired" flag, which depends on the time of the dump. */
+    static String dump(SSTableReader sstable) throws IOException
+    {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            JsonTransformer.toJsonLines(scanner, Util.iterToStream(scanner), true, sstable.metadata(), out);
+        }
+        return EXPIRED_FLAG.matcher(out.toString(StandardCharsets.UTF_8)).replaceAll("\"expired\":\"normalized\"");
+    }
+
+    static String statsSummary(SSTableReader sstable)
+    {
+        StatsMetadata stats = sstable.getSSTableMetadata();
+        return "minTimestamp=" + stats.minTimestamp +
+               " maxTimestamp=" + stats.maxTimestamp +
+               " minLocalDeletionTime=" + stats.minLocalDeletionTime +
+               " maxLocalDeletionTime=" + stats.maxLocalDeletionTime +
+               " estimatedKeys=" + sstable.estimatedKeys() +
+               " totalRows=" + stats.totalRows +
+               " totalColumnsSet=" + stats.totalColumnsSet +
+               " encodingStats=" + sstable.header.stats() +
+               " metaEncodingStats=" + stats.encodingStats.minTimestamp + "/" + stats.encodingStats.minLocalDeletionTime + "/" + stats.encodingStats.minTTL +
+               " tombstoneHist=" + tombstoneHistogram(stats) +
+               " cellsPerPartition=" + stats.estimatedCellPerPartitionCount.mean() + "/" + stats.estimatedCellPerPartitionCount.count() +
+               " partitionSize=" + stats.estimatedPartitionSize.mean() + "/" + stats.estimatedPartitionSize.count() +
+               " sstableLevel=" + stats.sstableLevel +
+               " coveredClustering=" + stats.coveredClustering.toString(sstable.metadata().comparator) +
+               " tokenSpaceCoverage=" + stats.tokenSpaceCoverage +
+               " minTTL=" + stats.minTTL + " maxTTL=" + stats.maxTTL +
+               " hasPartitionLevelDeletions=" + stats.hasPartitionLevelDeletions;
     }
 
     /** Renders the tombstone histogram's content, since TombstoneHistogram has no stable toString. */
@@ -1300,7 +1346,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         // logical first: a row-level diff is more debuggable. In scale mode the dump is a digest, deferred below.
         boolean digestMode = it.json.startsWith("sha256:");
         if (!digestMode && !it.json.equals(cu.json))
-            fail("LOGICAL divergence in output sstable " + i + " (iterator vs cursor):\n" + firstJsonDiff(it.json, cu.json) +
+            fail("LOGICAL divergence in output sstable " + i + " (iterator vs cursor):\n" + firstDiff(it.json, cu.json, "iterator", "cursor") +
                  "\niterator stats: " + it.statsSummary + "\ncursor stats:   " + cu.statsSummary);
 
         assertEquals("stats summary divergence in output sstable " + i +
@@ -1482,7 +1528,8 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         }
     }
 
-    private static String firstJsonDiff(String a, String b)
+    /** The first difference between two dumps, with the names of what they are from. */
+    static String firstDiff(String a, String b, String nameA, String nameB)
     {
         String[] linesA = a.split("\n", -1);
         String[] linesB = b.split("\n", -1);
@@ -1490,7 +1537,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         for (int i = 0; i < max; i++)
         {
             if (!lineAt(linesA, i).equals(lineAt(linesB, i)))
-                return renderDiffContext(linesA, linesB, i, max);
+                return renderDiffContext(linesA, linesB, i, max, nameA, nameB);
         }
         return "(no line diff found despite string inequality — check line endings)";
     }
@@ -1502,14 +1549,14 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     }
 
     /** The differing line marked, with two lines either side, both dumps interleaved. */
-    private static String renderDiffContext(String[] linesA, String[] linesB, int i, int max)
+    private static String renderDiffContext(String[] linesA, String[] linesB, int i, int max, String nameA, String nameB)
     {
         StringBuilder sb = new StringBuilder();
         sb.append("first differing line ").append(i + 1).append(" of ").append(max).append(":\n");
         for (int j = Math.max(0, i - 2); j < Math.min(max, i + 3); j++)
         {
-            sb.append(j == i ? ">>" : "  ").append(" iterator: ").append(lineAt(linesA, j)).append('\n');
-            sb.append(j == i ? ">>" : "  ").append(" cursor:   ").append(lineAt(linesB, j)).append('\n');
+            sb.append(j == i ? ">>" : "  ").append(' ').append(nameA).append(": ").append(lineAt(linesA, j)).append('\n');
+            sb.append(j == i ? ">>" : "  ").append(' ').append(nameB).append(": ").append(lineAt(linesB, j)).append('\n');
         }
         return sb.toString();
     }

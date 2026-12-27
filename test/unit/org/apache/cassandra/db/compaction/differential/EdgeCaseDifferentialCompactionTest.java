@@ -605,6 +605,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         assertIndexedCursorOutput(cfs);
     }
 
@@ -634,6 +636,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
 
         // A partition crossing the threshold exactly once must get a row index with the cut block and
         // its tail; a partition well under it must not get a row index.
@@ -1905,6 +1909,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         SSTableReader output = assertIndexedCursorOutput(cfs);
         assertEquals("a partition well under column_index_size must not get a row index", 0, blockCount(output, 2L));
     }
@@ -1946,6 +1952,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         SSTableReader output = assertIndexedCursorOutput(cfs);
         assertEquals("a partition well under column_index_size must not get a row index", 0, blockCount(output, 2L));
     }
@@ -1974,6 +1982,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         SSTableReader output = assertIndexedCursorOutput(cfs);
         assertEquals("a partition well under column_index_size must not get a row index", 0, blockCount(output, 2L));
     }
@@ -2013,6 +2023,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         assertIndexedCursorOutput(cfs);
     }
 
@@ -2053,6 +2065,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         SSTableReader output = assertIndexedCursorOutput(cfs);
         assertEquals("both rows exceed column_index_size, so the last one ends a block and no tail " +
                      "remains to cut", 2, blockCount(output, 1L));
@@ -2099,6 +2113,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
             flush();
 
             assertCursorMatchesIteratorAcrossGenerations(cfs);
+            if (comparesTries())
+                return; // no row index
             SSTableReader output = assertIndexedCursorOutput(cfs);
 
             assertEquals("the sweep starts ABOVE the cut, so it does not bracket it: the shortest " +
@@ -2179,6 +2195,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
             flush();
 
             assertCursorMatchesIteratorAcrossGenerations(cfs);
+            if (comparesTries())
+                return; // no row index
             SSTableReader output = assertIndexedCursorOutput(cfs);
 
             assertEquals("the sweep starts ABOVE the cut: the shortest padding already ends block 1 " +
@@ -2246,6 +2264,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         flush();
 
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+        if (comparesTries())
+            return; // no row index
         SSTableReader output = assertIndexedCursorOutput(cfs);
 
         assertEquals("pk 1 must still cross column_index_size exactly once after the delete",
@@ -2299,6 +2319,8 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         try
         {
             assertCursorMatchesIteratorAcrossGenerations(cfs);
+            if (comparesTries())
+                return; // no row index
             SSTableReader output = assertIndexedCursorOutput(cfs);
             // 400 padded rows serialize to 82-104 KiB, so pk 1 cuts between 4 and 8 16 KiB blocks.
             int wide = blockCount(output, 1L);
@@ -2357,10 +2379,15 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
 
     /**
      * The cursor path applies a complex deletion to the elements of every row, as a read that merges the row does,
-     * and so drops the element that the iterator path keeps in a row it does not merge.
+     * and so drops the element that the iterator path keeps in a row it does not merge.  A trie sstable never holds it.
      */
     private void assertOnlyIteratorKeepsElement(ColumnFamilyStore cfs) throws Exception
     {
+        if (comparesTries())
+        {
+            assertMatchesWithAndWithoutPurge(cfs);
+            return;
+        }
         long gcBefore = cfs.gcBefore(FBUtilities.nowInSeconds());
         for (boolean cursor : new boolean[]{ false, true })
         {
@@ -2509,9 +2536,11 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
         }
     }
 
-    /** Fails unless the iterator read of the live sstables holds {@code record}. */
+    /** Fails unless the iterator read of the live sstables holds {@code record}.  Trie sstables leave out what is covered by a deletion. */
     private static void assertOnDisk(ColumnFamilyStore cfs, String record) throws Exception
     {
+        if (writesTries())
+            return;
         List<String> records = new ArrayList<>();
         for (SSTableReader sstable : cfs.getLiveSSTables())
             records.addAll(CursorReadRecords.iteratorRecords(sstable));

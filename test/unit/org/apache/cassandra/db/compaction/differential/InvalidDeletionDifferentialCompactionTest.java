@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import com.google.common.collect.Iterables;
 import com.google.common.primitives.Bytes;
@@ -96,6 +97,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
 /**
@@ -133,19 +135,19 @@ import static org.junit.Assume.assumeTrue;
 @RunWith(Parameterized.class)
 public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompactionTester
 {
-    private static final long TS = 1000;
+    static final long TS = 1000;
     /** A recent local deletion time, so the default gc grace keeps the tombstone. */
     private static final long NOW_LDT = FBUtilities.nowInSeconds();
     /** A negative local deletion time.  A value above {@link Cell#MAX_DELETION_TIME} gives the same object. */
     private static final DeletionTime INVALID_LDT = DeletionTime.build(TS, -1);
 
-    private static final String COMPLETED = "completed";
-    private static final String REJECTED = "rejected, suspect";
+    static final String COMPLETED = "completed";
+    static final String REJECTED = "rejected, suspect";
     private static final String REJECTED_ONE_INPUT_SUSPECT = "rejected, some suspect";
     /** The read of the input failed on corrupt bytes, so the sstable is marked suspect. */
-    private static final String CORRUPT = "corrupt, suspect";
+    static final String CORRUPT = "corrupt, suspect";
 
-    private static final String REGULAR_TABLE = "CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck))";
+    static final String REGULAR_TABLE = "CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck))";
     private static final String TWO_COLLECTIONS_TABLE = "CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, m2 map<int, int>, PRIMARY KEY (pk, ck))";
     private static final String SIMPLE_STATIC_TABLE = "CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, sv int static, PRIMARY KEY (pk, ck))";
     private static final String STATIC_TABLE = "CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, sv int static, sm map<int, int> static, PRIMARY KEY (pk, ck))";
@@ -552,13 +554,13 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     public void invalidPartitionDeletion() throws Throwable
     {
         assumeTrue("an older sstable version holds a signed local deletion time", DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().hasUIntDeletionTime());
-        assertEveryStrategy(REGULAR_TABLE, cfs -> {
+        assertUncheckedByIterator(REGULAR_TABLE, cfs -> {
             new DirectSSTableWriter(cfs)
                 .partition(0, INVALID_LDT, new RangeTombstone[0], liveRow(cfs, 0))
                 .partition(1, liveRow(cfs, 0))
                 .write();
             return List.of(partitionRecord(ByteBufferUtil.bytes(0), INVALID_LDT));
-        }, COMPLETED, COMPLETED, 0, 0);
+        }, COMPLETED, 0);
     }
 
     /** One range tombstone, so the sstable holds an open and a close bound marker, both invalid.  The cursor checks the open deletion only, as the close must equal it. */
@@ -604,12 +606,15 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void rowLivenessWithInvalidExpirationTime() throws Throwable
     {
-        assertEveryStrategy(REGULAR_TABLE, cfs -> {
-            new DirectSSTableWriter(cfs)
-                .partition(0, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.withExpirationTime(TS, 100, 5), DeletionTime.LIVE, live(column(cfs, "v"), TS, 1)))
-                .write();
-            return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.withExpirationTime(TS, 100, Cell.INVALID_DELETION_TIME), DeletionTime.LIVE, false));
-        }, COMPLETED, COMPLETED, 0, 0);
+        assertEveryStrategy(REGULAR_TABLE, this::writeInvalidExpirationTime, COMPLETED, COMPLETED, 0, 0);
+    }
+
+    List<String> writeInvalidExpirationTime(ColumnFamilyStore cfs)
+    {
+        new DirectSSTableWriter(cfs)
+            .partition(0, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.withExpirationTime(TS, 100, 5), DeletionTime.LIVE, live(column(cfs, "v"), TS, 1)))
+            .write();
+        return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.withExpirationTime(TS, 100, Cell.INVALID_DELETION_TIME), DeletionTime.LIVE, false));
     }
 
     /**
@@ -648,6 +653,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void cellWithNegativeTtlUnderRowDeletion() throws Throwable
     {
+        assumeFalse("written as only the other formats have it", comparesTries());
         assertBothPathsCorrupt(REGULAR_TABLE, cfs -> {
             new DirectSSTableWriter(cfs)
                 .partition(0, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.EMPTY, DeletionTime.build(TS + 1, NOW_LDT),
@@ -685,6 +691,11 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
             alterTable("ALTER TABLE %s DROP sv");
             return List.of();
         };
+        if (comparesTries())
+        {
+            assertBothPathsCorrupt(SIMPLE_STATIC_TABLE, setup);
+            return;
+        }
         for (CorruptedTombstoneStrategy strategy : CorruptedTombstoneStrategy.values())
         {
             assertEquals(CORRUPT, compactOnce(SIMPLE_STATIC_TABLE, setup, strategy, false, false).result);
@@ -755,6 +766,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void valueLengthSpansNextRow() throws Throwable
     {
+        assumeFalse("written as only the other formats have it", comparesTries());
         assertBothPathsCorrupt("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck))" + UNCOMPRESSED, cfs -> {
             for (int ck = 1; ck <= 3; ck++)
                 execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?) USING TIMESTAMP ?", ck, ByteBufferUtil.bytes(0x11111111 * ck), TS);
@@ -770,6 +782,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test(timeout = 30_000)
     public void elementCountAboveMaxInt() throws Throwable
     {
+        assumeFalse("written as only the other formats have it", comparesTries());
         assertBothPathsCorrupt(REGULAR_TABLE + UNCOMPRESSED, cfs -> {
             execute("INSERT INTO %s (pk, ck, v, m) VALUES (0, 1, 1, ?) USING TIMESTAMP ?", map(0x11111111, 1), TS);
             flush();
@@ -802,7 +815,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     }
 
     /** Under every strategy, both paths fail on corrupt bytes and mark the sstable suspect.  No read accepts the sstable. */
-    private void assertBothPathsCorrupt(String cql, SSTableSetup setup) throws Exception
+    void assertBothPathsCorrupt(String cql, SSTableSetup setup) throws Exception
     {
         for (CorruptedTombstoneStrategy strategy : CorruptedTombstoneStrategy.values())
         {
@@ -869,17 +882,17 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void invalidStaticRowDeletion() throws Throwable
     {
-        assertEveryStrategy(STATIC_TABLE, this::writeInvalidStaticRowDeletion, COMPLETED, REJECTED, 0, 1);
+        assertUncheckedByIterator(STATIC_TABLE, this::writeInvalidStaticRowDeletion, REJECTED, 1);
     }
 
     /** A static row with an invalid deletion and no cells.  The paths differ as in {@link #invalidStaticRowDeletion}. */
     @Test
     public void invalidStaticRowDeletionWithNoCells() throws Throwable
     {
-        assertEveryStrategy(STATIC_TABLE, cfs -> {
+        assertUncheckedByIterator(STATIC_TABLE, cfs -> {
             new DirectSSTableWriter(cfs).partition(0, staticRow(INVALID_LDT), liveRow(cfs, 0)).write();
             return List.of(staticRowRecord(LivenessInfo.EMPTY, INVALID_LDT));
-        }, COMPLETED, REJECTED, 0, 1);
+        }, REJECTED, 1);
     }
 
     @Test
@@ -895,7 +908,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void invalidStaticComplexDeletion() throws Throwable
     {
-        assertEveryStrategy(STATIC_TABLE, this::writeInvalidStaticComplexDeletion, COMPLETED, REJECTED, 0, 1);
+        assertUncheckedByIterator(STATIC_TABLE, this::writeInvalidStaticComplexDeletion, REJECTED, 1);
     }
 
     /**
@@ -906,7 +919,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     @Test
     public void invalidStaticCellTombstone() throws Throwable
     {
-        assertEveryStrategy(STATIC_TABLE, this::writeInvalidStaticCellTombstone, COMPLETED, REJECTED, 0, 1);
+        assertUncheckedByIterator(STATIC_TABLE, this::writeInvalidStaticCellTombstone, REJECTED, 1);
     }
 
     /**
@@ -918,13 +931,13 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     public void invalidStaticCellTombstoneInStaticRowThatIsSkipped() throws Throwable
     {
         long future = FBUtilities.timestampMicros() + TimeUnit.DAYS.toMicros(1);
-        assertEveryStrategy(SIMPLE_STATIC_TABLE, cfs -> {
+        assertUncheckedByIterator(SIMPLE_STATIC_TABLE, cfs -> {
             new DirectSSTableWriter(cfs)
                 .partition(0, staticRow(DeletionTime.LIVE, tombstone(column(cfs, "sv"), future, Cell.INVALID_DELETION_TIME)), liveRow(cfs, 0))
                 .write();
             alterTable("ALTER TABLE %s DROP sv");
             return List.of(rowRecord(0, TS));
-        }, COMPLETED, COMPLETED, 0, 0);
+        }, COMPLETED, 0);
     }
 
     // ---- the lowest and highest valid local deletion times ----
@@ -1048,7 +1061,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
 
     // ---- sstable setups ----
 
-    private interface SSTableSetup
+    interface SSTableSetup
     {
         /** Writes the sstables and returns records that the iterator must read back from them, in order. */
         List<String> write(ColumnFamilyStore cfs) throws IOException;
@@ -1142,6 +1155,8 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
             .write();
         for (SSTableReader sstable : cfs.getLiveSSTables())
         {
+            if (writesTries())
+                continue; // no row index
             AbstractRowIndexEntry entry = sstable.getRowIndexEntry(cfs.decorateKey(ByteBufferUtil.bytes(0)), SSTableReader.Operator.EQ);
             assertNotNull(entry);
             assertTrue("the partition fits in one row index block", entry.blockCount() > 1);
@@ -1155,7 +1170,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     // ---- checks ----
 
     /** Both paths must write the same sstables under {@code strategy}, at two generations. */
-    private CapturedOutput assertOutputsMatch(CorruptedTombstoneStrategy strategy, String cql, SSTableSetup setup) throws Throwable
+    CapturedOutput assertOutputsMatch(CorruptedTombstoneStrategy strategy, String cql, SSTableSetup setup) throws Throwable
     {
         DatabaseDescriptor.setCorruptedTombstoneStrategy(CorruptedTombstoneStrategy.disabled);
         ColumnFamilyStore cfs = table(cql);
@@ -1164,14 +1179,23 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         return assertCursorMatchesIteratorAcrossGenerations(cfs);
     }
 
+    /**
+     * Runs the setup, whose invalid deletion the iterator path does not check, under every strategy, and checks that the
+     * cursor path ends, and warns, as given.
+     */
+    void assertUncheckedByIterator(String cql, SSTableSetup setup, String cursorException, int cursorWarnings) throws Throwable
+    {
+        assertEveryStrategy(cql, setup, COMPLETED, cursorException, 0, cursorWarnings);
+    }
+
     /** Runs the setup under every strategy and checks each path ends, and warns, as given. */
-    private void assertEveryStrategy(String cql, SSTableSetup setup, String iteratorException, String cursorException,
-                                     int iteratorWarnings, int cursorWarnings) throws Throwable
+    void assertEveryStrategy(String cql, SSTableSetup setup, String iteratorException, String cursorException,
+                             int iteratorWarnings, int cursorWarnings) throws Throwable
     {
         assertOutputsMatch(CorruptedTombstoneStrategy.disabled, cql, setup);
         assertOutputsMatch(CorruptedTombstoneStrategy.warn, cql, setup);
         assertWarningsAndRejection(cql, setup, iteratorException, cursorException, iteratorWarnings, cursorWarnings);
-        if (iteratorException.equals(COMPLETED) && cursorException.equals(COMPLETED))
+        if (iteratorException.equals(COMPLETED) && (comparesTries() || cursorException.equals(COMPLETED)))
             assertOutputsMatch(CorruptedTombstoneStrategy.exception, cql, setup);
     }
 
@@ -1179,8 +1203,8 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
      * Each path compacts its own copy of the input, under {@code warn}, where it must complete with the given count
      * of warnings, and under {@code exception}, where it must end as given.
      */
-    private void assertWarningsAndRejection(String cql, SSTableSetup setup, String iteratorException, String cursorException,
-                                            int iteratorWarnings, int cursorWarnings) throws Exception
+    void assertWarningsAndRejection(String cql, SSTableSetup setup, String iteratorException, String cursorException,
+                                    int iteratorWarnings, int cursorWarnings) throws Exception
     {
         assertEquals("the iterator path", describe(COMPLETED, iteratorWarnings, iteratorException), outcomes(cql, setup, false));
         assertEquals("the cursor path", describe(COMPLETED, cursorWarnings, cursorException), outcomes(cql, setup, true));
@@ -1305,7 +1329,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         }
     }
 
-    private static final class Outcome
+    static final class Outcome
     {
         /** "completed", "rejected" or "corrupt", then ", suspect" when every input is marked suspect, or ", some suspect". */
         final String result;
@@ -1341,6 +1365,24 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
     private Outcome compactOnce(String cql, SSTableSetup setup, CorruptedTombstoneStrategy strategy, boolean cursor,
                                 boolean readBack) throws Exception
     {
+        return compactOnce(cql, setup, strategy, readBack, task -> {
+            ALLOW_CURSOR_COMPACTION.setBoolean(cursor);
+            CompactionStatistics statistics = new CompactionStatistics();
+            task.addObserver(statistics.observer());
+            try
+            {
+                task.execute();
+            }
+            finally
+            {
+                statistics.assertPathRan(cursor);
+            }
+        });
+    }
+
+    Outcome compactOnce(String cql, SSTableSetup setup, CorruptedTombstoneStrategy strategy, boolean readBack,
+                        Consumer<CompactionTask> path) throws Exception
+    {
         ColumnFamilyStore cfs = table(cql);
         DatabaseDescriptor.setCorruptedTombstoneStrategy(CorruptedTombstoneStrategy.disabled);
         List<String> written = setup.write(cfs);
@@ -1350,7 +1392,6 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         Set<Descriptor> inputDescriptors = descriptors(inputs);
         Set<String> inputFiles = dataFiles(cfs);
         DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
-        ALLOW_CURSOR_COMPACTION.setBoolean(cursor);
         long gcBefore = cfs.gcBefore(FBUtilities.nowInSeconds());
         LifecycleTransaction txn = cfs.getTracker().tryModify(inputs, OperationType.COMPACTION);
         assertNotNull("unable to mark the inputs compacting", txn);
@@ -1363,15 +1404,12 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         AtomicLong nanos = new AtomicLong(Clock.Global.nanoTime());
         NoSpamLogger.unsafeSetClock(() -> nanos.addAndGet(TimeUnit.MINUTES.toNanos(2)));
 
-        CompactionStatistics statistics = new CompactionStatistics();
-        CompactionTask task = new CompactionTask(cfs, txn, gcBefore, true, null);
-        task.addObserver(statistics.observer());
         Throwable thrown = null;
         boolean allSuspect = true;
         boolean anySuspect = false;
         try
         {
-            task.execute();
+            path.accept(new CompactionTask(cfs, txn, gcBefore, true, null));
         }
         catch (Throwable t)
         {
@@ -1387,7 +1425,6 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                 sstable.unmarkSuspect();
             }
         }
-        statistics.assertPathRan(cursor);
 
         int warnings = 0;
         for (ILoggingEvent event : appender.list)
@@ -1467,17 +1504,17 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         return cfs;
     }
 
-    private static DeletionTime minTimestampDeletion()
+    static DeletionTime minTimestampDeletion()
     {
         return DeletionTime.build(Long.MIN_VALUE, NOW_LDT);
     }
 
-    private static Row liveRow(ColumnFamilyStore cfs, int ck)
+    static Row liveRow(ColumnFamilyStore cfs, int ck)
     {
         return DirectSSTableWriter.row(ck, LivenessInfo.create(TS, 0), DeletionTime.LIVE, live(column(cfs, "v"), TS, ck));
     }
 
-    private static ColumnMetadata column(ColumnFamilyStore cfs, String name)
+    static ColumnMetadata column(ColumnFamilyStore cfs, String name)
     {
         return cfs.metadata().getColumn(ByteBufferUtil.bytes(name));
     }
@@ -1487,7 +1524,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
         return Clustering.make(ByteBufferUtil.bytes(ck));
     }
 
-    private static String rowRecord(int ck, long timestamp)
+    static String rowRecord(int ck, long timestamp)
     {
         return CursorReadRecords.rowRecord(clustering(ck), LivenessInfo.create(timestamp, 0), DeletionTime.LIVE, false);
     }
