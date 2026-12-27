@@ -38,7 +38,7 @@ import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
-import static org.apache.cassandra.journal.Params.RecoverableCrcFailurePolicy.FAIL;
+import static org.apache.cassandra.journal.Params.RecoverableCrcFailurePolicy.IGNORE_CRC_ZERO_RECORDS;
 
 /**
  * An immutable data segment that is no longer written to.
@@ -303,7 +303,7 @@ public final class StaticSegment<K, V> extends Segment<K, V>
      */
     public void forEachRecord(RecordConsumer<K> consumer)
     {
-        try (SequentialReader<K> reader = sequentialReader(descriptor, keySupport, fsyncLimit, FAIL))
+        try (SequentialReader<K> reader = sequentialReader(descriptor, keySupport, fsyncLimit, IGNORE_CRC_ZERO_RECORDS))
         {
             while (reader.advance())
             {
@@ -455,6 +455,7 @@ public final class StaticSegment<K, V> extends Segment<K, V>
                         case IGNORE_ALL_ZERO_RECORDS:
                             if (areAllBytesZero(buffer, offset + Integer.BYTES, e.knownLength - Integer.BYTES))
                                 break;
+                            throw new JournalReadError(descriptor, file, e.getCause());
                         case IGNORE_CRC_ZERO_RECORDS:
                             if (e.readCrc == 0)
                                 break;
@@ -462,7 +463,7 @@ public final class StaticSegment<K, V> extends Segment<K, V>
                             throw new JournalReadError(descriptor, file, e.getCause());
                     }
 
-                    logger.warn("Caught a recoverable journal error, skipping bytes", e);
+                    logger.warn("Skipping an unfinished or damaged record of {} bytes at position {} of {}: {}", e.knownLength, offset, file, e.getCause().getMessage());
                     buffer.position(offset + e.knownLength);
                 }
                 catch (IOException e)
