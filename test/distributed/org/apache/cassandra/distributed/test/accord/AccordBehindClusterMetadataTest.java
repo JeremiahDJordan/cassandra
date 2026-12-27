@@ -82,6 +82,8 @@ public class AccordBehindClusterMetadataTest extends TestBaseImpl
                                                           .set("accord.enabled", true)
                                                           .set("paxos_variant", "v2")
                                                           .set("accord.expire_epoch_wait", "5s")
+                                                          // the catch-up of node 1 can't finish while node 4 gets no messages
+                                                          .set("accord.catchup_on_start_fail_latency", "5s")
                                                           // the nodes whose start is refused are stopped with the cluster
                                                           .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
                                         .start())
