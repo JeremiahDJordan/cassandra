@@ -902,6 +902,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         public TransactionStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             UpgradeFeatures.checkMetadataServiceFeature("BEGIN TRANSACTION");
+            setKeyspace(state);
+
             checkFalse(groupedUpdates.isEmpty() && returning == null && select == null, EMPTY_TRANSACTION_MESSAGE);
             Invariants.require(groupedUpdates.size() == groupedConditions.size() + 1 || groupedUpdates.size() == groupedConditions.size());
             if (select != null || returning != null)

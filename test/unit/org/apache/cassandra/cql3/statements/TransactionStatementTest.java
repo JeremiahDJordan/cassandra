@@ -744,6 +744,26 @@ public class TransactionStatementTest
         Assertions.assertThat(update.metadata()).isEqualTo(tbl(2));
     }
 
+    @Test
+    public void shouldUseKeyspaceOfClient()
+    {
+        String query = "BEGIN TRANSACTION\n" +
+                       "  LET row1 = (SELECT * FROM tbl1 WHERE k=1 AND c=2);\n" +
+                       "  SELECT row1.v;\n" +
+                       "  UPDATE tbl2 SET v=1 WHERE k=1 AND c=2;\n" +
+                       "COMMIT TRANSACTION";
+        ClientState state = ClientState.forInternalCalls("ks");
+        TransactionStatement statement = (TransactionStatement) QueryProcessor.getStatement(query, state);
+        Assertions.assertThat(((SelectStatement) Iterables.get(statement.getStatements(), 0)).table).isEqualTo(tbl(1));
+        Assertions.assertThat(Iterables.getOnlyElement(statement.getUpdates()).metadata()).isEqualTo(tbl(2));
+
+        String select = "BEGIN TRANSACTION\n" +
+                        "  SELECT * FROM tbl1 WHERE k=1 AND c=2;\n" +
+                        "COMMIT TRANSACTION";
+        Assertions.assertThat(QueryProcessor.getStatement(select, state)).isNotNull();
+        Assertions.assertThatThrownBy(() -> prepare(select)).isInstanceOf(InvalidRequestException.class);
+    }
+
     private static CQLStatement prepare(String query)
     {
         TransactionStatement.Parsed parsed = (TransactionStatement.Parsed) QueryProcessor.parseStatement(query);
