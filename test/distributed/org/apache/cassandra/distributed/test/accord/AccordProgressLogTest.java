@@ -18,10 +18,13 @@
 
 package org.apache.cassandra.distributed.test.accord;
 
+import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.awaitility.Awaitility;
 import org.junit.Assert;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -124,6 +127,42 @@ public class AccordProgressLogTest extends TestBaseImpl
             long timeDeltaMillis = TimeUnit.NANOSECONDS.toMillis(fetchStartedAt.get() - coordinationStartedAt);
             Assert.assertTrue("Fetch started in " + timeDeltaMillis + "ms", timeDeltaMillis >= 100);
             Assert.assertTrue("Fetch started in " + timeDeltaMillis + "ms", timeDeltaMillis <= 4000);
+        }
+    }
+
+    // node 3 misses a transaction, and only gets it when a later one depends on it
+    @Test
+    public void testFetchMissedTransactionWithoutRetry() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withoutVNodes()
+                                           .withConfig(c -> c.with(Feature.NETWORK, Feature.GOSSIP)
+                                                             // the first retry comes after 5 minutes
+                                                             .set("accord.fetch_txn", "1s*300^attempts"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int, c int, PRIMARY KEY (k, c)) WITH " + TransactionalMode.full.asCqlParam()));
+            StringBuilder inserts = new StringBuilder("BEGIN TRANSACTION\n");
+            for (int k = 0; k < 10; k++)
+                inserts.append(withKeyspace("  INSERT INTO %s.tbl (k, c) VALUES (" + k + ", ?);\n"));
+            String txn = inserts.append("COMMIT TRANSACTION").toString();
+
+            CountDownLatch applyDropped = new CountDownLatch(1);
+            IMessageFilters.Filter drop = cluster.filters().outbound().from(1).to(3).messagesMatching((from, to, message) -> {
+                if (message.verb() == Verb.ACCORD_APPLY_REQ.id)
+                    applyDropped.countDown();
+                return true;
+            }).drop();
+            cluster.coordinator(1).execute(txn, ConsistencyLevel.QUORUM, Collections.nCopies(10, 1).toArray());
+            Assert.assertTrue(applyDropped.await(1, TimeUnit.MINUTES));
+            String select = withKeyspace("SELECT * FROM %s.tbl");
+            Assert.assertEquals(0, cluster.get(3).executeInternal(select).length);
+            drop.off();
+            cluster.coordinator(1).execute(txn, ConsistencyLevel.QUORUM, Collections.nCopies(10, 2).toArray());
+
+            Awaitility.await()
+                      .atMost(1, TimeUnit.MINUTES)
+                      .untilAsserted(() -> Assert.assertEquals(20, cluster.get(3).executeInternal(select).length));
         }
     }
 }
