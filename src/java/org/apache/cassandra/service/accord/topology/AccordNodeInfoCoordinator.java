@@ -294,6 +294,9 @@ public class AccordNodeInfoCoordinator implements TopologyListener, IEndpointSta
 
     public void declareStarted(AccordNodeInfos.Ready ready)
     {
+        if (isShutdown())
+            return;
+
         declareSelf(Delta.status(Status.NORMAL)
                          .combine(Delta.ready(ready)),
                     Long.MAX_VALUE);

@@ -324,8 +324,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private Thread drainOnShutdown = null;
     private volatile boolean isShutdown = false;
-    private final List<Runnable> preShutdownHooks = new ArrayList<>();
-    private final List<Runnable> postShutdownHooks = new ArrayList<>();
+    // Held by a drain instead of the monitor of this object, which a join holds until it ends. Otherwise a node that joins
+    // couldn't be stopped.
+    private final Object drainLock = new Object();
+    private final List<Runnable> preShutdownHooks = new CopyOnWriteArrayList<>();
+    private final List<Runnable> postShutdownHooks = new CopyOnWriteArrayList<>();
 
     public static final StorageService instance = new StorageService();
 
@@ -3886,7 +3889,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         drain(false);
     }
 
-    protected synchronized void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    protected void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    {
+        synchronized (drainLock)
+        {
+            doDrain(isFinalShutdown);
+        }
+    }
+
+    private void doDrain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
     {
         if (Stage.areMutationExecutorsTerminated())
         {
@@ -4121,10 +4132,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable
      * has NOT been added.
      */
-    public synchronized boolean addPreShutdownHook(Runnable hook)
+    public boolean addPreShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return preShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return preShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -4139,7 +4153,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a preshutdown hook
      */
-    public synchronized boolean removePreShutdownHook(Runnable hook)
+    public boolean removePreShutdownHook(Runnable hook)
     {
         return preShutdownHooks.remove(hook);
     }
@@ -4151,10 +4165,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable has NOT been
      * added.
      */
-    public synchronized boolean addPostShutdownHook(Runnable hook)
+    public boolean addPostShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return postShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return postShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -4162,7 +4179,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a postshutdownhook
      */
-    public synchronized boolean removePostShutdownHook(Runnable hook)
+    public boolean removePostShutdownHook(Runnable hook)
     {
         return postShutdownHooks.remove(hook);
     }
