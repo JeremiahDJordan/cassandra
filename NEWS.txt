@@ -167,6 +167,27 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A node that has run Accord before no longer starts if its Accord journal is missing from accord.journal_directory,
+      for instance because a disk isn't mounted. Until now it started without its votes, so acknowledged writes could be
+      missing in reads. If the journal can't be restored, start the node once with accord.journal.replay set to
+      REBOOTSTRAP_INCOMPLETE, so that it rebuilds its Accord state from the other replicas. This needs a quorum of each
+      range without this node, so both others with a replication factor of 3. If a keyspace with Accord tables has a
+      replication factor of 1 or 2, this can't work, and the start waits for ever. Remove the setting once the node has
+      finished starting, otherwise it does this at each start. Don't use the old journal again after that, for instance
+      by mounting its disk again: empty its directory first. With auto_snapshot, the node takes a snapshot of its old
+      tables in system_accord, which can be removed afterwards.
+      If all keyspaces with Accord tables have a replication factor of 1, start the node once with
+      accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP instead. Writes that were only in the
+      journal are lost then. For a replication factor of 2 no way is known to bring the node back.
+      If all replicas have lost their journals, for instance in a cluster that was restored from snapshots, which don't
+      contain it, stop all clients and start all nodes once with accord.journal.stop_marker_failure_policy set to
+      ALLOW_UNSAFE_STARTUP instead. The replicas can differ then, as writes that one of them had not applied yet were
+      only in its journal. So run nodetool repair --full on the tables with Accord transactions before the clients
+      connect again. Don't do this for a single node with a higher replication factor than 1: it would start without its
+      votes. Otherwise leave this setting at EXIT, its default. With the other policies, a start without the disk of the
+      journal removes what is left of the Accord state at once.
+      Check the directory before the first start with this version, as a missing journal is only noticed then if a part
+      of it had already been compacted.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
