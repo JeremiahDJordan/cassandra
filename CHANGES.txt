@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Refuse to start an Accord replica that was unmarked as stale without a rebuild of its state (CASSANDRA-XXXXX)
  * Refuse to unmark a stale Accord replica that is up, and explain how it rebuilds its state (CASSANDRA-XXXXX)
  * Fetch transactions that an Accord replica has missed without waiting for a retry (CASSANDRA-XXXXX)
  * Count the reply of an Accord replica that needed the transaction sent again with the commit (CASSANDRA-XXXXX)

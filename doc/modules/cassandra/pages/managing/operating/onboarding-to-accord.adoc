@@ -70,11 +70,14 @@ them any more. It has to rebuild its Accord state to take part again:
 . Empty the `accord.journal_directory` of the node.
 . Start the node once with `accord.journal.replay` set to `REBOOTSTRAP_INCOMPLETE`, and remove the setting afterwards.
 
-This needs a replication factor of at least 3 in all keyspaces with Accord tables. Without the rebuild, transactions on what the
-node replicates time out through it.
+This needs a replication factor of at least 3 in all keyspaces with Accord tables. The node refuses to start without the
+rebuild. If you can't rebuild it, `accord.journal.stop_marker_failure_policy: ALLOW_UNSAFE_STARTUP` lets it start all the same, but
+transactions on what the node replicates can time out through it. One start with this setting also helps if the node still refuses
+to start although it has been rebuilt.
 
 `mark_rejoining` is refused for a node that is up, as it can have been cut off from the others. Use `--force` only for a node that
-was marked by mistake, and was up and connected to the others all the time since then.
+was marked by mistake, and was up and connected to the others all the time since then. If it is run where a node looks down that is
+up, the others don't ask this node for its vote until it has been stopped and rebuilt. `--force` doesn't undo that.
 
 === Table parameters
 
