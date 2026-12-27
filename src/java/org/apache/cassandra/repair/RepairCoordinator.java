@@ -21,9 +21,12 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -197,6 +200,23 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         fireProgressEvent(jmxEvent(ProgressEventType.PROGRESS, message));
     }
 
+    private void notifyLeftOutOfMigration(CoordinatedRepairResult result)
+    {
+        Map<String, List<Range<Token>>> rangesByTable = new TreeMap<>();
+        for (RepairSessionResult session : result.results.orElse(Collections.emptyList()))
+        {
+            for (RepairResult job : session.repairJobResults)
+            {
+                if (!job.rangesLeftOutOfMigration.isEmpty())
+                    rangesByTable.computeIfAbsent(job.desc.columnFamily, ignore -> new ArrayList<>()).addAll(job.rangesLeftOutOfMigration);
+            }
+        }
+        rangesByTable.forEach((table, ranges) -> notification(String.format("This repair didn't count towards the migration of %s.%s to Accord for the ranges %s, " +
+                                                                            "because their replicas are changing (a node joins, moves or leaves) and not all of them were part of it, " +
+                                                                            "or because that couldn't be checked. Run a full repair when no node joins, moves or leaves.",
+                                                                            state.keyspace, table, Range.normalize(ranges))));
+    }
+
     private void skip(String msg)
     {
         state.phase.skip(msg);
@@ -345,6 +365,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
                 }
                 else
                 {
+                    notifyLeftOutOfMigration(result);
                     success(pair.right.get());
                     ctx.repair().cleanUp(state.id, neighborsAndRanges.participants);
                 }
