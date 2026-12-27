@@ -656,6 +656,10 @@ Upgrading
       when the index finishes the update, on any memtable). A write that fails this way while the rebuild runs is
       missed again, and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild can't
       repair such a row.
+    - At the end of nodetool rebuild_index, and of the build for sstables that were streamed or imported, the entries of
+      a legacy secondary index are flushed before the index is marked as built. If that flush fails, the index is
+      marked as failed, as after a failed build, so it isn't queried on the node until nodetool rebuild_index succeeds
+      or a restart builds it again. Before, it stayed marked as built, and after a restart queries could miss rows.
     - Flushes and compactions of a table whose distinct partition keys share a token (Murmur3 token collisions) succeed
       when its storage-attached indexes (SAI) are at the on-disk version "ga". SAI queries on such keys in different
       SSTables return their rows, on the on-disk versions "ba" and later and on the SAI files of Apache Cassandra 5.0,
