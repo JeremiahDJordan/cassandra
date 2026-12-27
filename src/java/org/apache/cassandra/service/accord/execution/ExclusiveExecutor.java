@@ -132,6 +132,7 @@ public final class ExclusiveExecutor extends TaskQueueMulti<Task> implements Exc
     private boolean isStopped;
     private volatile boolean visibleIsStopped;
     private boolean isTerminated;
+    private volatile boolean hasRejectedConsequence;
 
     final DebugExecution.DebugExclusiveExecutor debug;
 
@@ -176,9 +177,15 @@ public final class ExclusiveExecutor extends TaskQueueMulti<Task> implements Exc
         try
         {
             if (isStopped && reject(task))
+            {
+                if (task.hasInherited())
+                    hasRejectedConsequence = true;
                 task.rejectAtRuntime(new RejectedExecutionException(commandStoreId + " is terminated. Cannot execute " + task.description()));
+            }
             else
+            {
                 task.runNoExcept(self);
+            }
         }
         finally
         {
@@ -303,6 +310,20 @@ public final class ExclusiveExecutor extends TaskQueueMulti<Task> implements Exc
     public boolean stopped()
     {
         return visibleIsStopped;
+    }
+
+    /**
+     * Whether a task that a running task had started was rejected, or failed to make its update
+     */
+    public boolean hasRejectedConsequence()
+    {
+        Invariants.require(inExecutor());
+        return hasRejectedConsequence;
+    }
+
+    void onFailedConsequence()
+    {
+        hasRejectedConsequence = true;
     }
 
     public void stop()

@@ -92,6 +92,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
 
+import static accord.local.ExecutionContext.ExecutionSequence.ATOMIC;
 import static accord.local.FindKeys.DECLARED;
 import static accord.local.FindKeys.SUPERSEDING;
 import static accord.local.LoadKeys.INCR;
@@ -124,6 +125,7 @@ import static org.apache.cassandra.service.accord.execution.SaferState.preExecut
 import static org.apache.cassandra.service.accord.execution.Task.GlobalGroup.LOAD;
 import static org.apache.cassandra.service.accord.execution.Task.GlobalGroup.RANGE_LOAD;
 import static org.apache.cassandra.service.accord.execution.Task.RunState.PARTIALLY_FAILED;
+import static org.apache.cassandra.service.accord.execution.Task.RunState.REJECTED;
 import static org.apache.cassandra.service.accord.execution.Task.RunState.RUNNING;
 import static org.apache.cassandra.service.accord.execution.Task.RunState.RUN_FAILED;
 import static org.apache.cassandra.service.accord.execution.Task.RunState.RUN_INCOMPLETE;
@@ -1591,6 +1593,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
     @Override
     public boolean runMayThrow()
     {
+        boolean isPersisting = false;
         try
         {
             SaferCommandStore safeStore = new SaferCommandStore(this, isSync() ? context : nonSync());
@@ -1620,6 +1623,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                         setRunState(RUN_PERSISTING);
                     }
 
+                    isPersisting = true;
                     safeStore.persistFieldUpdatesInternal(updates == null ? run : null);
                     if (updates != null)
                         save(updates, run);
@@ -1653,6 +1657,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             discardUpdatesExclusive();
             if (isNonSync() && isAtomic() && !context.abandonPartialSuccess())
                 nonSync().active.forEach(key -> logUnsafeToRead(key, t));
+            // the journal can have our changes, but what we started because of them is cancelled
+            if (isPersisting)
+                commandStore.exclusiveExecutor().onFailedConsequence();
             throw t;
         }
     }
@@ -1755,13 +1762,47 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
     void reportFailureMayThrow(Throwable failure, boolean isExclusive)
     {
-        BiConsumer<? super R, Throwable> callback = callbackUpdater.getAndSet(this, null);
-        if (callback == null) executor().agent.onException(failure);
-        else
+        try
         {
-            if (isExclusive || !executor().isInLoop()) executor().submit(() -> callback.accept(null, failure));
-            else callback.accept(null, failure);
+            BiConsumer<? super R, Throwable> callback = callbackUpdater.getAndSet(this, null);
+            if (callback == null) executor().agent.onException(failure);
+            else
+            {
+                if (isExclusive || !executor().isInLoop()) executor().submit(() -> callback.accept(null, failure));
+                else callback.accept(null, failure);
+            }
         }
+        finally
+        {
+            if (hasInherited() && isUpdateLost(failure))
+                onLostUpdate(failure);
+        }
+    }
+
+    private void onLostUpdate(Throwable failure)
+    {
+        commandStore.exclusiveExecutor().onFailedConsequence();
+        // an update of a key logs its error where the key is marked as unsafe to read
+        if (context.isUnstoppable() && context.primaryTxnId() != null)
+            logLostUpdate("Accord could not update what {} waits for, or what waits for it, in table {}. A transaction or sync point may wait for ever on this node, so a " +
+                          "decommission or a repair may not end. Restart this node to repeat the update. Its next start replays more of the journal and takes longer. " +
+                          "Other transactions of the table may be affected too, but are logged at most once a minute.",
+                          context.primaryTxnId(), commandStore.tableId(), failure);
+    }
+
+    // nothing repeats the update while we run, only the replay of the journal on restart
+    private boolean isUpdateLost(Throwable failure)
+    {
+        // a rejected task is counted by the executor, and a cancelled one normally has nothing to do, as the changes of its parent were discarded
+        if (is(REJECTED) || failure instanceof CancellationException)
+            return false;
+
+        // an ephemeral read isn't in the journal, and nothing waits for it
+        TxnId primaryTxnId = context.primaryTxnId();
+        if (primaryTxnId != null && primaryTxnId.is(EphemeralRead))
+            return false;
+
+        return context.isUnstoppable() || (context.executionSequence() == ATOMIC && !context.abandonPartialSuccess());
     }
 
     @Override
@@ -1942,13 +1983,16 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
     // nothing repeats the update while we run, so the key stays unsafe to read until the journal is replayed on restart
     private static void logUnsafeToRead(RoutingKey key, Throwable fail)
     {
-        TableId tableId = ((TokenKey) key).table();
+        logLostUpdate("Accord could not update its state of key {} of table {}. Transactions and sync points that need this key fail on this node, so a " +
+                      "decommission or a repair may not end. Restart this node to repeat the update. Its stop can take up to accord.shutdown_grace_period. " +
+                      "Other keys of the table may be affected too, but are logged at most once a minute.",
+                      key, ((TokenKey) key).table(), fail);
+    }
+
+    private static void logLostUpdate(String message, Object lost, TableId tableId, Throwable fail)
+    {
         TableMetadata table = Schema.instance.getTableMetadata(tableId);
-        NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, tableId.toString(), 1, TimeUnit.MINUTES,
-                         "Accord could not update its state of key {} of table {}. Transactions and sync points that need this key fail on this node, so a " +
-                         "decommission or a repair may not end. Restart this node to repeat the update. Its stop can take up to accord.shutdown_grace_period. " +
-                         "Other keys of the table may be affected too, but are logged at most once a minute.",
-                         key, table == null ? tableId : table, fail);
+        NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, message + tableId, 1, TimeUnit.MINUTES, message, lost, table == null ? tableId : table, fail);
     }
 
     void onUnsafeToReadKeyExclusive(AccordCacheEntry<?, ?, ?> entry)
