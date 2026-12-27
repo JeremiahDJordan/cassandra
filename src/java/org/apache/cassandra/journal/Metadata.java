@@ -17,7 +17,6 @@
  */
 package org.apache.cassandra.journal;
 
-import java.io.EOFException;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.zip.CRC32;
@@ -141,13 +140,8 @@ final class Metadata
         {
             while (reader.advance())
                 ++recordsCount;
-            fsyncLimit = reader.offset;
-        }
-        catch (JournalReadError e)
-        {
-            // we expect EOF when rebuilding
-            if (!(e.getCause() instanceof EOFException))
-                throw e;
+            // the end of the last record, or 0 if the file is empty, as the process was killed before it had mapped it
+            fsyncLimit = reader.buffer.position();
         }
 
         return new Metadata(recordsCount, fsyncLimit);
