@@ -46,4 +46,14 @@ public class AccordAdminMockTest extends AbstractNodetoolMock
         invokeNodetool("accord", "mark_hard_removed", "--accept-data-loss", "node1", "node2").assertOnCleanExit();
         Mockito.verify(mock).accordMarkHardRemoved(List.of("node1", "node2"), true);
     }
+
+    @Test
+    public void testMarkRejoining()
+    {
+        AccordOperationsMBean mock = getMock(ACCORD_OPERATIONS_MBEAN);
+        invokeNodetool("accord", "mark_rejoining", "node1").assertOnCleanExit();
+        Mockito.verify(mock).accordMarkRejoining(List.of("node1"));
+        invokeNodetool("accord", "mark_rejoining", "--force", "node1").assertOnCleanExit();
+        Mockito.verify(mock).accordForceMarkRejoining(List.of("node1"));
+    }
 }

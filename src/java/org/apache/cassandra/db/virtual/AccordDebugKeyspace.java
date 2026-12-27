@@ -1968,7 +1968,7 @@ public class AccordDebugKeyspace extends VirtualKeyspace
                     AccordOperations.instance.accordMarkStale(nodeIds);
                     break;
                 case UNMARK_STALE:
-                    AccordOperations.instance.accordMarkRejoining(nodeIds);
+                    AccordOperations.instance.accordMarkRejoining(nodeIds, false);
                     break;
                 case MARK_HARD_REMOVED:
                     AccordOperations.instance.accordMarkHardRemoved(nodeIds, false);
