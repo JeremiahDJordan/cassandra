@@ -46,6 +46,7 @@ import accord.local.durability.DurabilityService.SyncRemote;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.NormalizedRanges;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -59,6 +60,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.repair.AccordRepair;
 import org.apache.cassandra.service.accord.repair.AccordRepair.AccordRepairResult;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationRepairResult;
+import org.apache.cassandra.service.consensus.migration.ConsensusTableMigration;
 import org.apache.cassandra.service.paxos.cleanup.PaxosCleanup;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -264,6 +266,12 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
             @Override
             public void onSuccess(List<SyncStat> stats)
             {
+                boolean repairedAllReplicas = repairsAllReplicas();
+                NormalizedRanges<Token> leftOutOfMigration = NormalizedRanges.empty();
+                if (repairedAllReplicas)
+                    leftOutOfMigration = session.isDone() ? NormalizedRanges.normalizedRanges(desc.ranges)
+                                                          : ConsensusTableMigration.migratingRangesWithOtherReplicas(desc, allEndpoints, repairStartingEpoch, doPaxosRepair && !session.isIncremental);
+
                 logger.info("{} {}.{} Successfully did repair repairData {}, repairPaxos {}, repairAccord {}, excludedDeadNodes {}", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily, session.repairData, session.repairPaxos, session.repairAccord, session.excludedDeadNodes);
                 state.phase.success();
                 if (!session.previewKind.isPreview() && session.repairData)
@@ -273,8 +281,8 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 }
                 cfs.metric.repairsCompleted.inc();
                 logger.info("Completing repair with excludedDeadNodes {}", session.excludedDeadNodes);
-                ConsensusMigrationRepairResult cmrs = ConsensusMigrationRepairResult.fromRepair(repairStartingEpoch, getUnchecked(accordRepair), repairsAllReplicas(), doPaxosRepair, doAccordRepair, session.excludedDeadNodes, session.isIncremental);
-                trySuccess(new RepairResult(desc, stats, cmrs));
+                ConsensusMigrationRepairResult cmrs = ConsensusMigrationRepairResult.fromRepair(repairStartingEpoch, getUnchecked(accordRepair), repairedAllReplicas, doPaxosRepair, doAccordRepair, session.excludedDeadNodes, session.isIncremental);
+                trySuccess(new RepairResult(desc, stats, cmrs, leftOutOfMigration));
             }
 
             /**
