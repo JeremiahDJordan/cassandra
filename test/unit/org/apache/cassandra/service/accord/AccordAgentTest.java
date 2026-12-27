@@ -27,6 +27,7 @@ import accord.local.Node;
 import accord.utils.RandomTestRunner;
 import accord.utils.SortedArrays.SortedArrayList;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.service.accord.api.AccordAgent;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -103,5 +104,17 @@ public class AccordAgentTest
             assertThatThrownBy(() -> AccordAgent.nonClashingStartTime(startTime, 0, 0, timeSlice))
                 .isInstanceOf(IllegalStateException.class);
         });
+    }
+
+    /**
+     * Nothing else fetches a missing epoch, so the retries go on after the last attempt of the strategy, with a delay
+     */
+    @Test
+    public void testRetryTopologyDelayAfterLastAttempt()
+    {
+        DatabaseDescriptor.daemonInitialization();
+        AccordAgent agent = new AccordAgent();
+        for (int attempt : new int[]{ 101, 102, Integer.MAX_VALUE })
+            assertTrue(agent.retryTopologyDelay(null, attempt, TimeUnit.MILLISECONDS) > 0);
     }
 }
