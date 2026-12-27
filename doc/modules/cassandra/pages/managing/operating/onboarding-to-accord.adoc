@@ -266,6 +266,12 @@ their ranges
 snapshot they validate can be older than their Paxos repair or the start
 of the migration
 
+A repair also doesn't count for ranges whose replicas are changing, because
+a node joins, moves or leaves. It leaves the new replica out. The output of
+`nodetool repair` names these ranges. Run a full repair when the change
+has finished, because an incremental repair skips data that is marked as
+repaired by then.
+
 `nodetool repair` is incremental by default, which is enough for the
 first phase. The second phase needs a full repair with a Paxos repair:
 `nodetool repair -full` or `nodetool consensus++_++admin finish-migration`.
@@ -357,6 +363,12 @@ factor of 1 or in a cluster of one node, are migrated without a repair.
 Other repairs skip such ranges, so only `finish-migration` can complete
 their migration, and it has to be invoked on every node. It fails while
 another node is taking over such a range.
+
+The output of `finish-migration` also names ranges that didn't count because their replicas are
+changing. Their migration isn't finished. Run the command again when the
+change has finished. Auto repair only writes this to the log of the node
+that runs the repair. `nodetool consensus++_++admin list` shows what is
+left.
 
 == Supported consistency levels
 

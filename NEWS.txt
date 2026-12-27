@@ -2114,6 +2114,8 @@ Upgrading
       parallelism to parallel. The node that coordinates a repair decides whether it counts, so don't run these
       repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
       nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
+      Ranges whose replicas are changing, because a node joins, moves or leaves, don't advance either, as the repair
+      leaves the new replica out. nodetool repair names them. Run a full repair when the change has finished.
     - nodetool consensus_admin finish-migration completes the migration of ranges that only one node replicates, for
       example with a replication factor of 1 or in a cluster of one node. Before, it reported success without migrating
       them, and transactions that read could not be used on such a table. Repairs skip these ranges, so run the command
