@@ -21,8 +21,8 @@ SYNOPSIS
         nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
-                [(-u <username> | --username <username>)] accord mark_rejoining [--]
-                <nodeIds>
+                [(-u <username> | --username <username>)] accord mark_rejoining
+                [--force] [--] <nodeIds>
 
 OPTIONS
         -h <host>, --host <host>
@@ -51,3 +51,6 @@ COMMANDS
         mark_rejoining
             Mark a stale replica as being allowed to participate in durability status
             coordination again
+
+            With --force option, Unmark a node that is up. Use it only if the node was
+            up and connected to the others all the time since it was marked
