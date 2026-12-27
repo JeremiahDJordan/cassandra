@@ -199,6 +199,10 @@ a node joins, moves or leaves. It leaves the new replica out. The output of
 has finished, because an incremental repair skips data that is marked as
 repaired by then.
 
+A repair drives the second phase of a range forward only if the first phase
+had ended before the repair started. If repairs of the same range overlap,
+run another full repair after them.
+
 `nodetool repair` is incremental by default, which is enough for the
 first phase. The second phase needs a full repair with a Paxos repair:
 `nodetool repair -full` or `nodetool consensus++_++admin finish-migration`.
@@ -275,7 +279,7 @@ Invoking `nodetool` with
 will run the repairs needed to complete the migration for the specified
 ranges. If no range is specified it will default to the primary range of
 the node that `nodetool` is connecting to so you can call it once on
-every node to complete migration.
+every node, one node at a time, to complete migration.
 
 When migrating from Paxos to Accord it will run an incremental data
 repair and then a full data repair {plus} Paxos repair. When migrating
