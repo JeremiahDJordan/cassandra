@@ -57,6 +57,8 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessageGenerator.UniformPayloadGenerator;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
@@ -660,6 +662,7 @@ public class ConnectionBurnTest
     {
         // since CASSANDRA-15295, commitlog needs to be manually started.
         CommitLog.instance.start();
+        ClusterMetadataService.setInstance(StubClusterMetadataService.forTesting());
     }
 
     @org.junit.Test
