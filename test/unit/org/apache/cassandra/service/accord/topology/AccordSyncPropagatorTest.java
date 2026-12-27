@@ -430,7 +430,9 @@ public class AccordSyncPropagatorTest
             {
                 if (self.equals(id)) return NodeStatus.HEALTHY;
 
-                return !nodeRuns.computeIfAbsent(id, ignore -> Gens.bools().biasedRepeatingRuns(.01, rs.nextInt(3, 15))).next(rs) ? NodeStatus.HEALTHY : NodeStatus.UNAVAILABLE;
+                return !nodeRuns.computeIfAbsent(id, ignore -> Gens.bools().biasedRepeatingRuns(.01, rs.nextInt(3, 15))).next(rs)
+                       ? NodeStatus.HEALTHY
+                       : rs.pick(NodeStatus.UNAVAILABLE, NodeStatus.UNREADABLE, NodeStatus.UNABLE_TO_CALCULATE_DEPS, NodeStatus.DEGRADED);
             }
 
         }
