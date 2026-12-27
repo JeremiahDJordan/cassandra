@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
@@ -475,6 +476,25 @@ public class WriteResponseHandlerTest
         {
             ClientWarn.instance.resetWarnings();
         }
+    }
+
+    @Test
+    public void testExpiredWriteTimesOut()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        AtomicInteger runs = new AtomicInteger();
+        assertThat(awr.whenDecided(runs::incrementAndGet)).isTrue();
+        awr.onResponse(createDummyMessage(0));
+        assertThat(runs.get()).isZero();
+
+        awr.expire();
+        awr.onResponse(createDummyMessage(1));
+        assertThat(runs.get()).isEqualTo(1);
+        assertThat(awr.hasFailed()).isTrue();
+        assertThatThrownBy(awr::get).isInstanceOfSatisfying(WriteTimeoutException.class, e -> {
+            assertThat(e.received).isEqualTo(1);
+            assertThat(e.blockFor).isEqualTo(2);
+        });
     }
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal)

@@ -56,20 +56,19 @@ import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.utils.concurrent.Condition;
+import org.apache.cassandra.utils.concurrent.SignallableCondition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater;
 import static org.apache.cassandra.tracing.Tracing.isTracing;
-import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 
 public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements ReadRequestCallback<ReadResponse>
 {
     protected static final Logger logger = LoggerFactory.getLogger(ReadCallback.class);
 
     public final ResponseResolver<E, P> resolver;
-    final Condition condition = newOneTimeCondition();
+    final SignallableCondition condition = new SignallableCondition();
     private final Dispatcher.RequestTime requestTime;
     final int blockFor; // TODO: move to replica plan as well?
     // this uses a plain reference, but is initialised before handoff to any other threads; the later updates
@@ -179,9 +178,40 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         }
     }
 
+    /**
+     * Runs the task once this read has the responses it needs, has failed or has expired, after which
+     * {@link #awaitResults()} doesn't wait. Returns false if that is so already, and then doesn't run the task.
+     */
+    public boolean whenDecided(Runnable task)
+    {
+        return condition.whenSignalled(task);
+    }
+
+    /**
+     * Whether {@link #awaitResults()} throws, once this read is decided.
+     */
+    public boolean hasFailed()
+    {
+        return condition.isExpired() || blockFor > resolver.responses.size() || !resolver.isDataPresent();
+    }
+
+    /**
+     * Times out this read if it isn't decided yet. What replicas send after this doesn't change the outcome.
+     */
+    public void expire()
+    {
+        condition.expire();
+    }
+
     public void awaitResults() throws ReadFailureException, ReadTimeoutException
     {
         boolean signaled = await(command.getTimeout(MILLISECONDS), TimeUnit.MILLISECONDS);
+        if (!signaled)
+        {
+            // unless a response or failure has just decided the read, those that arrive later don't
+            condition.expire();
+            signaled = !condition.isExpired();
+        }
         /**
          * Here we are checking isDataPresent in addition to the responses size because there is a possibility
          * that an asynchronous speculative execution request could be returning after a local failure already
@@ -227,9 +257,17 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             snapshot.maybeAbort(command, replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent(), failureReasonByEndpoint);
 
         // Same as for writes, see AbstractWriteResponseHandler
-        throw !timedout
-            ? new ReadFailureException(replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent(), failureReasonByEndpoint)
-            : new ReadTimeoutException(replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent());
+        if (!timedout)
+            throw new ReadFailureException(replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent(), failureReasonByEndpoint);
+
+        // the last response needed can arrive after the wait for it has timed out
+        boolean isDataPresent = resolver.isDataPresent();
+        if (received >= blockFor && isDataPresent)
+        {
+            received = blockFor - 1;
+            isDataPresent = received > 0;
+        }
+        throw new ReadTimeoutException(replicaPlan().consistencyLevel(), received, blockFor, isDataPresent);
     }
 
     public int blockFor()
@@ -241,6 +279,12 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void onResponse(Message<ReadResponse> message)
     {
         assertWaitingFor(message.from());
+        if (condition.isExpired())
+        {
+            trackReplicaResponseSize(message);
+            return;
+        }
+
         Map<ParamType, Object> params = message.header.params();
         InetAddressAndPort from = message.from();
         if (WarningContext.isSupported(params.keySet()))
@@ -317,7 +361,9 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
     {
         assertWaitingFor(from);
-                
+        if (condition.isExpired())
+            return;
+
         failureReasonByEndpoint.put(from, failureReason);
 
         // counted before couldSpeculate is read, so that either this or onNoSpeculativeRetry sees both changes

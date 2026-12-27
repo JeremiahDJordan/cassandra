@@ -51,7 +51,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.utils.concurrent.Condition;
+import org.apache.cassandra.utils.concurrent.SignallableCondition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.net.MessagingService;
@@ -71,7 +71,6 @@ import static org.apache.cassandra.locator.Replicas.countInOurDc;
 import static org.apache.cassandra.schema.Schema.instance;
 import static org.apache.cassandra.service.StorageProxy.WritePerformer;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
-import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 
 public abstract class AbstractWriteResponseHandler<T> implements RequestCallback<T>
 {
@@ -79,7 +78,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 
     // Count down until all responses and expirations have occured before deciding whether the ideal CL was reached.
     private AtomicInteger responsesAndExpirations;
-    private final Condition condition = newOneTimeCondition();
+    private final SignallableCondition condition = new SignallableCondition();
     protected final ReplicaPlan.ForWrite replicaPlan;
     protected final ExecutionTimeSensorAccumulator execTimeAccumulator;
 
@@ -149,7 +148,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
             if (!signaled)
                 throwTimeout();
 
-            if (blockFor() + failures > candidateReplicaCount())
+            if (hasTooManyFailures())
             {
                 if (RequestCallback.isTimeout(this.failureReasonByEndpoint.keySet().stream()
                                                                           .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
@@ -172,7 +171,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         long timeoutNanos = currentTimeoutNanos();
         try
         {
-            return condition.await(timeoutNanos, NANOSECONDS);
+            return condition.awaitUntil(nanoTime() + timeoutNanos);
         }
         catch (InterruptedException e)
         {
@@ -395,7 +394,39 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      */
     public boolean isCompletedExceptionally()
     {
-        return isCompleted() && blockFor() + failures > candidateReplicaCount();
+        return isCompleted() && hasTooManyFailures();
+    }
+
+    private boolean hasTooManyFailures()
+    {
+        // without failures, no need to count the replicas
+        return failures != 0 && blockFor() + failures > candidateReplicaCount();
+    }
+
+    /**
+     * Runs the task once this write is acknowledged as its consistency level needs, has failed or has expired, after
+     * which {@link #get()} doesn't wait. Returns false if that is so already, and then doesn't run the task.
+     */
+    public boolean whenDecided(Runnable task)
+    {
+        return condition.whenSignalled(task);
+    }
+
+    /**
+     * Whether {@link #get()} throws, once this write is decided.
+     */
+    public boolean hasFailed()
+    {
+        return condition.isExpired() || hasTooManyFailures();
+    }
+
+    /**
+     * Times out this write if it isn't decided yet. Unlike {@link #expired()}, which counts an expired request to one
+     * replica, this ends the wait for all of them.
+     */
+    public void expire()
+    {
+        condition.expire();
     }
 
     @Override
@@ -507,7 +538,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 
         try
         {
-            if (!condition.await(timeout, MICROSECONDS))
+            if (!condition.awaitUntil(nanoTime() + MICROSECONDS.toNanos(timeout)))
             {
                 for (ColumnFamilyStore cf : cfs)
                     cf.metric.additionalWrites.inc();
