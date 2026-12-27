@@ -26,28 +26,44 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import accord.local.BootstrapReason;
+import accord.messages.AbstractRequest;
 import accord.messages.PreAccept.PreAcceptOk;
+import accord.primitives.Ranges;
+import accord.primitives.TxnId;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters.Filter;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
+import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
+import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
+import static accord.local.durability.DurabilityService.SyncRemote.Quorum;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.net.Verb.ACCORD_BEGIN_RECOVER_RSP;
 import static org.apache.cassandra.net.Verb.ACCORD_GET_MAX_CONFLICT_REQ;
 import static org.apache.cassandra.net.Verb.ACCORD_PRE_ACCEPT_RSP;
@@ -149,6 +165,59 @@ public class AccordRestartCatchupTest extends TestBaseImpl
             for (int i = 1; i <= 3; i++)
                 assertEquals(2, (int) read(cluster, i).get(key));
         }
+    }
+
+    /**
+     * The node can apply a sync point from before the writes that it has missed, but doesn't hear of these for a while
+     */
+    @Test
+    public void testCatchupWaitsForMissedWrites() throws Throwable
+    {
+        try (Cluster cluster = startCluster(3))
+        {
+            createTable(cluster);
+            write(cluster, 1);
+
+            IInvokableInstance node = cluster.get(2);
+            ClusterUtils.stopUnchecked(node);
+            sync(cluster.get(1));
+            write(cluster, 2);
+
+            int[] verbs = Stream.of(Verb.values()).filter(verb -> verb.name().startsWith("ACCORD_")).mapToInt(verb -> verb.id).toArray();
+            cluster.filters().verbs(verbs).messagesMatching((from, to, message) -> (from == 2 || to == 2) && isAboutWrite(cluster, message)).drop();
+            Future<?> start = startAsync(node);
+            Awaitility.await().atMost(2, TimeUnit.MINUTES).ignoreExceptions().until(() -> !node.logs().grep("by agreeing a new sync point").getResult().isEmpty());
+            try
+            {
+                start.get(15, TimeUnit.SECONDS);
+            }
+            catch (TimeoutException e)
+            {
+                cluster.filters().reset();
+                start.get(5, TimeUnit.MINUTES);
+            }
+
+            assertFalse(node.logs().grep("Finished catchup with all quorums").getResult().isEmpty());
+            for (int k = 0; k < KEYS; k++)
+                assertRows(node.executeInternal(withKeyspace("SELECT v FROM %s.tbl WHERE k = ?"), k), row(2));
+        }
+    }
+
+    private static boolean isAboutWrite(Cluster cluster, IMessage message)
+    {
+        return cluster.get(1).callOnInstance(() -> {
+            Object payload = Instance.deserializeMessage(message).payload;
+            return payload instanceof AbstractRequest && ((AbstractRequest<?, ?>) payload).txnId.isWrite();
+        });
+    }
+
+    private static void sync(IInvokableInstance node)
+    {
+        node.runOnInstance(() -> {
+            TableMetadata table = Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").metadata();
+            Ranges ranges = Ranges.single(TokenRange.fullRange(table.id, table.partitioner));
+            getBlocking(AccordService.instance().sync(null, TxnId.NONE, ranges, null, null, NoLocal, Quorum, UnknownReadable, 1L, TimeUnit.MINUTES));
+        });
     }
 
     private static int keyOnNodes2And3(Cluster cluster)
