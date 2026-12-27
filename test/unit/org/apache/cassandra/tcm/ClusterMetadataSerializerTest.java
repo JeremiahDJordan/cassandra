@@ -53,6 +53,23 @@ public class ClusterMetadataSerializerTest
     }
 
     @Test
+    public void serdeV128LikeV10()
+    {
+        DataOutputBuffer v10 = new DataOutputBuffer();
+        DataOutputBuffer v128 = new DataOutputBuffer();
+        qt().forAll(Generators.toGen(new ClusterMetadataBuilder().build())).check(cm -> {
+            v10.clear();
+            v128.clear();
+            ClusterMetadata.serializer.serialize(cm, v10, Version.V10);
+            ClusterMetadata.serializer.serialize(cm, v128, Version.V128);
+            Assertions.assertThat(v128.toByteArray()).isEqualTo(v10.toByteArray());
+            Assertions.assertThat(ClusterMetadata.serializer.serializedSize(cm, Version.V128)).isEqualTo(v128.getLength());
+            ClusterMetadata fromV10 = ClusterMetadata.serializer.deserialize(new DataInputBuffer(v10.toByteArray()), Version.V10);
+            Assertions.assertThat(ClusterMetadata.serializer.deserialize(new DataInputBuffer(v128.toByteArray()), Version.V128)).isEqualTo(fromV10);
+        });
+    }
+
+    @Test
     public void serdeWithoutAccord()
     {
         DataOutputBuffer output = new DataOutputBuffer();

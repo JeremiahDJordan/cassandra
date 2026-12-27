@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.tcm.transformations;
 
+import java.io.IOException;
+import java.util.Arrays;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -39,9 +42,11 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -240,7 +245,7 @@ public class AlterSchemaTest extends CQLTester
         AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.getStatement(cql, ClientState.forInternalCalls());
         statement.setCql(cql);
         AlterSchema unresolved = new AlterSchema(statement);
-        for (Version version : new Version[]{ Version.V10, Version.V11 })
+        for (Version version : new Version[]{ Version.V10, Version.V128, Version.V129 })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
@@ -252,6 +257,38 @@ public class AlterSchemaTest extends CQLTester
                                                             .metadata.schema.getTableMetadata(KEYSPACE, currentTable()).params.comment);
                 }
             }
+        }
+    }
+
+    @Test
+    public void testNodesWithoutLatestFormats() throws Throwable
+    {
+        String ks = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        for (String statement : new String[]{
+            "CREATE TABLE %1$s.t (k int, c int, PRIMARY KEY (k, c)) WITH comment = 'a' AND auto_repair = {'full_enabled': 'false', 'priority': '3'}",
+            "CREATE MATERIALIZED VIEW %1$s.v AS SELECT * FROM %1$s.t WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)",
+            "CREATE FUNCTION %1$s.f(s int, v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s;'",
+            "CREATE AGGREGATE %1$s.a(int) SFUNC f STYPE int INITCOND 1" })
+            schemaChange(String.format(statement, ks));
+
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(ks);
+        byte[] expected = serialize(KeyspaceMetadata.serializer, keyspace, Version.V10);
+        assertArrayEquals(expected, serialize(KeyspaceMetadata.serializer, keyspace, Version.V128));
+        assertFalse(Arrays.equals(expected, serialize(KeyspaceMetadata.serializer, keyspace, Version.V129)));
+
+        AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.getStatement(String.format("DROP AGGREGATE %s.a", ks), ClientState.forInternalCalls());
+        statement.setCql(String.format("DROP AGGREGATE %s.a", ks));
+        AlterSchema transformation = new AlterSchema(statement);
+        assertArrayEquals(serialize(AlterSchema.serializer, transformation, Version.V10), serialize(AlterSchema.serializer, transformation, Version.V128));
+    }
+
+    private static <T> byte[] serialize(AsymmetricMetadataSerializer<? super T, ?> serializer, T value, Version version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            serializer.serialize(value, out, version);
+            assertEquals(out.getLength(), serializer.serializedSize(value, version));
+            return out.toByteArray();
         }
     }
 

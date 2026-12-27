@@ -220,7 +220,7 @@ public class SchemaKeyspaceTest
                                                    stateFunction.name(), finalFunction.name(), AsciiType.instance, ByteBufferUtil.bytes("a"));
         UserFunctions functions = UserFunctions.builder().add(stateFunction, finalFunction, aggregate).build();
 
-        for (Version version : new Version[]{ Version.V8, Version.V11 })
+        for (Version version : new Version[]{ Version.V8, Version.V129 })
         {
             DataOutputBuffer out = new DataOutputBuffer();
             UserFunctions.serializer.serialize(functions, out, version);

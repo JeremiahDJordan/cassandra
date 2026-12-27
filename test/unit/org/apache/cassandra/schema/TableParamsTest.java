@@ -70,18 +70,21 @@ public class TableParamsTest
     }
 
     @Test
-    public void serdeAutoRepairBeforeV11() throws IOException
+    public void serdeAutoRepairBeforeV129() throws IOException
     {
         TableParams params = TableParams.builder()
                                         .automatedRepair(AutoRepairParams.fromMap(ImmutableMap.of("full_enabled", "false", "priority", "3")))
                                         .build();
-        DataOutputBuffer output = new DataOutputBuffer();
-        TableParams.serializer.serialize(params, output, Version.V10);
-        assertThat(output.getLength()).isEqualTo(TableParams.serializer.serializedSize(params, Version.V10));
-        DataInputBuffer in = new DataInputBuffer(output.unsafeGetBufferAndFlip(), false);
-        TableParams read = TableParams.serializer.deserialize(in, Version.V10);
-        assertThat(in.available()).isZero();
-        assertThat(read).isEqualTo(params.unbuild().automatedRepair(AutoRepairParams.DEFAULT).build());
+        for (Version version : new Version[]{ Version.V10, Version.V128 })
+        {
+            DataOutputBuffer output = new DataOutputBuffer();
+            TableParams.serializer.serialize(params, output, version);
+            assertThat(output.getLength()).isEqualTo(TableParams.serializer.serializedSize(params, version));
+            DataInputBuffer in = new DataInputBuffer(output.unsafeGetBufferAndFlip(), false);
+            TableParams read = TableParams.serializer.deserialize(in, version);
+            assertThat(in.available()).isZero();
+            assertThat(read).isEqualTo(params.unbuild().automatedRepair(AutoRepairParams.DEFAULT).build());
+        }
     }
 
     @Test

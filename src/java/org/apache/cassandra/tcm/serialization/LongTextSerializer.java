@@ -26,7 +26,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
  * Serializes text that can be longer than the 64KiB that {@link java.io.DataOutput#writeUTF} allows. Versions before
- * V11 use that.
+ * V129 use that.
  */
 public class LongTextSerializer implements MetadataSerializer<String>
 {
@@ -35,7 +35,7 @@ public class LongTextSerializer implements MetadataSerializer<String>
     @Override
     public void serialize(String t, DataOutputPlus out, Version version) throws IOException
     {
-        if (version.isAtLeast(Version.V11))
+        if (version.isAtLeast(Version.V129))
             ByteBufferUtil.writeWithVIntLength(ByteBufferUtil.bytes(t), out);
         else
             out.writeUTF(t);
@@ -44,12 +44,12 @@ public class LongTextSerializer implements MetadataSerializer<String>
     @Override
     public String deserialize(DataInputPlus in, Version version) throws IOException
     {
-        return version.isAtLeast(Version.V11) ? ByteBufferUtil.string(ByteBufferUtil.readWithVIntLength(in)) : in.readUTF();
+        return version.isAtLeast(Version.V129) ? ByteBufferUtil.string(ByteBufferUtil.readWithVIntLength(in)) : in.readUTF();
     }
 
     @Override
     public long serializedSize(String t, Version version)
     {
-        return version.isAtLeast(Version.V11) ? ByteBufferUtil.serializedSizeWithVIntLength(ByteBufferUtil.bytes(t)) : TypeSizes.sizeof(t);
+        return version.isAtLeast(Version.V129) ? ByteBufferUtil.serializedSizeWithVIntLength(ByteBufferUtil.bytes(t)) : TypeSizes.sizeof(t);
     }
 }

@@ -89,12 +89,17 @@ public enum Version
      */
     V10(10),
     /**
+     * - No change of the serialization. Pending replicas aren't in the electorate of Accord, which all nodes have to treat alike
+     * The versions in between are left to later versions of Cassandra.
+     */
+    V128(128),
+    /**
      * - Serialize AutoRepairParams when serializing TableParams
      * - Comments of tables, bodies of functions, WHERE clauses of views and INITCONDs can be longer than 64KiB
      * - AlterSchema has the schema elements that changed instead of the statement
      * - Initialize has the distributed system keyspaces in its base state
      */
-    V11(11),
+    V129(129),
 
     UNKNOWN(Integer.MAX_VALUE);
 

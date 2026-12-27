@@ -461,7 +461,7 @@ public class AlterSchema implements Transformation
         public void serialize(Transformation t, DataOutputPlus out, Version version) throws IOException
         {
             Resolved resolved = ((AlterSchema) t).resolved;
-            if (version.isAtLeast(Version.V11))
+            if (version.isAtLeast(Version.V129))
             {
                 out.writeBoolean(resolved != null);
                 if (resolved != null)
@@ -476,7 +476,7 @@ public class AlterSchema implements Transformation
             }
             else if (resolved != null)
             {
-                throw new IllegalStateException("Serialization version is before V11, can't serialize a resolved schema change: " + t);
+                throw new IllegalStateException("Serialization version is before V129, can't serialize a resolved schema change: " + t);
             }
 
             SchemaTransformation.serializer.serialize(((AlterSchema) t).schemaTransformation, out, version);
@@ -490,7 +490,7 @@ public class AlterSchema implements Transformation
         @Override
         public AlterSchema deserialize(DataInputPlus in, Version version) throws IOException
         {
-            if (version.isAtLeast(Version.V11) && in.readBoolean())
+            if (version.isAtLeast(Version.V129) && in.readBoolean())
             {
                 String cql = ByteBufferUtil.string(ByteBufferUtil.readWithVIntLength(in));
                 Epoch schemaEpoch = Epoch.serializer.deserialize(in, version);
@@ -512,7 +512,7 @@ public class AlterSchema implements Transformation
         @Override
         public long serializedSize(Transformation t, Version version)
         {
-            long size = version.isAtLeast(Version.V11) ? TypeSizes.BOOL_SIZE : 0;
+            long size = version.isAtLeast(Version.V129) ? TypeSizes.BOOL_SIZE : 0;
             Resolved resolved = ((AlterSchema) t).resolved;
             if (resolved != null)
                 return size

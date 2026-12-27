@@ -661,7 +661,7 @@ public final class TableParams
             }
             if (version.isAtLeast(Version.V8))
                 out.writeUTF(t.securityLabel);
-            if (version.isAtLeast(Version.V11))
+            if (version.isAtLeast(Version.V129))
                 serializeMap(t.autoRepair.asMap(), out);
         }
 
@@ -696,7 +696,7 @@ public final class TableParams
             }
             if (version.isAtLeast(Version.V8))
                 builder.securityLabel(in.readUTF());
-            if (version.isAtLeast(Version.V11))
+            if (version.isAtLeast(Version.V129))
                 builder.automatedRepair(AutoRepairParams.fromMap(deserializeMap(in)));
             return builder.build();
         }
@@ -733,7 +733,7 @@ public final class TableParams
             {
                 size += sizeof(t.securityLabel);
             }
-            if (version.isAtLeast(Version.V11))
+            if (version.isAtLeast(Version.V129))
             {
                 size += serializedSizeMap(t.autoRepair.asMap());
             }

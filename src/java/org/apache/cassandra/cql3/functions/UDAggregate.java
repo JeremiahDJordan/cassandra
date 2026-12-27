@@ -431,7 +431,7 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             out.writeBoolean(t.initialCondition() != null);
             if (t.initialCondition() != null)
             {
-                if (version.isAtLeast(Version.V11))
+                if (version.isAtLeast(Version.V129))
                     ByteBufferUtil.writeWithVIntLength(t.initialCondition(), out);
                 else
                     ByteBufferUtil.writeWithShortLength(t.initialCondition(), out);
@@ -457,7 +457,7 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             boolean hasInitialCondition = in.readBoolean();
             ByteBuffer initCond = null;
             if (hasInitialCondition)
-                initCond = version.isAtLeast(Version.V11) ? ByteBufferUtil.readWithVIntLength(in) : ByteBufferUtil.readWithShortLength(in);
+                initCond = version.isAtLeast(Version.V129) ? ByteBufferUtil.readWithVIntLength(in) : ByteBufferUtil.readWithShortLength(in);
             return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond);
         }
 
@@ -477,7 +477,7 @@ public class UDAggregate extends UserFunction implements AggregateFunction
                 size += sizeof(t.finalFunction().name().name);
             size += sizeof(t.initialCondition() != null);
             if (t.initialCondition() != null)
-                size += version.isAtLeast(Version.V11) ? ByteBufferUtil.serializedSizeWithVIntLength(t.initialCondition())
+                size += version.isAtLeast(Version.V129) ? ByteBufferUtil.serializedSizeWithVIntLength(t.initialCondition())
                                                        : ByteBufferUtil.serializedSizeWithShortLength(t.initialCondition());
             return size;
         }

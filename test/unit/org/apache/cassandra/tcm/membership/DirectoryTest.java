@@ -131,6 +131,9 @@ public class DirectoryTest
         dir = dir.with(addresses(cnt++), DC1_R1, NodeVersion.CURRENT);
         assertEquals(NodeVersion.CURRENT.serializationVersion, dir.commonSerializationVersion.asInt());
 
+        dir = dir.with(addresses(cnt++), DC1_R1, withSerializationVersion(Version.V128));
+        assertEquals(Version.V128, dir.commonSerializationVersion);
+
         dir = dir.with(addresses(cnt++), DC1_R1, withSerializationVersion(Version.V4));
         assertEquals(Version.V4, dir.commonSerializationVersion);
 

@@ -349,8 +349,8 @@ public final class Schema implements SchemaProvider
             if (changed)
                 transformation.validateAgain(metadata);
 
-            // nodes that don't know V11 execute the statement again
-            if (metadata.directory.commonSerializationVersion.isBefore(Version.V11) || !alterSchema.eligibleToCommit(metadata))
+            // nodes that don't know V129 execute the statement again
+            if (metadata.directory.commonSerializationVersion.isBefore(Version.V129) || !alterSchema.eligibleToCommit(metadata))
             {
                 ClusterMetadata committed = commit(alterSchema, (code, reason) -> { throw onRejected(code, reason); }, Long.MAX_VALUE);
                 return Pair.create(committed, Keyspaces.diff(metadata.schema.getKeyspaces(), committed.schema.getKeyspaces()));
