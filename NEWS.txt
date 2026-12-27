@@ -2176,6 +2176,10 @@ Upgrading
       accord.catchup_on_start_success_latency, is repeated only if accord.catchup_on_start_max_slow_attempts is more
       than 1, its default. It doesn't count as a timeout, so it doesn't lead to what
       accord.catchup_on_start_on_timeout is set to, such as EXIT or REBOOTSTRAP.
+    - ALTER TABLE returns a warning when it changes transactional_mode from full to mixed_reads or off. Until the replicas
+      have applied the writes that were acknowledged before the change, reads at QUORUM can miss them after a change to
+      mixed_reads, and reads of partition ranges at QUORUM can miss them after a change to off. Run
+      nodetool repair --full --accord-only -pr <keyspace> <table> on all nodes before you rely on these reads.
 
 Deprecation
 -----------

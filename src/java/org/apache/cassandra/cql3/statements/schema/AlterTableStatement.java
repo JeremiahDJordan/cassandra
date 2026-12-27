@@ -60,9 +60,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.Diff;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.MemtableParams;
@@ -103,6 +105,10 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
     public static final String ACCORD_COUNTER_TABLES_UNSUPPORTED = "Counters are not supported with Accord for table %s.%s";
     public static final String ACCORD_COUNTER_COLUMN_UNSUPPORTED = "Cannot add a counter column to Accord table %s.%s with transactional mode %s and transactional migration from %s";
+    public static final String MISSING_WRITES_AFTER_MODE_CHANGE = "Reads of %1$s.%2$s at QUORUM can miss writes from before this change that the replicas haven't applied yet. " +
+                                                                  "Run nodetool repair --full --accord-only -pr %1$s %2$s on all nodes before you rely on QUORUM reads";
+    public static final String MISSING_RANGE_WRITES_AFTER_MODE_CHANGE = "Reads of partition ranges of %1$s.%2$s at QUORUM can miss writes from before this change that the replicas haven't applied yet. " +
+                                                                        "Run nodetool repair --full --accord-only -pr %1$s %2$s on all nodes before you rely on them";
 
     protected final String tableName;
     private final boolean ifExists;
@@ -805,6 +811,35 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 builder.recordColumnDrop(record.prepare(keyspaceName, tableName, keyspace.types));
 
             return keyspace.withSwapped(keyspace.tables.withSwapped(builder.build()));
+        }
+
+        /**
+         * With a mode that reads through Accord, a write is acknowledged before a quorum has applied it
+         */
+        @Override
+        Set<String> clientWarnings(KeyspacesDiff diff)
+        {
+            if (!attrs.hasOption(Option.TRANSACTIONAL_MODE))
+                return ImmutableSet.of();
+
+            for (KeyspaceDiff keyspaceDiff : diff.altered)
+            {
+                for (Diff.Altered<TableMetadata> altered : keyspaceDiff.tables.altered)
+                {
+                    TableMetadata after = altered.after;
+                    if (after.keyspace.equals(keyspaceName) && after.name.equals(tableName)
+                        && altered.before.params.transactionalMode.nonSerialReadsThroughAccord
+                        && !after.params.transactionalMode.nonSerialReadsThroughAccord
+                        && after.requiresAccordSupport())
+                    {
+                        String warning = after.params.transactionalMode == TransactionalMode.off
+                                         ? MISSING_RANGE_WRITES_AFTER_MODE_CHANGE
+                                         : MISSING_WRITES_AFTER_MODE_CHANGE;
+                        return ImmutableSet.of(format(warning, keyspaceName, tableName));
+                    }
+                }
+            }
+            return ImmutableSet.of();
         }
     }
 

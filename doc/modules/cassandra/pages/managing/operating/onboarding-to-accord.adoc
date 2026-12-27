@@ -147,6 +147,14 @@ the original eventually consistent read path. `mixed++_++reads`, unlikes
 requested consistency level in order to make acknowledged Accord writes
 visible to non-SERIAL reads.
 
+With `full`, Accord can acknowledge a write before a quorum of the
+replicas has applied it. After a change from `full` to
+`mixed++_++reads`, a non-SERIAL read at `QUORUM` can miss such a write
+until the replicas have applied it. Run
+`nodetool repair --full --accord-only -pr <keyspace> <table>` on all
+nodes before you rely on these reads. `ALTER TABLE` returns a warning
+that says so.
+
 There is no `transactional++_++mode` that allows non-SERIAL writes
 because they break Accord's transaction recovery resulting in
 transactions appearing to have different outcomes at different nodes.
@@ -290,13 +298,19 @@ altering the table's `transactional++_++mode` to `off` and then
 optionally marking ranges as migrating as discussed above.
 
 Once a range is marked migrating all operations in the migrating range
-will stop executing on Accord. Before each operation occurs they will
-have to run an Accord key repair similar to the Paxos key repair to
-ensure Accord transactions for that key have committed at `QUORUM`.
-Until the migration is finished, a read below `QUORUM`, even of a write at
-`ALL`, and a read at `LOCAL_QUORUM` with several datacenters can miss
-writes that were acknowledged before the range was marked migrating. Use
-`QUORUM` or `SERIAL` until then.
+will stop executing on Accord. Before an operation on a key occurs, it
+runs an Accord key repair similar to the Paxos key repair so that
+Accord transactions for that key have been applied at `QUORUM`.
+Until the migration is finished, a single-partition read below `QUORUM`,
+even of a write at `ALL`, and a read at `LOCAL_QUORUM` with several
+datacenters can miss writes that were acknowledged before the range was
+marked migrating. Use `QUORUM` or `SERIAL` for single-partition reads
+until then. Reads of partition ranges don't run a key repair, so even at
+`QUORUM` they can miss writes that Accord acknowledged before the change
+from `full` until the Accord repair is done. Run
+`nodetool repair --full --accord-only -pr <keyspace> <table>` on all
+nodes before you rely on them. `ALTER TABLE` returns a warning that says
+so.
 
 An Accord repair needs to be run on the migrating range, triggered
 manually or via `nodetool finish-migration`, and once that completes
