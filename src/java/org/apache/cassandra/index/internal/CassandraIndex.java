@@ -771,13 +771,14 @@ public abstract class CassandraIndex implements Index
                         metadata.name,
                         getSSTableNames(sstables));
 
+            Set<Memtable> switchedBefore = baseCfs.indexManager.getSwitchedMemtables(Collections.singleton(this));
             SecondaryIndexBuilder builder = new CollatedViewIndexBuilder(baseCfs,
                                                                          Collections.singleton(this),
                                                                          new ReducingKeyIterator(sstables),
                                                                          ImmutableSet.copyOf(sstables));
             Future<?> future = CompactionManager.instance.submitIndexBuild(builder);
             FBUtilities.waitOnFuture(future);
-            indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+            baseCfs.indexManager.flushBuiltIndexesBlocking(Collections.singleton(this), switchedBefore);
         }
         logger.info("Index build of {} complete", metadata.name);
     }
