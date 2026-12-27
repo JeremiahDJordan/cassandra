@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -51,6 +52,7 @@ import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.concurrent.Interruptible;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.AccordService;
@@ -67,11 +69,14 @@ import org.apache.cassandra.tcm.listeners.MetadataSnapshotListener;
 import org.apache.cassandra.tcm.listeners.PlacementsChangeListener;
 import org.apache.cassandra.tcm.listeners.SchemaListener;
 import org.apache.cassandra.tcm.listeners.UpgradeMigrationListener;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
 import org.apache.cassandra.utils.Closeable;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -99,6 +104,7 @@ import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
 public abstract class LocalLog implements Closeable
 {
     private static final Logger logger = LoggerFactory.getLogger(LocalLog.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     protected final AtomicReference<ClusterMetadata> committed;
     // Indicates that, during process startup, the intial replay of persisted log entries has been performed
@@ -521,7 +527,7 @@ public abstract class LocalLog implements Closeable
      */
     public void append(LogState logState)
     {
-        if (logState.isEmpty())
+        if (logState.isEmpty() || !accepts(logState))
             return;
         logger.debug("Appending log state with snapshot to the pending buffer: {}", logState);
         // If we receive a base state (snapshot), we need to construct a synthetic ForceSnapshot transformation that will serve as
@@ -543,6 +549,68 @@ public abstract class LocalLog implements Closeable
         // log, and duplicates will be dropped.
         append(logState.entries);
         processPending();
+    }
+
+    /**
+     * A node in gossip mode only accepts the metadata of its own cluster, which has the host id of this node
+     */
+    public boolean accepts(LogState logState)
+    {
+        ClusterMetadata current = committed.get();
+        if (!current.epoch.isBefore(Epoch.EMPTY))
+            return true;
+
+        Directory directory = null;
+        if (logState.baseState != null)
+            directory = logState.baseState.directory;
+        for (Entry entry : logState.entries)
+        {
+            if (directory == null && entry.transform instanceof ForceSnapshot)
+                directory = ((ForceSnapshot) entry.transform).baseState().directory;
+        }
+
+        if (directory == null)
+        {
+            // for example a commit right after the initialization, which this node doesn't have yet
+            noSpamLogger.info("Ignoring log entries without the cluster metadata that they apply to, as this node is in gossip mode");
+            return false;
+        }
+
+        if (hasLocalNode(directory, current))
+            return true;
+
+        noSpamLogger.warn("Ignoring cluster metadata that doesn't have the host id of this node. A node of another cluster may be running, or one that was started without data.");
+        return false;
+    }
+
+    private static boolean hasLocalNode(Directory directory, ClusterMetadata gossipModeMetadata)
+    {
+        // the stored host id decides, as this node can be at the address of a node of another cluster
+        UUID stored = SystemKeyspace.getLocalHostId();
+        if (isPreUpgradeHostId(stored))
+            return directory.nodeIdFromHostId(stored) != null;
+
+        NodeId localId = gossipModeMetadata.myNodeId();
+        UUID gossiped = localId == NodeId.UNREGISTERED ? null : gossipModeMetadata.directory.hostId(localId);
+        if (isPreUpgradeHostId(gossiped))
+            return directory.nodeIdFromHostId(gossiped) != null;
+
+        // This node was stopped while the CMS was initialized, and only has the node id it got then. Other clusters
+        // use the same node ids, but a new one doesn't have a node with a pre-upgrade host id at this address.
+        return hasUpgradedNode(directory, stored != null ? stored : gossiped);
+    }
+
+    private static boolean isPreUpgradeHostId(UUID hostId)
+    {
+        return hostId != null && !NodeId.isValidNodeId(hostId);
+    }
+
+    private static boolean hasUpgradedNode(Directory directory, UUID nodeIdAsHostId)
+    {
+        if (nodeIdAsHostId == null)
+            return false;
+        NodeId id = NodeId.fromUUID(nodeIdAsHostId);
+        return FBUtilities.getBroadcastAddressAndPort().equals(directory.endpoint(id)) && isPreUpgradeHostId(directory.hostId(id));
     }
 
     private void maybeAppend(Entry entry)

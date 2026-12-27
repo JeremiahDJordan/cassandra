@@ -319,6 +319,12 @@ public class LogState
                 return;
             }
 
+            if (!log.accepts(message.payload))
+            {
+                MessagingService.instance().respondWithFailure(RequestFailureReason.UNKNOWN, message);
+                return;
+            }
+
             log.append(message.payload);
             if (log.hasGaps())
             {
