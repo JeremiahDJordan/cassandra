@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -67,6 +68,13 @@ public class MemtableReadDuringSchemaChangeTest extends CQLTester
     public static Collection<Object> parameters()
     {
         return Arrays.asList("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
+    }
+
+    /** The first start of Accord waits for a flush, so it must not come while a test holds one back. */
+    @BeforeClass
+    public static void startServer()
+    {
+        requireNetwork();
     }
 
     private void createTable()
