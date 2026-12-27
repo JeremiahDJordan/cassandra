@@ -526,7 +526,9 @@ Upgrading
       deletes, such as queues, or with a short TTL need more disk space than before. Reads don't skip the tombstones, so
       they can reach tombstone_warn_threshold and tombstone_failure_threshold. gc_grace_seconds can be lowered for tables
       that are repaired often enough, but not to 0, as the hints of replayed batches are dropped then. Raise it again
-      before a table is migrated to or from Accord, and finish the repairs of the migration within it.
+      before a table is migrated to or from Accord, and finish the repairs of the migration within it. While a table
+      migrates from Accord, its tombstones are also kept, and not skipped by reads, until Accord has applied everything
+      up to their time on all replicas.
     - SERIAL and LOCAL_SERIAL reads of a partition that filter on several columns with an index, and whose replicas can
       relax the filter (see sai_options.non_strict_replica_filtering_enabled below), go through Paxos or Accord, as
       other serial reads of a partition do. They could return an old value before. They can time out under contention.
