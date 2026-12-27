@@ -304,6 +304,12 @@ When migrating from Paxos to Accord it will run an incremental data
 repair and then a full data repair {plus} Paxos repair. When migrating
 from Accord to Paxos it will run an Accord repair.
 
+Ranges that only one node replicates, for example with a replication
+factor of 1 or in a cluster of one node, are migrated without a repair.
+Other repairs skip such ranges, so only `finish-migration` can complete
+their migration, and it has to be invoked on every node. It fails while
+another node is taking over such a range.
+
 == Supported consistency levels
 
 Migration requires support for read and write consistency levels because

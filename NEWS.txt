@@ -196,6 +196,11 @@ New features
       an error that says so. It can't be undone, and the dead node must never start again.
 Upgrading
 ---------
+    - nodetool consensus_admin finish-migration now completes the migration of ranges that only one node replicates, for
+      example with a replication factor of 1 or in a cluster of one node. Before, it reported success without migrating them,
+      and transactions that read could not be used on such a table. Repairs skip these ranges, so run the command on every
+      node. It no longer reports the migration as finished while other ranges of the tables are still migrating.
+      (CASSANDRA-XXXXX)
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord
       mark_hard_removed does. If the node can't be marked, the command fails although the bootstrap has been aborted, and
       says what to do. Repeating it fails, as the node is not a member any more.

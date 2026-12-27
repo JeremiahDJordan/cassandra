@@ -20,13 +20,16 @@ package org.apache.cassandra.tools.nodetool;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget;
 import org.apache.cassandra.tools.NodeProbe;
 import org.apache.cassandra.tools.RepairRunner.RepairCmd;
+import org.apache.cassandra.utils.JsonUtils;
 
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -34,6 +37,7 @@ import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static java.util.Collections.singleton;
 import static org.apache.cassandra.tools.nodetool.CommandUtils.parseOptionalKeyspaceAccordManaged;
 
@@ -154,6 +158,9 @@ public class ConsensusMigrationAdmin extends AbstractCommand
             List<String> keyspaceNames = parseOptionalKeyspaceAccordManaged(schemaArgs, probe);
             List<String> maybeTableNames = schemaArgs.size() > 1 ? schemaArgs.subList(1, schemaArgs.size()) : null;
             List<RepairCmd> repairCmds = new ArrayList<>(keyspaceNames.size() * 2);
+            // checked only here, as each round can complete the migration of a table
+            if (maybeTableNames != null)
+                checkState(migratingTables(probe, keyspaceNames, maybeTableNames).keySet().containsAll(maybeTableNames), "All tables need to be migrating");
             // Finish can't actually finish with one set of repairs when migrating from Paxos -> Accord
             // and it's async when the next invocation will see TCM updates from the repair that will correctly determine
             // the next set of repairs needed. If we spin we will issue redundant repairs.
@@ -190,7 +197,24 @@ public class ConsensusMigrationAdmin extends AbstractCommand
             {
                 throw new RuntimeException("Error occurred attempting to finish migration for keyspace(s) " + keyspaceNames + " tables " + maybeTableNames + " and ranges " + maybeRangesStr, e);
             }
-            probe.output().out.printf("Finished consensus migration range (%s) of keyspaces %s and tables %s%n", maybeRangesStr, keyspaceNames, maybeTableNames);
+            if (migratingTables(probe, keyspaceNames, maybeTableNames).containsValue(true))
+                probe.output().out.printf("Some ranges of keyspaces %s and tables %s are still migrating, as shown by consensus_admin list. " +
+                                          "Run finish-migration on each node that replicates them%n", keyspaceNames, maybeTableNames);
+            else
+                probe.output().out.printf("Finished consensus migration range (%s) of keyspaces %s and tables %s%n", maybeRangesStr, keyspaceNames, maybeTableNames);
+        }
+
+        // whether each of the tables with a migration state has ranges that are still migrating
+        private static Map<String, Boolean> migratingTables(NodeProbe probe, List<String> keyspaceNames, List<String> maybeTableNames)
+        {
+            Map<String, Boolean> tables = new HashMap<>();
+            String migrations = probe.getStorageService().listConsensusMigrations(new HashSet<>(keyspaceNames), maybeTableNames == null ? null : new HashSet<>(maybeTableNames), "minified-json");
+            for (Object tableState : (List<?>) JsonUtils.fromJsonMap(migrations).get("tableStates"))
+            {
+                Map<?, ?> state = (Map<?, ?>) tableState;
+                tables.merge((String) state.get("table"), !((Map<?, ?>) state.get("migratingRangesByEpoch")).isEmpty(), Boolean::logicalOr);
+            }
+            return tables;
         }
     }
 }
