@@ -130,6 +130,8 @@ Upgrading
       nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
       Ranges whose replicas are changing, because a node joins, moves or leaves, don't advance either, as the repair
       leaves the new replica out. nodetool repair names them. Run a full repair when the change has finished.
+      A full repair ends the second phase of a range only if the first phase had ended before it started, so run another
+      one after repairs that overlapped.
       (CASSANDRA-XXXXX)
 
 Deprecation

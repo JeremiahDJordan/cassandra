@@ -35,17 +35,23 @@ public class RepairResult
      * Ranges that don't count towards the migration to Accord, because a replica wasn't part of the repair
      */
     public final NormalizedRanges<Token> rangesLeftOutOfMigration;
+    /**
+     * Ranges that were in the first phase of the migration to Accord when the repair started, so it can't end the second one
+     */
+    public final NormalizedRanges<Token> rangesInFirstPhase;
 
     public RepairResult(RepairJobDesc desc, List<SyncStat> stats, ConsensusMigrationRepairResult consensusMigrationRepairResult)
     {
-        this(desc, stats, consensusMigrationRepairResult, NormalizedRanges.empty());
+        this(desc, stats, consensusMigrationRepairResult, NormalizedRanges.empty(), NormalizedRanges.empty());
     }
 
-    public RepairResult(RepairJobDesc desc, List<SyncStat> stats, ConsensusMigrationRepairResult consensusMigrationRepairResult, NormalizedRanges<Token> rangesLeftOutOfMigration)
+    public RepairResult(RepairJobDesc desc, List<SyncStat> stats, ConsensusMigrationRepairResult consensusMigrationRepairResult,
+                        NormalizedRanges<Token> rangesLeftOutOfMigration, NormalizedRanges<Token> rangesInFirstPhase)
     {
         this.desc = desc;
         this.stats = stats;
         this.consensusMigrationRepairResult = consensusMigrationRepairResult;
         this.rangesLeftOutOfMigration = rangesLeftOutOfMigration;
+        this.rangesInFirstPhase = rangesInFirstPhase;
     }
 }
