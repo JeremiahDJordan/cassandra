@@ -191,6 +191,9 @@ public class TrieTablePathVerificationTest extends CQLTester
         }
     }
 
+    /// One each of a cell, of the structure and of what the root of a partition has of it, for what only has to call the check.
+    private static final Malformation[] REPRESENTATIVE = { Malformation.CELL_FLAGS, Malformation.PATH_ORDER, Malformation.LIVE_SUMMARY };
+
     @AfterClass
     public static void restoreStorageCompatMode()
     {
@@ -425,7 +428,7 @@ public class TrieTablePathVerificationTest extends CQLTester
     @Test
     public void testImport() throws Throwable
     {
-        for (Malformation malformation : Malformation.values())
+        for (Malformation malformation : REPRESENTATIVE)
         {
             Path directory = moveAway(writeMalformed(malformation));
             assertEquals(List.of(directory.toString()), importFrom(directory, true, false));
@@ -459,7 +462,7 @@ public class TrieTablePathVerificationTest extends CQLTester
     public void testBulkLoader() throws Throwable
     {
         requireNetworkWithoutDriver();
-        for (Malformation malformation : Malformation.values())
+        for (Malformation malformation : REPRESENTATIVE)
         {
             Path directory = moveAway(writeMalformed(malformation));
             assertRefusedWithoutDiskError(() -> bulkLoad(directory));
@@ -484,7 +487,7 @@ public class TrieTablePathVerificationTest extends CQLTester
     @Test
     public void testStreams() throws Throwable
     {
-        for (Malformation malformation : Malformation.values())
+        for (Malformation malformation : REPRESENTATIVE)
         {
             TrieTableReader sstable = writeMalformed(malformation);
             assertRefusedWithoutDiskError(() -> stream(sstable, StreamOperation.BULK_LOAD));

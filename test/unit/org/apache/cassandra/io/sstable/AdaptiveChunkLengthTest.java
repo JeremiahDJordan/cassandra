@@ -66,6 +66,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 @RunWith(Parameterized.class)
 public class AdaptiveChunkLengthTest extends CQLTester
@@ -239,6 +240,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testMinCompressRatio() throws Throwable
     {
+        assumeFirstFormat();
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v blob) " +
                     "WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 32, 'min_compress_ratio': 2}");
         disableCompaction();
@@ -255,6 +257,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testTableWithoutCompression() throws Throwable
     {
+        assumeFirstFormat();
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v blob) WITH compression = {'enabled': false}");
         disableCompaction();
         writeText(0, 1000, 100);
@@ -266,6 +269,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testTableWithNoopCompressor() throws Throwable
     {
+        assumeFirstFormat();
         createTableWith("NoopCompressor");
         writeRandom(0, 50, 4000);
         assertCompressor(NoopCompressor.class);
@@ -277,6 +281,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testDisabledForTable() throws Throwable
     {
+        assumeFirstFormat();
         createTableWith("LZ4Compressor");
         alterTable("ALTER TABLE %s WITH extensions = {'adaptive_sstable_chunk_length_enabled': 0x00}");
         writeText(0, 1000, 100);
@@ -293,6 +298,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testEnabledForTable() throws Throwable
     {
+        assumeFirstFormat();
         DatabaseDescriptor.setAdaptiveSSTableChunkLengthEnabled(false);
         createTableWith("LZ4Compressor");
         alterTable("ALTER TABLE %s WITH extensions = {'adaptive_sstable_chunk_length_enabled': 0x01}");
@@ -306,6 +312,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testInvalidTableExtension() throws Throwable
     {
+        assumeFirstFormat();
         createTableWith("LZ4Compressor");
         assertInvalidThrowMessage("adaptive_sstable_chunk_length_enabled must be 0x01 (true) or 0x00 (false) (got 0x02)",
                                   ConfigurationException.class,
@@ -481,6 +488,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testCompressionSelector() throws Throwable
     {
+        assumeFirstFormat();
         Field selectorField = CompressionParams.class.getDeclaredField("SELECTOR");
         selectorField.setAccessible(true);
         CompressionParams.Selector original = (CompressionParams.Selector) selectorField.get(null);
@@ -516,6 +524,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Test
     public void testInvalidExtensionInSchema() throws Throwable
     {
+        assumeFirstFormat();
         createTableWith("LZ4Compressor");
         SchemaTestUtil.announceTableUpdate(currentTableMetadata().unbuild()
                                                                  .extensions(Map.of("adaptive_sstable_chunk_length_enabled", ByteBufferUtil.bytes("yes")))
@@ -525,6 +534,12 @@ public class AdaptiveChunkLengthTest extends CQLTester
         writeText(0, 1000, 100);
         assertChunkLength(4 << 10);
         assertReadable();
+    }
+
+    /** Runs what does not depend on the sstable format only once. */
+    private void assumeFirstFormat()
+    {
+        assumeTrue(formatName.equals(BigFormat.NAME));
     }
 
     private interface Writer

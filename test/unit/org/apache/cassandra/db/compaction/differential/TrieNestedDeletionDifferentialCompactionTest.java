@@ -16,14 +16,26 @@
 
 package org.apache.cassandra.db.compaction.differential;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
 import java.util.Set;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.schema.TableMetadata;
 
 /**
  * Deletions of an element in deletions of its collection, row, a range and the partition, with all combinations of being
@@ -34,6 +46,8 @@ public class TrieNestedDeletionDifferentialCompactionTest extends DifferentialCo
     private static final int LEVELS = 5;
     /** Every level of a partition has no deletion, one with timestamp 10 or one with timestamp 20. */
     private static final int PARTITIONS = 243;
+
+    private SSTableFormat<?, ?> savedFormat;
 
     @Override
     protected boolean comparesTries()
@@ -171,5 +185,174 @@ public class TrieNestedDeletionDifferentialCompactionTest extends DifferentialCo
             assertCursorMatchesIteratorAcrossGenerations(getCurrentColumnFamilyStore());
         }
         assertPurgeOfOlderDeletionsMatches();
+    }
+
+    /** The local deletion time before which the deletions of the tests below can be purged. */
+    private static final long RANDOM_GC_BEFORE = 105;
+
+    /** A deletion of a collection that is purged covers an older one in an sstable whose row has nothing else. */
+    @Test
+    public void purgedDeletionOfCollectionCoversOlderOne() throws Throwable
+    {
+        for (String format : new String[]{ BtiFormat.NAME, TrieTableFormat.NAME })
+            purgedDeletionOfCollectionCoversOlderOne(format);
+    }
+
+    private void purgedDeletionOfCollectionCoversOlderOne(String format) throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableForUpdates(format);
+        PartitionUpdate.SimpleBuilder older = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(2).nowInSec(109);
+        older.row(1).delete("m");
+        older.buildAsMutation().apply();
+        flush();
+        PartitionUpdate.SimpleBuilder newer = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(8).nowInSec(103);
+        newer.row(1).add("v", 1).add("m", Collections.singletonMap(1, 1));
+        newer.buildAsMutation().apply();
+        flush();
+        assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), DEFAULT_TASK, RANDOM_GC_BEFORE);
+    }
+
+    /**
+     * Writes and deletions whose local deletion times are not in the order of their timestamps. Half of the partitions are
+     * also in an sstable that is not compacted, with data that only the older deletions shadow.
+     */
+    @Test
+    public void randomDeletions() throws Throwable
+    {
+        for (String format : new String[]{ BtiFormat.NAME, TrieTableFormat.NAME })
+            randomDeletions(format);
+    }
+
+    private void randomDeletions(String format) throws Throwable
+    {
+        int partitions = 500;
+        Random random = new Random(1);
+        ColumnFamilyStore cfs = createTableForUpdates(format);
+        for (int sstable = 0; sstable < 3; sstable++)
+        {
+            for (int pk = 0; pk < partitions; pk++)
+                for (int i = random.nextInt(4); i >= 0; i--)
+                    applyRandomUpdate(cfs.metadata(), pk, random);
+            flush();
+        }
+        Set<SSTableReader> compacted = cfs.getLiveSSTables();
+        for (int pk = 0; pk < partitions; pk += 2)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, 0) USING TIMESTAMP 5", pk);
+        flush();
+        Config.CorruptedTombstoneStrategy saved = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        try
+        {
+            for (Config.CorruptedTombstoneStrategy strategy : new Config.CorruptedTombstoneStrategy[]{ Config.CorruptedTombstoneStrategy.exception,
+                                                                                                       Config.CorruptedTombstoneStrategy.disabled })
+            {
+                DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+                assertCursorMatchesIterator(cfs, compacted, DEFAULT_TASK, RANDOM_GC_BEFORE);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(saved);
+        }
+    }
+
+    /**
+     * Ranges that overlap or are adjacent, no two of which have the same timestamp. The deletions of a partition are recorded
+     * when they are merged, but only up to a number of them.
+     */
+    @Test
+    public void randomRanges() throws Throwable
+    {
+        for (String format : new String[]{ BtiFormat.NAME, TrieTableFormat.NAME })
+            randomRanges(format);
+    }
+
+    private void randomRanges(String format) throws Throwable
+    {
+        for (int ranges : new int[]{ 10, 500, 5000 })
+        {
+            Random random = new Random(ranges);
+            ColumnFamilyStore cfs = createTableForUpdates(format);
+            List<Integer> timestamps = new ArrayList<>();
+            for (int i = 0; i < ranges; i++)
+                timestamps.add(1 + i);
+            Collections.shuffle(timestamps, random);
+            for (int i = 0; i < ranges; i++)
+            {
+                int start = random.nextInt(ranges);
+                PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0)
+                                                                       .timestamp(timestamps.get(i))
+                                                                       .nowInSec(100 + random.nextInt(10));
+                builder.addRangeTombstone().start(start).end(start + random.nextInt(4));
+                builder.row(random.nextInt(ranges)).add("v", i);
+                builder.buildAsMutation().apply();
+                if (i == ranges / 2)
+                    flush();
+            }
+            flush();
+            assertCursorMatchesIterator(cfs, cfs.getLiveSSTables(), DEFAULT_TASK, RANDOM_GC_BEFORE);
+        }
+    }
+
+    @Before
+    public void saveFormat()
+    {
+        savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+    }
+
+    @After
+    public void restoreFormat()
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+    }
+
+    /** What is written to the table is flushed to sstables of the format. */
+    private ColumnFamilyStore createTableForUpdates(String format)
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(format));
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, m map<int, int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        return cfs;
+    }
+
+    private static void applyRandomUpdate(TableMetadata metadata, int pk, Random random)
+    {
+        int kind = random.nextInt(10);
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, pk)
+                                                               .timestamp(1 + random.nextInt(10))
+                                                               .nowInSec(100 + random.nextInt(10));
+        int ck = random.nextInt(4);
+        switch (kind)
+        {
+            case 0:
+                builder.delete();
+                break;
+            case 1:
+            case 2:
+                builder.addRangeTombstone().start(ck).end(ck + random.nextInt(3));
+                break;
+            case 3:
+            case 4:
+                builder.row(ck).delete();
+                break;
+            case 5:
+                builder.row(ck).delete("m");
+                break;
+            case 6:
+                builder.row(ck).delete("v");
+                break;
+            case 7:
+                builder.row(ck).appendAll("m", Collections.singletonMap(random.nextInt(2), 1));
+                break;
+            case 8:
+                builder.row(ck).add("v", 1).add("m", Collections.singletonMap(random.nextInt(2), 2));
+                break;
+            default:
+                if (random.nextBoolean())
+                    builder.row().noPrimaryKeyLivenessInfo().add("s", 1);
+                else
+                    builder.ttl(1 + random.nextInt(5)).row(ck).add("v", 2);
+        }
+        builder.buildAsMutation().apply();
     }
 }

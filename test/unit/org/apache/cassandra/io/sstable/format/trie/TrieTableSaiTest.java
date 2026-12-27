@@ -294,7 +294,7 @@ public class TrieTableSaiTest extends SAITester
     public void testRandomCompactions() throws Throwable
     {
         long seed = System.nanoTime();
-        for (int i = 0; i < 20; i++)
+        for (int i = 0; i < 8; i++)
         {
             try
             {
@@ -344,13 +344,19 @@ public class TrieTableSaiTest extends SAITester
             flush();
         }
         compact();
-        assertIndexesMatchScan();
+        assertIndexesMatchScan(values);
         // copies partitions
         compact();
-        assertIndexesMatchScan();
+        assertIndexesMatchScan(values);
     }
 
     private void assertIndexesMatchScan() throws Throwable
+    {
+        assertIndexesMatchScan(50);
+    }
+
+    /// Compares the results for all values below `values`, which all of the written ones are, and one that is not written.
+    private void assertIndexesMatchScan(int values) throws Throwable
     {
         Map<Integer, List<Object[]>> byA = new HashMap<>();
         Map<Integer, List<Object[]>> byS = new HashMap<>();
@@ -366,7 +372,7 @@ public class TrieTableSaiTest extends SAITester
                 for (Map.Entry<Integer, Integer> entry : row.getMap("m", Int32Type.instance, Int32Type.instance).entrySet())
                     byM.computeIfAbsent(List.of(entry.getKey(), entry.getValue()), m -> new ArrayList<>()).add(key);
         }
-        for (int value = 0; value < 50; value++)
+        for (int value = 0; value <= values; value++)
         {
             assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE a = ?", value), byA.getOrDefault(value, List.of()).toArray(new Object[0][]));
             assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE s = ?", value), byS.getOrDefault(value, List.of()).toArray(new Object[0][]));

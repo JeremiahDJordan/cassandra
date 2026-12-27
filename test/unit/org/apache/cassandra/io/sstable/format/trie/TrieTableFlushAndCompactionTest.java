@@ -43,6 +43,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -51,11 +52,9 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
-import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
-import org.apache.cassandra.db.compaction.CompactionTasks;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
@@ -416,17 +415,16 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         SSTableReader sstable1 = cfs.getLiveSSTables().iterator().next();
 
+        // The deletions can be purged, as gc_grace_seconds is 0.
+        long past = FBUtilities.nowInSeconds() - 10;
         // SSTable 2: partition deletion on pk=1 at ts=200 + live row on pk=2
-        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 1");
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 1"), past);
         execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 200) USING TIMESTAMP 200");
         flush();
 
         // SSTable 3: deletion-only partition pk=99 at ts=200 (no overlap with SSTable 1)
-        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 99");
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 99"), past);
         flush();
-
-        // Wait > 1 second so localDeletionTime < gcBefore (gc_grace_seconds = 0)
-        Thread.sleep(1500);
 
         List<SSTableReader> subSet = new ArrayList<>();
         for (SSTableReader r : cfs.getLiveSSTables())
@@ -503,13 +501,11 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                     "AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
         disableCompaction();
 
-        // Update cells with TTL=2s (> gc_grace_seconds=1s) without expiring primary-key liveness.
-        // Once expired, writeTime = expTime - ttl is already older than gcBefore, so compaction purges them physically.
-        execute("UPDATE %s USING TTL 2 SET a = 10, b = 20 WHERE pk = 1 AND ck = 1");
+        // Cells that expired longer ago than gc_grace_seconds, without a primary-key liveness.
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("UPDATE %s USING TTL 2 SET a = 10, b = 20 WHERE pk = 1 AND ck = 1"), FBUtilities.nowInSeconds() - 10);
         execute("INSERT INTO %s (pk, ck, a, b) VALUES (2, 1, 30, 40)");
         flush();
 
-        Thread.sleep(2500);
         compact();
 
         assertEmpty(execute("SELECT pk, ck, a, b FROM %s WHERE pk = 1"));
@@ -532,16 +528,12 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                     "AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
         disableCompaction();
 
+        long firstDeletes = FBUtilities.nowInSeconds() - 10;
         // SSTable 1: higher-timestamp inner COLUMN and ROW deletions written first (older localDeletionTime).
-        execute("DELETE m FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 3");
-        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 4");
-        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 2 AND ck = 1");
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("DELETE m FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 3"), firstDeletes);
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 4"), firstDeletes);
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 2 AND ck = 1"), firstDeletes);
         flush();
-        long afterFirstDeletes = FBUtilities.nowInSeconds();
-
-        // Advance past at least 2 whole seconds so SSTable 2's localDeletionTime is strictly above afterFirstDeletes + 1.
-        while (FBUtilities.nowInSeconds() < afterFirstDeletes + 2)
-            Thread.sleep(100);
 
         // SSTable 2: lower-timestamp enclosing RANGE and PARTITION deletions written later (newer localDeletionTime),
         // plus pk=4 having a ROW deletion (ts=100) + inner simple cell tombstone (ts=200) and a COLUMN deletion
@@ -562,9 +554,9 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v) VALUES (3, 1, 99) USING TIMESTAMP 300");
         flush();
 
-        // Second compaction with gcBefore = afterFirstDeletes + 1 deterministically purges SSTable 1's inner
+        // Second compaction with gcBefore = firstDeletes + 1 deterministically purges SSTable 1's inner
         // COLUMN/ROW deletions while retaining SSTable 2's outer RANGE/PARTITION and pk=4 nested deletions.
-        Util.compactAll(cfs, afterFirstDeletes + 1).get();
+        Util.compactAll(cfs, firstDeletes + 1).get();
 
         assertEquals(1, cfs.getLiveSSTables().size());
         TrieTableReader compacted = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
@@ -633,239 +625,10 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         }
     }
 
-    @Test
-    public void testCompactionLeavesTheSameAsBti() throws Throwable
-    {
-        long seed = System.nanoTime();
-        List<String> bti = compactRandomDeletions(BtiFormat.getInstance(), seed);
-        List<String> trie = compactRandomDeletions(TrieTableFormat.getInstance(), seed);
-        assertSameContents(seed, bti, trie);
-
-        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
-        try
-        {
-            DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
-            assertSameContents(seed, bti, compactRandomDeletions(TrieTableFormat.getInstance(), seed));
-        }
-        finally
-        {
-            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
-        }
-    }
-
-    /// A deletion of a collection that is purged covers an older one in an sstable whose row has nothing else.
-    @Test
-    public void testPurgedDeletionOfCollectionCoversOlderOne() throws Throwable
-    {
-        List<String> bti = compactDeletionsOfCollection(BtiFormat.getInstance());
-        List<String> trie = compactDeletionsOfCollection(TrieTableFormat.getInstance());
-        assertEquals(bti, trie);
-    }
-
-    private List<String> compactDeletionsOfCollection(SSTableFormat<?, ?> format) throws Throwable
-    {
-        DatabaseDescriptor.setSelectedSSTableFormat(format);
-        createTable("CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND gc_grace_seconds = 864000");
-        disableCompaction();
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        PartitionUpdate.SimpleBuilder older = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(2).nowInSec(109);
-        older.row(1).delete("m");
-        older.buildAsMutation().apply();
-        flush();
-        PartitionUpdate.SimpleBuilder newer = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(8).nowInSec(103);
-        newer.row(1).add("v", 1).add("m", Collections.singletonMap(1, 1));
-        newer.buildAsMutation().apply();
-        flush();
-        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(cfs.getLiveSSTables(), 105))
-        {
-            for (AbstractCompactionTask task : tasks)
-                task.execute();
-        }
-        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        List<String> rows = new ArrayList<>();
-        try (UnfilteredRowIterator it = partitionOf(sstable, 1))
-        {
-            while (it.hasNext())
-                rows.add(it.next().toString(cfs.metadata(), true));
-        }
-        return rows;
-    }
-
-    /// The deletions of a partition are recorded when they are merged, but only up to a number of them.
-    @Test
-    public void testCompactionOfRangesLeavesTheSameAsBti() throws Throwable
-    {
-        long seed = System.nanoTime();
-        for (int ranges : new int[]{ 10, 500, 5000 })
-            assertSameContents(seed, compactRandomRanges(BtiFormat.getInstance(), seed, ranges), compactRandomRanges(TrieTableFormat.getInstance(), seed, ranges));
-    }
-
-    /// Compacts two sstables of ranges that overlap or are adjacent, a part of which can be purged, and returns what is left
-    /// in both directions. No two of them have the same timestamp.
-    private List<String> compactRandomRanges(SSTableFormat<?, ?> format, long seed, int ranges) throws Throwable
-    {
-        Random random = new Random(seed);
-        DatabaseDescriptor.setSelectedSSTableFormat(format);
-        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
-                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
-        disableCompaction();
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        List<Integer> timestamps = new ArrayList<>();
-        for (int i = 0; i < ranges; i++)
-            timestamps.add(1 + i);
-        Collections.shuffle(timestamps, random);
-        for (int i = 0; i < ranges; i++)
-        {
-            int start = random.nextInt(ranges);
-            PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0)
-                                                                   .timestamp(timestamps.get(i))
-                                                                   .nowInSec(100 + random.nextInt(10));
-            builder.addRangeTombstone().start(start).end(start + random.nextInt(4));
-            builder.row(random.nextInt(ranges)).add("v", i);
-            builder.buildAsMutation().apply();
-            if (i == ranges / 2)
-                flush();
-        }
-        flush();
-        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(cfs.getLiveSSTables(), 105))
-        {
-            for (AbstractCompactionTask task : tasks)
-                task.execute();
-        }
-
-        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        assertEquals(format.name(), sstable.descriptor.getFormat().name());
-        List<String> contents = new ArrayList<>();
-        for (boolean isReversed : new boolean[]{ false, true })
-        {
-            StringBuilder content = new StringBuilder();
-            try (UnfilteredRowIterator it = sstable.rowIterator(sstable.decorateKey(Int32Type.instance.decompose(0)), Slices.ALL,
-                                                                ColumnFilter.all(cfs.metadata()), isReversed, SSTableReadsListener.NOOP_LISTENER))
-            {
-                while (it.hasNext())
-                    content.append('\n').append(it.next().toString(cfs.metadata(), true));
-            }
-            contents.add(withoutDeletionKinds(content));
-        }
-        return contents;
-    }
-
-    private static void assertSameContents(long seed, List<String> bti, List<String> trie)
-    {
-        List<String> differences = new ArrayList<>();
-        for (int pk = 0; pk < bti.size(); pk++)
-        {
-            if (!bti.get(pk).equals(trie.get(pk)))
-                differences.add("BTI: " + bti.get(pk) + "\nTrie: " + trie.get(pk));
-        }
-        assertTrue("Seed " + seed + ", " + differences.size() + " differences:\n" + String.join("\n", differences), differences.isEmpty());
-    }
-
-    /// Compacts three sstables of random writes and deletions with random timestamps and local deletion times, a part of
-    /// which can be purged, and returns what is left of each partition. Half of the partitions are also in an sstable that
-    /// is not compacted, with data that only the older deletions shadow.
-    private List<String> compactRandomDeletions(SSTableFormat<?, ?> format, long seed) throws Throwable
-    {
-        int partitions = 500;
-        Random random = new Random(seed);
-        DatabaseDescriptor.setSelectedSSTableFormat(format);
-        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, m map<int, int>, PRIMARY KEY (pk, ck)) " +
-                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
-        disableCompaction();
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        for (int sstable = 0; sstable < 3; sstable++)
-        {
-            for (int pk = 0; pk < partitions; pk++)
-            {
-                for (int i = random.nextInt(4); i >= 0; i--)
-                    applyRandomUpdate(cfs.metadata(), pk, random);
-            }
-            flush();
-        }
-        Set<SSTableReader> compacting = cfs.getLiveSSTables();
-        for (int pk = 0; pk < partitions; pk += 2)
-            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, 0) USING TIMESTAMP 5", pk);
-        flush();
-
-        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(compacting, 105))
-        {
-            for (AbstractCompactionTask task : tasks)
-                task.execute();
-        }
-        Set<SSTableReader> compacted = new HashSet<>(cfs.getLiveSSTables());
-        compacted.removeIf(sstable -> sstable.getMinTimestamp() == 5 && sstable.getMaxTimestamp() == 5);
-        SSTableReader sstable = Iterables.getOnlyElement(compacted);
-        assertEquals(format.name(), sstable.descriptor.getFormat().name());
-
-        List<String> contents = new ArrayList<>();
-        for (int pk = 0; pk < partitions; pk++)
-        {
-            StringBuilder content = new StringBuilder("Partition " + pk);
-            try (UnfilteredRowIterator it = partitionOf(sstable, pk))
-            {
-                content.append(' ').append(it.partitionLevelDeletion()).append('\n').append(it.staticRow().toString(cfs.metadata(), true));
-                while (it.hasNext())
-                    content.append('\n').append(it.next().toString(cfs.metadata(), true));
-            }
-            contents.add(withoutDeletionKinds(content));
-        }
-        return contents;
-    }
-
-    /// Only the deletions of a trie give their kind.
-    private static String withoutDeletionKinds(StringBuilder content)
-    {
-        return content.toString().replaceAll("\\[(PARTITION|RANGE|ROW|COLUMN|CELL)]", "");
-    }
-
     private static UnfilteredRowIterator partitionOf(SSTableReader sstable, int pk)
     {
         return sstable.rowIterator(sstable.decorateKey(Int32Type.instance.decompose(pk)), Slices.ALL, ColumnFilter.all(sstable.metadata()),
                                    false, SSTableReadsListener.NOOP_LISTENER);
-    }
-
-    private static void applyRandomUpdate(TableMetadata metadata, int pk, Random random)
-    {
-        int kind = random.nextInt(10);
-        // BTI keeps a collection deletion equal to the deletion around it, and a trie does not, so the ones of
-        // collections have local deletion times of their own.
-        int nowInSec = 100 + 2 * random.nextInt(5) + (kind == 5 || kind == 8 ? 1 : 0);
-        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, pk)
-                                                               .timestamp(1 + random.nextInt(10))
-                                                               .nowInSec(nowInSec);
-        int ck = random.nextInt(4);
-        switch (kind)
-        {
-            case 0:
-                builder.delete();
-                break;
-            case 1:
-            case 2:
-                builder.addRangeTombstone().start(ck).end(ck + random.nextInt(3));
-                break;
-            case 3:
-            case 4:
-                builder.row(ck).delete();
-                break;
-            case 5:
-                builder.row(ck).delete("m");
-                break;
-            case 6:
-                builder.row(ck).delete("v");
-                break;
-            case 7:
-                builder.row(ck).appendAll("m", Collections.singletonMap(random.nextInt(2), 1));
-                break;
-            case 8:
-                builder.row(ck).add("v", 1).add("m", Collections.singletonMap(random.nextInt(2), 2));
-                break;
-            default:
-                if (random.nextBoolean())
-                    builder.row().add("s", 1);
-                else
-                    builder.ttl(1 + random.nextInt(5)).row(ck).add("v", 2);
-        }
-        builder.buildAsMutation().apply();
     }
 
     @Test

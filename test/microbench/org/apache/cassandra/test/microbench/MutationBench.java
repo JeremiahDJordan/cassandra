@@ -31,6 +31,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -72,7 +73,7 @@ public class MutationBench
 
     static String keyspace = "keyspace1";
 
-    private Mutation mutation;
+    private PartitionUpdate update;
 
     private ByteBuffer buffer;
     private DataOutputBuffer outputBuffer;
@@ -131,7 +132,8 @@ public class MutationBench
 
         SchemaTestUtil.addOrUpdateKeyspace(ksm.withSwapped(ksm.tables.with(metadata)), false);
 
-        mutation = (Mutation)UpdateBuilder.create(metadata, 1L).newRow(1L).add("commentid", 32L).makeMutation();
+        Mutation mutation = (Mutation)UpdateBuilder.create(metadata, 1L).newRow(1L).add("commentid", 32L).makeMutation();
+        update = mutation.getPartitionUpdate(metadata);
         buffer = ByteBuffer.allocate(mutation.serializedSize(messagingVersion));
         outputBuffer = new DataOutputBufferFixed(buffer);
 
@@ -144,7 +146,8 @@ public class MutationBench
     public void serialize(ThreadState state, Blackhole bh) throws IOException
     {
         buffer.rewind();
-        Mutation.serializer.serialize(mutation, outputBuffer, messagingVersion);
+        // a mutation keeps what it was serialized to
+        Mutation.serializer.serialize(new Mutation(update), outputBuffer, messagingVersion);
         bh.consume(outputBuffer.buffer(true));
         state.counter++;
     }

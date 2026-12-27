@@ -399,8 +399,23 @@ final class TrieCompactionComparison
                         assertEquals("static row of " + key, staticRow, read.staticRow());
                 }
                 DifferentialCompactionTester.assertEachRowReturnedBySlice(sstable, metadata, fetchAll, key, rowsToSlice, cellsComparable);
+                List<Unfiltered> reversed = unfiltereds(sstable, key, fetchAll, true);
+                Collections.reverse(reversed);
+                assertEquals("reversed read of " + key, unfiltereds(sstable, key, fetchAll, false), reversed);
             }
         }
+    }
+
+    /** The rows and range tombstone markers of a partition. */
+    private static List<Unfiltered> unfiltereds(SSTableReader sstable, DecoratedKey key, ColumnFilter columns, boolean isReversed)
+    {
+        List<Unfiltered> unfiltereds = new ArrayList<>();
+        try (UnfilteredRowIterator partition = sstable.rowIterator(key, Slices.ALL, columns, isReversed, SSTableReadsListener.NOOP_LISTENER))
+        {
+            while (partition.hasNext())
+                unfiltereds.add(partition.next());
+        }
+        return unfiltereds;
     }
 
     /**
