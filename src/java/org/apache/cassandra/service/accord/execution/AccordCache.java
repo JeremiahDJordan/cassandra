@@ -93,6 +93,7 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getAccord;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.AGE_MASK;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.GENERATION_MASK;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.EVICTED;
+import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.FAILED_TO_LOAD;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.LOADED;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.MODIFIED;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.SAVING;
@@ -598,7 +599,8 @@ public class AccordCache
                 }
                 else
                 {
-                    evict = node.is(LOADED) && node.isNull();
+                    // evict a failed load so that the next task tries again, unless the entry lacks an update
+                    evict = node.is(FAILED_TO_LOAD) ? !node.isUnsafeToRead() : node.is(LOADED) && node.isNull();
                 }
                 node.remove(owner, safeRef.setReleased(), null);
 
