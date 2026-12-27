@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.util.HashMap;
+import java.util.Map;
+
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -26,11 +29,12 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.index.sai.disk.vector.RerankFloor;
+import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.utils.MonotonicClock;
-
-import static java.lang.Math.max;
 
 /**
  * Tracks state relevant to the execution of a single query, including metrics and timeout monitoring.
@@ -119,10 +123,16 @@ public class QueryContext
     /** Cumulative time spent searching ANN graph, in nanoseconds. */
     private long annGraphSearchLatency = 0;
 
-    /** The worst approximate score observed in ANN. */
-    private float annRerankFloor = Float.NEGATIVE_INFINITY; // only called from single-threaded setup code
+    /** The ordering of an ANN query and the number of rows it wants from all indexes together. */
+    @Nullable
+    private Orderer annOrderer;
+    private int annLimit;
+    /** The rerank floors of an ANN query, as the approximate scores of segments with different compressions can't be compared. */
+    @Nullable
+    private Map<VectorCompression, RerankFloor> annRerankFloors;
     /** The same, for searches that switched to cosine for dot product, whose scores are on another scale. */
-    private float annCosineRerankFloor = Float.NEGATIVE_INFINITY;
+    @Nullable
+    private Map<VectorCompression, RerankFloor> annCosineRerankFloors;
 
     private long postFilteringReadLatency = 0;
 
@@ -306,23 +316,38 @@ public class QueryContext
         }
     }
 
-    public float getAnnRerankFloor(boolean switchedToCosine)
+    /**
+     * Starts an ANN search of all indexes, without the rerank floors of an earlier one.
+     */
+    public void startAnnSearch(Orderer orderer, int limit)
     {
         checkThreadOwnership();
-        return switchedToCosine ? annCosineRerankFloor : annRerankFloor;
+        annOrderer = orderer;
+        annLimit = limit;
+        annRerankFloors = null;
+        annCosineRerankFloors = null;
     }
 
-    public void updateAnnRerankFloor(float observedFloor, boolean switchedToCosine)
+    /**
+     * @param compression the compression of the vectors of a segment
+     * @return the floor from the segments with the same compression that were searched before, null outside of an ANN search
+     */
+    @Nullable
+    public RerankFloor getAnnRerankFloor(VectorCompression compression, boolean switchedToCosine)
     {
         checkThreadOwnership();
-
-        if (observedFloor < Float.POSITIVE_INFINITY)
+        if (annOrderer == null)
+            return null;
+        Map<VectorCompression, RerankFloor> floors = switchedToCosine ? annCosineRerankFloors : annRerankFloors;
+        if (floors == null)
         {
+            floors = new HashMap<>();
             if (switchedToCosine)
-                annCosineRerankFloor = max(annCosineRerankFloor, observedFloor);
+                annCosineRerankFloors = floors;
             else
-                annRerankFloor = max(annRerankFloor, observedFloor);
+                annRerankFloors = floors;
         }
+        return floors.computeIfAbsent(compression, c -> new RerankFloor(annLimit, annOrderer.rerankKFor(annLimit, c)));
     }
 
     public long getPostFilteringReadLatency()

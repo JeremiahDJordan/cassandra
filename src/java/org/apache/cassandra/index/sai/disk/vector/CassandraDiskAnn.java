@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
@@ -170,7 +171,7 @@ public class CassandraDiskAnn
             logger.warn("Index {} has structure ZERO_OR_ONE_TO_MANY, which requires on reading the on disk row id" +
                         " to ordinal mapping for each search. This will be slower.", source);
 
-        searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new GraphSearcher(graph)));
+        searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new DiskGraphSearcher(graph)));
 
         // Record metrics for this graph
         metricsQuantizationBytes = compressedVectors == null ? 0 : compressedVectors.ramBytesUsed();
@@ -224,7 +225,7 @@ public class CassandraDiskAnn
      * @param threshold the minimum similarity score to accept
      * @param usePruning whether to use pruning to speed up the search
      * @param acceptBits a Bits indicating which row IDs are acceptable, or null if no constraints
-     * @param context the query context, checked for the timeout before the search
+     * @param context checked for timeout, holds the rerank floors and counts the search time
      * @param nodesVisitedConsumer a consumer that will be called with the number of nodes visited during the search
      * @return Iterator of Row IDs associated with the vectors near the query. If a threshold is specified, only vectors
      * with a similarity score >= threshold will be returned.
@@ -246,7 +247,7 @@ public class CassandraDiskAnn
             rerankK = limit;
 
         var graphAccessManager = searchers.get();
-        var searcher = graphAccessManager.get();
+        DiskGraphSearcher searcher = (DiskGraphSearcher) graphAccessManager.get();
         // This searcher is reused across searches. We set here every time to ensure it is configured correctly
         // for this search. Note that resume search in AutoResumingNodeScoreIterator will continue to use this setting.
         searcher.usePruning(usePruning);
@@ -258,12 +259,13 @@ public class CassandraDiskAnn
             // Threshold searches don't resume, so they rerank every candidate, and they score against the geo point
             // instead of the query's ANN target, so they don't share its rerank floor.
             boolean isThresholdSearch = threshold > 0;
-            float rerankFloor = isThresholdSearch ? Float.NEGATIVE_INFINITY : context.getAnnRerankFloor(switchedToCosine);
+            // With fused PQ the floor would keep too many of the nearest rows from being reranked.
+            RerankFloor floor = V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch && !isRerankless && compressedVectors != null
+                                ? context.getAnnRerankFloor(compression, switchedToCosine)
+                                : null;
             long start = nanoTime();
-            var result = searcher.search(ssp, limit, rerankK, threshold, rerankFloor, ordinalsMap.ignoringDeleted(acceptBits));
+            SearchResult result = searcher.search(ssp, limit, rerankK, threshold, floor, ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
-            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch)
-                context.updateAnnRerankFloor(result.getWorstApproximateScoreInTopK(), switchedToCosine);
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
             columnQueryMetrics.onSearchResult(result, elapsed, false);
@@ -355,6 +357,42 @@ public class CassandraDiskAnn
     public VectorCompression getCompression()
     {
         return compression;
+    }
+
+    private static class DiskGraphSearcher extends GraphSearcher
+    {
+        @Nullable
+        private RerankFloor floor;
+
+        private DiskGraphSearcher(ImmutableGraphIndex graph)
+        {
+            super(graph);
+        }
+
+        private SearchResult search(SearchScoreProvider scores, int limit, int rerankK, float threshold,
+                                    @Nullable RerankFloor floor, Bits acceptBits)
+        {
+            this.floor = floor;
+            try
+            {
+                return super.search(scores, limit, rerankK, threshold, floor == null ? Float.NEGATIVE_INFINITY : floor.get(), acceptBits);
+            }
+            finally
+            {
+                this.floor = null;
+            }
+        }
+
+        @Override
+        protected void internalSearch(SearchScoreProvider scores, ImmutableGraphIndex.NodeAtLevel entry,
+                                      int limit, int rerankK, float threshold, Bits acceptBits)
+        {
+            super.internalSearch(scores, entry, limit, rerankK, threshold, acceptBits);
+            // JVector already has the cutoff for this search and clears the queue after reranking.
+            // Resumes don't go through internalSearch.
+            if (floor != null)
+                floor.add(approximateResults());
+        }
     }
 
     public CompressedVectors getCompressedVectors()
