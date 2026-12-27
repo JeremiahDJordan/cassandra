@@ -282,6 +282,9 @@ Upgrading
     request. Auth cache request/hit/miss counts and the system_views.cidr_filtering_metrics_* counts and
     latencies will therefore report fewer events than before. (see CASSANDRA-21606)
     - Guardrail configurations of zero are now treated as zero instead of unlimited. See CASSANDRA-21517.
+    - ALTER TABLE returns a warning when it changes transactional_mode from full to mixed_reads or off. Until the replicas
+      have applied the writes that were acknowledged before the change, reads at QUORUM can miss them. Run
+      nodetool repair --full --accord-only -pr <keyspace> <table> on all nodes before you rely on these reads.
 
 
 Deprecation

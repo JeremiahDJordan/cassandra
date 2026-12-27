@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.schema;
 
+import java.util.List;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -26,10 +28,12 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 
 import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TransactionalConfigSchemaTest
 {
@@ -102,5 +106,40 @@ public class TransactionalConfigSchemaTest
 
         process("ALTER TABLE ks.%s WITH transactional_mode='%s' AND transactional_migration_from='%s'", table, TransactionalMode.full, TransactionalMigrationFromMode.none);
         assertTransactionalMode(table, TransactionalMode.full, TransactionalMigrationFromMode.none);
+    }
+
+    // reads that no longer go through Accord can miss writes that Accord has acknowledged but not applied everywhere
+    @Test
+    public void leavingFullWarns()
+    {
+        String table = "leaves_full_table";
+        process("CREATE TABLE ks.%s (k int primary key, v int) WITH transactional_mode='%s'", table, TransactionalMode.full);
+        assertWarning(table, "comment = 'x'", false);
+        assertWarning(table, format("transactional_mode='%s'", TransactionalMode.mixed_reads), true);
+        assertWarning(table, format("transactional_mode='%s'", TransactionalMode.full), false);
+        assertWarning(table, format("transactional_mode='%s' AND transactional_migration_from='%s'",
+                                    TransactionalMode.off, TransactionalMigrationFromMode.none), false);
+        process("ALTER TABLE ks.%s WITH transactional_mode='%s' AND transactional_migration_from='%s'",
+                table, TransactionalMode.full, TransactionalMigrationFromMode.none);
+        assertWarning(table, format("transactional_mode='%s'", TransactionalMode.off), true);
+        assertWarning(table, format("transactional_mode='%s'", TransactionalMode.full), false);
+    }
+
+    private static void assertWarning(String table, String properties, boolean expected)
+    {
+        ClientWarn.instance.captureWarnings();
+        try
+        {
+            process("ALTER TABLE ks.%s WITH %s", table, properties);
+            List<String> warnings = ClientWarn.instance.getWarnings();
+            if (expected)
+                assertThat(warnings).anyMatch(warning -> warning.contains("nodetool repair --full --accord-only -pr ks " + table));
+            else
+                assertThat(warnings).isNullOrEmpty();
+        }
+        finally
+        {
+            ClientWarn.instance.resetWarnings();
+        }
     }
 }
