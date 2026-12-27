@@ -233,16 +233,17 @@ public class StreamPlan
     }
 
     /**
-     * Returns an array containing the non-accord tables for the given keyspace. Since the relevant StreamPlan methods
-     * interpret an empty array to mean all tables, null is returned if there are no non-accord tables in
-     * the given keyspace
+     * Returns an array containing the non-accord tables for the given keyspace. These include tables that are migrating
+     * to or from Accord, as a replica can lack writes that Accord doesn't know of, and Accord fetches the data of a new
+     * replica from any other one. Since the relevant StreamPlan methods interpret an empty array to mean all tables,
+     * null is returned if there are no non-accord tables in the given keyspace
      * @param ksm
      * @return
      */
     public static String[] nonAccordTablesForKeyspace(KeyspaceMetadata ksm)
     {
         String[] result = ksm.tables.stream()
-                                    .filter(tbl -> !tbl.requiresAccordSupport())
+                                    .filter(TableMetadata::supportsPaxosOperations)
                                     .map(tbl -> tbl.name)
                                     .toArray(String[]::new);
 
@@ -251,7 +252,7 @@ public class StreamPlan
 
     public static boolean hasNonAccordTables(KeyspaceMetadata ksm)
     {
-        return ksm.tables.stream().anyMatch(tbl -> !tbl.requiresAccordSupport());
+        return ksm.tables.stream().anyMatch(TableMetadata::supportsPaxosOperations);
     }
 
     public static boolean hasAccordTables(KeyspaceMetadata ksm)
