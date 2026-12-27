@@ -46,14 +46,19 @@ are up. If a keyspace with Accord tables has a replication factor of 1 or 2, tha
 ever. Remove the setting once the node has started. Don't use the old journal again after that. If its disk is mounted again,
 empty the directory first.
 
+If all keyspaces with Accord tables have a replication factor of 1, start the node once with
+`accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP` instead. No other node has voted for its ranges, so
+only writes that were nowhere but in the journal are lost. For a replication factor of 2 no way is known to bring the node
+back.
+
 Snapshots don't contain the journal. If all replicas have lost it, for instance in a cluster that was restored from snapshots,
 none of them can rebuild its state from the others. Stop all clients, and start all nodes once with
 `accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP`. The replicas can differ then, as writes that one of
 them had not applied yet were only in its journal. So run `nodetool repair --full` on the tables with Accord transactions
 before the clients connect again.
 
-Don't use `ALLOW_UNSAFE_STARTUP` for a single node, as it would start without its votes. Otherwise leave
-`accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start
+Don't use `ALLOW_UNSAFE_STARTUP` for a single node with a higher replication factor than 1, as it would start without its
+votes. Otherwise leave `accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start
 without the disk of the journal removes what is left of the Accord state at once.
 
 === Table parameters
