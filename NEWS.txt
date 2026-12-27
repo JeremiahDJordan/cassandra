@@ -397,6 +397,8 @@ Upgrading
       - decommission
       - move
       - assasinate
+    A node that starts without data next to upgraded nodes stops with an error until the initialize command has been
+    run.
     For the time being there is no mechanism in place to prevent these operations being executed by a node still running
     a previous version, though this is planned before release. Any automation which can trigger these operations should
     be disabled for the cluster prior to starting the upgrade.
