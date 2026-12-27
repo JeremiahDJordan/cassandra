@@ -572,7 +572,7 @@ public class CompactionTask extends AbstractCompactionTask
     {
         long gcBeforeSeconds = this.gcBeforeSeconds;
         TableMetadata metadata = cfs.metadata();
-        if (metadata.isAccordEnabled())
+        if (metadata.requiresAccordSupport())
         {
             TokenRange[] rs = new TokenRange[toCompact.size()];
             int i = 0;
@@ -588,6 +588,10 @@ public class CompactionTask extends AbstractCompactionTask
      */
     static long getAccordGcBefore(TableMetadata metadata, Ranges ranges, long nowInSeconds)
     {
+        // Accord can be disabled in the configuration while a table migrates from it
+        if (!AccordService.isStarted())
+            return NO_GC;
+
         Node node = AccordService.unsafeInstance().node();
         // TODO (expected): we shouldn't need to limit to universalBefore, but this is a safety margin esp. against bugs with repairing tombstones or incomplete information in CommandStore;
         //  we should impose stronger guarantees on incoming streams (that they don't contain tombstones), and validate our CommandStore-derived bounds
