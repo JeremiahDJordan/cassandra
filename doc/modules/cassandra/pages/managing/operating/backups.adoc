@@ -571,3 +571,6 @@ incremental backup does with a few additional files. A snapshot includes
 a `schema.cql` file for the schema DDL to create a table in CQL. A table
 backup does not include DDL which must be obtained from a snapshot when
 restoring from an incremental backup.
+
+If the table is restored with a `transactional_mode` other than `off`, run `nodetool repair --full` for it on all nodes before clients use it.
+Such a table can read from a single replica, which may have missed a write before the snapshot was taken.
