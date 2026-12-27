@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.stream.Collectors;
@@ -722,13 +723,14 @@ public abstract class CassandraIndex implements Index
                         metadata.name,
                         getSSTableNames(sstables));
 
+            Set<Memtable> switchedBefore = baseCfs.indexManager.getSwitchedMemtables(Collections.singleton(this));
             SecondaryIndexBuilder builder = new CollatedViewIndexBuilder(baseCfs,
                                                                          Collections.singleton(this),
                                                                          new ReducingKeyIterator(sstables),
                                                                          ImmutableSet.copyOf(sstables));
             Future<?> future = CompactionManager.instance.submitIndexBuild(builder);
             FBUtilities.waitOnFuture(future);
-            indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+            baseCfs.indexManager.flushBuiltIndexesBlocking(Collections.singleton(this), switchedBefore);
         }
         logger.info("Index build of {} complete", metadata.name);
     }
