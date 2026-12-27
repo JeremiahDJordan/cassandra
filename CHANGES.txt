@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Don't let an Accord replica read nothing if a transaction is executed after a topology change (CASSANDRA-XXXXX)
  * Log an error if Accord can't follow the epochs of the other nodes at the start (CASSANDRA-XXXXX)
  * Refuse to start with a dump of the cluster metadata that can't replace that of the node (CASSANDRA-XXXXX)
  * Let a node be stopped while it joins the ring (CASSANDRA-XXXXX)
