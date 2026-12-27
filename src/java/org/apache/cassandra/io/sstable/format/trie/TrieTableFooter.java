@@ -44,7 +44,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 ///     uvint(dataLength)
 ///     boolean(hasFirstKey) [+ vint(firstKey.length) + firstKeyBytes]
 ///     boolean(hasLastKey)  [+ vint(lastKey.length)  + lastKeyBytes]
-///     uvint(samplesOffset) uvint(samplesLength) uvint(sampleCount) uvint(sampleInterval) int(samplesCrc32c)
 /// ]
 /// [ fixed 36-byte trailer at the end of the content, which in an encrypted file is the end of a page:
 ///     long rootPosition          (0 if empty)
@@ -58,7 +57,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 public final class TrieTableFooter
 {
     public static final long MAGIC = 0x5452494554424C32L; // "TRIETBL2"
-    public static final int FORMAT_VERSION = 2;
+    public static final int FORMAT_VERSION = 3;
     public static final int TRAILER_SIZE = 36;
     private static final int CHECKSUMMED_TRAILER_BYTES = 24;
 
@@ -80,11 +79,6 @@ public final class TrieTableFooter
     public final ByteBuffer firstKey;
     @Nullable
     public final ByteBuffer lastKey;
-    public final long samplesOffset;
-    public final int samplesLength;
-    public final int sampleCount;
-    public final int sampleInterval;
-    public final int samplesChecksum;
 
     private TrieTableFooter(Builder b, long metadataOffset, int metadataLength)
     {
@@ -100,11 +94,6 @@ public final class TrieTableFooter
         this.dataLength = b.dataLength;
         this.firstKey = b.firstKey;
         this.lastKey = b.lastKey;
-        this.samplesOffset = b.samplesOffset;
-        this.samplesLength = b.samplesLength;
-        this.sampleCount = b.sampleCount;
-        this.sampleInterval = b.sampleInterval;
-        this.samplesChecksum = b.samplesChecksum;
     }
 
     public static Builder builder()
@@ -124,11 +113,6 @@ public final class TrieTableFooter
         private long dataLength;
         private ByteBuffer firstKey;
         private ByteBuffer lastKey;
-        private long samplesOffset;
-        private int samplesLength;
-        private int sampleCount;
-        private int sampleInterval = 1;
-        private int samplesChecksum;
 
         public Builder rootPosition(long rootPosition)
         {
@@ -175,16 +159,6 @@ public final class TrieTableFooter
             return this;
         }
 
-        public Builder samples(long samplesOffset, int samplesLength, int sampleCount, int sampleInterval, int samplesChecksum)
-        {
-            this.samplesOffset = samplesOffset;
-            this.samplesLength = samplesLength;
-            this.sampleCount = sampleCount;
-            this.sampleInterval = sampleInterval;
-            this.samplesChecksum = samplesChecksum;
-            return this;
-        }
-
         /// Builds a footer that is not written, as an sstable opened early has.
         public TrieTableFooter build()
         {
@@ -210,11 +184,6 @@ public final class TrieTableFooter
                 metaBuf.writeUnsignedVInt(dataLength);
                 writeKey(firstKey, metaBuf);
                 writeKey(lastKey, metaBuf);
-                metaBuf.writeUnsignedVInt(samplesOffset);
-                metaBuf.writeUnsignedVInt32(samplesLength);
-                metaBuf.writeUnsignedVInt32(sampleCount);
-                metaBuf.writeUnsignedVInt32(sampleInterval);
-                metaBuf.writeInt(samplesChecksum);
                 metadataBytes = metaBuf.toByteArray();
             }
 
@@ -316,11 +285,6 @@ public final class TrieTableFooter
                 b.dataLength = mb.readUnsignedVInt();
                 b.firstKey = mb.readBoolean() ? ByteBufferUtil.readWithVIntLength(mb) : null;
                 b.lastKey = mb.readBoolean() ? ByteBufferUtil.readWithVIntLength(mb) : null;
-                b.samplesOffset = mb.readUnsignedVInt();
-                b.samplesLength = mb.readUnsignedVInt32();
-                b.sampleCount = mb.readUnsignedVInt32();
-                b.sampleInterval = mb.readUnsignedVInt32();
-                b.samplesChecksum = mb.readInt();
                 if (mb.available() > 0)
                     throw corrupt("Unexpected bytes after the TrieTable footer metadata", partitionsFile);
             }
@@ -330,15 +294,8 @@ public final class TrieTableFooter
                 throw corrupt(String.format("Inconsistent TrieTable footer: root=%d partitions=%d firstKey=%s lastKey=%s",
                                             b.rootPosition, b.partitionCount, b.firstKey != null, b.lastKey != null),
                               partitionsFile);
-            if (b.samplesOffset < 0 || b.samplesOffset > metadataOffset || b.samplesLength > metadataOffset - b.samplesOffset
-                || (!empty && (b.rootPosition < 0 || b.rootPosition > b.samplesOffset)))
-                throw corrupt(String.format("Invalid TrieTable index positions: root=%d samplesOffset=%d samplesLength=%d",
-                                            b.rootPosition, b.samplesOffset, b.samplesLength),
-                              partitionsFile);
-            if (b.sampleInterval < 1 || b.sampleCount > b.partitionCount || (b.sampleCount == 0) != empty)
-                throw corrupt(String.format("Invalid TrieTable samples: count=%d interval=%d partitions=%d",
-                                            b.sampleCount, b.sampleInterval, b.partitionCount),
-                              partitionsFile);
+            if (!empty && (b.rootPosition < 0 || b.rootPosition > metadataOffset))
+                throw corrupt(String.format("Invalid TrieTable index position: root=%d metadataOffset=%d", b.rootPosition, metadataOffset), partitionsFile);
             return new TrieTableFooter(b, metadataOffset, metadataLength);
         }
     }
@@ -352,40 +309,5 @@ public final class TrieTableFooter
         for (int i = 0; i < count; i++)
             indexes[i] = in.readVInt32();
         return indexes;
-    }
-
-    /// Reads and checks the sampled partitions this footer describes.
-    public TrieTablePartitionIndex.Samples readSamples(FileHandle partitionsFile) throws IOException
-    {
-        if (sampleCount == 0)
-            return TrieTablePartitionIndex.Samples.EMPTY;
-        if (sampleCount > TrieTablePartitionIndex.MAX_SAMPLES)
-            throw corrupt(String.format("TrieTable sample count %d exceeds maximum %d",
-                                        sampleCount, TrieTablePartitionIndex.MAX_SAMPLES), partitionsFile);
-        if (samplesLength > TrieTablePartitionIndex.maxSamplesSerializedBytes())
-            throw corrupt(String.format("TrieTable samples length %d exceeds maximum %d",
-                                        samplesLength, TrieTablePartitionIndex.maxSamplesSerializedBytes()), partitionsFile);
-        // A sample takes at least a byte for each of its ordinal, position and key length.
-        if (3L * sampleCount > samplesLength)
-            throw corrupt(String.format("TrieTable samples of %d bytes cannot hold %d samples", samplesLength, sampleCount), partitionsFile);
-        byte[] bytes = new byte[samplesLength];
-        long samplesPosition = TrieTablePartitionIndex.PageLayout.of(partitionsFile).filePosition(samplesOffset);
-        try (FileDataInput in = partitionsFile.createReader(samplesPosition))
-        {
-            in.readFully(bytes);
-        }
-        CRC32C crc = new CRC32C();
-        crc.update(bytes, 0, bytes.length);
-        if ((int) crc.getValue() != samplesChecksum)
-            throw corrupt(String.format("TrieTable samples CRC mismatch: expected 0x%08x got 0x%08x", samplesChecksum, (int) crc.getValue()),
-                          partitionsFile);
-        try
-        {
-            return TrieTablePartitionIndex.Samples.deserialize(bytes, sampleCount, sampleInterval);
-        }
-        catch (IOException e)
-        {
-            throw new CorruptSSTableException(e, partitionsFile.path());
-        }
     }
 }

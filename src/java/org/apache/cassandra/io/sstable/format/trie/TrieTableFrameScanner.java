@@ -21,7 +21,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -38,13 +37,8 @@ import org.apache.cassandra.utils.Throwables;
 ///
 /// The trailer of a frame tells where the frame starts, which is where the one before it ends. The frames are therefore
 /// found from the end of the file backwards, whatever values hold that looks like a trailer. Only before a trailer that is
-/// damaged, the file is searched for the last one that ends a valid frame, and what is after that is a damaged part.
-///
-/// Not every frame can be found when there is more damage. If the length in a trailer is damaged, the frames in between are
-/// lost if it leads to the end of another frame and the trailer before the damaged frame is damaged too, and a frame that a
-/// value holds can be taken for one if it leads anywhere else. All that is before a damaged trailer is given as one damaged
-/// part once wrong checksums were calculated for [#SEARCH_LIMIT] times the length of the file, which takes many values that
-/// look like trailers.
+/// damaged, the file is searched for the last one that ends a frame, and what is after that is a damaged part. What is below the
+/// root of a frame is not read here and can be damaged.
 ///
 /// To give the frames in the order of the file, it is first walked back for the ends of batches of them and for the damaged
 /// parts. Each batch is walked back again when its turn comes, which only reads the trailers.
@@ -52,10 +46,6 @@ final class TrieTableFrameScanner implements AutoCloseable
 {
     private static final int DEFAULT_BATCH_SIZE = 1 << 16;
     private static final int DEFAULT_BLOCK_SIZE = 1 << 16;
-    private static final int CHECKSUM_BUFFER_SIZE = 1 << 16;
-    /// No more is searched after checksums that turned out to be wrong were calculated for this many times the length of the
-    /// file. The one that reaches the limit is still calculated.
-    private static final int SEARCH_LIMIT = 4;
 
     /// A frame of `Data.db`, or a damaged part of the file.
     static final class Frame
@@ -91,7 +81,6 @@ final class TrieTableFrameScanner implements AutoCloseable
     }
 
     private final ChunkWindow data;
-    private final FrameTrailer trailer;
     private final RandomAccessReader frames;
     private final RandomAccessReader search;
     private final long length;
@@ -104,11 +93,6 @@ final class TrieTableFrameScanner implements AutoCloseable
     private final Deque<Long> batch = new ArrayDeque<>();
     /// Where each damaged part starts, by its end.
     private final Long2LongHashMap damagedParts = new Long2LongHashMap(-1);
-    private long searchLimit;
-    /// The end of the frame that the last search found, whose checksum is right.
-    private long checkedEnd = -1;
-    @Nullable
-    private byte[] checksumBuffer;
 
     /// The part of the file that was searched last, and up to two bytes after it, as a magic can start in it.
     private final byte[] block;
@@ -124,16 +108,20 @@ final class TrieTableFrameScanner implements AutoCloseable
     @VisibleForTesting
     TrieTableFrameScanner(FileHandle dataFile, int batchSize)
     {
-        this.data = FrameTrailer.open(dataFile);
-        this.trailer = FrameTrailer.of(dataFile);
+        this.data = open(dataFile);
         this.batchSize = batchSize;
         this.frames = data.createReader();
         this.search = data.createReader();
         this.length = data.fileLength();
-        this.searchLimit = SEARCH_LIMIT * length;
         int chunkSize = data.chunkSize();
         this.blockSize = chunkSize > 0 ? chunkSize : DEFAULT_BLOCK_SIZE;
         this.block = new byte[blockSize + FrameTrailer.MAGIC_SIZE - 1];
+    }
+
+    /// Opens the frames of `dataFile` to check all that is read of them. As little as possible is lost with damaged data.
+    static ChunkWindow open(FileHandle dataFile)
+    {
+        return ChunkWindow.checkingContent(dataFile.rebuffererFactory().verifyingSmallestChunks());
     }
 
     /// The position up to which the frames were given.
@@ -157,7 +145,7 @@ final class TrieTableFrameScanner implements AutoCloseable
         }
         long start = position;
         position = batch.pop();
-        long root = trailer.rootOf(start, position);
+        long root = FrameTrailer.rootOf(start, position);
         ByteBuffer key = !damagedParts.containsKey(position) && startNamedBefore(position) == start ? readKey(root) : null;
         return new Frame(start, position, key != null ? root : -1, key);
     }
@@ -171,9 +159,9 @@ final class TrieTableFrameScanner implements AutoCloseable
             if (count % batchSize == 0)
                 ends.push(end);
             long start = startNamedBefore(end);
-            if (start < 0 || end != checkedEnd && !isChecksumValid(start, end))
+            if (start < 0)
             {
-                start = findStartOfDamagedPart(start, end);
+                start = endOfLastFrameBefore(end);
                 damagedParts.put(end, start);
             }
             end = start;
@@ -188,31 +176,6 @@ final class TrieTableFrameScanner implements AutoCloseable
         return start >= 0 ? start : startNamedBefore(end);
     }
 
-    /// Where the damaged part starts that ends at `end`, for which a trailer gives `namedStart`, or -1 if there is none.
-    private long findStartOfDamagedPart(long namedStart, long end)
-    {
-        // If the length in the trailer is damaged, there is usually no frame before where it leads.
-        return namedStart >= 0 && isAfterFrame(namedStart) ? findStartAfter(namedStart, end) : endOfLastFrameBefore(end);
-    }
-
-    /// Where the damaged frame starts that ends at `end`, for which the trailer gives `namedStart`, where another frame ends.
-    ///
-    /// If only the length is damaged, there are other frames in between, and the checksum is right for the data after the
-    /// last of them. This tells them from what values in the frame hold that looks like frames.
-    private long findStartAfter(long namedStart, long end)
-    {
-        // Wrong checksums are calculated for as many bytes as there are from the named start to the end. Several values that
-        // look like trailers can use that up, which leaves all of it one damaged part.
-        long limit = Math.max(0, searchLimit - (end - namedStart));
-        long start = end;
-        while (searchLimit > limit && (start = endOfLastMagicBefore(start, namedStart)) > namedStart)
-        {
-            if (start < trailer.rootOf(start, end) && startNamedBefore(start) >= namedStart && isChecksumValid(start, end))
-                return start;
-        }
-        return namedStart;
-    }
-
     /// Where the frame starts that ends at `end` according to its trailer, or -1 if there is no trailer.
     private long startNamedBefore(long end)
     {
@@ -221,7 +184,7 @@ final class TrieTableFrameScanner implements AutoCloseable
             long frameLength = FrameTrailer.lengthBefore(frames, end);
             if (frameLength < 0)
                 return -1;
-            long start = end - trailer.size(frameLength) - frameLength;
+            long start = end - FrameTrailer.size(frameLength) - frameLength;
             return start < 0 ? -1 : start;
         }
         catch (IOException | CorruptSSTableException e)
@@ -239,7 +202,7 @@ final class TrieTableFrameScanner implements AutoCloseable
     /// Whether `position` is where data can be read again after a damaged chunk, which may have the end of another frame.
     private boolean isAfterDamagedChunk(long position)
     {
-        int trailerSize = FrameTrailer.MAX_SIZE_WITHOUT_CHECKSUM;
+        int trailerSize = FrameTrailer.MAX_SIZE;
         return position > trailerSize && !isReadable(position - trailerSize) && isReadable(position);
     }
 
@@ -255,36 +218,6 @@ final class TrieTableFrameScanner implements AutoCloseable
         {
             return false;
         }
-    }
-
-    /// Whether the frame has the right checksum, or none. What is read for a wrong one counts towards the limit.
-    private boolean isChecksumValid(long start, long end)
-    {
-        if (!trailer.hasChecksum)
-            return true;
-        if (checksumBuffer == null)
-            checksumBuffer = new byte[(int) Math.min(length, CHECKSUM_BUFFER_SIZE)];
-        try
-        {
-            CRC32C checksum = new CRC32C();
-            long root = trailer.rootOf(start, end);
-            frames.seek(start);
-            for (long at = start; at < root; )
-            {
-                int read = (int) Math.min(checksumBuffer.length, root - at);
-                frames.readFully(checksumBuffer, 0, read);
-                checksum.update(checksumBuffer, 0, read);
-                at += read;
-            }
-            if (frames.readInt() == (int) checksum.getValue())
-                return true;
-        }
-        catch (IOException | CorruptSSTableException e)
-        {
-            // Not valid either.
-        }
-        searchLimit -= end - start;
-        return false;
     }
 
     /// The key of the partition whose root is at `root`, or null if there is none.
@@ -305,13 +238,10 @@ final class TrieTableFrameScanner implements AutoCloseable
     private long endOfLastFrameBefore(long end)
     {
         long at = end;
-        while (searchLimit > 0 && (at = endOfLastMagicBefore(at, 0)) > 0)
+        while ((at = endOfLastMagicBefore(at)) > 0)
         {
             if (isEndOfFrame(at))
-            {
-                checkedEnd = at;
                 return at;
-            }
         }
         return 0;
     }
@@ -320,18 +250,16 @@ final class TrieTableFrameScanner implements AutoCloseable
     private boolean isEndOfFrame(long end)
     {
         long start = startNamedBefore(end);
-        if (start < 0 || readKey(trailer.rootOf(start, end)) == null)
+        if (start < 0 || readKey(FrameTrailer.rootOf(start, end)) == null)
             return false;
-        return trailer.hasChecksum ? isChecksumValid(start, end) : isAfterFrame(start) || isAfterDamagedChunk(start);
+        return isAfterFrame(start) || isAfterDamagedChunk(start);
     }
 
-    /// Searches for the last position between `limit` and `end` that has the magic of a trailer before it. Returns `limit` if
-    /// there is none.
-    private long endOfLastMagicBefore(long end, long limit)
+    /// Searches for the last position before `end` that has the magic of a trailer before it. Returns 0 if there is none.
+    private long endOfLastMagicBefore(long end)
     {
         long lastMagic = end - 1 - FrameTrailer.MAGIC_SIZE;
-        long firstMagic = Math.max(0, limit + 1 - FrameTrailer.MAGIC_SIZE);
-        for (long at = lastMagic + FrameTrailer.MAGIC_SIZE - 1; at >= firstMagic; at = blockStart - 1)
+        for (long at = lastMagic + FrameTrailer.MAGIC_SIZE - 1; at >= 0; at = blockStart - 1)
         {
             if (readBlock(at))
             {
@@ -340,11 +268,11 @@ final class TrieTableFrameScanner implements AutoCloseable
                     if (block[i] == (byte) (FrameTrailer.MAGIC >>> 16)
                         && block[i + 1] == (byte) (FrameTrailer.MAGIC >>> 8)
                         && block[i + 2] == (byte) FrameTrailer.MAGIC)
-                        return Math.max(limit, blockStart + i + FrameTrailer.MAGIC_SIZE);
+                        return blockStart + i + FrameTrailer.MAGIC_SIZE;
                 }
             }
         }
-        return limit;
+        return 0;
     }
 
     /// Reads the block of the file that has the byte at `at`, which is a chunk, so that one that cannot be read does not

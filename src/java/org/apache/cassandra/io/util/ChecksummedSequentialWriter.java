@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.Optional;
-import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.storage.StorageProvider;
@@ -98,12 +97,11 @@ public class ChecksummedSequentialWriter extends SequentialWriter
     }
 
     /**
-     * @return the file with the checksums once it is written, or null before that
+     * @return whether all of the file with the checksums is written
      */
-    @Nullable
-    public File completeCrcFile()
+    public boolean isCrcFileComplete()
     {
-        return crcFileComplete ? crcWriter.getFile() : null;
+        return crcFileComplete;
     }
 
     protected class TransactionalProxy extends SequentialWriter.TransactionalProxy

@@ -26,7 +26,6 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.Supplier;
-import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
@@ -67,7 +66,6 @@ import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
-import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -91,6 +89,7 @@ import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -117,7 +116,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     private final ByteBuffer partitionsTail;
     private final long partitionsCutoff;
-    private final TrieTablePartitionIndex.Samples samples;
     /// Why the index cannot be read, if the sstable was opened without it; see [Builder#setUnreadableIndex].
     @Nullable
     private final Throwable unreadableIndexCause;
@@ -138,7 +136,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
         this.partitionsFile = checkNotNull(builder.getPartitionsFile(), "Partitions.db must be set");
         this.partitionsTail = builder.partitionsTail;
         this.partitionsCutoff = builder.partitionsCutoff;
-        this.samples = builder.samples != null ? builder.samples : TrieTablePartitionIndex.Samples.EMPTY;
         this.unreadableIndexCause = builder.unreadableIndexCause;
         this.indexTrie = TrieTablePartitionIndex.openTrie(partitionsFactory(), footer.rootPosition);
         this.contentSerDe = contentSerDe(header, metadata(), descriptor, false);
@@ -398,11 +395,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return unreadableIndexCause;
     }
 
-    public TrieTablePartitionIndex.Samples samples()
-    {
-        return samples;
-    }
-
     /// The position in `Data.db` of the frame of the partition whose root is at `root`, read from the frame's trailer.
     public long frameStart(long root)
     {
@@ -415,7 +407,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             throw new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + root), dataFile.path());
         try (FileDataInput in = dataFile.createUncachedReader(root))
         {
-            return FrameTrailer.of(dataFile).readStart(in, root);
+            return FrameTrailer.readStart(in, root);
         }
         catch (IOException e)
         {
@@ -426,37 +418,47 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// The position in `Data.db` where the frame ends that starts at `start` and has its root at `root`.
     long frameEnd(long start, long root)
     {
-        return root + FrameTrailer.of(dfile).size(root - start);
+        return root + FrameTrailer.size(root - start);
     }
 
-    /// Checks the frame of the partition whose root is at `root` with its checksum or, if the data is compressed, those of
-    /// the chunks it is in. Returns where the frame starts.
+    /// Checks the frame of the partition whose root is at `root` with the checksums of the chunks it is in. Returns where the frame
+    /// starts.
     public long verifyFrame(long root)
     {
-        if (root <= 0)
-            throw new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + root), dfile.path());
-        try (FileDataInput in = dfile.createVerifyingReader(root))
+        try (ChunkWindow data = new ChunkWindow(dfile.rebuffererFactory().verifying()))
         {
-            FrameTrailer trailerFormat = FrameTrailer.of(dfile);
-            long start = trailerFormat.readStart(in, root);
-            in.seek(start);
-            CRC32C crc = trailerFormat.hasChecksum ? new CRC32C() : null;
-            byte[] buffer = new byte[(int) Math.min(root - start, 1 << 16)];
-            for (long position = start; position < root; )
-            {
-                int chunk = (int) Math.min(root - position, buffer.length);
-                in.readFully(buffer, 0, chunk);
-                if (crc != null)
-                    crc.update(buffer, 0, chunk);
-                position += chunk;
-            }
-            trailerFormat.check(in, start, root, crc);
-            return start;
+            return verifyFrame(data, root);
         }
         catch (IOException e)
         {
             throw new CorruptSSTableException(e, dfile.path());
         }
+    }
+
+    /// As above, for the frame in `data`, which reads through [RebuffererFactory#verifying].
+    static long verifyFrame(ChunkWindow data, long root) throws IOException
+    {
+        if (root <= 0)
+            throw new IOException("Invalid TrieTable partition root position " + root);
+        long start;
+        try (FileDataInput in = data.createReader())
+        {
+            in.seek(root);
+            start = FrameTrailer.readStart(in, root);
+        }
+        for (long position = start; position < root; )
+        {
+            Rebufferer.BufferHolder chunk = data.rebuffer(position);
+            try
+            {
+                position = chunk.offset() + chunk.buffer().limit();
+            }
+            finally
+            {
+                chunk.release();
+            }
+        }
+        return start;
     }
 
     /// A view of this sstable for a sequential scan by one thread, such as a compaction or an index build. It bypasses
@@ -504,10 +506,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return data;
         }
 
-        /// Whether the checksums of all chunks of `Data.db` are checked.
-        boolean isVerifying()
+        /// Whether the checksums of all chunks of `Data.db` are checked. Without compression, they can only be if `CRC.db` has them.
+        public boolean isVerifying()
         {
-            return isVerifying;
+            return isVerifying && data.getCrcCheckChance() >= 1;
         }
 
         @Override
@@ -768,8 +770,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
             b.setFooter(footer);
         if (builder.getPartitionsFile() == null)
             b.setPartitionsFile(sharedCopy ? sharedCopyOrNull(partitionsFile) : partitionsFile);
-        if (builder.samples == null)
-            b.setSamples(samples);
         if (builder.partitionsTail == null)
             b.setPartitionsTail(partitionsTail, partitionsCutoff);
         if (builder.unreadableIndexCause == null)
@@ -818,7 +818,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Override
     public void releaseInMemoryComponents()
     {
-        // The samples are kept: the reader is not usable without them.
     }
 
     @Override
@@ -834,37 +833,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return 0L;
         if (rangesCoverEntireTable(ranges))
             return footer.partitionCount;
-        long count = 0;
-        for (Range<Token> r : Range.normalize(ranges))
-        {
-            Range<PartitionPosition> bounds = Range.makeRowRange(r);
-            if (!intersectsKeys(bounds))
-                continue;
-            // The partitions between the samples around each bound are counted as half the interval.
-            long left = estimatedOrdinal(bounds.left, true);
-            long right = bounds.right.isMinimum() ? footer.partitionCount : estimatedOrdinal(bounds.right, true);
-            count += Math.max(1L, right - left);
-        }
-        return Math.min(count, footer.partitionCount);
-    }
-
-    private boolean intersectsKeys(AbstractBounds<PartitionPosition> bounds)
-    {
-        PartitionPosition first = getFirst();
-        PartitionPosition last = getLast();
-        boolean afterLeft = bounds.left.isMinimum() || (bounds.inclusiveLeft() ? last.compareTo(bounds.left) >= 0 : last.compareTo(bounds.left) > 0);
-        boolean beforeRight = bounds.right.isMinimum() || (bounds.inclusiveRight() ? first.compareTo(bounds.right) <= 0 : first.compareTo(bounds.right) < 0);
-        return afterLeft && beforeRight;
-    }
-
-    /// The estimated number of partitions before `position` (or also equal to it if `inclusive`).
-    private long estimatedOrdinal(PartitionPosition position, boolean inclusive)
-    {
-        int before = samples.countBefore(position, inclusive, metadata().partitioner);
-        if (before == 0)
-            return 0;
-        long next = before < samples.size() ? samples.ordinal(before) : footer.partitionCount;
-        return (samples.ordinal(before - 1) + next + 1) / 2;
+        // From the size of the partitions in the ranges, as BtiTableReader does.
+        return Math.min(Math.round((double) lengthOf(ranges) * footer.partitionCount / footer.dataLength), footer.partitionCount);
     }
 
     @Override
@@ -873,47 +843,11 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return true;
     }
 
+    /// There are none, as this would have to read the index. The callers can do without.
     @Override
     public Iterable<DecoratedKey> getKeySamples(Range<Token> range)
     {
-        List<DecoratedKey> keys = new ArrayList<>();
-        for (Range<Token> unwrapped : range.unwrap())
-        {
-            Range<PartitionPosition> bounds = Range.makeRowRange(unwrapped);
-            int from = samples.countBefore(bounds.left, true, metadata().partitioner);
-            int to = bounds.right.isMinimum() ? samples.size() : samples.countBefore(bounds.right, true, metadata().partitioner);
-            for (int i = from; i < to; ++i)
-            {
-                DecoratedKey key = samples.decoratedKey(i, metadata().partitioner);
-                if (!filterFirst() || key.compareTo(getFirst()) >= 0)
-                    keys.add(key);
-            }
-        }
-        return keys;
-    }
-
-    /// Positions that cover the partitions in `bounds`, found from the samples without reading the index or the data.
-    @Override
-    public PartitionPositionBounds getApproximatePositionsForBounds(AbstractBounds<PartitionPosition> bounds)
-    {
-        if (footer.partitionCount == 0 || getFirst() == null || getLast() == null)
-            return null;
-        PartitionPosition left = bounds.left;
-        if (filterFirst() && (left.isMinimum() || left.compareTo(getFirst()) < 0))
-            left = getFirst();
-        if (!intersectsKeys(bounds))
-            return null;
-        IPartitioner partitioner = metadata().partitioner;
-        int before = left.isMinimum() ? 0 : samples.countBefore(left, false, partitioner);
-        long lower = before == 0 ? 0L : samples.position(before - 1);
-        long upper = uncompressedLength();
-        if (!bounds.right.isMinimum())
-        {
-            int after = samples.countBefore(bounds.right, true, partitioner);
-            if (after < samples.size())
-                upper = samples.position(after);
-        }
-        return lower < upper ? new PartitionPositionBounds(lower, upper) : null;
+        return Collections.emptyList();
     }
 
     private boolean rangesCoverEntireTable(Collection<Range<Token>> ranges)
@@ -1186,8 +1120,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         {
             boundsList = Collections.emptyList();
         }
-        long length = computeLengthForBounds(boundsList);
-        return new TrieTableScanner(this, metadata, columns, dataRange, boundsList.iterator(), listener, length, isSimpleScanner);
+        return new TrieTableScanner(this, metadata, columns, dataRange, boundsList.iterator(), listener, uncompressedLength(), isSimpleScanner);
     }
 
     @Override
@@ -1213,8 +1146,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         List<AbstractBounds<PartitionPosition>> keyRanges = new ArrayList<>(ranges.size());
         for (Range<Token> r : Range.normalize(ranges))
             keyRanges.add(Range.makeRowRange(r));
-        long length = computeLengthForBounds(keyRanges);
-        return new TrieTableScanner(this, metadata, ColumnFilter.all(metadata), null, keyRanges.iterator(), SSTableReadsListener.NOOP_LISTENER, length, true);
+        return new TrieTableScanner(this, metadata, ColumnFilter.all(metadata), null, keyRanges.iterator(), SSTableReadsListener.NOOP_LISTENER, lengthOf(ranges), true);
     }
 
     @Override
@@ -1224,16 +1156,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return new TrieTableScanner(this, metadata, ColumnFilter.all(metadata), null, rangeIterator, SSTableReadsListener.NOOP_LISTENER, uncompressedLength(), true);
     }
 
-    private long computeLengthForBounds(List<AbstractBounds<PartitionPosition>> boundsList)
+    /// The length of the partitions in `ranges` in the uncompressed data.
+    private long lengthOf(Collection<Range<Token>> ranges)
     {
-        long total = 0L;
-        for (AbstractBounds<PartitionPosition> b : boundsList)
-        {
-            PartitionPositionBounds pb = getApproximatePositionsForBounds(b);
-            if (pb != null)
-                total += Math.max(0L, pb.upperPosition - pb.lowerPosition);
-        }
-        return total;
+        long length = 0;
+        for (PartitionPositionBounds bounds : getPositionsForRanges(ranges))
+            length += bounds.upperPosition - bounds.lowerPosition;
+        return length;
     }
 
     @Override
@@ -1567,7 +1496,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         private TrieTableFooter footer;
         private FileHandle partitionsFile;
-        private TrieTablePartitionIndex.Samples samples;
         private ByteBuffer partitionsTail;
         private long partitionsCutoff;
         private Throwable unreadableIndexCause;
@@ -1597,12 +1525,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
         public FileHandle getPartitionsFile()
         {
             return partitionsFile;
-        }
-
-        public Builder setSamples(TrieTablePartitionIndex.Samples samples)
-        {
-            this.samples = samples;
-            return this;
         }
 
         /// For an sstable opened early, the part of the index not yet written to `Partitions.db`, which is placed at

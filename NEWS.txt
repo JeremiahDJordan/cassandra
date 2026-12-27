@@ -335,14 +335,15 @@ New features
       written with its own compression options. ALTER TABLE ... WITH extensions replaces all the extensions of the table,
       so repeat the others it has, such as DSE_RLACA, which holds the row-level access control of DSE.
     - crc_check_chance also applies to tables without compression. Reads check uncompressed data with the checksums in
-      CRC.db by that chance, which is 1.0 by default, and fail with a CorruptSSTableException if it is damaged, as they do
-      for compressed data. Compactions, which used to copy damaged values, do the same. ALTER TABLE ... WITH
+      CRC.db by that chance, which is 1.0 by default, and fail with a CorruptSSTableException if it is damaged, as they
+      do for compressed data. Compactions, which used to copy damaged values, do the same. ALTER TABLE ... WITH
       crc_check_chance = 0 turns it off. nodetool scrub still reads uncompressed data without these checksums, to keep
-      all that it can read of a damaged SSTable. SSTables written from now on have a checksum for every 4KiB instead of
-      every 64KiB. Of older SSTables only those read in 64KiB chunks, which have large partitions, are checked, until they
-      are rewritten by a compaction or nodetool upgradesstables -a. Data that is memory-mapped (disk_access_mode: mmap)
-      and SSTables without CRC.db are not checked. Reads of trie SSTables whose checksums were checked skip other checks
-      of each cell.
+      all that it can read of a damaged SSTable, except for `trie` SSTables, of which it leaves out the partitions in
+      the damaged 4KiB and, if Data.db was truncated, those in the last 4KiB that is not complete. SSTables written from
+      now on have a checksum for every 4KiB instead of every 64KiB. Of older SSTables only those read in 64KiB chunks,
+      which have large partitions, are checked, until they are rewritten by a compaction or nodetool upgradesstables -a.
+      Data that is memory-mapped (disk_access_mode: mmap) and SSTables without CRC.db are not checked. Reads of trie
+      SSTables whose checksums were checked skip other checks of each cell.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting
@@ -417,7 +418,7 @@ New features
       those that cannot be read reliably. What is only wrong in the summaries that an SSTable has of its partitions is
       written anew. nodetool verify checks the digest of a `trie` SSTable, the footer of `Partitions.db`, the
       statistics, the Bloom filter and the storage-attached indexes, and with -e, or if the SSTable has no digest, also
-      the index in `Partitions.db` and the checksum of each partition. Only with -e -v (--validate-all-rows) does it
+      the index in `Partitions.db` and the checksums of all the data. Only with -e -v (--validate-all-rows) does it
       check the structure and the content of the partitions, and that the summaries of the partitions and the statistics
       of the SSTable are right. `trie` SSTables from outside of the cluster are checked in the same way, and refused if
       they are malformed, by nodetool import, by sstableloader before it streams them, and by the nodes that receive a
@@ -425,10 +426,12 @@ New features
       nodetool import skips it with --no-verify or --quick, and always does it with -e. The disk_failure_policy does not
       apply to a refused bulk load, and SSTables that are streamed between nodes for other reasons are not checked in
       this way. nodetool verify with -e checks all the checksums of the data, whatever the table's `crc_check_chance`
-      is. So does scrub, with those of the partitions if the data is not compressed. Compactions that merge `trie`
-      SSTables directly, which includes those of tables whose indexes are all storage-attached, also check the checksums
-      of all the chunks they read. Others, such as those of tables with other indexes or counters or with inputs in
-      another format, use the iterators and follow `crc_check_chance`.
+      is, also if it is memory-mapped. So does scrub. The checksums of a `trie` SSTable without compression are in its
+      `CRC.db`. If that is missing or has too few checksums, nodetool verify with -e fails, and SSTables from outside of
+      the cluster are refused. Scrub and the compactions below log a warning then, and can keep damaged values.
+      Compactions that merge `trie` SSTables directly, which includes those of tables whose indexes are all
+      storage-attached, also check the checksums of all the chunks they read. Others, such as those of tables with other
+      indexes or counters or with inputs in another format, use the iterators and follow `crc_check_chance`.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived

@@ -360,7 +360,7 @@ public class FileHandle extends SharedCloseableImpl
         public final File file;
 
         private CompressionMetadata compressionMetadata;
-        private File crcFile;
+        private Builder crcFile;
         private Supplier<Double> crcCheckChanceSupplier = () -> 1.0;
         private ChunkCache chunkCache;
         private int bufferSize = RandomAccessReader.DEFAULT_BUFFER_SIZE;
@@ -407,12 +407,13 @@ public class FileHandle extends SharedCloseableImpl
         }
 
         /**
-         * Set the file with the checksums of an uncompressed file. They are checked if the file is not mapped.
+         * Set the file with the checksums of an uncompressed file. They are checked if the file is not mapped, or if its reader is
+         * a {@link RebuffererFactory#verifying() verifying} one.
          *
-         * @param crcFile the CRC file, which must be complete if it exists, or {@code null} if there is none
+         * @param crcFile what opens the CRC file, which must be complete if it exists, or {@code null} if there is none
          * @return this object
          */
-        public Builder withCrcFile(@Nullable File crcFile)
+        public Builder withCrcFile(@Nullable Builder crcFile)
         {
             this.crcFile = crcFile;
             return this;
@@ -595,8 +596,15 @@ public class FileHandle extends SharedCloseableImpl
                     {
                         regions = mmappedRegionsCache != null ? mmappedRegionsCache.getOrCreate(channel, sliceDescriptor.dataEndOr(length), bufferSize, sliceDescriptor.sliceStart)
                                                               : MmappedRegions.map(channel, sliceDescriptor.dataEndOr(length), bufferSize, sliceDescriptor.sliceStart, adviseRandom);
-                        rebuffererFactory = new MmapRebufferer(channel, sliceDescriptor.dataEndOr(length), regions);
-
+                        SimpleChunkReader verifyingReader = null;
+                        if (crcFile != null)
+                        {
+                            int chunkSize = simpleChunkSize();
+                            checksums = ChunkChecksums.open(crcFile, channel, sliceDescriptor, chunkSize);
+                            if (checksums != null)
+                                verifyingReader = newSimpleChunkReader(channel, length, chunkSize, checksums);
+                        }
+                        rebuffererFactory = new MmapRebufferer(channel, sliceDescriptor.dataEndOr(length), regions, verifyingReader);
                     }
                 }
                 else
@@ -624,14 +632,10 @@ public class FileHandle extends SharedCloseableImpl
                     }
                     else
                     {
-                        int chunkSize = DiskOptimizationStrategy.roundForCaching(bufferSize, ChunkCache.roundUp);
-                        if (sliceDescriptor.chunkSize > 0 && sliceDescriptor.chunkSize < chunkSize)
-                            // if the chunk size in the slice was smaller than the one we used in the rebufferer,
-                            // we could end up aligning the file position to the value lower than the slice start
-                            chunkSize = sliceDescriptor.chunkSize;
+                        int chunkSize = simpleChunkSize();
                         if (crcFile != null)
                             checksums = ChunkChecksums.open(crcFile, channel, sliceDescriptor, chunkSize);
-                        rebuffererFactory = maybeCached(new SimpleChunkReader(channel, sliceDescriptor.dataEndOr(length), bufferType, chunkSize, sliceDescriptor.sliceStart, checksums, crcCheckChanceSupplier));
+                        rebuffererFactory = maybeCached(newSimpleChunkReader(channel, length, chunkSize, checksums));
                     }
                 }
                 Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata);
@@ -644,6 +648,21 @@ public class FileHandle extends SharedCloseableImpl
                 Throwables.closeNonNullAndAddSuppressed(t, regions, checksums, channel, compressionMetadata);
                 throw t;
             }
+        }
+
+        private int simpleChunkSize()
+        {
+            int chunkSize = DiskOptimizationStrategy.roundForCaching(bufferSize, ChunkCache.roundUp);
+            // if the chunk size in the slice was smaller than the one we used in the rebufferer,
+            // we could end up aligning the file position to the value lower than the slice start
+            return sliceDescriptor.chunkSize > 0 ? Math.min(chunkSize, sliceDescriptor.chunkSize) : chunkSize;
+        }
+
+        private SimpleChunkReader newSimpleChunkReader(ChannelProxy channel, long length, int chunkSize, @Nullable ChunkChecksums checksums)
+        {
+            // Only verifying readers check a file that was truncated.
+            Supplier<Double> crcCheckChance = checksums != null && checksums.isOfLongerFile() ? () -> 0.0 : crcCheckChanceSupplier;
+            return new SimpleChunkReader(channel, sliceDescriptor.dataEndOr(length), bufferType, chunkSize, sliceDescriptor.sliceStart, checksums, crcCheckChance);
         }
 
         /**

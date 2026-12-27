@@ -720,26 +720,6 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
-    public void testOnlyUncompressedPartitionsHaveChecksums() throws Throwable
-    {
-        int partitions = 50;
-        long[] lengths = new long[2];
-        for (int isCompressed = 0; isCompressed < 2; isCompressed++)
-        {
-            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = " +
-                        (isCompressed == 1 ? "{'class': 'LZ4Compressor'}" : "{'enabled': false}"));
-            disableCompaction();
-            for (int pk = 0; pk < partitions; pk++)
-                execute("INSERT INTO %s (pk, v) VALUES (?, ?) USING TIMESTAMP 1", pk, pk);
-            flush();
-            lengths[isCompressed] = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength();
-            compact();
-            assertEquals(lengths[isCompressed], Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength());
-        }
-        assertEquals(partitions * Integer.BYTES, lengths[0] - lengths[1]);
-    }
-
-    @Test
     public void testCompactionCopiesPartitionsToOtherCompression() throws Throwable
     {
         String[] compressions = { "{'enabled': false}", "{'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}" };
@@ -761,7 +741,7 @@ public class TrieTableLayoutTest extends CQLTester
             compact();
             TrieTableReader compacted = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
             assertEquals(from == 0, compacted.compression);
-            assertEquals(40 * Integer.BYTES, from == 0 ? flushedLength - compacted.uncompressedLength() : compacted.uncompressedLength() - flushedLength);
+            assertEquals(flushedLength, compacted.uncompressedLength());
             assertEquals(flushedContents, contents(compacted));
             assertRows(execute("SELECT * FROM %s"), rows);
             try (IVerifier verifier = compacted.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().extendedVerification(true).build()))
@@ -1008,7 +988,7 @@ public class TrieTableLayoutTest extends CQLTester
             // The histogram buckets are about 20% apart; a frame padded to a page boundary would land two buckets up.
             assertTrue(compression + ": " + stats.estimatedPartitionSize.max(), stats.estimatedPartitionSize.max() < valueSize + valueSize / 4);
 
-            // The frames are contiguous and checksummed.
+            // The frames are contiguous.
             try (IVerifier verifier = reader.getVerifier(getCurrentColumnFamilyStore(), new OutputHandler.LogOutput(), true,
                                                          IVerifier.options().extendedVerification(true).build()))
             {
@@ -1018,9 +998,9 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
-    public void testSamplesAndPositions() throws Throwable
+    public void testPositions() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND min_index_interval = 16");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie'");
         disableCompaction();
         int partitions = 2000;
         for (int pk = 0; pk < partitions; pk++)
@@ -1029,7 +1009,6 @@ public class TrieTableLayoutTest extends CQLTester
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
-        assertEquals(partitions / 16, reader.samples().size());
 
         // The keys in order with the positions of their frames, which grow with the keys.
         List<DecoratedKey> keys = new ArrayList<>();
@@ -1075,9 +1054,6 @@ public class TrieTableLayoutTest extends CQLTester
             SSTableReader.PartitionPositionBounds approximate = reader.getApproximatePositionsForBounds(Range.makeRowRange(range));
             assertTrue(approximate.lowerPosition <= exact.get(0).lowerPosition);
             assertTrue(approximate.upperPosition >= exact.get(0).upperPosition);
-
-            for (DecoratedKey sample : reader.getKeySamples(range))
-                assertTrue(range.contains(sample.getToken()));
         }
     }
 
@@ -1113,7 +1089,7 @@ public class TrieTableLayoutTest extends CQLTester
     @Test
     public void testVerifierDetectsCorruptFrame() throws Throwable
     {
-        testVerifierDetectsCorruptFrame("compression = {'enabled': false}", "has checksum");
+        testVerifierDetectsCorruptFrame("compression = {'enabled': false} AND crc_check_chance = 0", "CorruptBlockException");
         testVerifierDetectsCorruptFrame("compression = {'class': 'NoopCompressor'} AND crc_check_chance = 0", "CorruptBlockException");
     }
 
@@ -1152,7 +1128,7 @@ public class TrieTableLayoutTest extends CQLTester
         for (Component component : reader.descriptor.discoverComponents())
         {
             if (component.type == SSTableFormat.Components.Types.DIGEST || component.type == SSTableFormat.Components.Types.DIGEST_CRC32C
-                || component.type == SSTableFormat.Components.Types.DIGEST_CRC64NVME || component.type == SSTableFormat.Components.Types.CRC)
+                || component.type == SSTableFormat.Components.Types.DIGEST_CRC64NVME)
                 assertTrue(reader.descriptor.fileFor(component).tryDelete());
         }
         // A memory-mapped index has no buffers that a cursor left open would hold.
@@ -1570,8 +1546,6 @@ public class TrieTableLayoutTest extends CQLTester
         for (int rows : new int[]{ 1, 50 })
         {
             testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "CorruptBlockException");
-            // without the checksums of the chunks
-            testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "has checksum");
             testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}", rows, "CorruptBlockException");
             testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0", rows, "CorruptBlockException");
         }
@@ -1590,13 +1564,6 @@ public class TrieTableLayoutTest extends CQLTester
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
-        if (expected.equals("has checksum"))
-        {
-            assertTrue(reader.descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
-            cfs.clearUnsafe();
-            reader = (TrieTableReader) SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
-            cfs.getTracker().addInitialSSTables(Collections.singleton(reader));
-        }
         damageValue(reader, "value-7-" + rows / 2 + "-xxxxxxxxxx");
 
         Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
@@ -1626,6 +1593,30 @@ public class TrieTableLayoutTest extends CQLTester
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(reader.descriptor.fileFor(TrieTableFormat.Components.DATA));
         assertReadFails(expected);
+    }
+
+    /// A partition that cannot be checked with checksums is read and not only copied.
+    @Test
+    public void testCompactionWithoutChecksums() throws Throwable
+    {
+        for (int flag : new int[]{ 0, 0x10 })
+        {
+            TrieTableReader written = writeInvalidCellHeader("{'enabled': false}", flag);
+            assertTrue(written.descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            cfs.clearUnsafe();
+            SSTableReader reader = SSTableReader.open(cfs, written.descriptor, written.descriptor.discoverComponents(), cfs.metadata);
+            cfs.getTracker().addInitialSSTables(Collections.singleton(reader));
+            if (flag == 0)
+            {
+                compact();
+                assertRows(execute("SELECT v FROM %s"), row("the value"));
+                continue;
+            }
+            Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+            assertTrue(Throwables.getStackTraceAsString(failure), Throwables.getStackTraceAsString(failure).contains("Invalid trie cell flags"));
+            assertTrue(reader.isMarkedSuspect());
+        }
     }
 
     private void assertReadFails(String expected)
@@ -1983,33 +1974,6 @@ public class TrieTableLayoutTest extends CQLTester
         {
             verifier.verify();
         }
-    }
-
-    @Test
-    public void testSampleKeysStayWithinTheirBytes()
-    {
-        long maxKeyBytes = 1 << 20;
-        TrieTablePartitionIndex.SamplesBuilder builder = new TrieTablePartitionIndex.SamplesBuilder(1, maxKeyBytes);
-        int partitions = 1000;
-        for (int i = 0; i < partitions; i++)
-        {
-            ByteBuffer key = ByteBuffer.allocate(FBUtilities.MAX_UNSIGNED_SHORT);
-            key.putInt(0, i);
-            builder.maybeAdd(i, key, 100L * i);
-        }
-
-        TrieTablePartitionIndex.Samples samples = builder.build();
-        assertTrue(samples.size() > 1);
-        long keyBytes = 0;
-        for (int i = 0; i < samples.size(); i++)
-        {
-            ByteBuffer key = samples.key(i);
-            keyBytes += key.remaining();
-            assertEquals(samples.ordinal(i), key.getInt(key.position()));
-            assertEquals(100L * samples.ordinal(i), samples.position(i));
-            assertEquals(0, samples.ordinal(i) % samples.interval);
-        }
-        assertTrue(keyBytes + " bytes of keys", keyBytes <= maxKeyBytes);
     }
 
     @Test

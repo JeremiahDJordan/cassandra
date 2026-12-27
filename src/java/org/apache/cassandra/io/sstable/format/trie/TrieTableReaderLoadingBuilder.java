@@ -126,7 +126,6 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                     throw new CorruptSSTableException(new IOException(String.format("TrieTable Data.db has length %d, its index expects %d",
                                                                                     builder.getDataFile().dataLength(), footer.dataLength)),
                                                       descriptor.fileFor(Components.DATA));
-                builder.setSamples(footer.readSamples(builder.getPartitionsFile()));
             }
             catch (IOException | RuntimeException | FSReadError ex)
             {
@@ -136,7 +135,6 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                     throw ex;
                 logger.warn("Opening {} without its partition index, which cannot be read: {}", descriptor, ex.getMessage());
                 footer = unreadableIndexFooter(footer, header, localMeta, statsMetadata, builder.getDataFile().dataLength());
-                builder.setSamples(TrieTablePartitionIndex.Samples.EMPTY);
                 builder.setUnreadableIndex(ex);
                 if (builder.getPartitionsFile() == null)
                     builder.setPartitionsFile(builder.getDataFile().sharedCopy());

@@ -15,59 +15,98 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.CorruptBlockException;
 import org.apache.cassandra.utils.ChecksumType;
 
 /**
- * The checksums of an uncompressed data file, mapped from its CRC file. That starts with the size of the chunks which
- * have a checksum each, the last of which can be shorter. A slice of a data file has the CRC file of the original.
+ * The checksums of an uncompressed data file, read from its CRC file. That starts with the size of the chunks which
+ * have a checksum each, the last of which can be shorter. A slice of a data file has the CRC file of the original. A data file
+ * that was truncated has more checksums than chunks, and its last chunk is damaged if it is not a whole one.
  */
 class ChunkChecksums implements AutoCloseable
 {
     private static final Logger logger = LoggerFactory.getLogger(ChunkChecksums.class);
 
-    private final MmappedRegions regions;
+    private final FileHandle crcFile;
     private final int chunkSize;
+    private final boolean isOfLongerFile;
 
-    private ChunkChecksums(MmappedRegions regions, int chunkSize)
+    private ChunkChecksums(FileHandle crcFile, int chunkSize, boolean isOfLongerFile)
     {
-        this.regions = regions;
+        this.crcFile = crcFile;
         this.chunkSize = chunkSize;
+        this.isOfLongerFile = isOfLongerFile;
+    }
+
+    /** The size of the chunks that have a checksum each. */
+    int chunkSize()
+    {
+        return chunkSize;
+    }
+
+    /** Whether there are checksums for more than the data file has, which is not a slice. */
+    boolean isOfLongerFile()
+    {
+        return isOfLongerFile;
     }
 
     /**
-     * Returns null if {@code crcFile} does not exist or is not of the data file, or if reads of {@code readSize} bytes, or
-     * the slice, would have only a part of a chunk, which can't be checked.
+     * Returns null if {@code crcFile} does not exist or does not have the checksums of all the data, or if reads of
+     * {@code readSize} bytes, or the slice, would have only a part of a chunk, which can't be checked.
      */
     @Nullable
-    static ChunkChecksums open(File crcFile, ChannelProxy dataFile, SliceDescriptor slice, int readSize)
+    static ChunkChecksums open(FileHandle.Builder crcFile, ChannelProxy dataFile, SliceDescriptor slice, int readSize)
     {
-        if (!crcFile.exists())
+        if (!crcFile.file.exists())
             return null;
 
-        try (ChannelProxy channel = new ChannelProxy(crcFile))
+        FileHandle handle = crcFile.complete();
+        ChunkChecksums checksums = null;
+        try
         {
-            ByteBuffer header = ByteBuffer.allocate(Integer.BYTES);
-            int chunkSize = channel.read(header, 0) == Integer.BYTES ? header.getInt(0) : 0;
+            int chunkSize = 0;
+            long length = handle.dataLength();
+            if (length >= Integer.BYTES)
+            {
+                try (RandomAccessReader reader = handle.createReader())
+                {
+                    chunkSize = reader.readInt();
+                }
+            }
             if (chunkSize > 0 && (readSize % chunkSize != 0 || slice.exists() && (slice.chunkSize == 0 || slice.chunkSize % chunkSize != 0)))
                 return null;
 
-            long length = channel.size();
             long dataLength = slice.sliceStart + dataFile.size();
             long expectedLength = chunkSize > 0 ? Integer.BYTES + (dataLength + chunkSize - 1) / chunkSize * Integer.BYTES : -1;
-            if (expectedLength < 0 || (slice.exists() ? length < expectedLength : length != expectedLength))
+            if (expectedLength < 0 || length < expectedLength)
             {
                 logger.warn("Not checking the checksums of {}: {} has {} bytes with a chunk size of {}, which does not fit its length {}",
-                            dataFile.filePath(), crcFile, length, chunkSize, dataLength);
+                            dataFile.filePath(), crcFile.file, length, chunkSize, dataLength);
                 return null;
             }
-            return new ChunkChecksums(MmappedRegions.map(channel, length, Integer.BYTES, 0, false), chunkSize);
+            boolean isOfLongerFile = !slice.exists() && length > expectedLength;
+            if (isOfLongerFile)
+                logger.warn("{} is shorter than the data that {} has checksums of. They are only checked by what checks all of it, such as a scrub",
+                            dataFile.filePath(), crcFile.file);
+            checksums = new ChunkChecksums(handle, chunkSize, isOfLongerFile);
+            return checksums;
+        }
+        catch (IOException e)
+        {
+            throw new FSReadError(e, crcFile.file);
+        }
+        finally
+        {
+            if (checksums == null)
+                handle.close();
         }
     }
 
@@ -78,28 +117,32 @@ class ChunkChecksums implements AutoCloseable
     {
         assert position % chunkSize == 0 : position + " is not at the start of a chunk of " + chunkSize;
         int end = data.limit();
-        for (int start = 0; start < end; start += chunkSize)
+        try (RandomAccessReader checksums = crcFile.createReader(Integer.BYTES + position / chunkSize * Integer.BYTES))
         {
-            data.limit(Math.min(end, start + chunkSize)).position(start);
-            int length = data.remaining();
-            int calculated = (int) ChecksumType.CRC32.of(data);
-            int stored = checksumAt(position + start);
-            if (stored != calculated)
-                throw new CorruptBlockException(dataFile, position + start, length, stored, calculated);
+            for (int start = 0; start < end; start += chunkSize)
+            {
+                data.limit(Math.min(end, start + chunkSize)).position(start);
+                int length = data.remaining();
+                int calculated = (int) ChecksumType.CRC32.of(data);
+                int stored = checksums.readInt();
+                if (stored != calculated)
+                    throw new CorruptBlockException(dataFile, position + start, length, stored, calculated);
+            }
+        }
+        catch (CorruptBlockException e)
+        {
+            throw e;
+        }
+        catch (IOException e)
+        {
+            throw new FSReadError(e, crcFile.file());
         }
         data.position(0);
-    }
-
-    private int checksumAt(long position)
-    {
-        long checksumPosition = Integer.BYTES + position / chunkSize * Integer.BYTES;
-        MmappedRegions.Region region = regions.floor(checksumPosition);
-        return region.buffer.getInt((int) (checksumPosition - region.offset));
     }
 
     @Override
     public void close()
     {
-        regions.closeQuietly();
+        crcFile.close();
     }
 }

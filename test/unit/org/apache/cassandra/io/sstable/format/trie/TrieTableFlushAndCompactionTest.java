@@ -18,7 +18,6 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,7 +28,6 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.zip.CRC32C;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
@@ -1213,10 +1211,6 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
     /// Replaces the data of an uncompressed sstable that has one partition.
     private static void writeWithChecksum(SSTableReader sstable, byte[] data) throws IOException
     {
-        int root = data.length - FrameTrailer.WITH_CHECKSUM.size(1);
-        CRC32C checksum = new CRC32C();
-        checksum.update(data, 0, root);
-        ByteBuffer.wrap(data).putInt(root, (int) checksum.getValue());
         try (RandomAccessFile file = new RandomAccessFile(sstable.getFilename(), "rw"))
         {
             file.write(data);
@@ -1228,7 +1222,10 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                 writer.writeInt((int) ChecksumType.CRC32.of(data, start, Math.min(data.length - start, PageAware.PAGE_SIZE)));
         }
         if (ChunkCache.instance != null)
+        {
             ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
+            ChunkCache.instance.invalidateFileNow(sstable.descriptor.fileFor(TrieTableFormat.Components.CRC));
+        }
     }
 
     private void assertCompactionBlames(SSTableReader sstable)
@@ -1265,7 +1262,7 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
             {
                 byte[] valid = Files.readAllBytes(sstable.getDataFile().toPath());
                 int corrupted = 0;
-                for (int position = 0; position < valid.length - FrameTrailer.WITH_CHECKSUM.size(1); position++)
+                for (int position = 0; position < valid.length - FrameTrailer.size(1); position++)
                 {
                     byte[] data = valid.clone();
                     data[position] ^= (byte) 0xFF;

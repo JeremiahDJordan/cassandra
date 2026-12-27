@@ -45,8 +45,8 @@ import org.apache.cassandra.utils.TimeUUID;
 ///
 /// Loads `Statistics.db` and `Filter.db`, checks the [TrieTableFooter] of `Partitions.db`, the storage-attached indexes and,
 /// unless in quick mode, the digest of `Data.db`. Token ownership is checked on request, also in quick mode. Extended
-/// verification, which a missing digest calls for too, also checks the index, and each partition with its checksum or
-/// those of its chunks. It only checks what is in the partitions if [IVerifier.Options#validateAllRows] is set, see
+/// verification, which a missing digest calls for too, also checks the index, and each partition with the
+/// checksums of the data. It only checks what is in the partitions if [IVerifier.Options#validateAllRows] is set, see
 /// [TrieTableStructureVerifier].
 public class TrieTableVerifier implements IVerifier
 {
@@ -128,12 +128,10 @@ public class TrieTableVerifier implements IVerifier
                     ownedRanges = ranges;
             }
 
-            if (needExtended && !options.quick)
-                structure.verifyIndexAndFrames();
+            if ((needExtended || options.validateAllRows) && !options.quick)
+                structure.verify(options.validateAllRows);
             if (ownedRanges != null)
                 verifyOwnedTokens(ownedRanges);
-            if (options.validateAllRows && !options.quick)
-                structure.verifyPartitions();
         }
         catch (Throwable t)
         {

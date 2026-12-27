@@ -74,16 +74,22 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
     @Override
     public RebuffererFactory verifying()
     {
-        return withChecksums(checksums);
+        return withChecksums(checksums, bufferSize);
+    }
+
+    @Override
+    public RebuffererFactory verifyingSmallestChunks()
+    {
+        return withChecksums(checksums, checksums != null ? checksums.chunkSize() : bufferSize);
     }
 
     @Override
     public RebuffererFactory withoutChecksums()
     {
-        return withChecksums(null);
+        return withChecksums(null, bufferSize);
     }
 
-    private SimpleChunkReader withChecksums(@Nullable ChunkChecksums checksums)
+    private SimpleChunkReader withChecksums(@Nullable ChunkChecksums checksums, int bufferSize)
     {
         return new SimpleChunkReader(channel, fileLength, bufferType, bufferSize, startOffset, checksums, () -> 1.0);
     }

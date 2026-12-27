@@ -73,7 +73,7 @@ public class TrieTablePartitionIndexTest
         File file = FileUtils.createTempFile("Partitions", ".db");
         long root;
         try (SequentialWriter out = new SequentialWriter(file, SequentialWriterOption.newBuilder().finishOnClose(true).build());
-             TrieTablePartitionIndex.Writer writer = new TrieTablePartitionIndex.Writer(out, 128))
+             TrieTablePartitionIndex.Writer writer = new TrieTablePartitionIndex.Writer(out))
         {
             for (int i = 0; i < present.size(); ++i)
             {
@@ -81,11 +81,11 @@ public class TrieTablePartitionIndexTest
                 if (i % 1000 == 7)
                 {
                     TrieTablePartitionIndex.Mark mark = writer.mark();
-                    writer.add(present.get(i), 1, i);
-                    writer.add(absent.get(i), 2, i + 1);
+                    writer.add(present.get(i), 1);
+                    writer.add(absent.get(i), 2);
                     writer.resetAndTruncate(mark);
                 }
-                writer.add(present.get(i), position(i), position(i) - 1);
+                writer.add(present.get(i), position(i));
                 // An index opened early has all the entries added so far.
                 if (i % 5000 == 4999)
                 {

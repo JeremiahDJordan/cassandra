@@ -768,7 +768,6 @@ public class TrieTableFormatTest extends CQLTester
                                                            .rootPosition(16)
                                                            .columnIndexes(new int[0], new int[]{ 0 })
                                                            .partitionCount(1)
-                                                           .samples(16, 0, 1, 128, 0)
                                                            .keys(ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.EMPTY_BYTE_BUFFER));
             try (FileHandle fh = new FileHandle.Builder(emptyKeyFile).complete())
             {
@@ -808,21 +807,12 @@ public class TrieTableFormatTest extends CQLTester
                                              TrieTableFooter.builder().formatVersion(TrieTableFooter.FORMAT_VERSION + 1));
             assertFooterRejected(futureVersion, "Unsupported TrieTable footer version");
 
-            File noSamples = writeFooter(new File(dir, "count-Partitions.db"), 16,
-                                         TrieTableFooter.builder()
-                                                        .rootPosition(16)
-                                                        .samples(16, 0, 0, 128, 0)
-                                                        .partitionCount(1)
-                                                        .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
-            assertFooterRejected(noSamples, "Invalid TrieTable samples");
-
             File rootOutsideIndex = writeFooter(new File(dir, "root-Partitions.db"), 16,
                                                 TrieTableFooter.builder()
                                                                .rootPosition(17)
                                                                .partitionCount(1)
-                                                               .samples(16, 0, 1, 128, 0)
                                                                .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
-            assertFooterRejected(rootOutsideIndex, "Invalid TrieTable index positions");
+            assertFooterRejected(rootOutsideIndex, "Invalid TrieTable index position");
 
             // A metadata length beyond the file is refused before the metadata is read.
             File bogusLength = writeFooter(new File(dir, "length-Partitions.db"), 0, TrieTableFooter.builder());

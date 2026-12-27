@@ -48,6 +48,15 @@ public interface RebuffererFactory extends ReaderFileProxy
     }
 
     /**
+     * Like {@link #verifying()}, with chunks of the smallest size that has a checksum, so that not more than necessary cannot
+     * be read of damaged data.
+     */
+    default RebuffererFactory verifyingSmallestChunks()
+    {
+        return verifying();
+    }
+
+    /**
      * A factory for the same file that bypasses the chunk cache, and whose rebufferers also give uncompressed data whose
      * checksum is wrong. It is only valid while this factory is.
      */

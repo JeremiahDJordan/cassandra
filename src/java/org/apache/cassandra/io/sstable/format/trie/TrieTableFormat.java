@@ -55,6 +55,7 @@ import org.apache.cassandra.io.sstable.format.bti.BtiTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.net.MessagingService;
@@ -273,7 +274,7 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
             if (!partitionsFile.exists())
                 return null;
             try (CompressionMetadata partitionsEncryption = BtiTableReaderLoadingBuilder.maybeLoadIndexEncryptionMetadata(descriptor);
-                 FileHandle fh = BtiTableReaderLoadingBuilder.withIndexEncryption(new FileHandle.Builder(partitionsFile), descriptor, partitionsEncryption).complete())
+                 FileHandle fh = BtiTableReaderLoadingBuilder.withIndexEncryption(StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.PARTITION_INDEX), descriptor, partitionsEncryption).complete())
             {
                 TrieTableFooter footer = TrieTableFooter.read(fh);
                 if (footer.firstKey == null || footer.lastKey == null)

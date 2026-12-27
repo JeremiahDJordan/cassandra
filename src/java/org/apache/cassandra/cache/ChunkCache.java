@@ -784,6 +784,12 @@ public class ChunkCache
         }
 
         @Override
+        public RebuffererFactory verifyingSmallestChunks()
+        {
+            return source.verifyingSmallestChunks();
+        }
+
+        @Override
         public RebuffererFactory withoutChecksums()
         {
             return source.withoutChecksums();

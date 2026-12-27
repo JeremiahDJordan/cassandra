@@ -182,8 +182,10 @@ public class TrieTableScrubber implements IScrubber
 
             // The partitions are found from the frames of Data.db, so that a damaged index loses nothing.
             try (TrieTableFrameScanner frames = new TrieTableFrameScanner(sstable.dataFileHandle());
-                 ChunkWindow data = FrameTrailer.open(sstable.dataFileHandle()))
+                 ChunkWindow data = TrieTableFrameScanner.open(sstable.dataFileHandle()))
             {
+                if (data.getCrcCheckChance() < 1)
+                    outputHandler.warn("Damaged values of " + sstable.getFilename() + " can be kept, as its checksums are missing or incomplete");
                 DecoratedKey lastKey = null;
                 for (TrieTableFrameScanner.Frame frame = frames.next(); frame != null; frame = frames.next())
                 {

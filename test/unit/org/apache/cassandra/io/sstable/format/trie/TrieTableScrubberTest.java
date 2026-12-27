@@ -20,7 +20,6 @@ import java.io.IOError;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,8 +28,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
-import java.util.zip.CRC32C;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -64,6 +63,7 @@ import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.util.ChecksummedSequentialWriter;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -93,7 +93,7 @@ public class TrieTableScrubberTest extends CQLTester
 
     private static final int SCAN_BUFFER_SIZE = 4096;
     /// The size of the trailers of frames that are not larger than [FrameTrailer#MAX_SHORT_LENGTH].
-    private static final int TRAILER_SIZE = FrameTrailer.WITH_CHECKSUM.size(1);
+    private static final int TRAILER_SIZE = FrameTrailer.size(1);
 
     private static volatile boolean failWrites;
     private static volatile int scanReads;
@@ -166,18 +166,96 @@ public class TrieTableScrubberTest extends CQLTester
     @Test
     public void testOfflineScrubOfTruncatedData() throws Throwable
     {
-        TrieTableReader reader = writePartitions();
-        DecoratedKey last = reader.getLast();
-        long lastRoot = rootOf(reader, last);
+        testOfflineScrubOfTruncatedData(0, -1);
+        // There are checksums of chunks that are missing, and the others are still checked.
+        testOfflineScrubOfTruncatedData(3 * 4096, -1);
+        testOfflineScrubOfTruncatedData(3 * 4096, 4096 + 2048);
+    }
+
+    /// Truncates the data that many bytes before the last root, and damages a byte at `damaged` if that is not negative.
+    private void testOfflineScrubOfTruncatedData(int missing, int damaged) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, value(pk).repeat(20));
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        long length = rootOf(reader, reader.getLast()) - missing;
+        // The checksum of the last chunk is of all of it, so none of the partitions there can be told from damaged ones.
+        long lastChunk = length / 4096 * 4096;
+        assertTrue(lastChunk > 2 * 4096);
+        Set<Integer> lost = new HashSet<>();
+        for (int pk = 0; pk < 100; pk++)
+        {
+            long root = rootOf(reader, getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(pk)));
+            long start = reader.frameStart(root);
+            long end = reader.frameEnd(start, root);
+            if (end > lastChunk || damaged >= 0 && start < 2 * 4096 && end > 4096)
+                lost.add(pk);
+        }
         IScrubber.ScrubResult result = scrubOffline(reader, descriptor -> {
-            try (RandomAccessFile file = new RandomAccessFile(descriptor.fileFor(TrieTableFormat.Components.DATA).toJavaIOFile(), "rw"))
+            File dataFile = descriptor.fileFor(TrieTableFormat.Components.DATA);
+            if (damaged >= 0)
+                flipBit(dataFile, damaged);
+            try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
             {
-                file.setLength(lastRoot);
+                file.setLength(length);
             }
         });
-        assertEquals(PARTITIONS - 1, result.goodPartitions);
-        assertEquals(1, result.badPartitions);
-        assertPartitions(Int32Type.instance.compose(last.getKey()));
+        assertEquals(100 - lost.size(), result.goodPartitions);
+        assertTrue(result.badPartitions > 0);
+        for (int pk = 0; pk < 100; pk++)
+            assertEquals(lost.contains(pk), execute("SELECT v FROM %s WHERE pk = ?", pk).isEmpty());
+    }
+
+    @Test
+    public void testOfflineScrubWithoutChecksums() throws Throwable
+    {
+        IScrubber.ScrubResult result = scrubOffline(writePartitions(), descriptor -> {
+            assertTrue(descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
+        });
+        assertEquals(PARTITIONS, result.goodPartitions);
+        assertEquals(0, result.badPartitions);
+        assertPartitions();
+    }
+
+    /// The data cannot be checked if `CRC.db` is missing or has too few checksums.
+    @Test
+    public void testExtendedVerifyWithoutChecksumsFails() throws Throwable
+    {
+        for (boolean isMissing : new boolean[]{ true, false })
+        {
+            TrieTableReader reader = writePartitions();
+            Descriptor descriptor = reader.descriptor;
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            dropWithoutDeleting(cfs, reader);
+            File crcFile = descriptor.fileFor(TrieTableFormat.Components.CRC);
+            if (isMissing)
+                assertTrue(crcFile.tryDelete());
+            else
+                Files.write(crcFile.toPath(), Arrays.copyOf(Files.readAllBytes(crcFile.toPath()), Integer.BYTES));
+
+            SSTableReader opened = SSTableReader.openNoValidation(descriptor, descriptor.discoverComponents(), cfs);
+            try
+            {
+                try (IVerifier verifier = opened.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().build()))
+                {
+                    verifier.verify();
+                }
+                try (IVerifier verifier = opened.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().extendedVerification(true).build()))
+                {
+                    String trace = Throwables.getStackTraceAsString(assertThrows(RuntimeException.class, verifier::verify));
+                    assertTrue(trace, trace.contains("no checksums"));
+                }
+                IllegalStateException refused = assertThrows(IllegalStateException.class, () -> TrieTableStructureVerifier.verifyExternal(opened));
+                assertTrue(refused.toString(), refused.getMessage().contains("no checksums"));
+            }
+            finally
+            {
+                opened.selfRef().release();
+            }
+        }
     }
 
     @Test
@@ -229,7 +307,7 @@ public class TrieTableScrubberTest extends CQLTester
         disableCompaction();
         ByteBuffer value = ByteBuffer.wrap(placeholder.clone());
         value.position(16);
-        value.put(trailer(valueStart + 16, 0)).flip();
+        value.put(trailer(valueStart + 16)).flip();
         value.limit(value.capacity());
         execute("INSERT INTO %s (pk, v) VALUES (1, ?) USING TIMESTAMP 100", value);
         flush();
@@ -243,45 +321,19 @@ public class TrieTableScrubberTest extends CQLTester
     }
 
     @Test
-    public void testScrubSkipsOnlyDamagedFrame() throws Throwable
-    {
-        TrieTableReader reader = writePartitions();
-        int damaged = 7;
-        DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(damaged));
-        long root = rootOf(reader, key);
-        long start = reader.frameStart(root);
-        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
-        byte[] data = Files.readAllBytes(dataFile.toPath());
-        // A byte of the value of the partition, which reads correctly but fails the checksum of its frame.
-        int value = indexOf(data, value(damaged).getBytes(StandardCharsets.UTF_8), (int) start);
-        assertTrue(value >= start && value < root);
-        if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFileNow(dataFile);
-        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
-        {
-            file.seek(value + 10);
-            file.write(data[value + 10] ^ 0x01);
-        }
-
-        IScrubber.ScrubResult result = scrub(reader);
-        assertEquals(PARTITIONS - 1, result.goodPartitions);
-        assertEquals(1, result.badPartitions);
-        assertPartitions(damaged);
-    }
-
-    @Test
     public void testScrubSkipsOnlyPartitionsInDamagedChunk() throws Throwable
     {
-        testScrubSkipsOnlyPartitionsInDamagedChunk("LZ4Compressor", 1.0);
+        testScrubSkipsOnlyPartitionsInDamagedChunk("{'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}", 1.0);
         // The damaged data reads without an error if its checksum is not checked.
-        testScrubSkipsOnlyPartitionsInDamagedChunk("NoopCompressor", 0.0);
+        testScrubSkipsOnlyPartitionsInDamagedChunk("{'class': 'NoopCompressor', 'chunk_length_in_kb': 4}", 0.0);
+        testScrubSkipsOnlyPartitionsInDamagedChunk("{'enabled': false}", 0.0);
     }
 
-    private void testScrubSkipsOnlyPartitionsInDamagedChunk(String compressor, double crcCheckChance) throws Throwable
+    private void testScrubSkipsOnlyPartitionsInDamagedChunk(String compression, double crcCheckChance) throws Throwable
     {
         int chunkLength = 4096;
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND crc_check_chance = " + crcCheckChance +
-                    " AND compression = {'class': '" + compressor + "', 'chunk_length_in_kb': 4}");
+                    " AND compression = " + compression);
         disableCompaction();
         for (int pk = 0; pk < 100; pk++)
             execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, String.join("", Collections.nCopies(20, value(pk))));
@@ -297,14 +349,13 @@ public class TrieTableScrubberTest extends CQLTester
                 damaged.add(pk);
         }
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
-        CompressionMetadata.Chunk chunk = reader.getCompressionMetadata().chunkFor(chunkLength);
-        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
+        long position = chunkLength + chunkLength / 2;
+        if (reader.compression)
         {
-            file.seek(chunk.offset + chunk.length / 2);
-            int value = file.read();
-            file.seek(chunk.offset + chunk.length / 2);
-            file.write(value ^ 1);
+            CompressionMetadata.Chunk chunk = reader.getCompressionMetadata().chunkFor(chunkLength);
+            position = chunk.offset + chunk.length / 2;
         }
+        flipBit(dataFile, position);
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(dataFile);
 
@@ -315,28 +366,15 @@ public class TrieTableScrubberTest extends CQLTester
             assertEquals(damaged.contains(pk), execute("SELECT v FROM %s WHERE pk = ?", pk).isEmpty());
     }
 
-    @Test
-    public void testScrubSkipsOnlyFramesWithDamagedTrailers() throws Throwable
+    private static void flipBit(File file, long position) throws IOException
     {
-        TrieTableReader reader = writePartitions();
-        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
-        int[] damaged = { 3, 4, 11 };
-        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
+        try (RandomAccessFile raw = new RandomAccessFile(file.toJavaIOFile(), "rw"))
         {
-            for (int pk : damaged)
-            {
-                DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(pk));
-                file.seek(rootOf(reader, key));
-                file.write(new byte[TRAILER_SIZE]);
-            }
+            raw.seek(position);
+            int value = raw.read();
+            raw.seek(position);
+            raw.write(value ^ 1);
         }
-        if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFileNow(dataFile);
-
-        IScrubber.ScrubResult result = scrub(reader);
-        assertEquals(PARTITIONS - damaged.length, result.goodPartitions);
-        assertEquals(damaged.length, result.badPartitions);
-        assertPartitions(damaged);
     }
 
     @Test
@@ -351,9 +389,9 @@ public class TrieTableScrubberTest extends CQLTester
         try (DataOutputBuffer data = new DataOutputBuffer())
         {
             for (int i = 0; i < frames; i++)
-                data.write(i % 10 == 0 ? frame(i, new byte[100]) : withDamagedTrailer(frame(i, new byte[100])));
+                data.write(i % 10 < 2 ? frame(i, new byte[100]) : withDamagedTrailer(frame(i, new byte[100])));
             scanReads = 0;
-            assertEquals(frames / 10, scan(data.toByteArray(), 1000).size());
+            assertEquals(frames / 5, scan(data.toByteArray(), 1000).size());
             long blocks = data.getLength() / SCAN_BUFFER_SIZE;
             assertTrue(scanReads + " reads for " + blocks + " blocks", scanReads < 10 * blocks);
         }
@@ -366,8 +404,6 @@ public class TrieTableScrubberTest extends CQLTester
         byte[] last = frame(9, new byte[70]);
         byte[] inner = frame(5, new byte[20]);
         byte[] trailer = Arrays.copyOfRange(inner, inner.length - TRAILER_SIZE, inner.length);
-        byte[] damagedBody = frame(2, concat(new byte[30], inner, inner, new byte[30]));
-        damagedBody[12] ^= 1;
 
         List<byte[]> bodies = List.of(concat(new byte[3], inner, new byte[3]),
                                       concat(inner, inner),
@@ -378,7 +414,6 @@ public class TrieTableScrubberTest extends CQLTester
             assertScan(concat(first, frame, last), first, frame, last);
             // Also when the frame follows one that is damaged.
             assertScan(concat(withDamagedTrailer(first), frame, last), frame, last);
-            assertScan(concat(damagedBody, frame, last), frame, last);
         }
 
         // A valid trailer for the data before it, in a frame that goes on after it.
@@ -390,65 +425,12 @@ public class TrieTableScrubberTest extends CQLTester
         // A trailer that names the start of an earlier frame, or of a damaged one.
         for (byte[] earlier : new byte[][]{ first, withDamagedTrailer(first) })
         {
-            byte[] naming = frame(4, trailer(earlier.length + prefix.length, 0));
+            byte[] naming = frame(4, trailer(earlier.length + prefix.length));
             if (earlier == first)
                 assertScan(concat(earlier, prefix, naming, last), earlier, prefix, naming, last);
             else
                 assertScan(concat(earlier, prefix, naming, last), prefix, naming, last);
         }
-    }
-
-    @Test
-    public void testScanFindsFramesBeforeOneWithDamagedLength() throws Throwable
-    {
-        byte[] first = frame(1, new byte[50]);
-        int emptyLength = frame(2, new byte[0]).length;
-        byte[] second = frame(2, new byte[128 - emptyLength]);
-        assertEquals(128, second.length);
-        byte[] last = frame(9, new byte[70]);
-
-        for (byte[] body : new byte[][]{ new byte[20], concat(new byte[3], frame(5, new byte[1]), new byte[3]) })
-        {
-            // One bit of the length makes the trailer name the start of the frame before.
-            byte[] damaged = frame(3, body);
-            assertTrue(damaged.length < 128);
-            damaged[damaged.length - FrameTrailer.MAGIC_SIZE - 1] ^= (byte) 128;
-            assertScan(concat(first, second, damaged, last), first, second, last);
-            assertScan(concat(second, damaged), second);
-
-            // The start of the file, with several frames in between.
-            damaged = withLength(frame(3, body), first.length + second.length + damaged.length - TRAILER_SIZE);
-            assertScan(concat(first, second, damaged, last), first, second, last);
-        }
-
-        // No frame ends where the length leads.
-        for (long length : new long[]{ 7, 1L << 39 })
-            assertScan(concat(first, second, withLength(frame(3, new byte[20]), length), last), first, second, last);
-    }
-
-    @Test
-    public void testScanFindsFramesBeforeDamagedPartHoldingBytesLikeFrames() throws Throwable
-    {
-        byte[] first = frame(1, new byte[3 * SCAN_BUFFER_SIZE]);
-        byte[] second = frame(2, new byte[50]);
-        byte[] last = frame(9, new byte[70]);
-        // Each needs a checksum of nearly all of the file to find that it is not a frame.
-        byte[] three = framesFromStartWithWrongChecksum(first.length + second.length, 3);
-        assertScan(concat(first, second, three, new byte[10], last), first, second, last);
-
-        // The search is given up, but not what was found before it.
-        byte[] many = framesFromStartWithWrongChecksum(first.length + second.length, 10);
-        assertScan(concat(first, second, many, new byte[10], last), last);
-    }
-
-    /// Ends of frames that start at the start of the file, for the position `position` in the file.
-    private static byte[] framesFromStartWithWrongChecksum(int position, int count) throws IOException
-    {
-        byte[] end = frame(5, new byte[0]);
-        byte[] all = new byte[0];
-        for (int i = 0; i < count; i++)
-            all = concat(all, withLength(end, position + all.length));
-        return all;
     }
 
     @Test
@@ -484,12 +466,9 @@ public class TrieTableScrubberTest extends CQLTester
         for (int length : new int[]{ FrameTrailer.MAX_SHORT_LENGTH - 1, FrameTrailer.MAX_SHORT_LENGTH, FrameTrailer.MAX_SHORT_LENGTH + 1, 1 << 17 })
         {
             byte[] frame = frame(3, new byte[length - emptyLength]);
-            assertEquals(length + FrameTrailer.WITH_CHECKSUM.size(length), frame.length);
+            assertEquals(length + FrameTrailer.size(length), frame.length);
             assertScan(concat(first, frame, last), first, frame, last);
             assertScan(concat(frame, new byte[10], last), frame, last);
-            byte[] damaged = frame.clone();
-            damaged[100] ^= 1;
-            assertScan(concat(first, damaged, last), first, last);
         }
     }
 
@@ -498,44 +477,88 @@ public class TrieTableScrubberTest extends CQLTester
     {
         for (int length : new int[]{ 0, 1, 2, 3, 4, Long.BYTES, TRAILER_SIZE, TRAILER_SIZE + 1 })
             assertScan(new byte[length]);
-        assertScan(trailer(1, 0));
+        assertScan(trailer(1));
     }
 
     @Test
-    public void testScanFindsCompressedFrameBetweenDamagedChunks() throws Throwable
+    public void testScanFindsFrameBetweenDamagedChunks() throws Throwable
     {
         int chunkLength = 4096;
         // The trailer of the second frame is in the second chunk, or partly in the third.
         for (int inNextChunk = 0; inNextChunk < FrameTrailer.END_SIZE; inNextChunk++)
         {
-            byte[] first = compressedFrame(1, 1000, new byte[0]);
-            byte[] second = compressedFrame(2, 2 * chunkLength + inNextChunk - first.length, new byte[0]);
-            byte[] third = compressedFrame(3, 200, new byte[0]);
+            byte[] first = paddedFrame(1, 1000, new byte[0]);
+            byte[] second = paddedFrame(2, 2 * chunkLength + inNextChunk - first.length, new byte[0]);
+            byte[] third = paddedFrame(3, 200, new byte[0]);
             // Holds what looks like a frame that starts after something else than a frame.
-            byte[] fourth = compressedFrame(4, 2 * chunkLength - inNextChunk - third.length, concat(new byte[20], compressedFrame(5, 30, new byte[0])));
+            byte[] fourth = paddedFrame(4, 2 * chunkLength - inNextChunk - third.length, concat(new byte[20], paddedFrame(5, 30, new byte[0])));
             fourth[20 + 30 - FrameTrailer.MAGIC_SIZE - 1] -= 5;
-            byte[] fifth = compressedFrame(6, 300, new byte[0]);
+            byte[] fifth = paddedFrame(6, 300, new byte[0]);
             byte[] data = concat(first, second, third, fourth, fifth);
             assertEquals(4 * chunkLength + fifth.length, data.length);
 
-            List<TrieTableFrameScanner.Frame> frames = scanCompressed(data, chunkLength, 1, 3);
-            assertFrames(data, FrameTrailer.WITHOUT_CHECKSUM, frames, first, third, fifth);
+            assertFrames(data, scanCompressed(data, chunkLength, 1, 3), first, third, fifth);
+            assertFrames(data, scanUncompressed(data, chunkLength, 1, 3), first, third, fifth);
         }
     }
 
-    /// A frame of compressed data of the given length, whose body starts with `body`.
-    private static byte[] compressedFrame(int key, int length, byte[] body) throws IOException
+    @Test
+    public void testScanFindsAllFramesOutsideOfDamagedChunks() throws Throwable
     {
-        int trailerDifference = TRAILER_SIZE - FrameTrailer.END_SIZE;
-        int emptyLength = frame(key, new byte[0]).length - trailerDifference;
-        byte[] frame = frame(key, Arrays.copyOf(body, length - emptyLength));
-        byte[] checksummed = Arrays.copyOf(frame, frame.length - TRAILER_SIZE);
-        byte[] compressed = concat(checksummed, Arrays.copyOfRange(frame, frame.length - FrameTrailer.END_SIZE, frame.length));
-        assertEquals(length, compressed.length);
-        return compressed;
+        int chunkLength = 4096;
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        for (int run = 0; run < 100; run++)
+        {
+            try (DataOutputBuffer data = new DataOutputBuffer())
+            {
+                List<Long> ends = new ArrayList<>();
+                int frames = 1 + random.nextInt(60);
+                for (int i = 0; i < frames; i++)
+                {
+                    byte[] body = new byte[random.nextInt(random.nextInt(10) == 0 ? 3 * chunkLength : 800)];
+                    random.nextBytes(body);
+                    data.write(frame(i, body));
+                    ends.add((long) data.getLength());
+                }
+                int chunks = (data.getLength() + chunkLength - 1) / chunkLength;
+                Set<Integer> damaged = new HashSet<>();
+                for (int i = random.nextInt(3); i >= 0; i--)
+                    damaged.add(random.nextInt(chunks));
+
+                Set<Long> expected = new HashSet<>();
+                long start = 0;
+                for (long end : ends)
+                {
+                    if (!isDamaged(damaged, start, end, chunkLength))
+                        expected.add(start);
+                    start = end;
+                }
+                int[] damagedChunks = damaged.stream().mapToInt(i -> i).toArray();
+                List<TrieTableFrameScanner.Frame> found = random.nextBoolean() ? scanCompressed(data.toByteArray(), chunkLength, damagedChunks)
+                                                                               : scanUncompressed(data.toByteArray(), chunkLength, damagedChunks);
+                // The others can only be found by their ends.
+                for (TrieTableFrameScanner.Frame frame : found)
+                    assertTrue("Seed " + seed + ", run " + run, expected.remove(frame.start) || isDamaged(damaged, frame.start, frame.end, chunkLength));
+                assertTrue("Seed " + seed + ", run " + run, expected.isEmpty());
+            }
+        }
     }
 
-    /// The valid frames of a compressed file with the content `data`, whose given chunks are damaged.
+    private static boolean isDamaged(Set<Integer> damagedChunks, long start, long end, int chunkLength)
+    {
+        return damagedChunks.stream().anyMatch(chunk -> start < (chunk + 1L) * chunkLength && end > (long) chunk * chunkLength);
+    }
+
+    /// A frame of the given length, whose body starts with `body`.
+    private static byte[] paddedFrame(int key, int length, byte[] body) throws IOException
+    {
+        byte[] frame = frame(key, Arrays.copyOf(body, length - frame(key, new byte[0]).length));
+        assertEquals(length, frame.length);
+        return frame;
+    }
+
+    /// The frames in a compressed file with the content `data`, whose given chunks are damaged.
     private static List<TrieTableFrameScanner.Frame> scanCompressed(byte[] data, int chunkLength, int... damagedChunks) throws IOException
     {
         File file = FileUtils.createTempFile("frames", ".db");
@@ -549,17 +572,11 @@ public class TrieTableScrubberTest extends CQLTester
             writer.sync();
             try (CompressionMetadata metadata = writer.open(0))
             {
-                try (RandomAccessFile raw = new RandomAccessFile(file.toJavaIOFile(), "rw"))
+                for (int damaged : damagedChunks)
                 {
-                    for (int damaged : damagedChunks)
-                    {
-                        // The checksum of the chunk, so that only a reader that checks it finds the damage.
-                        CompressionMetadata.Chunk chunk = metadata.chunkFor((long) damaged * chunkLength);
-                        raw.seek(chunk.offset + chunk.length);
-                        int value = raw.read();
-                        raw.seek(chunk.offset + chunk.length);
-                        raw.write(value ^ 1);
-                    }
+                    // The checksum of the chunk, so that only a reader that checks it finds the damage.
+                    CompressionMetadata.Chunk chunk = metadata.chunkFor((long) damaged * chunkLength);
+                    flipBit(file, chunk.offset + chunk.length);
                 }
                 try (FileHandle handle = new FileHandle.Builder(file).withCompressionMetadata(metadata).withCrcCheckChance(() -> 0.0).complete())
                 {
@@ -574,56 +591,29 @@ public class TrieTableScrubberTest extends CQLTester
         }
     }
 
-    @Test
-    public void testScanFindsAllFramesBetweenDamagedOnes() throws Throwable
+    /// The frames in an uncompressed file with the content `data`, the given parts of which don't have the right checksum.
+    private static List<TrieTableFrameScanner.Frame> scanUncompressed(byte[] data, int chunkLength, int... damagedChunks) throws IOException
     {
-        long seed = System.nanoTime();
-        Random random = new Random(seed);
-        for (int run = 0; run < 200; run++)
+        File file = FileUtils.createTempFile("frames", ".db");
+        File checksums = FileUtils.createTempFile("frames", ".crc");
+        try (ChecksummedSequentialWriter writer = new ChecksummedSequentialWriter(file, checksums, chunkLength, null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT))
         {
-            List<byte[]> valid = new ArrayList<>();
-            try (DataOutputBuffer data = new DataOutputBuffer())
+            writer.write(data);
+            writer.finish();
+            for (int damaged : damagedChunks)
+                flipBit(checksums, Integer.BYTES * (damaged + 1L));
+            try (FileHandle handle = new FileHandle.Builder(file).bufferSize(4 * chunkLength)
+                                                                 .withCrcFile(new FileHandle.Builder(checksums))
+                                                                 .withCrcCheckChance(() -> 0.0)
+                                                                 .complete())
             {
-                int frames = 1 + random.nextInt(30);
-                Set<Long> starts = new HashSet<>();
-                boolean isAfterDamaged = false;
-                for (int i = 0; i < frames; i++)
-                {
-                    long start = data.getLength();
-                    starts.add(start);
-                    byte[] body = new byte[random.nextInt(random.nextInt(10) == 0 ? 3 * SCAN_BUFFER_SIZE : 200)];
-                    random.nextBytes(body);
-                    byte[] frame = frame(i, body);
-                    int damage = random.nextInt(8);
-                    if (damage == 0)
-                        frame = withDamagedTrailer(frame);
-                    else if (damage == 1)
-                        frame[random.nextInt(frame.length - FrameTrailer.END_SIZE)] ^= 1 << random.nextInt(8);
-                    else if (damage == 2)
-                        frame[frame.length - 1 - random.nextInt(FrameTrailer.MAGIC_SIZE)] ^= 1 << random.nextInt(8);
-                    else if (damage == 3)
-                    {
-                        frame[frame.length - FrameTrailer.END_SIZE + random.nextInt(FrameTrailer.END_SIZE - FrameTrailer.MAGIC_SIZE)] ^= 1 << random.nextInt(8);
-                        int length = ByteBuffer.wrap(frame).getShort(frame.length - FrameTrailer.END_SIZE) & 0xFFFF;
-                        // Nothing shows where the frame starts if the one before it is damaged as well, and then what is
-                        // between the start the trailer names and the end is one damaged part.
-                        if (isAfterDamaged && starts.contains(start + frame.length - TRAILER_SIZE - length))
-                            frame = withDamagedTrailer(frame);
-                    }
-                    else
-                        valid.add(frame);
-                    isAfterDamaged = damage <= 3;
-                    data.write(frame);
-                }
-                try
-                {
-                    assertScan(data.toByteArray(), valid.toArray(new byte[0][]));
-                }
-                catch (AssertionError e)
-                {
-                    throw new AssertionError("Seed " + seed + ", run " + run, e);
-                }
+                return scan(handle, data.length, 2);
             }
+        }
+        finally
+        {
+            file.tryDelete();
+            checksums.tryDelete();
         }
     }
 
@@ -650,9 +640,7 @@ public class TrieTableScrubberTest extends CQLTester
                 root.addLeaf(new byte[0], 0, content.asNewBuffer());
                 root.finish();
             }
-            CRC32C crc = new CRC32C();
-            crc.update(out.getData(), 0, out.getLength());
-            out.write(trailer(out.getLength(), (int) crc.getValue()));
+            out.write(trailer(out.getLength()));
             return out.toByteArray();
         }
     }
@@ -664,18 +652,11 @@ public class TrieTableScrubberTest extends CQLTester
         return damaged;
     }
 
-    /// The frame with another length in its trailer.
-    private static byte[] withLength(byte[] frame, long length) throws IOException
-    {
-        byte[] trailer = trailer(length, 0);
-        return concat(Arrays.copyOf(frame, frame.length - FrameTrailer.END_SIZE), Arrays.copyOfRange(trailer, Integer.BYTES, trailer.length));
-    }
-
-    private static byte[] trailer(long length, int checksum) throws IOException
+    private static byte[] trailer(long length) throws IOException
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            FrameTrailer.WITH_CHECKSUM.write(out, length, checksum);
+            FrameTrailer.write(out, length);
             return out.toByteArray();
         }
     }
@@ -694,17 +675,17 @@ public class TrieTableScrubberTest extends CQLTester
     private static void assertScan(byte[] data, byte[]... expected) throws IOException
     {
         for (int batchSize : new int[]{ 1, 2, 3, 1000 })
-            assertFrames(data, FrameTrailer.WITH_CHECKSUM, scan(data, batchSize), expected);
+            assertFrames(data, scan(data, batchSize), expected);
     }
 
-    private static void assertFrames(byte[] data, FrameTrailer trailer, List<TrieTableFrameScanner.Frame> frames, byte[]... expected)
+    private static void assertFrames(byte[] data, List<TrieTableFrameScanner.Frame> frames, byte[]... expected)
     {
         assertEquals(expected.length, frames.size());
         for (int i = 0; i < expected.length; i++)
         {
             TrieTableFrameScanner.Frame frame = frames.get(i);
             assertArrayEquals(expected[i], Arrays.copyOfRange(data, (int) frame.start, (int) frame.end));
-            assertEquals(trailer.rootOf(frame.start, frame.end), frame.root);
+            assertEquals(FrameTrailer.rootOf(frame.start, frame.end), frame.root);
         }
     }
 
@@ -845,19 +826,11 @@ public class TrieTableScrubberTest extends CQLTester
         TrieTableReader original = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
         Descriptor descriptor = original.descriptor;
         TrieTableFooter footer = TrieTableFooter.read(original.partitionsFileHandle());
-        assertTrue(footer.samplesLength > 0);
         dropWithoutDeleting(cfs, original);
 
-        // Corrupt the samples region while leaving the footer itself intact so openNoValidation records
-        // unreadableIndexCause() and quick offline verify must reject it rather than passing on the valid footer.
+        // openNoValidation opens an sstable with a footer that cannot be read, which quick offline verify must reject.
         File partitionsFile = descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX);
-        try (RandomAccessFile raf = new RandomAccessFile(partitionsFile.toJavaIOFile(), "rw"))
-        {
-            raf.seek(footer.samplesOffset);
-            int b = raf.read();
-            raf.seek(footer.samplesOffset);
-            raf.write(b ^ 0xFF);
-        }
+        flipBit(partitionsFile, footer.metadataOffset);
 
         TrieTableReader opened = (TrieTableReader) SSTableReader.openNoValidation(descriptor, descriptor.discoverComponents(), cfs);
         try

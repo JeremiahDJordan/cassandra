@@ -189,6 +189,12 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
     }
 
     @Override
+    public RebuffererFactory verifyingSmallestChunks()
+    {
+        return source.verifyingSmallestChunks();
+    }
+
+    @Override
     public RebuffererFactory withoutChecksums()
     {
         return source.withoutChecksums();

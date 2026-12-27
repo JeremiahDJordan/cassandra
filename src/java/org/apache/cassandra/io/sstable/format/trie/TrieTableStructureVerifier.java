@@ -34,18 +34,21 @@ import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
-import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.IFilter;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS;
 
@@ -73,9 +76,7 @@ public final class TrieTableStructureVerifier
             return;
         try
         {
-            TrieTableStructureVerifier verifier = new TrieTableStructureVerifier((TrieTableReader) sstable);
-            verifier.verifyIndexAndFrames();
-            verifier.verifyPartitions();
+            new TrieTableStructureVerifier((TrieTableReader) sstable).verify(true);
         }
         catch (IOException | RuntimeException | AssertionError e)
         {
@@ -85,47 +86,10 @@ public final class TrieTableStructureVerifier
         }
     }
 
-    /// The position in `Data.db` that the current check has reached.
+    /// The position in `Data.db` that the check has reached.
     long progressBytes()
     {
         return progressBytes;
-    }
-
-    /// Checks the whole structure of the partitions, and reads and validates all their content.
-    void verifyPartitions() throws IOException
-    {
-        TableMetadata metadata = sstable.storedMetadata();
-        StatsMetadata stats = sstable.getSSTableMetadata();
-        FrameTrailer trailer = FrameTrailer.of(sstable.dataFileHandle());
-        try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
-             RandomAccessReader trailers = scan.data().createReader();
-             TrieTablePartitions partitions = scan.partitions(null))
-        {
-            while (partitions.advance())
-            {
-                long root = partitions.root();
-                trailers.seek(root);
-                sstable.validatePartition(scan.data(), trailer.readStart(trailers, root), root, stats);
-                TrieBackedPartition partition = sstable.wrapPartitionTrie(partitions.key(), partitions.partitionData(), partitions.trie(), metadata);
-                try (UnfilteredRowIterator rows = UnfilteredRowIterators.withValidation(partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false),
-                                                                                        sstable.descriptor.fileFor(TrieTableFormat.Components.DATA)))
-                {
-                    if (!rows.partitionLevelDeletion().validate())
-                        throw corrupt("Invalid partition deletion in " + partitions.key());
-                    validateRow(rows.staticRow());
-                    while (rows.hasNext())
-                    {
-                        Unfiltered unfiltered = rows.next();
-                        checkIsCovered(unfiltered.clustering(), stats.coveredClustering, metadata.comparator);
-                        if (unfiltered.isRow())
-                            validateRow((Row) unfiltered);
-                        else
-                            validateRangeTombstoneMarker((RangeTombstoneMarker) unfiltered);
-                    }
-                }
-                progressBytes = root;
-            }
-        }
     }
 
     /// Checks that `clustering` is in `covered`, by which reads leave out sstables.
@@ -138,8 +102,12 @@ public final class TrieTableStructureVerifier
     /// Walks the whole index, whatever the first and last keys of the sstable say, and checks that its partitions are
     /// framed in `Data.db` in order, each undamaged and found by its key, that the frames take up the whole
     /// file, and that the number of partitions, the first and last keys and the Bloom filter agree with the index.
-    void verifyIndexAndFrames() throws IOException
+    ///
+    /// @param checksPartitions whether to also check the whole structure of the partitions, and to read and validate all their
+    ///                         content
+    void verify(boolean checksPartitions) throws IOException
     {
+        TableMetadata metadata = sstable.storedMetadata();
         TrieTableFooter footer = TrieTableFooter.read(sstable.partitionsFileHandle());
         StatsMetadata stats = sstable.getSSTableMetadata();
         IFilter filter = sstable.descriptor.fileFor(TrieTableFormat.Components.FILTER).exists() ? FilterComponent.load(sstable.descriptor) : null;
@@ -149,13 +117,15 @@ public final class TrieTableStructureVerifier
             long count = 0;
             DecoratedKey first = null;
             DecoratedKey last = null;
-            try (TrieTableReader.Scan scan = sstable.openScan();
+            try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
                  CloseableIterator<TrieTablePartitionIndex.Entry> entries = scan.indexTrie().valueIterator(Direction.FORWARD))
             {
+                if (!scan.isVerifying())
+                    throw corrupt("There are no checksums to check the data with, as " + TrieTableFormat.Components.CRC.name + " is missing or too short");
                 while (entries.hasNext())
                 {
                     long root = entries.next().root;
-                    long start = sstable.verifyFrame(root);
+                    long start = TrieTableReader.verifyFrame(scan.data(), root);
                     DecoratedKey key = sstable.decorateKey(TrieTableReader.partitionKeyAt(scan.data(), root));
                     if (start != end)
                         throw corrupt("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end);
@@ -165,6 +135,8 @@ public final class TrieTableStructureVerifier
                         throw corrupt("TrieTable partition " + key + " is not indexed by its key");
                     if (filter != null && !filter.isPresent(key))
                         throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
+                    if (checksPartitions)
+                        verifyPartition(scan.data(), key, start, root, metadata, stats);
                     end = sstable.frameEnd(start, root);
                     progressBytes = end;
                     if (count++ == 0)
@@ -185,6 +157,29 @@ public final class TrieTableStructureVerifier
         {
             if (filter != null)
                 filter.close();
+        }
+    }
+
+    private void verifyPartition(ChunkWindow data, DecoratedKey key, long start, long root, TableMetadata metadata, StatsMetadata stats) throws IOException
+    {
+        sstable.validatePartition(data, start, root, stats);
+        DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(data, root);
+        TrieBackedPartition partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
+        try (UnfilteredRowIterator rows = UnfilteredRowIterators.withValidation(partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false),
+                                                                                sstable.descriptor.fileFor(TrieTableFormat.Components.DATA)))
+        {
+            if (!rows.partitionLevelDeletion().validate())
+                throw corrupt("Invalid partition deletion in " + key);
+            validateRow(rows.staticRow());
+            while (rows.hasNext())
+            {
+                Unfiltered unfiltered = rows.next();
+                checkIsCovered(unfiltered.clustering(), stats.coveredClustering, metadata.comparator);
+                if (unfiltered.isRow())
+                    validateRow((Row) unfiltered);
+                else
+                    validateRangeTombstoneMarker((RangeTombstoneMarker) unfiltered);
+            }
         }
     }
 

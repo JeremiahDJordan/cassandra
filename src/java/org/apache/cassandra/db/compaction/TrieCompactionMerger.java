@@ -29,6 +29,9 @@ import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
@@ -92,6 +95,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 /// - Dropping empty post-purge partitions and invalidating row cache via `realm.invalidateCachedPartition(dk)`
 public final class TrieCompactionMerger implements AutoCloseable
 {
+    private static final Logger logger = LoggerFactory.getLogger(TrieCompactionMerger.class);
+
     private static final DeletionAwareTrie.CollectionMergeResolver<Object, TrieTombstoneMarker> MERGE_RESOLVER =
         new DeletionAwareTrie.CollectionMergeResolver<>()
         {
@@ -338,12 +343,13 @@ public final class TrieCompactionMerger implements AutoCloseable
     }
 
     /// Copies the partition of a single input as it is when it has nothing that compaction could change: no deletions or
-    /// tombstone cells, and nothing that has expired.
+    /// tombstone cells, and nothing that has expired. Without checksums it is read, which finds some of the damage.
     private boolean copyAsIs(SourceReader source, TrieTableWriter writer)
     {
         TrieTablePartitionData partitionData = source.currentData;
         if (partitionData.liveSummary == null
             || !partitionData.liveSummary.isAllLiveAt(nowInSec)
+            || !source.scan.isVerifying()
             || !writer.canCopyPartitionsOf(source.sstable))
             return false;
         writer.copyPartition(source.currentKey, source.scan, source.currentRoot, source.partitions.rootChildrenEnd(), source.partitions.trie(), partitionData);
@@ -1795,6 +1801,8 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             this.sstable = sstable;
             this.scan = sstable.openVerifyingScan();
+            if (!scan.isVerifying())
+                logger.warn("Damaged values of {} can be kept, as its checksums are missing or incomplete", sstable.getFilename());
             try
             {
                 this.partitions = scan.partitions(tokenRange != null ? Range.makeRowRange(tokenRange) : null);

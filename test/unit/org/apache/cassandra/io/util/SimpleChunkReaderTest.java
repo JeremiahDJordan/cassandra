@@ -131,6 +131,65 @@ public class SimpleChunkReaderTest
         }
     }
 
+    @Test
+    public void testVerifyingReadersOfDamagedData() throws IOException
+    {
+        write(4 * KIB);
+        int damaged = 21 * KIB;
+        byte[] damagedData = data.clone();
+        damagedData[damaged] ^= 1;
+        Files.write(dataFile.toPath(), damagedData);
+        crcCheckChance = 0.0;
+        for (boolean mmapped : new boolean[]{ false, true })
+        {
+            try (FileHandle handle = builder(16 * KIB, SliceDescriptor.NONE).mmapped(mmapped).complete())
+            {
+                assertDamagedPart(handle.rebuffererFactory().verifying(), 16 * KIB, 32 * KIB, LENGTH);
+                assertDamagedPart(handle.rebuffererFactory().verifyingSmallestChunks(), 20 * KIB, 24 * KIB, LENGTH);
+            }
+        }
+    }
+
+    /** The chunks that are left are checked, and the last one is damaged if it is not whole. */
+    @Test
+    public void testVerifyingReadersOfTruncatedData() throws IOException
+    {
+        write(4 * KIB);
+        for (int length : new int[]{ 160 * KIB, 150 * KIB + 100 })
+        {
+            Files.write(dataFile.toPath(), Arrays.copyOf(data, length));
+            assertReads(4 * KIB, SliceDescriptor.NONE, false, length);
+            for (boolean mmapped : new boolean[]{ false, true })
+            {
+                try (FileHandle handle = builder(16 * KIB, SliceDescriptor.NONE).mmapped(mmapped).complete())
+                {
+                    assertDamagedPart(handle.rebuffererFactory().verifyingSmallestChunks(), length & -(4 * KIB), length, length);
+                }
+            }
+        }
+    }
+
+    /** Checks that all but the data from {@code start} to {@code end} can be read. */
+    private static void assertDamagedPart(RebuffererFactory factory, int start, int end, int length)
+    {
+        Rebufferer reader = factory.instantiateRebufferer(false);
+        try
+        {
+            for (int position = 0; position < length; position += KIB)
+            {
+                int current = position;
+                if (position >= start && position < end)
+                    assertThrows(CorruptSSTableException.class, () -> reader.rebuffer(current));
+                else
+                    assertTrue(reader.rebuffer(position).isCrcVerified());
+            }
+        }
+        finally
+        {
+            reader.closeReader();
+        }
+    }
+
     private void write(int crcChunkSize) throws IOException
     {
         new Random(1).nextBytes(data);
@@ -143,27 +202,36 @@ public class SimpleChunkReaderTest
 
     private FileHandle open(int readSize, SliceDescriptor slice)
     {
+        return builder(readSize, slice).complete();
+    }
+
+    private FileHandle.Builder builder(int readSize, SliceDescriptor slice)
+    {
         return new FileHandle.Builder(dataFile).bufferSize(readSize)
                                                .slice(slice)
-                                               .withCrcFile(crcFile)
-                                               .withCrcCheckChance(() -> crcCheckChance)
-                                               .complete();
+                                               .withCrcFile(new FileHandle.Builder(crcFile))
+                                               .withCrcCheckChance(() -> crcCheckChance);
     }
 
     /** Reads all of the file or slice, whose data must be right and verified or not as given. */
     private void assertReads(int readSize, SliceDescriptor slice, boolean isVerified)
+    {
+        assertReads(readSize, slice, isVerified, LENGTH);
+    }
+
+    private void assertReads(int readSize, SliceDescriptor slice, boolean isVerified, int fileLength)
     {
         try (FileHandle handle = open(readSize, slice))
         {
             Rebufferer reader = handle.instantiateRebufferer(null, ReadPattern.RANDOM);
             try
             {
-                for (long position = slice.sliceStart; position < slice.dataEndOr(LENGTH); position += readSize)
+                for (long position = slice.sliceStart; position < slice.dataEndOr(fileLength); position += readSize)
                 {
                     Rebufferer.BufferHolder holder = reader.rebuffer(position);
                     assertEquals(isVerified, holder.isCrcVerified());
                     assertEquals(position, holder.offset());
-                    int length = (int) Math.min(readSize, LENGTH - position);
+                    int length = (int) Math.min(readSize, fileLength - position);
                     assertEquals(ByteBuffer.wrap(data, (int) position, length), holder.buffer());
                 }
             }

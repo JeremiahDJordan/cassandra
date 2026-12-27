@@ -29,7 +29,6 @@ import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -59,8 +58,8 @@ import org.apache.cassandra.db.rows.ColumnsByIndex;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
-import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -109,6 +108,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.DataPosition;
@@ -117,6 +117,7 @@ import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -166,8 +167,6 @@ public class TrieTableWriter extends SSTableWriter
     private final TableMetadata writeMetadata;
     private final boolean isInternalKeyspace;
     private final SequentialWriter dataWriter;
-    private final TrieTableOutput dataOut;
-    private final FrameTrailer frameTrailer;
     private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
     private final SequentialWriter partitionsWriter;
     /// The metadata [#partitionsFileBuilder] opens `Partitions.db` with if it is encrypted.
@@ -212,8 +211,6 @@ public class TrieTableWriter extends SSTableWriter
     /// The rows of the partition being appended, for the observers. Null if there are none or the partition is too large.
     @Nullable
     private List<Row> activeObserverRows;
-    /// For [#copyPartition].
-    private byte[] copyBuffer = new byte[0];
     /// The partitions written by a trie compaction whose rows the observers have not been given yet.
     private final List<WrittenPartition> unobservedPartitions = new ArrayList<>();
 
@@ -290,14 +287,12 @@ public class TrieTableWriter extends SSTableWriter
                                                                                           descriptor,
                                                                                           pe);
             bf = FilterFactory.getFilterForWrite(Math.max(1L, keyCount), writeMetadata.params.bloomFilterFpChance, opType);
-            pi = new TrieTablePartitionIndex.Writer(pw, writeMetadata.params.minIndexInterval);
+            pi = new TrieTablePartitionIndex.Writer(pw);
             this.dataWriter = dw;
             this.partitionsWriter = pw;
             this.partitionsEncryption = pe;
             this.bloomFilter = bf;
             this.partitionIndex = pi;
-            this.frameTrailer = FrameTrailer.of(dw instanceof CompressedSequentialWriter);
-            this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, frameTrailer.hasChecksum);
             this.contentSerDe = new TrieTableSerDe.ContentSerDe(header);
             OnDiskTrieWriter.DataSerializer<Object> contentSerializer = new OnDiskTrieWriter.DataSerializer<>()
             {
@@ -327,9 +322,9 @@ public class TrieTableWriter extends SSTableWriter
             };
             this.markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
             OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer = OnDiskTrieWriter.DataSerializer.compact((out, marker) -> partitionMarkerSerDe.serialize(out, marker));
-            this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerializer, dataOut, OnDiskNodeWriter.Type.IMMEDIATE,
+            this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerializer, dw, OnDiskNodeWriter.Type.IMMEDIATE,
                                                                    (content, path, length) -> length == 0 ? flushedPartitionData : content);
-            partWriter = new TrieTablePartitionWriter(dataOut, contentSerializer, markerSerializer, liveSummary, writeMetadata, columnsByIndex());
+            partWriter = new TrieTablePartitionWriter(dw, contentSerializer, markerSerializer, liveSummary, writeMetadata, columnsByIndex());
             this.partitionWriter = partWriter;
             dw.setPostFlushListener(position -> {
                 dataFlushedTo = position;
@@ -529,7 +524,6 @@ public class TrieTableWriter extends SSTableWriter
     private long beginFrame()
     {
         long start = dataWriter.position();
-        dataOut.resetChecksum();
         liveStats.start();
         liveSummary.start();
         return start;
@@ -539,7 +533,7 @@ public class TrieTableWriter extends SSTableWriter
     /// partition to the index and statistics.
     private void endFrame(DecoratedKey key, long frameStart, long root, TrieTablePartitionData partitionData) throws IOException
     {
-        frameTrailer.write(dataWriter, root - frameStart, dataOut.checksum());
+        FrameTrailer.write(dataWriter, root - frameStart);
         addPartition(key, frameStart, root, partitionData);
     }
 
@@ -559,7 +553,7 @@ public class TrieTableWriter extends SSTableWriter
         metadataCollector.addCellPerPartitionCount();
         bloomFilter.add(key);
 
-        partitionIndex.add(key, root, frameStart);
+        partitionIndex.add(key, root);
         dataLength = frameEnd;
         if (first == null)
             first = key;
@@ -1212,8 +1206,8 @@ public class TrieTableWriter extends SSTableWriter
 
     /// Copies what is below the root of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot` and has
     /// its children at `sourceChildrenEnd`, and writes a new root, whose stats are encoded against those of this sstable. The
-    /// sstable must pass [#canCopyPartitionsOf], and the partition must have a [LiveSummary] and nothing to purge. The
-    /// frame is checked as it is copied, for which the scan must be a [verifying][TrieTableReader#openVerifyingScan] one.
+    /// sstable must pass [#canCopyPartitionsOf], and the partition must have a [LiveSummary] and nothing to purge. What
+    /// is copied is checked, for which the scan must be a [verifying][TrieTableReader#openVerifyingScan] one.
     public void copyPartition(DecoratedKey key, TrieTableReader.Scan scan, long sourceRoot, long sourceChildrenEnd,
                               DeletionAwareTrie<Object, TrieTombstoneMarker> sourcePartition, TrieTablePartitionData partitionData)
     {
@@ -1225,33 +1219,16 @@ public class TrieTableWriter extends SSTableWriter
             throw source.corrupt(new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + sourceRoot),
                                                              source.dataFileHandle().path()));
         long frameStart = beginFrame();
-        FrameTrailer sourceTrailer = FrameTrailer.of(source.dataFileHandle());
-        CRC32C checksum = sourceTrailer.hasChecksum ? new CRC32C() : null;
-        try (FileDataInput in = scan.data().createReader())
+        ChunkWindow data = scan.data();
+        try (FileDataInput in = data.createReader())
         {
             collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary, partitionData.encodingStats);
             in.seek(sourceRoot);
-            long sourceStart = sourceTrailer.readStart(in, sourceRoot);
-            long frameLength = sourceRoot - sourceStart;
-            long branchLength = sourceChildrenEnd - sourceStart;
-            if (branchLength <= 0 || branchLength >= frameLength)
+            long sourceStart = FrameTrailer.readStart(in, sourceRoot);
+            if (sourceChildrenEnd <= sourceStart || sourceChildrenEnd >= sourceRoot)
                 throw new IOException("Invalid TrieTable partition frame trailer at " + sourceRoot);
-            in.seek(sourceStart);
-            int bufferLength = (int) Math.min(frameLength, 1 << 16);
-            if (copyBuffer.length < bufferLength)
-                copyBuffer = new byte[Math.min(bufferLength * 2, 1 << 16)];
-            byte[] buffer = copyBuffer;
-            for (long copied = 0; copied < frameLength; )
-            {
-                int chunk = (int) Math.min(frameLength - copied, bufferLength);
-                in.readFully(buffer, 0, chunk);
-                if (checksum != null)
-                    checksum.update(buffer, 0, chunk);
-                if (copied < branchLength)
-                    writeCopied(buffer, (int) Math.min(chunk, branchLength - copied));
-                copied += chunk;
-            }
-            sourceTrailer.check(in, sourceStart, sourceRoot, checksum);
+            for (long position = sourceStart; position < sourceChildrenEnd; )
+                position += copyChunk(data, position, sourceChildrenEnd);
         }
         catch (IOException | CorruptSSTableException e)
         {
@@ -1310,15 +1287,26 @@ public class TrieTableWriter extends SSTableWriter
         throw new IllegalStateException("No row in a partition with a summary");
     }
 
-    private void writeCopied(byte[] buffer, int length)
+    /// Writes the data from `position` on that is in one chunk, up to `end`, and returns the length of it.
+    private int copyChunk(ChunkWindow data, long position, long end)
     {
+        Rebufferer.BufferHolder chunk = data.rebuffer(position);
         try
         {
-            dataOut.write(buffer, 0, length);
+            ByteBuffer buffer = chunk.buffer();
+            buffer.position((int) (position - chunk.offset()));
+            buffer.limit((int) Math.min(buffer.limit(), end - chunk.offset()));
+            int length = buffer.remaining();
+            dataWriter.write(buffer);
+            return length;
         }
         catch (IOException e)
         {
             throw new FSWriteError(e, getFilename());
+        }
+        finally
+        {
+            chunk.release();
         }
     }
 
@@ -1806,10 +1794,9 @@ public class TrieTableWriter extends SSTableWriter
         final long dataLength;
         final long partitionCount;
         final DecoratedKey last;
-        final TrieTablePartitionIndex.Samples samples;
 
         EarlyOpen(Consumer<SSTableReader> callWhenReady, long root, ByteBuffer partitionsTail, long partitionsCutoff,
-                  long dataLength, long partitionCount, DecoratedKey last, TrieTablePartitionIndex.Samples samples)
+                  long dataLength, long partitionCount, DecoratedKey last)
         {
             this.callWhenReady = callWhenReady;
             this.root = root;
@@ -1818,7 +1805,6 @@ public class TrieTableWriter extends SSTableWriter
             this.dataLength = dataLength;
             this.partitionCount = partitionCount;
             this.last = last;
-            this.samples = samples;
         }
     }
 
@@ -1841,8 +1827,7 @@ public class TrieTableWriter extends SSTableWriter
                                              partitionIndex.flushedPosition(),
                                              dataLength,
                                              count,
-                                             last,
-                                             partitionIndex.samplesSoFar());
+                                             last);
             lastEarlyOpenCount = count;
         }
         catch (IOException e)
@@ -1868,7 +1853,7 @@ public class TrieTableWriter extends SSTableWriter
                                                 .build();
         // Data.db is opened up to where it is flushed rather than where the last partition ends: compressed, that is
         // the end of a chunk, which a reader then never caches cut at its length.
-        SSTableReader reader = openReader(OpenReason.EARLY, dataFlushedTo, footer, open.samples, open.partitionsTail, open.partitionsCutoff, first, open.last);
+        SSTableReader reader = openReader(OpenReason.EARLY, dataFlushedTo, footer, open.partitionsTail, open.partitionsCutoff, first, open.last);
         open.callWhenReady.accept(reader);
     }
 
@@ -1923,14 +1908,12 @@ public class TrieTableWriter extends SSTableWriter
             maxDataAge = Clock.Global.currentTimeMillis();
 
         finishFilesIfNeeded();
-        TrieTablePartitionIndex.Samples samples = partitionIndex.samplesSoFar();
-        return openReader(openReason, NO_LENGTH_OVERRIDE, writtenFooter, samples, null, 0, first, last);
+        return openReader(openReason, NO_LENGTH_OVERRIDE, writtenFooter, null, 0, first, last);
     }
 
     private SSTableReader openReader(OpenReason openReason,
                                      long dataLengthOverride,
                                      TrieTableFooter footer,
-                                     TrieTablePartitionIndex.Samples samples,
                                      @Nullable ByteBuffer partitionsTail,
                                      long partitionsCutoff,
                                      DecoratedKey firstKey,
@@ -1949,7 +1932,6 @@ public class TrieTableWriter extends SSTableWriter
                                               .setSerializationHeader(header)
                                               .setOpenReason(openReason)
                                               .setFooter(footer)
-                                              .setSamples(samples)
                                               .setPartitionsTail(partitionsTail, partitionsCutoff);
             Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
             StatsMetadata statsMetadata = (StatsMetadata) finalMetadata.get(MetadataType.STATS);
@@ -2028,7 +2010,7 @@ public class TrieTableWriter extends SSTableWriter
             if (compressionMetadata != null)
                 b.withCompressionMetadata(compressionMetadata);
             else
-                b.withCrcFile(DataComponent.completeCrcFile(dataWriter));
+                b.withCrcFile(DataComponent.completeCrcFile(descriptor, dataWriter, chunkCache));
             dataFile = b.complete();
         }
         finally
