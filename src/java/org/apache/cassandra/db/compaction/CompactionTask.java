@@ -1126,8 +1126,8 @@ public class CompactionTask extends AbstractCompactionTask
             gcBeforeSeconds = node.commandStores().mapReduceUnsafe(selector, (ignore, commandStore) -> ((AccordCommandStore)commandStore).safeGetRedundantBefore().foldl(ranges, (bs, v) -> bs.maxBound(LOCALLY_APPLIED).hlc(), Long.MAX_VALUE), Math::min, gcBeforeSeconds);
             if (gcBeforeSeconds == Long.MAX_VALUE)
                 gcBeforeSeconds = NO_GC;
-            else
-                gcBeforeSeconds = TimeUnit.MICROSECONDS.toSeconds(gcBeforeSeconds);
+            else // a replica can lack writes that didn't go through Accord, such as those from before the table was migrated
+                gcBeforeSeconds = Math.min(TimeUnit.MICROSECONDS.toSeconds(gcBeforeSeconds), nowInSecondsSupplier.getAsLong() - metadata.params.gcGraceSeconds);
         }
         return getCompactionController(toCompact, gcBeforeSeconds);
     }
