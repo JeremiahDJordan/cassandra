@@ -487,7 +487,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  ICoordinator coordinator = outOfSyncInstance.coordinator();
                  int startMigrationRejectCount = getAccordReadMigrationRejects(3);
                  int startRetryCount = getReadRetryOnDifferentSystemCount(outOfSyncInstance);
-                 int startRejectedCount = getReadsRejectedOnWrongSystemCount();
+                 int startRejectedCount = getReadsRejectedOnWrongSystemCount(1, 2);
                  logger.info("Executing reads " + readCQL + " expect retry " + expectRetry);
                  List<Future<SimpleQueryResult>> results = readCQL.stream()
                                                                   .map(read -> coordinator.asyncExecuteWithResult(read, ALL))
@@ -510,7 +510,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  }
 
                  if (!migrateAwayFromAccord && expectRetry)
-                     spinAssertEquals(readCQL.size() * 2, 10, () -> getReadsRejectedOnWrongSystemCount() - startRejectedCount);
+                     spinAssertEquals(readCQL.size() * 2, 10, () -> getReadsRejectedOnWrongSystemCount(1, 2) - startRejectedCount);
 
                  // Accord can't finish the transaction without unpausing
                  if (expectRetry || migrateAwayFromAccord)
@@ -551,7 +551,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                  }
 
                  int endRetryCount = getReadRetryOnDifferentSystemCount(outOfSyncInstance);
-                 int endRejectedCount = getReadsRejectedOnWrongSystemCount();
+                 int endRejectedCount = getReadsRejectedOnWrongSystemCount(1, 2);
                  int endMigrationRejects = getAccordReadMigrationRejects(3);
                  if (expectRetry)
                  {
@@ -563,7 +563,8 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                      else
                      {
                          assertEquals(1 * readCQL.size(), endRetryCount - startRetryCount);
-                         // Expect only two nodes to reject since they enacted the new epoch
+                         // Expect only two nodes to reject since they enacted the new epoch. The local reads of the third one
+                         // aren't counted, as it rejects those that it starts after it has enacted the epoch too.
                          assertEquals(2 * readCQL.size(), endRejectedCount - startRejectedCount);
                      }
                  }
