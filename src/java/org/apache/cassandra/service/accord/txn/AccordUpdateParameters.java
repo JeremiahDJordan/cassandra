@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.RowUpdateBuilder;
+import org.apache.cassandra.cql3.terms.Lists;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.partitions.Partition;
@@ -53,17 +54,35 @@ public class AccordUpdateParameters
 
     static class AccordUpdateBuilder extends RowUpdateBuilder implements FunctionContext.PartialFunctionContext
     {
+        // not the timestamp of the statement, as an element would be in the wrong place of the list then
+        private final long executeAtMicros;
+        // a batch can add elements to the same list more than once, so each statement has its own numbers
         private long timeUuidNanos;
+        private long prependTimeUuidNanos;
 
-        public AccordUpdateBuilder(TableMetadata metadata, ClientState clientState, QueryOptions options, long timestamp, long nowInSec, int ttl, Map<DecoratedKey, Partition> prefetchedRows) throws InvalidRequestException
+        public AccordUpdateBuilder(long executeAtMicros, int statementIndex, TableMetadata metadata, ClientState clientState, QueryOptions options, long timestamp, long nowInSec, int ttl, Map<DecoratedKey, Partition> prefetchedRows) throws InvalidRequestException
         {
             super(metadata, clientState, options, timestamp, nowInSec, ttl, prefetchedRows);
+            this.executeAtMicros = executeAtMicros;
+            this.timeUuidNanos = (long) statementIndex << 32;
+            this.prependTimeUuidNanos = -timeUuidNanos;
         }
 
         @Override
         public byte[] nextTimeUUIDAsBytes()
         {
-            return TimeUUID.toBytes(Ballot.unixMicrosToMsb(timestamp), TimeUUIDType.signedBytesToNativeLong(timeUuidNanos++));
+            return TimeUUID.toBytes(Ballot.unixMicrosToMsb(executeAtMicros), TimeUUIDType.signedBytesToNativeLong(timeUuidNanos++));
+        }
+
+        // each node that executes the transaction has to give the elements the same UUIDs
+        @Override
+        public byte[][] prependTimeUUIDsAsBytes(int count)
+        {
+            long msb = Ballot.unixMicrosToMsb(Lists.Prepender.prependMicros(executeAtMicros));
+            byte[][] uuids = new byte[count][];
+            for (int i = count - 1; i >= 0; i--)
+                uuids[i] = TimeUUID.toBytes(msb, TimeUUIDType.signedBytesToNativeLong(--prependTimeUuidNanos));
+            return uuids;
         }
 
         public long nowMicros()
@@ -88,7 +107,9 @@ public class AccordUpdateParameters
         // For the time being, guardrails are disabled for Accord queries.
         ClientState disabledGuardrails = null;
 
-        return new AccordUpdateBuilder(metadata,
+        return new AccordUpdateBuilder(timestamp,
+                                       rowIndex,
+                                       metadata,
                                        disabledGuardrails,
                                        options,
                                        overrideTimestamp == TxnWrite.NO_TIMESTAMP ? timestamp : overrideTimestamp,
