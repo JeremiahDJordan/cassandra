@@ -1179,6 +1179,10 @@ public class Verifier
             logger.error("Unexpected error:", t);
             onFailure.run();
         }
+        finally
+        {
+            events.stopReading();
+        }
     }
 
     private MessageState get(SimpleMessageEvent onEvent)
@@ -1288,14 +1292,28 @@ public class Verifier
 
         long readerWaitingFor;
         volatile Thread readerWaiting;
+        volatile boolean readerStopped;
 
         EventSequence()
         {
             chunkList.put(0L, writerChunk);
         }
 
+        /**
+         * Releases the writers that wait for the reader, and drops later events. An event loop that kept waiting could
+         * never close its connections.
+         */
+        void stopReading()
+        {
+            readerStopped = true;
+            writerWaiting.signalAll();
+        }
+
         public void put(long sequenceId, Event event)
         {
+            if (readerStopped)
+                return;
+
             long chunkSequenceId = sequenceId & -CHUNK_SIZE;
             Chunk chunk = writerChunk;
             if (chunk.sequenceId != chunkSequenceId)
@@ -1324,10 +1342,10 @@ public class Verifier
             if (chunk == null)
             {
                 Map.Entry<Long, Chunk> e;
-                while ( null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
+                while (!readerStopped && null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
                 {
                     WaitQueue.Signal signal = writerWaiting.register();
-                    if (null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
+                    if (!readerStopped && null != (e = chunkList.firstEntry()) && chunkSequenceId - e.getKey() > 1 << 12)
                         signal.await();
                     else
                         signal.cancel();
