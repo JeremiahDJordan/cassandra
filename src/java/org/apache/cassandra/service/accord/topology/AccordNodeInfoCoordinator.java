@@ -297,6 +297,9 @@ public class AccordNodeInfoCoordinator implements TopologyListener, IEndpointSta
         declareSelf(Delta.status(Status.NORMAL)
                          .combine(Delta.ready(ready)),
                     Long.MAX_VALUE);
+        if (ready == Ready.READY && currentMetadata().accordNodeInfos.getOrDefault(localId).isUnableToCalculateDeps())
+            logger.warn("Our Accord state has been rebuilt, but the cluster metadata doesn't record it. If the next start is refused for that reason, " +
+                        "start once with accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP.");
     }
 
     /**

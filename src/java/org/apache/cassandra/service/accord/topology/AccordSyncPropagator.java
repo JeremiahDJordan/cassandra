@@ -337,6 +337,8 @@ public class AccordSyncPropagator implements TopologyListener
         switch (nodeStatus)
         {
             default: throw new UnhandledEnum(nodeStatus);
+            case DEGRADED:
+            case UNABLE_TO_CALCULATE_DEPS:
             case UNREADABLE:
             case UNAVAILABLE:
                 noSpamLogger.warn("Node{} is not alive, unable to notify of {}", to, notification);
