@@ -63,6 +63,7 @@ import accord.utils.Property.Command;
 import accord.utils.Property.SimpleCommand;
 import accord.utils.RandomSource;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.YamlConfigurationLoader;
 import org.apache.cassandra.distributed.Cluster;
@@ -112,6 +113,8 @@ public abstract class TopologyMixupTestBase<S extends TopologyMixupTestBase.Sche
     static
     {
         DatabaseDescriptor.clientInitialization();
+        // nodes join while others are down
+        CassandraRelevantProperties.CONSISTENT_RANGE_MOVEMENT.setBoolean(false);
     }
 
     private enum TopologyChange
