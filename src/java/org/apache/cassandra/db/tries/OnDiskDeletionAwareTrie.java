@@ -370,7 +370,7 @@ implements DeletionAwareTrie<T, D>
     public PositionedTail<T, D> openAtRoot()
     {
         OnDiskDeletionAwareCursor<T, D> cursor = (OnDiskDeletionAwareCursor<T, D>) makeCursor(Direction.FORWARD);
-        return new PositionedTail<>(cursor.snapshotTailTrie(), cursor.content(), cursor);
+        return new PositionedTail<>(cursor.snapshotTailTrieWithContent(), cursor.content(), cursor);
     }
 
     /// Goes through tries that are in the same file, by the positions of their roots.
@@ -431,7 +431,7 @@ implements DeletionAwareTrie<T, D>
         /// The current trie, which can be read after this reader has moved on or is closed.
         public DeletionAwareTrie<T, D> trie()
         {
-            return cursor.snapshotTailTrie();
+            return cursor.snapshotTailTrieWithContent();
         }
 
         /// Like [#trie], but the first forward walk of the returned trie uses the cursor of this reader. It must be over
@@ -441,7 +441,7 @@ implements DeletionAwareTrie<T, D>
         {
             OnDiskDeletionAwareCursor<T, D> walk = cursor;
             walk.startWalk(deletedBy);
-            DeletionAwareTrie<T, D> trie = walk.snapshotTailTrie();
+            DeletionAwareTrie<T, D> trie = walk.snapshotTailTrieWithContent();
             return new DeletionAwareTrie<>()
             {
                 private boolean walked;

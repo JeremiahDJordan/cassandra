@@ -57,6 +57,16 @@ public class TriePathReconstructor implements Cursor.ResettingTransitionsReceive
         keyPos = newPos;
     }
 
+    /// Makes this the path to the position `next` that a cursor moved to from `previous`, whose path this is with the transitions
+    /// that [Cursor#advanceMultiple] has added to it.
+    public void advanceTo(long previous, long next)
+    {
+        if (Cursor.ascended(next, previous))
+            keyPos = Math.max(0, Cursor.depth(next) - 1);
+        if (Cursor.depth(next) > 0)
+            addPathByte(Cursor.incomingTransition(next));
+    }
+
     public void resetPathLength(int newLength)
     {
         keyPos = newLength;

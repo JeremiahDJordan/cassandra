@@ -56,6 +56,15 @@ public interface Rebufferer extends ReaderFileProxy
         return false;
     }
 
+    /**
+     * Returns true when this keeps the last few chunks it was asked for, so that its readers need not hold on to those they
+     * may come back to. The holders must be as {@link #supportsConcurrentHolders()} has them.
+     */
+    default boolean retainsChunks()
+    {
+        return false;
+    }
+
     interface BufferHolder
     {
         /**

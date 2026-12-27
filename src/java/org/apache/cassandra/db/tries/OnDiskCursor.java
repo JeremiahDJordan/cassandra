@@ -90,10 +90,13 @@ public class OnDiskCursor<T> implements Cursor<T>
              source.contentStyle,
              source.currentFullNodePostCodePos,
              source.currentFullNodeCode,
-             source.crcVerified);
+             source.crcVerified,
+             null,
+             -1);
     }
 
-    /// `crcVerified` is that of the cursor that was at the node.
+    /// `crcVerified` is that of the cursor that was at the node, which has read `content` from the payload at `payloadStart` if that
+    /// is not null.
     OnDiskCursor(DataDeserializer<T> deserializer,
                  RebuffererFactory rebuffererFactory,
                  ByteComparable.Version byteComparableVersion,
@@ -101,10 +104,14 @@ public class OnDiskCursor<T> implements Cursor<T>
                  ContentStyle contentStyle,
                  long postCodePos,
                  int nodeCode,
-                 boolean crcVerified)
+                 boolean crcVerified,
+                 @Nullable T content,
+                 long payloadStart)
     {
         this(deserializer, rebuffererFactory, byteComparableVersion, direction, contentStyle);
         this.crcVerified = crcVerified;
+        rdr.knownContent = content;
+        rdr.knownPayloadStart = payloadStart;
         try
         {
             descendInto(Cursor.rootPosition(direction), postCodePos, nodeCode);
@@ -143,6 +150,14 @@ public class OnDiskCursor<T> implements Cursor<T>
         DataDeserializer<T> deserializer;
         /// The total length of the payloads handed to the deserializer.
         long payloadBytes;
+        /// Where the last payload that was read starts.
+        long payloadStart = -1;
+        /// Content that was read before from the payload that starts at `knownPayloadStart`, or null if there is none.
+        @Nullable
+        T knownContent;
+        long knownPayloadStart = -1;
+        /// The bytes of the last raw payload that is not in the file as one piece.
+        private byte[] rawPayload = new byte[0];
 
         protected SharedStream(DataDeserializer<T> deserializer)
         {
@@ -200,6 +215,9 @@ public class OnDiskCursor<T> implements Cursor<T>
         T deserialize(long startPos, int len, boolean omitsByte)
         {
             payloadBytes += len;
+            payloadStart = startPos;
+            if (startPos == knownPayloadStart && !rawPayloadMode)
+                return knownContent;
             seekTo(startPos);
             try
             {
@@ -209,10 +227,11 @@ public class OnDiskCursor<T> implements Cursor<T>
                         return deserializer.deserialize(OnDiskCompactNodes.OMITTED_BYTE, this, len);
                     if (len >= maxRawPayloadLength)
                         throw new IOException("Payload of " + len + " bytes at " + startPos + " exceeds the limit of " + maxRawPayloadLength);
-                    byte[] payload = new byte[len + 1];
-                    payload[0] = OnDiskCompactNodes.OMITTED_BYTE;
-                    readFully(payload, 1, len);
-                    return (T) ByteBuffer.wrap(payload);
+                    if (rawPayload.length <= len)
+                        rawPayload = new byte[(int) Math.min(Math.max(64, 2L * len), maxRawPayloadLength)];
+                    rawPayload[0] = OnDiskCompactNodes.OMITTED_BYTE;
+                    readFully(rawPayload, 1, len);
+                    return (T) ByteBuffer.wrap(rawPayload, 0, len + 1);
                 }
                 if (rawPayloadMode)
                 {
@@ -366,7 +385,8 @@ public class OnDiskCursor<T> implements Cursor<T>
     boolean crcVerified = true;
 
     /// Small MRU cache of recently visited chunks so post-order trie walks do not re-fetch or re-decompress the parent
-    /// chunk on every child step. Allocated lazily on the first chunk switch.
+    /// chunk on every child step. Allocated lazily on the first chunk switch, and not used if the rebufferer
+    /// [retains the chunks itself][Rebufferer#retainsChunks].
     private static final int RETAINED_CHUNKS = 3;
     private Rebufferer.BufferHolder[] cachedBHs;
     private ByteBuffer[] cachedBuffers;
@@ -374,7 +394,10 @@ public class OnDiskCursor<T> implements Cursor<T>
     private Rebufferer[] cachedRebufferers;
     private int cachedCount;
 
-    long[] stack = new long[3 * 16];
+    private static final long[] EMPTY_STACK = new long[0];
+    private static final int INITIAL_STACK_LENGTH = 3 * 16;
+
+    long[] stack = EMPTY_STACK;
     int stackLength;
 
     T content = null;
@@ -477,12 +500,15 @@ public class OnDiskCursor<T> implements Cursor<T>
     public long resetAsTailInPlace()
     {
         assert direction() == Direction.FORWARD;
+        if (Cursor.isRootPosition(currentEncodedPosition) && !rawPayloadMode)
+            return currentEncodedPosition;
         stackLength = 0;
         return descendInto(Cursor.rootPosition(Direction.FORWARD), currentFullNodePostCodePos, currentFullNodeCode);
     }
 
     /// Like [#resetAsTailInPlace()], but switches payload reading to return raw zero-copy payload slices without
-    /// invoking the typed deserializer. A payload longer than `maxPayloadLength` is refused as corrupt.
+    /// invoking the typed deserializer. A payload longer than `maxPayloadLength` is refused as corrupt. A slice is only valid
+    /// until the cursor moves on.
     public long resetAsRawTailInPlace(int maxPayloadLength)
     {
         this.rawPayloadMode = true;
@@ -822,7 +848,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     {
         // store depth & nodeCode in one long, nodeBasePos, nodeImplData
         if (stack.length <= stackLength * 3)
-            stack = Arrays.copyOf(stack, stack.length * 2);
+            stack = Arrays.copyOf(stack, Math.max(INITIAL_STACK_LENGTH, stack.length * 2));
         stack[stackLength * 3 + 0] = (depth & 0xFFFFFFFFL) | (((long) nodeCode) << 32);
         stack[stackLength * 3 + 1] = nodeBasePos;
         stack[stackLength * 3 + 2] = nodeImplData;
@@ -1020,6 +1046,15 @@ public class OnDiskCursor<T> implements Cursor<T>
         {
             Rebufferer.BufferHolder nextBH = rebufferer.rebuffer(filePos - 1);
             installDirect(nextBH, filePos, fileLength);
+            return;
+        }
+
+        if (rebufferer.retainsChunks())
+        {
+            Rebufferer.BufferHolder previousBH = currentBH;
+            Rebufferer.BufferHolder nextBH = rebufferer.rebuffer(filePos - 1);
+            installDirect(nextBH, filePos, fileLength);
+            previousBH.release();
             return;
         }
 

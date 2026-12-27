@@ -460,7 +460,7 @@ public final class TrieDeletionCheckExecutor
                 long next = rev.advanceMultiple(path);
                 if (Cursor.isExhausted(next))
                     break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
         }
@@ -489,7 +489,7 @@ public final class TrieDeletionCheckExecutor
                 long next = fwd.advanceMultiple(path);
                 if (Cursor.isExhausted(next))
                     break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
         }

@@ -224,19 +224,13 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         CompactionManager.instance.forceUserDefinedCompaction(
             toCompact.get(0).getFilename() + "," + toCompact.get(1).getFilename());
 
-        boolean foundCellMarkers = false;
         SSTableReader compactedFirst = null;
         for (SSTableReader r : cfs.getLiveSSTables())
         {
             assertTrue(r instanceof TrieTableReader);
             if (!r.equals(sstable1))
-            {
                 compactedFirst = r;
-                if (((TrieTableReader) r).footer().hasOnDiskCellMarkers())
-                    foundCellMarkers = true;
-            }
         }
-        assertTrue("Compacted TrieTable should record FLAG_HAS_ON_DISK_CELL_MARKERS for unpurgeable dead cells", foundCellMarkers);
 
         // Full and projected column reads must all honor Kind.CELL and static tombstones.
         assertRows(execute("SELECT pk, ck, s, a, b, m FROM %s WHERE pk = 1"),
@@ -527,7 +521,6 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader compacted = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
         assertEquals("Expired partition pk=1 should be physically purged on compaction", 1L, compacted.estimatedKeys());
-        assertFalse("Purged expired cells should not leave on-disk cell markers", compacted.footer().hasOnDiskCellMarkers());
 
         // Drop column a and scrub the TrieTable SSTable; scrubber must succeed without error.
         execute("ALTER TABLE %s DROP a");

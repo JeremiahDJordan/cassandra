@@ -610,7 +610,7 @@ public final class TrieTopKResolver
                 long next = cursor.advanceMultiple(path);
                 if (Cursor.isExhausted(next))
                     break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
             if (row != null && row.live)

@@ -46,28 +46,21 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 ///     boolean(hasLastKey)  [+ vint(lastKey.length)  + lastKeyBytes]
 ///     uvint(samplesOffset) uvint(samplesLength) uvint(sampleCount) uvint(sampleInterval) int(samplesCrc32c)
 /// ]
-/// [ fixed 40-byte trailer at the end of the content, which in an encrypted file is the end of a page:
+/// [ fixed 36-byte trailer at the end of the content, which in an encrypted file is the end of a page:
 ///     long rootPosition          (0 if empty)
 ///     long metadataOffset
 ///     int  metadataLength
-///     int  formatFlags
 ///     int  formatVersion
-///     int  crc32c                (over the metadata section and the first 28 bytes of the trailer)
+///     int  crc32c                (over the metadata section and the first 24 bytes of the trailer)
 ///     long MAGIC                 (0x5452494554424C32L = "TRIETBL2")
 /// ]
 /// ```
 public final class TrieTableFooter
 {
     public static final long MAGIC = 0x5452494554424C32L; // "TRIETBL2"
-    public static final int FORMAT_VERSION = 1;
-    public static final int TRAILER_SIZE = 40;
-    private static final int CHECKSUMMED_TRAILER_BYTES = 28;
-
-    public static final int FLAG_HAS_ON_DISK_CELL_MARKERS = 1 << 0;
-    /// The partitions are written in ascending key order, each as a contiguous frame in `Data.db`.
-    public static final int FLAG_FORWARD_PARTITION_ORDER = 1 << 1;
-    /// The flags this version understands. A file with any other flag cannot be read correctly and is refused.
-    public static final int SUPPORTED_FLAGS_MASK = FLAG_HAS_ON_DISK_CELL_MARKERS | FLAG_FORWARD_PARTITION_ORDER;
+    public static final int FORMAT_VERSION = 2;
+    public static final int TRAILER_SIZE = 36;
+    private static final int CHECKSUMMED_TRAILER_BYTES = 24;
 
     /// Bounds the metadata section, which holds two keys and the column numbering, before it is allocated.
     static final int MAX_METADATA_LENGTH = 1 << 22;
@@ -75,7 +68,6 @@ public final class TrieTableFooter
     public final long rootPosition;
     public final long metadataOffset;
     public final int metadataLength;
-    public final int formatFlags;
     public final int formatVersion;
     public final int[] staticIndexes;
     public final int[] regularIndexes;
@@ -99,7 +91,6 @@ public final class TrieTableFooter
         this.rootPosition = b.rootPosition;
         this.metadataOffset = metadataOffset;
         this.metadataLength = metadataLength;
-        this.formatFlags = b.formatFlags;
         this.formatVersion = b.formatVersion;
         this.staticIndexes = b.staticIndexes;
         this.regularIndexes = b.regularIndexes;
@@ -116,11 +107,6 @@ public final class TrieTableFooter
         this.samplesChecksum = b.samplesChecksum;
     }
 
-    public boolean hasOnDiskCellMarkers()
-    {
-        return (formatFlags & FLAG_HAS_ON_DISK_CELL_MARKERS) != 0;
-    }
-
     public static Builder builder()
     {
         return new Builder();
@@ -129,7 +115,6 @@ public final class TrieTableFooter
     public static final class Builder
     {
         private long rootPosition;
-        private int formatFlags = FLAG_FORWARD_PARTITION_ORDER;
         private int formatVersion = FORMAT_VERSION;
         private int[] staticIndexes = new int[0];
         private int[] regularIndexes = new int[0];
@@ -148,12 +133,6 @@ public final class TrieTableFooter
         public Builder rootPosition(long rootPosition)
         {
             this.rootPosition = rootPosition;
-            return this;
-        }
-
-        public Builder formatFlags(int formatFlags)
-        {
-            this.formatFlags = formatFlags;
             return this;
         }
 
@@ -250,7 +229,6 @@ public final class TrieTableFooter
                 trailerBuf.writeLong(rootPosition);
                 trailerBuf.writeLong(metadataOffset);
                 trailerBuf.writeInt(metadataBytes.length);
-                trailerBuf.writeInt(formatFlags);
                 trailerBuf.writeInt(formatVersion);
                 trailerPrefix = trailerBuf.toByteArray();
             }
@@ -301,7 +279,6 @@ public final class TrieTableFooter
                 b.rootPosition = tb.readLong();
                 metadataOffset = tb.readLong();
                 metadataLength = tb.readInt();
-                b.formatFlags = tb.readInt();
                 b.formatVersion = tb.readInt();
                 storedCrc = tb.readInt();
                 magic = tb.readLong();
@@ -311,10 +288,6 @@ public final class TrieTableFooter
                 throw corrupt(String.format("Invalid TrieTable footer magic: 0x%016x", magic), partitionsFile);
             if (b.formatVersion != FORMAT_VERSION)
                 throw corrupt("Unsupported TrieTable footer version " + b.formatVersion, partitionsFile);
-            if ((b.formatFlags & ~SUPPORTED_FLAGS_MASK) != 0)
-                throw corrupt(String.format("Unknown TrieTable format flags 0x%x", b.formatFlags & ~SUPPORTED_FLAGS_MASK), partitionsFile);
-            if ((b.formatFlags & FLAG_FORWARD_PARTITION_ORDER) == 0)
-                throw corrupt("TrieTable partitions are not in forward order", partitionsFile);
             if (metadataLength < 0 || metadataLength > MAX_METADATA_LENGTH || metadataOffset < 0
                 || metadataOffset + metadataLength != fileLength - TRAILER_SIZE)
                 throw corrupt(String.format("Invalid TrieTable footer offsets: offset=%d length=%d fileLength=%d",

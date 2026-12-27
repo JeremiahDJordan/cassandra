@@ -40,8 +40,7 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
     /// What the serializers and the deserializers of a trie say about its nodes, as nothing in the trie does.
     public interface NodeFormat
     {
-        /// Whether the trie has the compact nodes of [OnDiskCompactNodes]. The ones of messages and the commit log do not,
-        /// because their nodes are defined by the versions of those.
+        /// Whether the trie has the compact nodes of [OnDiskCompactNodes], which only [OnDiskNodeWriterPageAware] cannot write.
         default boolean isCompact()
         {
             return false;

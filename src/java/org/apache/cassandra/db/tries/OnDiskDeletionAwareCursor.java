@@ -67,9 +67,12 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                               Direction direction,
                               long postCodePos,
                               int nodeCode,
-                              boolean crcVerified)
+                              boolean crcVerified,
+                              @Nullable T content,
+                              long payloadStart)
     {
-        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode, crcVerified);
+        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode, crcVerified,
+              content, payloadStart);
         this.deletionDeserializer = deletionDeserializer;
     }
 
@@ -129,6 +132,18 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     @Override
     public DeletionAwareTrie<T, D> snapshotTailTrie()
     {
+        return snapshotTailTrie(null, -1);
+    }
+
+    /// Like [#snapshotTailTrie], for a cursor at a node whose content does not change when the cursor moves on. The cursors of the
+    /// returned trie don't read it again.
+    DeletionAwareTrie<T, D> snapshotTailTrieWithContent()
+    {
+        return snapshotTailTrie(content, content != null ? rdr.payloadStart : -1);
+    }
+
+    private DeletionAwareTrie<T, D> snapshotTailTrie(@Nullable T content, long payloadStart)
+    {
         boolean hasDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0;
         return new OnDiskTailTrie<>(rdr.deserializer,
                                     deletionDeserializer,
@@ -137,7 +152,9 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                                     currentFullNodePostCodePos,
                                     currentFullNodeCode,
                                     crcVerified,
-                                    hasDeletionBranch);
+                                    hasDeletionBranch,
+                                    content,
+                                    payloadStart);
     }
 
     static final class OnDiskTailTrie<T, D extends RangeState<D>> implements DeletionAwareTrie<T, D>
@@ -150,6 +167,10 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         private final int nodeCode;
         private final boolean crcVerified;
         private final boolean hasDeletionBranch;
+        /// The content of the root and where its payload starts, if they are known.
+        @Nullable
+        private final T content;
+        private final long payloadStart;
 
         OnDiskTailTrie(OnDiskCursor.DataDeserializer<T> contentDeserializer,
                        OnDiskCursor.DataDeserializer<D> deletionDeserializer,
@@ -158,7 +179,9 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                        long postCodePos,
                        int nodeCode,
                        boolean crcVerified,
-                       boolean hasDeletionBranch)
+                       boolean hasDeletionBranch,
+                       @Nullable T content,
+                       long payloadStart)
         {
             this.contentDeserializer = contentDeserializer;
             this.deletionDeserializer = deletionDeserializer;
@@ -168,6 +191,8 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
             this.nodeCode = nodeCode;
             this.crcVerified = crcVerified;
             this.hasDeletionBranch = hasDeletionBranch;
+            this.content = content;
+            this.payloadStart = payloadStart;
         }
 
         long rootNodePosition()
@@ -185,7 +210,9 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                                                    direction,
                                                    postCodePos,
                                                    nodeCode,
-                                                   crcVerified);
+                                                   crcVerified,
+                                                   content,
+                                                   payloadStart);
         }
 
         @Override

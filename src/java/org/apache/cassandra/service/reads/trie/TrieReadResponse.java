@@ -1074,7 +1074,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                     long next = cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
             }

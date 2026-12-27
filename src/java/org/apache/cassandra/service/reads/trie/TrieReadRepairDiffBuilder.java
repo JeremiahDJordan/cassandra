@@ -355,7 +355,7 @@ final class TrieReadRepairDiffBuilder
                 long next = cursor.advanceMultiple(path);
                 if (Cursor.isExhausted(next))
                     break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
         }
@@ -557,7 +557,7 @@ final class TrieReadRepairDiffBuilder
                 long next = cursor.advanceMultiple(path);
                 if (Cursor.isExhausted(next))
                     break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
         }

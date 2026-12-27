@@ -187,7 +187,7 @@ final class TrieReplicaCursor implements AutoCloseable
     private void advancePartitions(long next)
     {
         if (!Cursor.isExhausted(next))
-            TrieReadMergeResolver.advancePath(partitionPath, partitionPos, next);
+            partitionPath.advanceTo(partitionPos, next);
         partitionPos = next;
     }
 
@@ -227,7 +227,7 @@ final class TrieReplicaCursor implements AutoCloseable
             long next = rows.advanceMultiple(rowPath);
             if (!Cursor.isExhausted(next))
             {
-                TrieReadMergeResolver.advancePath(rowPath, rowPos, next);
+                rowPath.advanceTo(rowPos, next);
                 rowContent = BasicCursor.content(rows, next);
             }
             rowPos = next;

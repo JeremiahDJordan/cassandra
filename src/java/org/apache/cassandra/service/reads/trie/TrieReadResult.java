@@ -385,7 +385,7 @@ public final class TrieReadResult implements AutoCloseable
         private void moveTo(long next)
         {
             if (!Cursor.isExhausted(next))
-                TrieReadMergeResolver.advancePath(path, position, next);
+                path.advanceTo(position, next);
             position = next;
         }
 

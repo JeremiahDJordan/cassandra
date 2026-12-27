@@ -199,8 +199,7 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                                                          .dataLength(dataLength)
                                                          .keys(statsMetadata.firstKey, statsMetadata.lastKey);
         if (footer != null)
-            return builder.formatFlags(footer.formatFlags)
-                          .columnIndexes(footer.staticIndexes, footer.regularIndexes)
+            return builder.columnIndexes(footer.staticIndexes, footer.regularIndexes)
                           .maxDeletionOrExpiringTimestamp(footer.hasMaxDeletionOrExpiringTimestamp, footer.maxDeletionOrExpiringTimestamp)
                           .partitionCount(footer.partitionCount)
                           .build();

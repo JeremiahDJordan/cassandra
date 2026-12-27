@@ -56,6 +56,12 @@ final class FrameRebufferer extends ByteBufferRebufferer
     }
 
     @Override
+    public boolean retainsChunks()
+    {
+        return data.retainsChunks();
+    }
+
+    @Override
     public boolean supportsConcurrentHolders(boolean isScan)
     {
         return true;

@@ -799,18 +799,11 @@ public class TrieTableFormatTest extends CQLTester
     }
 
     @Test
-    public void testFooterRejectsUnknownFlagsAndInvalidLengths() throws Throwable
+    public void testFooterRejectsUnknownVersionAndInvalidLengths() throws Throwable
     {
         File dir = new File(Files.createTempDirectory("trietable-footer-invalid"));
         try
         {
-            File unknownFlag = writeFooter(new File(dir, "flag-Partitions.db"), 0,
-                                           TrieTableFooter.builder().formatFlags(TrieTableFooter.FLAG_FORWARD_PARTITION_ORDER | (1 << 7)));
-            assertFooterRejected(unknownFlag, "Unknown TrieTable format flags");
-
-            File reverseOrder = writeFooter(new File(dir, "order-Partitions.db"), 0, TrieTableFooter.builder().formatFlags(0));
-            assertFooterRejected(reverseOrder, "not in forward order");
-
             File futureVersion = writeFooter(new File(dir, "version-Partitions.db"), 0,
                                              TrieTableFooter.builder().formatVersion(TrieTableFooter.FORMAT_VERSION + 1));
             assertFooterRejected(futureVersion, "Unsupported TrieTable footer version");

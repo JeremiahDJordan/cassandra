@@ -109,6 +109,9 @@ public class TrieTablePathVerificationTest extends CQLTester
 
     private SSTableFormat<?, ?> previousFormat;
 
+    /// The size of an int key with its length in the root of a partition.
+    private static final int KEY_SIZE = 1 + Integer.BYTES;
+
     private enum Malformation
     {
         /// A flag that no cell has.
@@ -753,19 +756,19 @@ public class TrieTablePathVerificationTest extends CQLTester
                 clearFlag(data, rootStart, TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION);
                 break;
             case ROW_COUNT:
-                // after the type and the lowest timestamp
-                assertEquals(2, data[rootStart + 2]);
-                data[rootStart + 2] = 3;
+                // after the type, the key and the timestamp
+                assertEquals(2, data[rootStart + KEY_SIZE + 2]);
+                data[rootStart + KEY_SIZE + 2] = 3;
                 break;
             case LIVE_SUMMARY:
             case PACKED_CELLS_SUMMARY:
-                assertEquals(2, data[rootStart + 2]);
-                data[rootStart + 3] ^= 1;
+                assertEquals(2, data[rootStart + KEY_SIZE + 2]);
+                data[rootStart + KEY_SIZE + 3] ^= 1;
                 break;
             case MAX_DELETION_TIMESTAMP:
-                // a signed vint from the lowest timestamp, before the key
-                assertEquals(2 * 10, data[root - 2 - Integer.BYTES - 1]);
-                data[root - 2 - Integer.BYTES - 1] = 2 * 9;
+                // the last field, a signed vint from the timestamp of the partition
+                assertEquals(2 * 10, data[root - 3]);
+                data[root - 3] = 2 * 9;
                 break;
             default:
                 throw new AssertionError(malformation);
@@ -830,8 +833,9 @@ public class TrieTablePathVerificationTest extends CQLTester
 
     private static void clearFlag(byte[] data, int rootStart, int flag)
     {
-        assertTrue((data[rootStart + 1] & flag) != 0);
-        data[rootStart + 1] ^= flag;
+        // after the type and the key
+        assertTrue((data[rootStart + KEY_SIZE + 1] & flag) != 0);
+        data[rootStart + KEY_SIZE + 1] ^= flag;
     }
 
     private RangeTrie<TrieTombstoneMarker> columnLevelRange() throws Throwable
@@ -924,10 +928,10 @@ public class TrieTablePathVerificationTest extends CQLTester
                                                                       .build(txn, cfs);
             writer.startCompactedPartition(cfs.decorateKey(bytes(1)), EncodingStats.NO_STATS);
             writeRow(writer, row, new byte[]{ 0 }, cell("another one", 1000));
-            writer.finishCompactedPartition(new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), null, false);
+            writer.finishCompactedPartition(new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE), null);
             writer.startCompactedPartition(cfs.decorateKey(bytes(0)), EncodingStats.NO_STATS);
             content.write(writer, row);
-            writer.finishCompactedPartition(partitionData, deletions, false);
+            writer.finishCompactedPartition(partitionData, deletions);
             sstable = writer.finish(true, null);
             txn.finish();
         }

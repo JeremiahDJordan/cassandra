@@ -192,7 +192,6 @@ public class TrieTableWriter extends SSTableWriter
 
     private int[] staticIndexes;
     private int[] regularIndexes;
-    private int formatFlags = TrieTableFooter.FLAG_FORWARD_PARTITION_ORDER;
     private boolean hasMaxDeletionOrExpiringTs;
     private long maxDeletionOrExpiringTs = Long.MIN_VALUE;
     private long partitionCount;
@@ -227,7 +226,6 @@ public class TrieTableWriter extends SSTableWriter
     private DecoratedKey markedLast;
     private boolean markedHasMaxDelTs;
     private long markedMaxDelTs = Long.MIN_VALUE;
-    private int markedFormatFlags;
 
     // Early open: the flushed length of the data file, and the open waiting for it.
     private long dataFlushedTo;
@@ -356,11 +354,6 @@ public class TrieTableWriter extends SSTableWriter
         partitionEncodingStats = encodingStats;
         partitionSerDe = contentSerDe.forPartition(key.getKey(), encodingStats);
         partitionMarkerSerDe = markerSerDe.forPartition(encodingStats);
-    }
-
-    public void setHasOnDiskCellMarkers()
-    {
-        this.formatFlags |= TrieTableFooter.FLAG_HAS_ON_DISK_CELL_MARKERS;
     }
 
     /// The table metadata this writer encodes with, as it was when the writer was created.
@@ -841,21 +834,7 @@ public class TrieTableWriter extends SSTableWriter
             long next = delBranch.advanceMultiple(dpath);
             if (Cursor.isExhausted(next))
                 break;
-            if (Cursor.ascended(next, dpos))
-            {
-                int depth = Cursor.depth(next);
-                if (depth > 0)
-                {
-                    dpath.resetPathLength(depth - 1);
-                    dpath.addPathByte(Cursor.incomingTransition(next));
-                }
-                else
-                    dpath.resetPathLength(0);
-            }
-            else
-            {
-                dpath.addPathByte(Cursor.incomingTransition(next));
-            }
+            dpath.advanceTo(dpos, next);
             dpos = next;
         }
     }
@@ -1128,8 +1107,7 @@ public class TrieTableWriter extends SSTableWriter
     /// Completes the partition started with [#startCompactedPartition] with the given root content and deletion
     /// branch.
     public void finishCompactedPartition(TrieTablePartitionData partitionData,
-                                         @Nullable RangeTrie<TrieTombstoneMarker> deletionBranch,
-                                         boolean hasOnDiskCellMarkers)
+                                         @Nullable RangeTrie<TrieTombstoneMarker> deletionBranch)
     {
         checkState(activeKey != null, "No partition is being written");
         try
@@ -1141,8 +1119,6 @@ public class TrieTableWriter extends SSTableWriter
                     collectDeletionBranchStats(cursor, writeMetadata.comparator);
                 }
             }
-            if (hasOnDiskCellMarkers)
-                setHasOnDiskCellMarkers();
             DecoratedKey key = activeKey;
             long frameStart = activeFrameStart;
             long root = finishPartition(partitionData, deletionBranch);
@@ -1164,8 +1140,6 @@ public class TrieTableWriter extends SSTableWriter
         int columnDeletions = partitionWriter.columnDeletionCount();
         if (hasDeletionBranch || columnDeletions > 0)
             liveSummary.addDeletions();
-        if (partitionWriter.hasMovedElements())
-            setHasOnDiskCellMarkers();
         partitionData = partitionData.withContent(partitionWriter.rowCount(), columnDeletions > 0, hasDeletionBranch, 2 * columnDeletions);
         TrieTablePartitionData summarized = partitionData.withLiveSummary(liveSummary.finish(partitionEncodingStats));
         long root = partitionWriter.finish(summarized, deletionBranch);
@@ -1766,7 +1740,6 @@ public class TrieTableWriter extends SSTableWriter
         markedLast = last;
         markedHasMaxDelTs = hasMaxDeletionOrExpiringTs;
         markedMaxDelTs = maxDeletionOrExpiringTs;
-        markedFormatFlags = formatFlags;
     }
 
     @Override
@@ -1792,7 +1765,6 @@ public class TrieTableWriter extends SSTableWriter
         last = markedLast;
         hasMaxDeletionOrExpiringTs = markedHasMaxDelTs;
         maxDeletionOrExpiringTs = markedMaxDelTs;
-        formatFlags = markedFormatFlags;
         liveStats.start();
         maybeCompleteEarlyOpen();
     }
@@ -1917,7 +1889,6 @@ public class TrieTableWriter extends SSTableWriter
     private TrieTableFooter.Builder footerBuilder()
     {
         return TrieTableFooter.builder()
-                              .formatFlags(formatFlags)
                               .columnIndexes(staticIndexes, regularIndexes)
                               .maxDeletionOrExpiringTimestamp(hasMaxDeletionOrExpiringTs, maxDeletionOrExpiringTs);
     }

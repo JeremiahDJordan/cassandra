@@ -454,37 +454,22 @@ enum OnDiskReadNodeType
             return OnDiskCursor.checkChild(base - state.readSizedIntImplicit0(postCodePos - 32, index, bytes), base);
         }
 
+        /// The bits of the transitions from `64 * index` on, the lowest first.
+        private long bits(OnDiskCursor<?> state, long postCodePos, int index)
+        {
+            return Long.reverseBytes(state.readSizedInt(postCodePos - index * Long.BYTES, Long.BYTES));
+        }
+
         private int cardinality(OnDiskCursor<?> state, long postCodePos, int upToIndex)
         {
-            state.seekTo(postCodePos);
-            int bits = 0;
-            if (postCodePos - state.currentBufferOffset >= 32)
-            {
-                int i;
-                for (i = 1; i <= upToIndex / 64; ++i)
-                    bits += Long.bitCount(state.currentBuffer.getLong((int) (postCodePos - state.currentBufferOffset - i * 8)));
-                int remainder = upToIndex % 64;
-                if (remainder > 0)
-                {
-                    long l = state.currentBuffer.getLong((int) (postCodePos - state.currentBufferOffset - i * 8));
-                    long mask = (1L << remainder) - 1;
-                    bits += Long.bitCount(l & mask);
-                }
-            }
-            else
-            {
-                int i;
-                for (i = 0; i < upToIndex / 8; ++i)
-                    bits += Integer.bitCount(state.readByteBefore(postCodePos - i));
-                int remainder = upToIndex % 8;
-                if (remainder > 0)
-                {
-                    int l = state.readByteBefore(postCodePos - i);
-                    int mask = (1 << remainder) - 1;
-                    bits += Integer.bitCount(l & mask);
-                }
-            }
-            return bits;
+            int count = 0;
+            int i;
+            for (i = 0; i < upToIndex / Long.SIZE; ++i)
+                count += Long.bitCount(bits(state, postCodePos, i));
+            int remainder = upToIndex % Long.SIZE;
+            if (remainder > 0)
+                count += Long.bitCount(bits(state, postCodePos, i) & (1L << remainder) - 1);
+            return count;
         }
 
         /// Find the first transition at or after `start` in the given direction that is set in the bitmap, or
@@ -496,39 +481,30 @@ enum OnDiskReadNodeType
             if (!direction.inLoop(start, 0, 255))
                 return start;
 
+            int i = start / Long.SIZE;
+            long bits = bits(state, postCodePos, i);
             if (direction.isForward())
             {
-                int i = start / 8;
-                int remainder = start % 8;
-                int b = state.readByteBefore(postCodePos - i);
-                int mask = ~((1 << remainder) - 1);
-                b &= mask;
-                while (true)
+                // the shift is by the remainder
+                bits &= -1L << start;
+                while (bits == 0)
                 {
-                    int bits = Integer.numberOfTrailingZeros(b);
-                    if (bits < 8)
-                        return i * 8 + bits;
-                    if (++i == 256 / 8)
+                    if (++i == 256 / Long.SIZE)
                         return 256;
-                    b = state.readByteBefore(postCodePos - i);
+                    bits = bits(state, postCodePos, i);
                 }
+                return i * Long.SIZE + Long.numberOfTrailingZeros(bits);
             }
             else
             {
-                int i = start / 8;
-                int remainder = start % 8;
-                int b = state.readByteBefore(postCodePos - i);
-                int mask = (1 << (remainder + 1)) - 1;
-                b &= mask;
-                while (true)
+                bits &= -1L >>> (Long.SIZE - 1 - start);
+                while (bits == 0)
                 {
-                    int bits = Integer.numberOfLeadingZeros(b);
-                    if (bits < 32)
-                        return i * 8 + (31 - bits);
                     if (--i < 0)
                         return -1;
-                    b = state.readByteBefore(postCodePos - i);
+                    bits = bits(state, postCodePos, i);
                 }
+                return i * Long.SIZE + Long.SIZE - 1 - Long.numberOfLeadingZeros(bits);
             }
         }
 
@@ -1131,11 +1107,12 @@ enum OnDiskReadNodeType
 
     /// The sparse node of the compact format, which has the distances between consecutive children. The one written last is at
     /// the start of the node. While the cursor is on the node, `nodeCode` has the result of [#decode], and `nodeImplData` the
-    /// index of the next child and above it its distance from the start of the node.
+    /// index of the next child and above it its distance from the start of the node, or [#UNKNOWN_DISTANCE] until it is needed.
     SIZED_SPARSE
     {
         private static final int INDEX_BITS = 8;
         private static final int INDEX_MASK = 0xFF;
+        private static final long UNKNOWN_DISTANCE = -1;
 
         /// The code with what it stands for above it: the number of children, the number of bytes that takes before the code,
         /// the bytes of each distance, and whether the last child is the one at the start of the node, or else the first.
@@ -1211,7 +1188,7 @@ enum OnDiskReadNodeType
             int node = decode(state, state.nodeCode, state.postCodePos);
             state.nodeCode = node;
             int index = Cursor.direction(state.currentEncodedPosition).isForward() ? 0 : length(node) - 1;
-            state.nodeImplData = index | distance(state, state.postCodePos, node, index) << INDEX_BITS;
+            state.nodeImplData = index | UNKNOWN_DISTANCE << INDEX_BITS;
         }
 
         @Override
@@ -1219,7 +1196,15 @@ enum OnDiskReadNodeType
         {
             long data = state.nodeImplData;
             int index = (int) data & INDEX_MASK;
-            return descend(state, index, data >> INDEX_BITS, transition(state, index));
+            return descend(state, index, distanceOfNext(state), transition(state, index));
+        }
+
+        /// The distance of the next child.
+        private long distanceOfNext(OnDiskCursor<?> state)
+        {
+            long distance = state.nodeImplData >> INDEX_BITS;
+            return distance != UNKNOWN_DISTANCE ? distance
+                                                : distance(state, state.postCodePos, state.nodeCode, (int) state.nodeImplData & INDEX_MASK);
         }
 
         private int transition(OnDiskCursor<?> state, int index)
@@ -1261,7 +1246,7 @@ enum OnDiskReadNodeType
                 if (!direction.inLoop(index, 0, length - 1))
                     return OnDiskCursor.NO_CHILD;
             }
-            long distance = index == first ? state.nodeImplData >> INDEX_BITS
+            long distance = index == first ? distanceOfNext(state)
                                            : distance(state, state.postCodePos, state.nodeCode, index);
             return descend(state, index, distance, next);
         }

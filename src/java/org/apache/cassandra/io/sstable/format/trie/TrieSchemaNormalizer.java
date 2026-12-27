@@ -418,7 +418,7 @@ public final class TrieSchemaNormalizer
                         long next = rc.advanceMultiple(rpath);
                         if (Cursor.isExhausted(next))
                             break;
-                        advancePath(rpath, rpos, next);
+                        rpath.advanceTo(rpos, next);
                         rpos = next;
                     }
                 }
@@ -573,7 +573,7 @@ public final class TrieSchemaNormalizer
                     long next = c.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
             }
@@ -649,7 +649,7 @@ public final class TrieSchemaNormalizer
                     long next = delCursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    advancePath(path, dpos, next);
+                    path.advanceTo(dpos, next);
                     dpos = next;
                 }
             }
@@ -709,25 +709,6 @@ public final class TrieSchemaNormalizer
                 return false;
         }
         return true;
-    }
-
-    private static void advancePath(TriePathReconstructor path, long prevPos, long nextPos)
-    {
-        if (Cursor.ascended(nextPos, prevPos))
-        {
-            int depth = Cursor.depth(nextPos);
-            if (depth > 0)
-            {
-                path.resetPathLength(depth - 1);
-                path.addPathByte(Cursor.incomingTransition(nextPos));
-            }
-            else
-                path.resetPathLength(0);
-        }
-        else
-        {
-            path.addPathByte(Cursor.incomingTransition(nextPos));
-        }
     }
 
     private static final class ColumnEntry

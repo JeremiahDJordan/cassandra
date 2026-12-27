@@ -29,7 +29,7 @@ import org.apache.cassandra.utils.Throwables;
 /// All the readers must be used by one thread at a time. They keep working after [#close], but share nothing then.
 public final class ChunkWindow implements RebuffererFactory, Rebufferer
 {
-    private static final int SIZE = 4;
+    private static final int SIZE = 8;
 
     private final RebuffererFactory source;
     private final boolean checksContent;
@@ -168,6 +168,12 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
     public boolean supportsConcurrentHolders()
     {
         return true;
+    }
+
+    @Override
+    public boolean retainsChunks()
+    {
+        return sharedReader == null;
     }
 
     @Override

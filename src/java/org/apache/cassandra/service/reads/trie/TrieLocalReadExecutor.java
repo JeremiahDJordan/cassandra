@@ -1134,7 +1134,7 @@ public final class TrieLocalReadExecutor
                             long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
                             if (Cursor.isExhausted(next))
                                 break;
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                             continue;
                         }
@@ -1195,7 +1195,7 @@ public final class TrieLocalReadExecutor
                                 pos = next;
                                 break;
                             }
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                         }
                         if (hasLiveStaticRow && emitStaticLive)
@@ -1233,7 +1233,7 @@ public final class TrieLocalReadExecutor
                             long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
                             if (Cursor.isExhausted(next))
                                 break;
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                             continue;
                         }
@@ -1312,7 +1312,7 @@ public final class TrieLocalReadExecutor
                                 : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
 
@@ -1457,7 +1457,7 @@ public final class TrieLocalReadExecutor
                             long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
                             if (Cursor.isExhausted(next))
                                 break;
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                             continue;
                         }
@@ -1513,7 +1513,7 @@ public final class TrieLocalReadExecutor
                                 pos = next;
                                 break;
                             }
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                         }
                         if (st.hasLiveStaticRow && emitStaticLive)
@@ -1533,7 +1533,7 @@ public final class TrieLocalReadExecutor
                             long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
                             if (Cursor.isExhausted(next))
                                 break;
-                            TrieReadMergeResolver.advancePath(path, pos, next);
+                            path.advanceTo(pos, next);
                             pos = next;
                             continue;
                         }
@@ -1619,7 +1619,7 @@ public final class TrieLocalReadExecutor
                                 : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
 
@@ -1930,7 +1930,7 @@ public final class TrieLocalReadExecutor
                                 : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
             }
@@ -2009,7 +2009,7 @@ public final class TrieLocalReadExecutor
                     long next = isSkipped ? cursor.skipTo(Cursor.positionForSkippingBranch(pos)) : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    path.advanceTo(pos, next);
                     pos = next;
                 }
             }

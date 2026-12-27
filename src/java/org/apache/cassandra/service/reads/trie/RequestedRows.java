@@ -184,7 +184,7 @@ final class RequestedRows
                                                                            : cursor.advanceMultiple(columnPath);
                 if (Cursor.isExhausted(next) || Cursor.depth(next) <= path.length)
                     return;
-                TrieReadMergeResolver.advancePath(columnPath, position, next);
+                columnPath.advanceTo(position, next);
                 position = next;
 
                 content = cursor.content();

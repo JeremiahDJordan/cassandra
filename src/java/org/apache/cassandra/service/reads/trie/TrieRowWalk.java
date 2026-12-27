@@ -152,7 +152,7 @@ final class TrieRowWalk implements OnDiskCursor.DataDeserializer<TrieRowWalk>, F
     private void moveTo(long next)
     {
         if (!Cursor.isExhausted(next))
-            TrieReadMergeResolver.advancePath(path, position, next);
+            path.advanceTo(position, next);
         position = next;
     }
 

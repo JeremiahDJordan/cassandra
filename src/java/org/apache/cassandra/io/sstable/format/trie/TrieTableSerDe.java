@@ -46,9 +46,9 @@ import org.apache.cassandra.utils.FBUtilities;
 /// On-disk payload serializers and deserializers for [TrieTableFormat] SSTables.
 ///
 /// The live content is encoded by [TrieCellCodec], and the cells of small complex columns as [PackedCells].
-/// The payload of the root of a partition encodes [TrieTablePartitionData] as one of two types. Both start with their flags and
-/// what the live content of the partition is encoded against, the times of its [EncodingStats] as differences to the ones of the
-/// sstable, and end with the partition key:
+/// The payload of the root of a partition encodes [TrieTablePartitionData] as one of two types. Both start with a byte that has the
+/// type and the length and bytes of the partition key, so that nothing else has to be read for that. Then come flags and what the
+/// live content of the partition is encoded against, the times of its [EncodingStats] as differences to the ones of the sstable:
 /// ```
 /// TYPE_LIVE_PARTITION  for one with a [LiveSummary]: the fields of that, unless a flag says that they follow from others
 /// TYPE_PARTITION       for any other: the numbers of rows, tombstones and markers, and the maximum deletion timestamp
@@ -110,12 +110,10 @@ public final class TrieTableSerDe
     /// Reads the key of a partition from the payload of its root in an sstable.
     static ByteBuffer deserializePartitionKey(DataInputPlus in, int length) throws IOException
     {
-        long end = OnDiskCursor.position(in) + length;
         int first = in.readUnsignedByte();
         if (!isPartitionRoot(first))
             throw new IOException("Unexpected content type tag " + first + " at the root of a TrieTable partition");
-        // The stats of the sstable only matter for the timestamps and deletion times.
-        return deserializePartitionData(first, in, end, EncodingStats.NO_STATS).key;
+        return readPartitionKey(in, length);
     }
 
     private static boolean isPartitionRoot(int first)
@@ -123,13 +121,13 @@ public final class TrieTableSerDe
         return first == TYPE_PARTITION || (first & LIVE_PARTITION_MASK) == TYPE_LIVE_PARTITION;
     }
 
-    /// Reads the key of a partition, which is the last thing in the payload of its root.
-    private static ByteBuffer readPartitionKey(DataInputPlus in, long end) throws IOException
+    /// Reads the key of a partition, which comes after the type of the payload of its root, of which there are `payloadLength` bytes.
+    private static ByteBuffer readPartitionKey(DataInputPlus in, long payloadLength) throws IOException
     {
-        long length = end - OnDiskCursor.position(in);
-        if (length < 0 || length > FBUtilities.MAX_UNSIGNED_SHORT)
+        int length = in.readUnsignedVInt32();
+        if (length < 0 || length > Math.min(payloadLength, FBUtilities.MAX_UNSIGNED_SHORT))
             throw new IOException("Invalid length " + length + " of a TrieTable partition key");
-        return ByteBufferUtil.read(in, (int) length);
+        return ByteBufferUtil.read(in, length);
     }
 
     /// Writes the payload of the root of the partition `key`, whose live content is encoded against `stats`.
@@ -155,12 +153,14 @@ public final class TrieTableSerDe
                         | (live.maxTimestamp == stats.minTimestamp ? LIVE_HAS_ONE_TIMESTAMP : 0)
                         | (moreFlags != 0 ? LIVE_HAS_MORE_FLAGS : 0);
             out.writeByte(TYPE_LIVE_PARTITION | liveFlags);
+            ByteBufferUtil.writeWithVIntLength(key, out);
             if (moreFlags != 0)
                 out.writeByte(moreFlags);
         }
         else
         {
             out.writeByte(TYPE_PARTITION);
+            ByteBufferUtil.writeWithVIntLength(key, out);
             out.writeByte(moreFlags | (hasMinTimestamp ? HAS_MIN_TIMESTAMP : 0));
         }
 
@@ -195,12 +195,12 @@ public final class TrieTableSerDe
         }
         if (pd.hasMaxDeletionOrExpiringTimestamp())
             out.writeVInt(pd.maxDeletionOrExpiringTimestamp - stats.minTimestamp);
-        out.write(key.duplicate());
     }
 
     /// Reads the rest of the payload of the root of a partition, which starts with the unsigned byte `first` and ends at `end`.
     private static TrieTablePartitionData deserializePartitionData(int first, DataInputPlus in, long end, EncodingStats sstableStats) throws IOException
     {
+        ByteBuffer key = readPartitionKey(in, end - OnDiskCursor.position(in));
         boolean isLive = first != TYPE_PARTITION;
         int moreFlags = !isLive || (first & LIVE_HAS_MORE_FLAGS) != 0 ? in.readUnsignedByte() : 0;
         int flags = moreFlags & PARTITION_DATA_FLAGS;
@@ -245,7 +245,7 @@ public final class TrieTableSerDe
         long maxDelTs = (flags & TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0
                         ? in.readVInt() + minTimestamp
                         : Long.MIN_VALUE;
-        return new TrieTablePartitionData(readPartitionKey(in, end), flags, rowCount, tombstoneCount, delMarkerCount, maxDelTs, live, stats);
+        return new TrieTablePartitionData(key, flags, rowCount, tombstoneCount, delMarkerCount, maxDelTs, live, stats);
     }
 
     private static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException

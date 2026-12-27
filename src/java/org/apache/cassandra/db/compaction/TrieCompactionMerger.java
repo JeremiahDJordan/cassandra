@@ -647,7 +647,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                     long next = cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
-                    advancePath(path, position, next);
+                    path.advanceTo(position, next);
                     position = next;
                 }
             }
@@ -686,7 +686,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                     current = null;
                     return;
                 }
-                advancePath(path, position, next);
+                path.advanceTo(position, next);
                 position = next;
                 current = cellOrColumnDeletionOf(BasicCursor.content(cursor, position), Cursor.isOnReturnPath(position));
             }
@@ -746,7 +746,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         // Step 1: Look for what the merge and purge change in the deletions. If nothing, they are written as they are merged.
         DeletionSummary deletions = new DeletionSummary();
         RangeTrie<TrieTombstoneMarker> mergedDeletions = null;
-        boolean hasCellDeletions = false;
         boolean hasCellOrColumnDeletions = false;
         boolean changesDeletions = false;
 
@@ -775,9 +774,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                             TrieTombstoneMarker.Covering point = marker.pointDeletion();
                             if (point != null)
                                 changesDeletions |= purgeCovering(point, purger) == null;
-                            TrieTombstoneMarker.Covering cellOrColumn = cellOrColumnDeletionOf(marker, isReturn);
-                            hasCellOrColumnDeletions |= cellOrColumn != null;
-                            hasCellDeletions |= cellOrColumn != null && point != null;
+                            hasCellOrColumnDeletions |= cellOrColumnDeletionOf(marker, isReturn) != null;
                             deletions.add(marker, path, isReturn);
                         }
                         long next = delCursor.advance();
@@ -786,7 +783,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                             recordedDeletions.add(delCursor, next);
                             break;
                         }
-                        advancePath(path, position, next);
+                        path.advanceTo(position, next);
                         position = next;
                     }
                     changesDeletions |= deletions.hasEmptyLevel;
@@ -817,7 +814,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 live.branchDeletion = null;
                 if (Cursor.isExhausted(next))
                     break;
-                advancePath(path, pos, next);
+                path.advanceTo(pos, next);
                 pos = next;
             }
             live.finishRow();
@@ -830,7 +827,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         int flags = live.flags;
         boolean hasMaxDelTs = live.hasMaxDeletionTimestamp;
         long maxDelTs = live.maxDeletionTimestamp;
-        boolean hasOnDiskCellMarkers = live.hasOnDiskCellMarkers;
         if (live.out.started)
             writer.completeCompactedRows();
         int liveRows = live.out.started ? writer.compactedRowCount() : 0;
@@ -839,12 +835,11 @@ public final class TrieCompactionMerger implements AutoCloseable
         if (!deletions.isEmpty() && !changesDeletions)
         {
             deletionBranch = mergedDeletions;
-            hasOnDiskCellMarkers = hasCellDeletions;
         }
         else
         {
             if (!deletions.isEmpty())
-                hasOnDiskCellMarkers |= purgeDeletions(mergedDeletions, purger, live.deletions.taken, live.out, inputReaders, inputs);
+                purgeDeletions(mergedDeletions, purger, live.deletions.taken, live.out, inputReaders, inputs);
             deletions = new DeletionSummary();
             deletionBranch = live.out.started ? writer.compactedDeletions() : null;
             if (deletionBranch != null)
@@ -863,7 +858,7 @@ public final class TrieCompactionMerger implements AutoCloseable
 
         TrieTablePartitionData pd = new TrieTablePartitionData(flags, liveRows, deletions.tombstoneCount, deletions.boundaryCount, maxDelTs);
         live.out.start();
-        writer.finishCompactedPartition(pd, deletionBranch, hasOnDiskCellMarkers);
+        writer.finishCompactedPartition(pd, deletionBranch);
         return true;
     }
 
@@ -885,7 +880,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         int flags;
         boolean hasMaxDeletionTimestamp;
         long maxDeletionTimestamp = Long.MIN_VALUE;
-        boolean hasOnDiskCellMarkers;
 
         private boolean isStaticRow;
         private LivenessInfo rowLiveness = LivenessInfo.EMPTY;
@@ -1372,7 +1366,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                                                         true,
                                                         TrieTombstoneMarker.point(cov, TrieTombstoneMarker.Kind.CELL)));
             markRow();
-            hasOnDiskCellMarkers = true;
         }
 
         private void markRow() throws TrieSpaceExhaustedException
@@ -1387,16 +1380,15 @@ public final class TrieCompactionMerger implements AutoCloseable
     /// Adds the merged deletions that are not purged to the ones that `out` has. The merge leaves out the ones shadowed by a newer deletion
     /// that covers them. A range or partition deletion is added over its whole span, so that purging the newer deletion of a
     /// row or column in it does not punch a hole in it. The deletions of cells and columns that are `taken` are left
-    /// out, see [DeletionWalk]. Returns whether any deletion of a cell is kept.
-    private boolean purgeDeletions(RangeTrie<TrieTombstoneMarker> mergedDeletions,
-                                   LazyPurger purger,
-                                   BitSet taken,
-                                   PartitionEmitter out,
-                                   List<TrieTableReader> inputReaders,
-                                   List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs)
+    /// out, see [DeletionWalk].
+    private void purgeDeletions(RangeTrie<TrieTombstoneMarker> mergedDeletions,
+                                LazyPurger purger,
+                                BitSet taken,
+                                PartitionEmitter out,
+                                List<TrieTableReader> inputReaders,
+                                List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs)
     throws TrieSpaceExhaustedException
     {
-        boolean keepsCellDeletions = false;
         int cellOrColumnIndex = 0;
         try (RangeCursor<TrieTombstoneMarker> delCursor = mergedDeletions.cursor(Direction.FORWARD))
         {
@@ -1419,10 +1411,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                         if (cellOrColumnDeletionOf(marker, isReturn) != null)
                         {
                             if (!taken.get(cellOrColumnIndex++) && point != null)
-                            {
                                 applyCellPointWithParents(out.deletionMutator(), Arrays.copyOf(dpath.keyBytes, dpath.keyPos), point);
-                                keepsCellDeletions = true;
-                            }
                         }
                         else if (!isReturn && point != null)
                         {
@@ -1504,7 +1493,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 long next = delCursor.advanceMultiple(dpath);
                 if (Cursor.isExhausted(next))
                     break;
-                advancePath(dpath, dpos, next);
+                dpath.advanceTo(dpos, next);
                 dpos = next;
             }
         }
@@ -1512,8 +1501,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             throw identifyCorruptSource(inputReaders, inputs, e);
         }
-
-        return keepsCellDeletions;
     }
 
     private void applyCellPointWithParents(InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator,
@@ -1680,25 +1667,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         if (marker.pointDeletion() != null)
             max = Math.max(max, marker.pointDeletion().markedForDeleteAt());
         return max;
-    }
-
-    private static void advancePath(TriePathReconstructor path, long prevPos, long nextPos)
-    {
-        if (Cursor.ascended(nextPos, prevPos))
-        {
-            int depth = Cursor.depth(nextPos);
-            if (depth > 0)
-            {
-                path.resetPathLength(depth - 1);
-                path.addPathByte(Cursor.incomingTransition(nextPos));
-            }
-            else
-                path.resetPathLength(0);
-        }
-        else
-        {
-            path.addPathByte(Cursor.incomingTransition(nextPos));
-        }
     }
 
     private void validateDeletionBranch(DecoratedKey key, SourceReader source, TableMetadata target)

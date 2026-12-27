@@ -81,9 +81,8 @@ final class TrieTablePartitionWriter implements AutoCloseable
     @Nullable
     private InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> deletionMutator;
 
-    /// Whether deleted elements can go to the deletion branch, and whether any did.
+    /// Whether deleted elements can go to the deletion branch.
     private boolean movesDeletedElements;
-    private boolean hasMovedElements;
 
     private byte[] pathBuffer = new byte[64];
 
@@ -536,7 +535,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
                                     TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                     true,
                                     TrieTombstoneMarker.point(deletion, TrieTombstoneMarker.Kind.CELL)));
-        hasMovedElements = true;
         if (!column.isMarked)
             addLevelMarkers(path, column.length, TrieTombstoneMarker.LevelMarker.COLUMN);
         column.isMarked = true;
@@ -562,12 +560,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
     private boolean hasSpaceForDeletions()
     {
         return deletions == null || !deletions.reachedAllocatedSizeThreshold();
-    }
-
-    /// Whether deleted elements were moved to the deletion branch.
-    boolean hasMovedElements()
-    {
-        return hasMovedElements;
     }
 
     /// Adds all the content of `trie` under `prefix[0, prefixLength)`, which must come after the paths given so far, and completes
@@ -723,7 +715,6 @@ final class TrieTablePartitionWriter implements AutoCloseable
         deletions = null;
         deletionMutator = null;
         movesDeletedElements = false;
-        hasMovedElements = false;
         stats = null;
         column = null;
         heldColumns.clear();

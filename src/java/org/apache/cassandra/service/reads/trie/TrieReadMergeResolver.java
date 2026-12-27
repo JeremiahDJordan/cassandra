@@ -244,22 +244,6 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
         return concat(a, b, b.length);
     }
 
-    public static void advancePath(TriePathReconstructor path, long prevPos, long nextPos)
-    {
-        int prevDepth = Cursor.depth(prevPos);
-        int nextDepth = Cursor.depth(nextPos);
-        if (nextDepth <= prevDepth)
-        {
-            path.keyPos = Math.max(0, nextDepth - 1);
-            if (nextDepth > 0)
-                path.addPathByte(Cursor.incomingTransition(nextPos));
-        }
-        else
-        {
-            path.addPathByte(Cursor.incomingTransition(nextPos));
-        }
-    }
-
     /// Moves a forward cursor down along `target` as far as the trie has it, or to the first position after it.
     ///
     /// @param path           the path to the cursor, which becomes that to the new position without the last transition, unless

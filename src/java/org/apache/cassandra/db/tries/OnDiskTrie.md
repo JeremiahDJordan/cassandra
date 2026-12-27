@@ -235,9 +235,8 @@ is the position of the relay, which starts at `0x122E` and gives the child's act
 
 Tries whose serializers and deserializers return true from `isCompact` have another set of nodes, which takes less space
 for tries with many short branches, such as the elements of collections and the cells of rows. Trie sstables (`Data.db`
-with its deletion branches, and `Partitions.db`) and the responses of trie reads have these. Messages with updates and the
-commit log have the nodes above, which their versions are defined with. Nothing in a trie says which nodes it has. The
-page-aware construction only writes the nodes above.
+with its deletion branches, and `Partitions.db`), the responses of trie reads, and the partition updates of messages and the
+commit log have these. Nothing in a trie says which nodes it has. The page-aware construction only writes the nodes above.
 
 | codes | node |
 |---|---|
