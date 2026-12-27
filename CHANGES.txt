@@ -16,6 +16,7 @@
  * Allow nodetool garbagecollect to take a user defined list of SSTables (CASSANDRA-16767)
  * Add a guardrail for misprepared statements (CASSANDRA-21139)
 Merged from 6.0:
+ * Refuse topology changes and new Accord tables while Accord is behind the cluster metadata (CASSANDRA-XXXXX)
  * Warn about the state of Accord when a dump of the cluster metadata is written or booted from (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
