@@ -2180,6 +2180,9 @@ Upgrading
       have applied the writes that were acknowledged before the change, reads at QUORUM can miss them after a change to
       mixed_reads, and reads of partition ranges at QUORUM can miss them after a change to off. Run
       nodetool repair --full --accord-only -pr <keyspace> <table> on all nodes before you rely on these reads.
+    - CREATE TABLE ... LIKE refuses a transactional_mode other than off on a node with accord.enabled set to false, and
+      refuses to copy a table that is migrating to another transactional_mode, as CREATE TABLE does. Such a copy couldn't
+      be read. Add WITH transactional_mode = 'off' or WITH transactional_migration_from = 'none' to copy these tables.
 
 Deprecation
 -----------
