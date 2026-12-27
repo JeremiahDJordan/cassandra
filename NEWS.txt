@@ -884,6 +884,11 @@ Upgrading
       its memtable option is changed to one HCD 1.2 has, which must be done before a node runs HCD 1.2 again. The map
       form also leaves out parameters HCD 1.2's memtables don't take, such as TrieMemtable's shards. Use these
       configurations once every node runs in UPGRADING or NONE.
+    - In the storage compatibility modes UPGRADING and NONE, the time that a transaction log has for an SSTable leaves out
+      its index files and its table of contents, as an index build can write them later. If a node stops in a compaction,
+      an earlier 5.0 release can refuse to start with the logs it finds. Before going back to one, stop the node and look
+      for files named *_txn_*.log in its data directories. If there are any, complete them with this release's
+      sstableutil --cleanup <keyspace> <table>. The other modes write the logs as before.
 
 5.0.9
 =====
