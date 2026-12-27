@@ -215,6 +215,13 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - Tables with a transactional_mode keep their tombstones, and the values of expired cells, for gc_grace_seconds. Until
+      now compaction purged them as soon as Accord had applied everything up to their time on all replicas. If a replica
+      had missed a delete from before the table was altered, a repair brought the deleted rows back. Tables with many
+      deletes, such as queues, or with a short TTL need more disk space than before. Reads don't skip the tombstones, so
+      they can reach tombstone_warn_threshold and tombstone_failure_threshold. gc_grace_seconds can be lowered for tables
+      that are repaired often enough, but not to 0, as the hints of replayed batches are dropped then. Raise it again
+      before a table is migrated to or from Accord, and finish the repairs of the migration within it.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
