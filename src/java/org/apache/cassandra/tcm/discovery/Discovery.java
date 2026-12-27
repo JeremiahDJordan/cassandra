@@ -49,8 +49,8 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
@@ -68,6 +68,7 @@ public class Discovery
 
     public final IVerbHandler<NoPayload> requestHandler;
     private final Set<InetAddressAndPort> discovered = new ConcurrentSkipListSet<>();
+    private final Set<InetAddressAndPort> gossipModePeers = new ConcurrentSkipListSet<>();
     private final AtomicBoolean inProgress = new AtomicBoolean(false);
 
     // These two have to be suppliers because during simulation we can send out discovery requests
@@ -103,6 +104,7 @@ public class Discovery
     {
         boolean res = inProgress.compareAndSet(false, true);
         assert res : "Cannot start discovery as it is already running";
+        gossipModePeers.clear();
 
         long discoveryTimeout = DatabaseDescriptor.getDiscoveryTimeout(TimeUnit.NANOSECONDS);
         long roundTimeNanos = discoveryTimeout / rounds;
@@ -156,18 +158,28 @@ public class Discovery
         candidates.remove(self);
 
         Verb verb = allPeers ? Verb.TCM_DISCOVER_PEERS_REQ : Verb.TCM_DISCOVER_REQ;
-        Collection<Pair<InetAddressAndPort, DiscoveredNodes>> responses = MessageDelivery.fanoutAndWait(messaging.get(), candidates, verb, NoPayload.noPayload, timeout, timeUnit);
+        Collection<Message<DiscoveredNodes>> responses = MessageDelivery.fanoutAndWaitForMessages(messaging.get(), candidates, verb, NoPayload.noPayload, timeout, timeUnit);
 
-        for (Pair<InetAddressAndPort, DiscoveredNodes> discoveredNodes : responses)
+        for (Message<DiscoveredNodes> response : responses)
         {
-            if (discoveredNodes.right.kind == DiscoveredNodes.Kind.CMS_ONLY)
-                return discoveredNodes.right;
+            if (response.payload.kind == DiscoveredNodes.Kind.CMS_ONLY)
+                return response.payload;
 
-            discovered.add(discoveredNodes.left);
-            discovered.addAll(discoveredNodes.right.nodes);
+            if (response.epoch().is(Epoch.UPGRADE_GOSSIP))
+                gossipModePeers.add(response.from());
+            discovered.add(response.from());
+            discovered.addAll(response.payload.nodes);
         }
 
         return new DiscoveredNodes(discovered, DiscoveredNodes.Kind.KNOWN_PEERS);
+    }
+
+    /**
+     * @return the peers that have been upgraded, but don't have a CMS yet. They need the messaging version of 6.0 to be recognized.
+     */
+    public Set<InetAddressAndPort> gossipModePeers()
+    {
+        return gossipModePeers;
     }
 
     public void discovered(InetAddressAndPort peer)
