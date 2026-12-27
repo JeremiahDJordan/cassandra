@@ -261,6 +261,9 @@ public class SSTableImporter
         }
 
         logger.info("[{}] Done loading load new SSTables for {}/{}", importID, cfs.getKeyspaceName(), cfs.getTableName());
+        if (cfs.metadata().requiresAccordSupport())
+            logger.warn("[{}] {}/{} uses Accord, which can read from a single replica. Run a full repair of the table on all nodes before clients use the imported data",
+                        importID, cfs.getKeyspaceName(), cfs.getTableName());
         return failedDirectories;
     }
 
