@@ -794,6 +794,7 @@ public class AccordService implements IAccordService, Shutdownable
                 for (TopologyUpdate image : images)
                     node.topology().reportTopology(image.global);
                 getBlocking(node.commandStores().repeatLostUnbootstraps());
+                getBlocking(node.commandStores().markRegainedPermanentlyUnsafeToRead());
             }
 
             node.commandStores().forAllUnsafe(cs -> cs.unsafeProgressLog().start());
