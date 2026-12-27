@@ -19,6 +19,8 @@ package org.apache.cassandra.repair;
 
 import java.util.List;
 
+import org.apache.cassandra.dht.NormalizedRanges;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationRepairResult;
 
 /**
@@ -29,11 +31,21 @@ public class RepairResult
     public final RepairJobDesc desc;
     public final List<SyncStat> stats;
     public final ConsensusMigrationRepairResult consensusMigrationRepairResult;
+    /**
+     * Ranges that don't count towards the migration to Accord, because a replica wasn't part of the repair
+     */
+    public final NormalizedRanges<Token> rangesLeftOutOfMigration;
 
     public RepairResult(RepairJobDesc desc, List<SyncStat> stats, ConsensusMigrationRepairResult consensusMigrationRepairResult)
+    {
+        this(desc, stats, consensusMigrationRepairResult, NormalizedRanges.empty());
+    }
+
+    public RepairResult(RepairJobDesc desc, List<SyncStat> stats, ConsensusMigrationRepairResult consensusMigrationRepairResult, NormalizedRanges<Token> rangesLeftOutOfMigration)
     {
         this.desc = desc;
         this.stats = stats;
         this.consensusMigrationRepairResult = consensusMigrationRepairResult;
+        this.rangesLeftOutOfMigration = rangesLeftOutOfMigration;
     }
 }

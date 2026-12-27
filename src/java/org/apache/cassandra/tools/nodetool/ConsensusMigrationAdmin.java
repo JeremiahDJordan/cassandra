@@ -190,7 +190,8 @@ public class ConsensusMigrationAdmin extends AbstractCommand
             {
                 throw new RuntimeException("Error occurred attempting to finish migration for keyspace(s) " + keyspaceNames + " tables " + maybeTableNames + " and ranges " + maybeRangesStr, e);
             }
-            probe.output().out.printf("Finished consensus migration range (%s) of keyspaces %s and tables %s%n", maybeRangesStr, keyspaceNames, maybeTableNames);
+            probe.output().out.printf("Finished the repairs for the migration of range (%s) of keyspaces %s and tables %s. " +
+                                      "nodetool consensus_admin list shows what is still migrating%n", maybeRangesStr, keyspaceNames, maybeTableNames);
         }
     }
 }
