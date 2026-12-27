@@ -86,6 +86,7 @@ import static java.util.Collections.emptyList;
 import static java.util.Collections.singleton;
 import static org.apache.cassandra.dht.NormalizedRanges.normalizedRanges;
 import static org.apache.cassandra.dht.Range.normalize;
+import static org.apache.cassandra.exceptions.ExceptionCode.INVALID;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeList;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeCollection;
 import static org.apache.cassandra.utils.CollectionSerializers.serializedCollectionSize;
@@ -147,6 +148,19 @@ public abstract class ConsensusTableMigration
             if (!tms.targetProtocol.isMigratedBy(repairResult.consensusMigrationRepairResult.type))
                 return;
 
+            if (tms.targetProtocol == ConsensusMigrationTarget.accord && repairType.repairsPaxos())
+            {
+                // Another repair can have ended the first phase while this one ran. Paxos went on until then, also after the Paxos
+                // repair of this one.
+                NormalizedRanges<Token> rangesInFirstPhase = repairedRanges.intersection(repairResult.rangesInFirstPhase);
+                NormalizedRanges<Token> endedMeanwhile = rangesInFirstPhase.subtract(tms.repairPendingRanges).intersection(tms.migratingRanges);
+                if (!endedMeanwhile.isEmpty())
+                    logger.info("Another repair ended the first phase of the migration of {}.{} to Accord for {}, so this one doesn't count there", desc.keyspace, desc.columnFamily, endedMeanwhile);
+                commitMigrationToAccord(tms, desc, migrationResult.minEpoch, repairedRanges.subtract(rangesInFirstPhase), true);
+                commitMigrationToAccord(tms, desc, migrationResult.minEpoch, rangesInFirstPhase.intersection(tms.repairPendingRanges), false);
+                return;
+            }
+
             NormalizedRanges<Token> paxosRepairedRanges = NormalizedRanges.empty();
             if (repairType.migrationToAccordEligible())
                 // Paxos always repairs all ranges requested by the repair although there should be nothing
@@ -168,6 +182,23 @@ public abstract class ConsensusTableMigration
                     migrationResult.minEpoch, repairType.repairedData, repairType.repairedPaxos, repairType.repairedAccord));
         }
 
+        private void commitMigrationToAccord(TableMigrationState tms, RepairJobDesc desc, Epoch minEpoch, NormalizedRanges<Token> ranges, boolean repairedPaxos)
+        {
+            if (tms.normalizedIntersectionWithMigratingAtEpoch(minEpoch, ranges).isEmpty())
+                return;
+
+            ClusterMetadataService.instance().commit(
+                new MaybeFinishConsensusMigrationForTableAndRange(desc.keyspace, desc.columnFamily, ranges, NormalizedRanges.empty(), minEpoch, true, repairedPaxos, false),
+                metadata -> metadata,
+                (code, message) -> {
+                    // Another repair can have finished the migration of these ranges
+                    if (code != INVALID)
+                        throw new IllegalStateException(format("Can not commit the migration of %s.%s: %s", desc.keyspace, desc.columnFamily, message));
+                    logger.info("The repair of {}.{} doesn't advance its migration to Accord for {}: {}", desc.keyspace, desc.columnFamily, ranges, message);
+                    return null;
+                });
+        }
+
         @Override
         public void onFailure(Throwable throwable)
         {
@@ -182,13 +213,15 @@ public abstract class ConsensusTableMigration
      * lacked a write and got it only from this repair, and then lacks it too.
      *
      * @param startEpoch the epoch in which the repair started
+     * @param rangesInFirstPhase the ranges that were in the first phase of the migration then
      * @param finishesMigration whether the repair can also end the second phase of the migration
      * @return the ranges whose migration to Accord the repair would advance, but that have a write replica not in endpoints,
      * or all ranges that it would advance if this can't be checked
      */
-    public static NormalizedRanges<Token> migratingRangesWithOtherReplicas(RepairJobDesc desc, Collection<InetAddressAndPort> endpoints, Epoch startEpoch, boolean finishesMigration)
+    public static NormalizedRanges<Token> migratingRangesWithOtherReplicas(RepairJobDesc desc, Collection<InetAddressAndPort> endpoints, Epoch startEpoch,
+                                                                          NormalizedRanges<Token> rangesInFirstPhase, boolean finishesMigration)
     {
-        NormalizedRanges<Token> migrating = rangesMigratingToAccord(ClusterMetadata.current(), desc, startEpoch, finishesMigration);
+        NormalizedRanges<Token> migrating = rangesMigratingToAccord(ClusterMetadata.current(), desc, startEpoch, rangesInFirstPhase, finishesMigration);
         if (migrating.isEmpty())
             return migrating;
 
@@ -204,7 +237,7 @@ public abstract class ConsensusTableMigration
             return migrating;
         }
 
-        migrating = rangesMigratingToAccord(cm, desc, startEpoch, finishesMigration);
+        migrating = rangesMigratingToAccord(cm, desc, startEpoch, rangesInFirstPhase, finishesMigration);
         if (migrating.isEmpty())
             return migrating;
 
@@ -217,7 +250,19 @@ public abstract class ConsensusTableMigration
         return normalizedRanges(ranges).intersection(migrating);
     }
 
-    private static NormalizedRanges<Token> rangesMigratingToAccord(ClusterMetadata cm, RepairJobDesc desc, Epoch startEpoch, boolean finishesMigration)
+    /**
+     * @return the ranges of a repair that are in the first phase of the migration to Accord
+     */
+    public static NormalizedRanges<Token> rangesInFirstPhase(ClusterMetadata cm, RepairJobDesc desc)
+    {
+        TableMetadata table = cm.schema.getTableMetadata(desc.keyspace, desc.columnFamily);
+        TableMigrationState tms = table == null ? null : cm.consensusMigrationState.tableStates.get(table.id);
+        // none are pending in a migration to Paxos
+        return tms == null ? NormalizedRanges.empty() : tms.repairPendingRanges.intersection(normalizedRanges(desc.ranges));
+    }
+
+    private static NormalizedRanges<Token> rangesMigratingToAccord(ClusterMetadata cm, RepairJobDesc desc, Epoch startEpoch,
+                                                                   NormalizedRanges<Token> rangesInFirstPhase, boolean finishesMigration)
     {
         TableMetadata table = cm.schema.getTableMetadata(desc.keyspace, desc.columnFamily);
         TableMigrationState tms = table == null ? null : cm.consensusMigrationState.tableStates.get(table.id);
@@ -225,7 +270,9 @@ public abstract class ConsensusTableMigration
             return NormalizedRanges.empty();
 
         NormalizedRanges<Token> migrating = tms.normalizedIntersectionWithMigratingAtEpoch(startEpoch, desc.ranges);
-        return finishesMigration ? migrating : migrating.intersection(tms.repairPendingRanges);
+        // the repair can't end the second phase of ranges that were in the first one when it started
+        return finishesMigration ? migrating.subtract(rangesInFirstPhase.subtract(tms.repairPendingRanges))
+                                 : migrating.intersection(tms.repairPendingRanges);
     }
 
     public static @Nullable TableMigrationState getTableMigrationState(TableId tableId)
