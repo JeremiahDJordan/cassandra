@@ -98,6 +98,11 @@ public class PeerLogFetcher
                 TCMMetrics.instance.peerLogEntriesFetched(before, logState.latestEpoch());
                 return fetched;
             }
+            else if (fetched.epoch.isBefore(Epoch.EMPTY))
+            {
+                // still in gossip mode, as the log was ignored
+                return fetched;
+            }
             else
             {
                 throw new IllegalStateException(String.format("Queried for epoch %s, but could not catch up. Current epoch: %s", awaitAtleast, fetched.epoch));
