@@ -98,6 +98,36 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
         }
     }
 
+    /**
+     * The first flush of an ALTER TABLE that includes the table of an index fails.
+     */
+    @Test
+    public void testRestartAfterFailedFlushInAlterTable() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withInstanceInitializer(IndexFlushFailure::install)
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX tbl_v_idx ON %s.tbl (v) USING 'legacy_local_table'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 10)"), ConsistencyLevel.ALL);
+
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(IndexFlushFailure.MESSAGE));
+            cluster.get(1).runOnInstance(() -> IndexFlushFailure.enabled = true);
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD c int"));
+            Awaitility.await().dontCatchUncaughtExceptions().atMost(1, TimeUnit.MINUTES)
+                      .until(() -> cluster.get(1).callOnInstance(() -> !IndexFlushFailure.enabled));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (2, 20)"), ConsistencyLevel.ALL);
+            cluster.get(1).nodetoolResult("flush", KEYSPACE, "tbl").asserts().success();
+
+            stopUnchecked(cluster.get(1));
+            cluster.get(1).startup();
+
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT k FROM %s.tbl WHERE v = 10"), ConsistencyLevel.ALL),
+                       row(1));
+        }
+    }
+
     @Test
     public void testFlushWithFailedCommitLogSync() throws Throwable
     {
@@ -222,6 +252,9 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
         }
     }
 
+    /**
+     * Fails the next flush of the table of an index.
+     */
     public static class IndexFlushFailure
     {
         static final String MESSAGE = "Failing the flush of an index table";
@@ -243,7 +276,10 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
                                                                   @SuperCall Callable<List<Flushing.FlushRunnable>> zuper) throws Exception
         {
             if (enabled && cfs.isIndex())
+            {
+                enabled = false;
                 throw new RuntimeException(MESSAGE);
+            }
             return zuper.call();
         }
     }

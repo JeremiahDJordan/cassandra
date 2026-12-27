@@ -1387,9 +1387,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 return;
 
             currentMemtable = data.getView().getCurrentMemtable();
-            // the memtable can't tell that it was created with the factory from before the schema change
-            if (currentMemtable.shouldSwitch(reason, metadata)
-                || reason == FlushReason.SCHEMA_CHANGE && currentMemtable == memtableOfAnotherFactory)
+            // An index table is switched together with its base table. If it was flushed alone and that failed, the flush of
+            // the base table would mark the writes as persisted without their index entries.
+            // The memtable can't tell that it was created with the factory from before the schema change.
+            if (!isIndex() && (currentMemtable.shouldSwitch(reason, metadata)
+                               || reason == FlushReason.SCHEMA_CHANGE && currentMemtable == memtableOfAnotherFactory))
             {
                 switchMemtable(reason);
                 return;
