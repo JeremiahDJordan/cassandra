@@ -41,6 +41,7 @@ import javax.annotation.concurrent.GuardedBy;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 import com.google.common.primitives.Ints;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.agrona.collections.Long2LongHashMap;
 import org.slf4j.Logger;
@@ -130,6 +131,7 @@ import org.apache.cassandra.metrics.AccordReplicaMetrics;
 import org.apache.cassandra.metrics.AccordSystemMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
@@ -178,6 +180,7 @@ import org.apache.cassandra.service.consensus.migration.TableMigrationState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -854,6 +857,57 @@ public class AccordService implements IAccordService, Shutdownable
         return result;
     }
 
+    /**
+     * We were down when we were unmarked as stale, see {@link AccordOperations#accordMarkRejoining}, so we need the latest metadata
+     */
+    private void checkRebuildNotRequired()
+    {
+        if (rebootstrapOnStart != null || DatabaseDescriptor.getUnsafeTCMMode())
+            return;
+
+        if (!fetchLatestMetadata().accordNodeInfos.getOrDefault(node.id()).isUnableToCalculateDeps())
+            return;
+
+        String reason = "The other replicas may have erased transactions that we have missed while we were marked stale";
+        switch (getAccord().journal.stopMarkerFailurePolicy)
+        {
+            default:
+                throw new RuntimeException(reason + ". To rebuild our state from the other replicas, empty " + getAccordJournalDirectory() + " and start once with " +
+                                           "accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. This waits until enough of them are up, which is never the case if a " +
+                                           "keyspace with Accord tables has a replication factor of 1 or 2. If our state has been rebuilt since, start once with " +
+                                           "accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP. Exiting.");
+
+            case ALLOW_UNSAFE_STARTUP:
+            case UNSAFE_STARTUP:
+                logger.warn("{}. Continuing to startup as configured.", reason);
+        }
+    }
+
+    /**
+     * The CMS may still be starting too
+     */
+    private static ClusterMetadata fetchLatestMetadata()
+    {
+        long deadline = nanoTime() + DatabaseDescriptor.getCmsAwaitTimeout().to(NANOSECONDS);
+        while (true)
+        {
+            try
+            {
+                return ClusterMetadataService.instance().processor().fetchLogAndWait(null, Retry.until(deadline, TCMMetrics.instance.fetchLogRetries));
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                if (nanoTime() >= deadline)
+                {
+                    logger.warn("Could not fetch the latest cluster metadata, so we don't know if our Accord state has to be rebuilt after nodetool accord mark_rejoining. Continuing to startup.", t);
+                    return ClusterMetadata.current();
+                }
+                Uninterruptibles.sleepUninterruptibly(1, SECONDS);
+            }
+        }
+    }
+
     private void distributedStartupInternal()
     {
         // stores that are added from here on bootstrap the ranges they gain with their topology change
@@ -870,6 +924,7 @@ public class AccordService implements IAccordService, Shutdownable
                           });
 
         nodeStatusCoordinator.start();
+        checkRebuildNotRequired();
 
         // we write the start marker before starting durability service because
         // even though we have not initialised the request handler we can self deliver
