@@ -110,7 +110,7 @@ public class Upgrader
     {
         public UpgradeController(CompactionRealm cfs)
         {
-            super(cfs, Integer.MAX_VALUE);
+            super(cfs, CompactionManager.NO_GC);
         }
 
         @Override
