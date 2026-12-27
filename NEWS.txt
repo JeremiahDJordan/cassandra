@@ -283,6 +283,10 @@ Upgrading
     latencies will therefore report fewer events than before. (see CASSANDRA-21606)
     - Guardrail configurations of zero are now treated as zero instead of unlimited. See CASSANDRA-21517.
 
+    - A node that starts waits until Accord has the transactions that it missed while it was down. Each start takes some
+      seconds longer therefore (accord.durability_txnid_lag), and a start under load took more than a minute in tests.
+      accord.catchup_on_start_fail_latency limits each attempt. An attempt that takes longer than
+      accord.catchup_on_start_success_latency is repeated, up to accord.catchup_on_start_max_slow_attempts times.
 
 Deprecation
 -----------
