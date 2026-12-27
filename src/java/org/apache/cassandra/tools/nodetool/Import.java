@@ -18,9 +18,12 @@
 
 package org.apache.cassandra.tools.nodetool;
 
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+
+import javax.management.AttributeNotFoundException;
 
 import com.google.common.collect.Lists;
 
@@ -122,11 +125,31 @@ public class Import extends AbstractCommand
         List<String> failedDirs = probe.importNewSSTables(args.get(0), args.get(1), new HashSet<>(srcPaths), !keepLevel,
                                                           !keepRepaired, !noVerify, !noVerifyTokens, !noInvalidateCaches,
                                                           extendedVerify, copyData, failOnMissingIndex, !noIndexValidation);
+        if (failedDirs.size() < srcPaths.size())
+            printRepairNotice(probe, args.get(0), args.get(1));
+
         if (!failedDirs.isEmpty())
         {
             for (String directory : failedDirs)
                 output.printError(directory);
             throw new RuntimeException(IMPORT_FAIL_MESSAGE);
+        }
+    }
+
+    private static void printRepairNotice(NodeProbe probe, String keyspace, String table)
+    {
+        try
+        {
+            if (probe.getAccordManagedTables().contains(keyspace + '.' + table))
+                probe.output().out.printf("%1$s.%2$s uses Accord, which can read from a single replica. After the import on all nodes, " +
+                                          "run nodetool repair --full %1$s %2$s on all nodes before clients use the data.%n",
+                                          keyspace, table);
+        }
+        catch (UndeclaredThrowableException e)
+        {
+            // nodes older than 6.0 don't have Accord
+            if (!(e.getCause() instanceof AttributeNotFoundException))
+                throw e;
         }
     }
 }
