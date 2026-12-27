@@ -1047,7 +1047,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private void switchMemtableOrNotify(FlushReason reason, TableMetadata metadata, Consumer<Memtable> elseNotify)
     {
         Memtable currentMemtable = data.getView().getCurrentMemtable();
-        if (currentMemtable.shouldSwitch(reason, metadata))
+        // An index table is switched together with its base table. If it was flushed alone and that failed, the flush of
+        // the base table would mark the writes as persisted without their index entries.
+        if (!isIndex() && currentMemtable.shouldSwitch(reason, metadata))
             switchMemtableIfCurrent(currentMemtable, reason);
         else
             elseNotify.accept(currentMemtable);
