@@ -536,7 +536,8 @@ public class AccordAgent implements Agent, OwnershipEventListener
     @Override
     public long retryTopologyDelay(Node node, int attempt, TimeUnit units)
     {
-        return retryFetchTopology.computeWait(attempt, units);
+        // the strategy gives up with a negative wait, but nothing else fetches the epoch
+        return retryFetchTopology.computeWait(Math.min(attempt, retryFetchTopology.maxAttempts), units);
     }
 
     @Override
