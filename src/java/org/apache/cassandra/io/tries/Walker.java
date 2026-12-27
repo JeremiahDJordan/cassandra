@@ -185,7 +185,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             long lastChild = lastTransition();
             if (lastChild == NONE)
                 return;
-            go(lastChild);
+            goToChild(lastChild);
         }
     }
 
@@ -201,8 +201,18 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             long firstChild = transition(0);
             if (firstChild == NONE)
                 return;
-            go(firstChild);
+            goToChild(firstChild);
         }
+    }
+
+    /**
+     * A node is written after its children, so a child that isn't before it is damage, and going there could never end.
+     */
+    protected final void goToChild(long child)
+    {
+        if (child >= position)
+            throw new IllegalStateException("The trie node at " + position + " has a child at " + child);
+        go(child);
     }
 
     public interface Extractor<RESULT, VALUE>

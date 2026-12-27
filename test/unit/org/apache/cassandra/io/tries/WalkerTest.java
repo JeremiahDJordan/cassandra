@@ -42,6 +42,7 @@ import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -661,6 +662,19 @@ public class WalkerTest extends AbstractTrieTestBase
                 bh2.release();
                 bh1.release();
             }
+        }
+    }
+
+    @Test
+    public void testIteratorWithNodeThatIsItsOwnChild()
+    {
+        // the first four bits are the type, the others say how far before the node its child is
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[]{ (byte) (TrieNode.Types.SINGLE_NOPAYLOAD_4.ordinal << 4), '1' });
+        try (ValueIterator<?> it = new ValueIterator<>(new ByteBufRebufferer(buffer), 0, true, version);
+             ReverseValueIterator<?> rit = new ReverseValueIterator<>(new ByteBufRebufferer(buffer), 0, true, version))
+        {
+            assertThatThrownBy(it::nextPayloadedNode).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(rit::nextPayloadedNode).isInstanceOf(IllegalStateException.class);
         }
     }
 

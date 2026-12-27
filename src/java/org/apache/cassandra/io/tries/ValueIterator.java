@@ -277,7 +277,7 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Bas
                 assert child >= 0 : String.format("Expected value >= 0 but got %d - %s", child, this);
 
                 // descend
-                go(child);
+                goToChild(child);
 
                 int l = 256;
                 if (transitionByte == stack.limit)
