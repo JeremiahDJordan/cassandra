@@ -207,7 +207,7 @@ public class Rebuild
 
             for (TableMetadata table : ksm.tables)
             {
-                if (table.requiresAccordSupport())
+                if (!table.supportsPaxosOperations())
                     tables.add(table.toString());
             }
         }

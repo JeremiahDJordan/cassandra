@@ -234,8 +234,9 @@ public class StreamPlan
 
     /**
      * Returns an array containing the non-accord tables for the given keyspace, and all of its views, as Accord doesn't
-     * manage these. Since the relevant StreamPlan methods interpret an empty array to mean all tables, null is returned
-     * if there are no non-accord tables or views in the given keyspace
+     * manage these. The tables include those that are migrating to or from Accord, as a replica can lack writes that Accord
+     * doesn't know of, and Accord fetches the data of a new replica from any other one. Since the relevant StreamPlan methods
+     * interpret an empty array to mean all tables, null is returned if there are no such tables or views in the given keyspace
      * @param ksm
      * @return
      */
@@ -243,7 +244,7 @@ public class StreamPlan
     {
         List<String> result = new ArrayList<>();
         for (TableMetadata tbl : ksm.tablesAndViews())
-            if (tbl.isView() || !tbl.requiresAccordSupport())
+            if (tbl.isView() || tbl.supportsPaxosOperations())
                 result.add(tbl.name);
 
         return result.isEmpty() ? null : result.toArray(new String[0]);
