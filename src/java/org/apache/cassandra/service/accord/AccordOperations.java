@@ -24,6 +24,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Collections2;
+
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -82,7 +87,13 @@ public class AccordOperations implements AccordOperationsMBean
     @Override
     public void accordMarkRejoining(List<String> nodeIdStrings)
     {
-        accordMarkRejoining(parse(nodeIdStrings));
+        accordMarkRejoining(parse(nodeIdStrings), false);
+    }
+
+    @Override
+    public void accordForceMarkRejoining(List<String> nodeIdStrings)
+    {
+        accordMarkRejoining(parse(nodeIdStrings), true);
     }
 
     private static Set<NodeId> parse(List<String> nodeIdStrings)
@@ -100,8 +111,27 @@ public class AccordOperations implements AccordOperationsMBean
         cms.commit(new AccordMarkHardRemoved(nodeIds, force));
     }
 
-    public void accordMarkRejoining(Set<NodeId> nodeIds)
+    /**
+     * The other replicas erase transactions without a stale node. It can't get those that it has missed any more, so it has to
+     * rebuild its Accord state when it starts again.
+     */
+    public void accordMarkRejoining(Set<NodeId> nodeIds, boolean force)
     {
+        // another node may have marked them just now
+        ClusterMetadata metadata = force ? ClusterMetadata.current() : cms.processor().fetchLogAndWait();
+        // if one of them isn't stale the transformation is rejected
+        if (!force && metadata.accordNodeInfos.stale().containsAll(Collections2.transform(nodeIds, AccordTopology::tcmIdToAccord)))
+        {
+            for (NodeId nodeId : nodeIds)
+            {
+                InetAddressAndPort endpoint = metadata.directory.endpoint(nodeId);
+                if (endpoint != null && FailureDetector.instance.isAlive(endpoint))
+                    throw new IllegalStateException(String.format("Can not unmark node %s as it is up, and may have missed transactions that the other replicas have erased since. " +
+                                                                  "Stop it, unmark it, empty its accord.journal_directory, and start it once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
+                                                                  "Force it only if it was up and connected to the others all the time since it was marked.", nodeId));
+            }
+        }
+
         cms.commit(new AccordUnmarkStale(nodeIds));
     }
 }

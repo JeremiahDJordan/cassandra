@@ -6,10 +6,14 @@ SYNOPSIS
         nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
-                [(-u <username> | --username <username>)] accord mark_rejoining [--]
-                <nodeIds>
+                [(-u <username> | --username <username>)] accord mark_rejoining
+                [--force] [--] <nodeIds>
 
 OPTIONS
+        --force
+            Unmark a node that is up. Use it only if the node was up and
+            connected to the others all the time since it was marked
+
         -h <host>, --host <host>
             Node hostname or ip address
 

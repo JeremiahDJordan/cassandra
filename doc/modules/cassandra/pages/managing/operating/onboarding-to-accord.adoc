@@ -61,6 +61,22 @@ Don't use `ALLOW_UNSAFE_STARTUP` for a single node with a higher replication fac
 votes. Otherwise leave `accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start
 without the disk of the journal removes what is left of the Accord state at once.
 
+=== Nodes that are down for long
+
+The other replicas keep the transactions that a node has missed until it has applied them. If a node will be down for long, mark
+it with `nodetool accord mark_stale`, so that they don't wait for it. They erase these transactions then, and the node can't get
+them any more. It has to rebuild its Accord state to take part again:
+
+. While the node is down, run `nodetool accord mark_rejoining` on another one that shows it as down in `nodetool status`.
+. Empty the `accord.journal_directory` of the node.
+. Start the node once with `accord.journal.replay` set to `REBOOTSTRAP_INCOMPLETE`, and remove the setting afterwards.
+
+This needs a replication factor of at least 3 in all keyspaces with Accord tables. Without the rebuild, transactions on what the
+node replicates time out through it.
+
+`mark_rejoining` is refused for a node that is up, as it can have been cut off from the others. Use `--force` only for a node that
+was marked by mistake, and was up and connected to the others all the time since then.
+
 === Table parameters
 
 `transactional++_++mode` can be set when a table is created

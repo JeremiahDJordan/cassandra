@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Refuse to unmark a stale Accord replica that is up, and explain how it rebuilds its state (CASSANDRA-XXXXX)
  * Notify the other nodes of an Accord epoch if one of them rebuilds its Accord state (CASSANDRA-XXXXX)
  * Don't let a node without its Accord journal use what is left of its Accord state (CASSANDRA-XXXXX)
  * Don't start without the Accord journal if the node has run Accord before (CASSANDRA-XXXXX)
