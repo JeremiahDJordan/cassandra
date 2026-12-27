@@ -176,7 +176,7 @@ public class AccordLostJournalTest extends TestBaseImpl
     /**
      * What is saved for the key from here on depends on bounds that are only in the journal
      */
-    private static void awaitShardBounds(IInvokableInstance node)
+    static void awaitShardBounds(IInvokableInstance node)
     {
         node.runOnInstance(() -> {
             AccordService accord = (AccordService) AccordService.instance();
