@@ -37,7 +37,6 @@ import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import accord.api.Journal;
@@ -1019,7 +1018,6 @@ public class AccordDebugKeyspaceTest extends CQLTester
         return Command.PreAccepted.preaccepted(txnId, SaveStatus.PreAccepted, NotDurable, StoreParticipants.all(route), Ballot.ZERO, executeAt, txn.intersecting(route, true), null);
     }
 
-    @Ignore
     @Test
     public void patchJournalVestigialTest()
     {
