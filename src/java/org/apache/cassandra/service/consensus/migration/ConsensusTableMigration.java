@@ -48,6 +48,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.repair.RepairParallelism;
 import org.apache.cassandra.repair.RepairResult;
@@ -68,6 +69,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
+import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.BeginConsensusMigrationForTableAndRange;
@@ -138,7 +140,8 @@ public abstract class ConsensusTableMigration
                 return;
 
             TableMigrationState tms = ClusterMetadata.current().consensusMigrationState.tableStates.get(tm.id);
-            if (tms == null || tms.normalizedIntersectionWithMigratingAtEpoch(repairResult.consensusMigrationRepairResult.minEpoch, desc.ranges).isEmpty())
+            NormalizedRanges<Token> repairedRanges = normalizedRanges(desc.ranges).subtract(repairResult.rangesLeftOutOfMigration);
+            if (tms == null || tms.normalizedIntersectionWithMigratingAtEpoch(repairResult.consensusMigrationRepairResult.minEpoch, repairedRanges).isEmpty())
                 return;
 
             if (!tms.targetProtocol.isMigratedBy(repairResult.consensusMigrationRepairResult.type))
@@ -148,7 +151,7 @@ public abstract class ConsensusTableMigration
             if (repairType.migrationToAccordEligible())
                 // Paxos always repairs all ranges requested by the repair although there should be nothing
                 // repaired in the migrated and Accord managed ranges
-                paxosRepairedRanges = normalizedRanges(desc.ranges);
+                paxosRepairedRanges = repairedRanges;
 
             NormalizedRanges<Token> accordRepairedRanges = NormalizedRanges.empty();
             if (repairType.migrationToPaxosEligible())
@@ -173,6 +176,57 @@ public abstract class ConsensusTableMigration
     };
 
     private ConsensusTableMigration() {}
+
+    /**
+     * While the replicas of a range change, a repair leaves out the new one. It can have streamed its data from a replica that
+     * lacked a write and got it only from this repair, and then lacks it too.
+     *
+     * @param startEpoch the epoch in which the repair started
+     * @param finishesMigration whether the repair can also end the second phase of the migration
+     * @return the ranges whose migration to Accord the repair would advance, but that have a write replica not in endpoints,
+     * or all ranges that it would advance if this can't be checked
+     */
+    public static NormalizedRanges<Token> migratingRangesWithOtherReplicas(RepairJobDesc desc, Collection<InetAddressAndPort> endpoints, Epoch startEpoch, boolean finishesMigration)
+    {
+        NormalizedRanges<Token> migrating = rangesMigratingToAccord(ClusterMetadata.current(), desc, startEpoch, finishesMigration);
+        if (migrating.isEmpty())
+            return migrating;
+
+        ClusterMetadata cm;
+        try
+        {
+            // A node can have begun to join without this one knowing it yet
+            cm = ClusterMetadataService.instance().processor().fetchLogAndWait();
+        }
+        catch (Exception e)
+        {
+            logger.warn("Could not check if the replicas of {}.{} are changing, so its repair doesn't count towards the migration to Accord", desc.keyspace, desc.columnFamily, e);
+            return migrating;
+        }
+
+        migrating = rangesMigratingToAccord(cm, desc, startEpoch, finishesMigration);
+        if (migrating.isEmpty())
+            return migrating;
+
+        List<Range<Token>> ranges = new ArrayList<>();
+        for (VersionedEndpoints.ForRange replicas : cm.placement(cm.schema.getKeyspaceMetadata(desc.keyspace).params.replication).writes.endpoints)
+        {
+            if (!endpoints.containsAll(replicas.get().endpoints()))
+                ranges.add(replicas.range());
+        }
+        return normalizedRanges(ranges).intersection(migrating);
+    }
+
+    private static NormalizedRanges<Token> rangesMigratingToAccord(ClusterMetadata cm, RepairJobDesc desc, Epoch startEpoch, boolean finishesMigration)
+    {
+        TableMetadata table = cm.schema.getTableMetadata(desc.keyspace, desc.columnFamily);
+        TableMigrationState tms = table == null ? null : cm.consensusMigrationState.tableStates.get(table.id);
+        if (tms == null || tms.targetProtocol != ConsensusMigrationTarget.accord)
+            return NormalizedRanges.empty();
+
+        NormalizedRanges<Token> migrating = tms.normalizedIntersectionWithMigratingAtEpoch(startEpoch, desc.ranges);
+        return finishesMigration ? migrating : migrating.intersection(tms.repairPendingRanges);
+    }
 
     public static @Nullable TableMigrationState getTableMigrationState(TableId tableId)
     {
