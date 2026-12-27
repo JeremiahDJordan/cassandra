@@ -469,6 +469,8 @@ Upgrading
       start with a dump warn about it. See "Recovery of the cluster metadata" in the documentation on operating Accord
       for the steps.
       (CASSANDRA-XXXXX)
+    - A start with -Dcassandra.unsafe_boot_with_clustermetadata is refused if the node has a later epoch than the file, or
+      if the file lacks an Accord table of the node and the node still has the state of Accord. (CASSANDRA-XXXXX)
     - In a cluster with Accord tables, nodetool decommission, removenode and move and the start of a joining or
       replacing node wait until Accord on this node has caught up with the cluster metadata, and are refused if it
       doesn't within accord.expire_epoch_wait (10 seconds). The same goes for schema changes that create an Accord

@@ -64,11 +64,13 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.journal.ReplayMarkers;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.discovery.Discovery;
 import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
 import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.log.LogStorage;
 import org.apache.cassandra.tcm.log.SystemKeyspaceStorage;
 import org.apache.cassandra.tcm.membership.Location;
@@ -613,6 +615,43 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         "metadata\" in the documentation on operating Accord for the steps.", DatabaseDescriptor.getAccordJournalDirectory());
     }
 
+    /**
+     * The local log is replayed on top of the dump, and transactions in the journal of Accord can only be replayed with their tables.
+     */
+    private static void checkReplacesLocalMetadata(ClusterMetadata metadata)
+    {
+        // the stub that is installed here has no snapshots
+        LogState local = new SystemKeyspaceStorage(MetadataSnapshots.SystemKeyspaceMetadataSnapshots::new).getPersistedLogState();
+        if (local.isEmpty())
+            return;
+
+        if (local.latestEpoch().isAfter(metadata.epoch))
+            throw new IllegalStateException(String.format("The epoch %d of the cluster metadata in the file is earlier than the epoch %d of this node. " +
+                                                          "If the node has already been started with the file, remove -D%s from its options. " +
+                                                          "Otherwise write a new file with nodetool cms dump on the node with the highest epoch.",
+                                                          metadata.epoch.getEpoch(), local.latestEpoch().getEpoch(),
+                                                          CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.getKey()));
+
+        // there is no journal to replay if the state of Accord has been removed
+        if (!DatabaseDescriptor.getAccordTransactionsEnabled() || !ReplayMarkers.startMarker().exists())
+            return;
+
+        List<String> missing = new ArrayList<>();
+        for (KeyspaceMetadata keyspace : local.flatten().baseState.schema.getKeyspaces())
+        {
+            for (TableMetadata table : keyspace.tables)
+            {
+                if (table.requiresAccordSupport() && metadata.schema.getTableMetadata(table.id) == null)
+                    missing.add(table + " (" + table.id + ')');
+            }
+        }
+        if (!missing.isEmpty())
+            throw new IllegalStateException(String.format("The cluster metadata in the file lacks the Accord tables %s of this node. The node " +
+                                                          "would lose them, and its Accord journal can need them. If they were dropped, make the node that has written the file the member of " +
+                                                          "the CMS instead of this one. Otherwise write a new file with nodetool cms dump on the node with the highest epoch.",
+                                                          missing));
+    }
+
     public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable replayAndInitMessaging) throws IOException, StartupException
     {
         ClusterMetadata prev = ClusterMetadata.currentNullable();
@@ -633,6 +672,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         if (!metadata.isCMSMember())
             throw new IllegalStateException("When reinitializing with cluster metadata, we must be in the CMS");
 
+        checkReplacesLocalMetadata(metadata);
         maybeWarnAboutAccordState(metadata);
 
         metadata = metadata.forceEpoch(metadata.epoch.nextEpoch());
