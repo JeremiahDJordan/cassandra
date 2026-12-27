@@ -197,6 +197,8 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         if (localDiff.isEmpty())
             return new ResultMessage.Void();
 
+        AccordTopology.awaitCaughtUpForSchemaChange(metadata, localDiff);
+
         ClusterMetadata result = commit(metadata);
 
         KeyspacesDiff diff = Keyspaces.diff(metadata.schema.getKeyspaces(), result.schema.getKeyspaces());
