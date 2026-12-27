@@ -40,16 +40,33 @@ when the `transactional++_++mode` of a table is altered.
 === Journal directory
 
 `accord.journal_directory` holds what the node has voted for. A node that has run Accord before doesn't start without it, for
-instance because a disk isn't mounted. If the journal can't be restored, start the node once with `accord.journal.replay` set
-to `REBOOTSTRAP_INCOMPLETE`. The node then rebuilds its Accord state from the other replicas, and waits until enough of them
-are up. If a keyspace with Accord tables has a replication factor of 1 or 2, that is never the case, and the start waits for
-ever. Remove the setting once the node has started. Don't use the old journal again after that. If its disk is mounted again,
+instance because a disk isn't mounted. It doesn't start either after it was killed, as the end of the journal could be missing
+then. The way to bring the node back depends on what happened, and on the replication factor of the keyspaces with Accord
+tables:
+
+* *Only the process was killed, and the replication factor is 1 or 2.* This is the case if the process was killed by a signal
+or because of a lack of memory, the operating system or virtual machine has kept running since, and the journal is still on
+the same mounted disk, which was neither full nor failing. The journal is complete then. Start the node once with
+`accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP`, and without `accord.journal.replay`. Remove the
+setting once the node has started. This also works if other keyspaces with Accord tables have a higher replication factor.
+Don't do it after a rebuild was begun, as described in the third case.
+* *Something else happened, and the replication factor is 2.* The journal counts as lost then, also if its files are there.
+For example, the host was restarted, the disk was full, the log has `Failed to flush segments to disk`, or the volume of a
+container was moved to another host. No reliable way is known to bring the node back. Don't start it with
+`ALLOW_UNSAFE_STARTUP`, as the other replica depends on its votes.
+* *The replication factor is 3 or more.* Start the node once with `accord.journal.replay` set to `REBOOTSTRAP_INCOMPLETE`,
+whatever happened. The node then rebuilds its Accord state from the other replicas, and waits until enough of them are up.
+Remove the setting once the node has started, as it does this at each start. If the start fails with a `JournalReadError`,
+empty the directory of the journal first. Don't use a journal again that was missing before. If its disk is mounted again,
 empty the directory first.
 
-If all keyspaces with Accord tables have a replication factor of 1, start the node once with
-`accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP` instead. No other node has voted for its ranges, so
-only writes that were nowhere but in the journal are lost. For a replication factor of 2 no way is known to bring the node
-back.
+If all keyspaces with Accord tables have a replication factor of 1, the first way also helps if the journal or its end is
+lost. No other node has voted for these ranges, so only writes that were nowhere but in the journal are lost.
+
+If the journal is lost, and some keyspaces with Accord tables have a replication factor of 1 or 2 and others more, empty the
+directory of the journal and start as in the third case. The start waits for the tables with too few replicas, and doesn't
+finish. Until then the node takes part in reads and writes of tables without transactions, but in no transactions, also not on
+the other tables. So don't keep tables with transactions and a replication factor of 1 or 2 in a cluster with others.
 
 Snapshots don't contain the journal. If all replicas have lost it, for instance in a cluster that was restored from snapshots,
 none of them can rebuild its state from the others. Stop all clients, and start all nodes once with
@@ -57,9 +74,9 @@ none of them can rebuild its state from the others. Stop all clients, and start 
 them had not applied yet were only in its journal. So run `nodetool repair --full` on the tables with Accord transactions
 before the clients connect again.
 
-Don't use `ALLOW_UNSAFE_STARTUP` for a single node with a higher replication factor than 1, as it would start without its
-votes. Otherwise leave `accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start
-without the disk of the journal removes what is left of the Accord state at once.
+Apart from these cases, don't use `ALLOW_UNSAFE_STARTUP`, as the node would start without some of its votes. Leave
+`accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start without the disk of the
+journal removes what is left of the Accord state at once.
 
 === Table parameters
 

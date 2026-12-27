@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -110,6 +111,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.SystemKeyspace.BootstrapState;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.journal.Params;
@@ -567,6 +569,53 @@ public class AccordService implements IAccordService, Shutdownable
             ProtocolModifiers.Configure.setUniqueTimestampOnConflict(config.unique_timestamp_on_conflict);
     }
 
+    /**
+     * A rebootstrap needs a quorum of each range without this node, which doesn't exist with less than three replicas
+     */
+    private static void checkCanRebootstrap(ClusterMetadata metadata, Id self, boolean isMissing)
+    {
+        Set<String> oneReplica = new TreeSet<>(), twoReplicas = new TreeSet<>();
+        boolean canRebootstrapOthers = false;
+        for (Shard shard : AccordTopology.createAccordTopology(metadata).shards())
+        {
+            if (!shard.contains(self))
+                continue;
+
+            String table = metadata.schema.getTableMetadata(((TokenRange) shard.range).table()).toString();
+            int replicas = shard.nodes.size() - shard.hardRemoved.size();
+            if (replicas <= 1) oneReplica.add(table);
+            else if (replicas == 2) twoReplicas.add(table);
+            else canRebootstrapOthers = true;
+        }
+
+        if (oneReplica.isEmpty() && twoReplicas.isEmpty())
+            return;
+
+        String tables = "";
+        if (!oneReplica.isEmpty()) tables += " Tables with one replica: " + oneReplica + '.';
+        if (!twoReplicas.isEmpty()) tables += " Tables with two replicas: " + twoReplicas + '.';
+        if (canRebootstrapOthers && isMissing)
+        {
+            // without a journal the node can't start in another way
+            logger.error("The rebootstrap of Accord can't finish, because some tables have no quorum without this node.{} " +
+                         "Until it has finished, the node takes part in reads and writes of tables without transactions, but in no transactions.", tables);
+            return;
+        }
+
+        String message = "Cannot rebootstrap Accord, because as far as this node knows, some tables with transactions have no quorum without it." + tables;
+        if (twoReplicas.isEmpty() && !canRebootstrapOthers)
+            message += " Remove accord.journal.replay if it is set, and start once with accord.journal.stop_marker_failure_policy: ALLOW_UNSAFE_STARTUP. " +
+                       "Transactions that were only in a lost part of the journal are gone then.";
+        else if (!isMissing)
+            message += " If only the process was killed, and no rebootstrap had been begun before, remove accord.journal.replay if it is set, " +
+                       "and start once with accord.journal.stop_marker_failure_policy: ALLOW_UNSAFE_STARTUP. " +
+                       "Otherwise, for example if the disk, the host or the power failed, the journal counts as lost. Empty " + getAccordJournalDirectory() + " then, and start again.";
+        else
+            message += " Don't start with ALLOW_UNSAFE_STARTUP, as the other replica depends on the votes of this node.";
+        message += " See \"Journal directory\" in the documentation of Accord.";
+        throw new ConfigurationException(message);
+    }
+
     @Override
     public synchronized void localStartup()
     {
@@ -602,9 +651,9 @@ public class AccordService implements IAccordService, Shutdownable
                     default: throw new UnhandledEnum(getAccord().journal.stopMarkerFailurePolicy);
                     case EXIT:
                         throw new RuntimeException(incomplete + ", so cannot assume we have a complete log of our votes in any consensus groups. " +
-                                                   "To rebuild our state from the other replicas, start once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
-                                                   "This waits until enough of them are up, which is never the case if a keyspace with Accord tables has a " +
-                                                   "replication factor of 1 or 2. See NEWS.txt if they have lost their journals too. Exiting.");
+                                                   "If all tables with transactions have three or more replicas, start once with accord.journal.replay set to REBOOTSTRAP_INCOMPLETE. " +
+                                                   "We then rebuild our state from the other replicas, and wait until enough of them are up. Otherwise, or if they have lost their " +
+                                                   "journals too, see \"Journal directory\" in the documentation of Accord. Exiting.");
 
                     case ALLOW_UNSAFE_STARTUP:
                     case UNSAFE_STARTUP:
@@ -617,6 +666,9 @@ public class AccordService implements IAccordService, Shutdownable
                 }
             }
         }
+
+        if (rebootstrap != null)
+            checkCanRebootstrap(ClusterMetadata.current(), node.id(), isMissing);
 
         // our journal gets new segments before its start marker, so another start couldn't tell from it that it was lost
         if (isMissing || rebootstrap != null)
