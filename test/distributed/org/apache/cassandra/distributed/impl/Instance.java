@@ -185,7 +185,6 @@ import io.netty.util.concurrent.GlobalEventExecutor;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
-import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_RANGE_MOVEMENT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_MIN_WAIT_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_POLL_INTERVAL_MS;
@@ -776,7 +775,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             RING_DELAY.setLong(15000);
             GOSSIP_SETTLE_MIN_WAIT_MS.setLong(1000);
             GOSSIP_SETTLE_POLL_INTERVAL_MS.setLong(300);
-            CONSISTENT_RANGE_MOVEMENT.setBoolean(false);
             CONSISTENT_SIMULTANEOUS_MOVES_ALLOW.setBoolean(true);
         }
 
