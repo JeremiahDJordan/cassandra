@@ -90,11 +90,11 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     public long oldestTaskQueueTime()
     {
         Runnable task = tasks.peek();
-        if (!(task instanceof FutureTask))
-            return 0L;
-
-        FutureTask<?> futureTask = (FutureTask<?>) task;
-        DebuggableTask debuggableTask = futureTask.debuggableTask();
+        DebuggableTask debuggableTask = null;
+        if (task instanceof FutureTask)
+            debuggableTask = ((FutureTask<?>) task).debuggableTask();
+        else if (task instanceof DebuggableTask)
+            debuggableTask = (DebuggableTask) task;
         if (debuggableTask == null)
             return 0L;
 

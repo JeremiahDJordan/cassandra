@@ -49,6 +49,7 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.MonotonicClock;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -99,6 +100,46 @@ public class SEPExecutorTest
                 if (thread.isAlive())
                     Assert.fail(thread + " is still running " + Arrays.toString(thread.getStackTrace()));
             }
+        }
+    }
+
+    @Test
+    public void testAgeOfExecutedTask() throws Throwable
+    {
+        SharedExecutorPool pool = new SharedExecutorPool("TestPool");
+        CountDownLatch release = new CountDownLatch(1);
+        try
+        {
+            LocalAwareExecutorPlus executor = pool.newExecutor(1, "TEST", "TEST");
+            executor.execute(() -> Uninterruptibles.awaitUninterruptibly(release, 1, MINUTES));
+            Util.spinAssertEquals(1, executor::getActiveTaskCount, 30);
+
+            long creationTime = MonotonicClock.Global.approxTime.now() - MINUTES.toNanos(1);
+            executor.execute(new DebuggableTask.RunnableDebuggableTask()
+            {
+                public void run() {}
+
+                public long creationTimeNanos()
+                {
+                    return creationTime;
+                }
+
+                public long startTimeNanos()
+                {
+                    return 0;
+                }
+
+                public String description()
+                {
+                    return "queued task";
+                }
+            });
+            assertThat(executor.oldestTaskQueueTime()).isGreaterThanOrEqualTo(MINUTES.toNanos(1));
+        }
+        finally
+        {
+            release.countDown();
+            pool.shutdownAndWait(1, MINUTES);
         }
     }
 

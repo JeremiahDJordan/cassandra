@@ -27,6 +27,7 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timeout;
+import io.netty.util.TimerTask;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.service.ClientWarn;
@@ -34,25 +35,31 @@ import org.apache.cassandra.service.context.OperationContext;
 import org.apache.cassandra.tracing.TraceState;
 
 /**
- * Timer implementation based on the hashed wheel algorithm with 100ms precision, using Netty's
- * {@link HashedWheelTimer} under the hood.
+ * Timer implementation based on the hashed wheel algorithm, using Netty's {@link HashedWheelTimer} under the hood.
+ * {@link #INSTANCE} has 100ms precision. A timer starts its thread once it is used.
  *
  * @see #onTimeout(Runnable, long, TimeUnit)
  * @see #onTimeout(Runnable, long, TimeUnit, ExecutorLocals)
  */
 public class Timer
 {
-    private static final String THREAD_NAME = "hashed-wheel-timer";
-    public static final Timer INSTANCE = new Timer();
+    public static final Timer INSTANCE = new Timer("hashed-wheel-timer", 100);
 
     private final HashedWheelTimer timer;
 
-    private Timer()
+    public Timer(String threadName, long precisionMillis)
     {
-        this.timer = new HashedWheelTimer(new ThreadFactoryBuilder().setDaemon(true).setNameFormat(THREAD_NAME).build(),
-                                          100, TimeUnit.MILLISECONDS);
+        this.timer = new HashedWheelTimer(new ThreadFactoryBuilder().setDaemon(true).setNameFormat(threadName).build(),
+                                          precisionMillis, TimeUnit.MILLISECONDS);
+    }
 
-        this.timer.start();
+    /**
+     * As {@link #onTimeout(Runnable, long, TimeUnit)}, but the task runs with the locals of the timer thread, and there
+     * is no future for its result.
+     */
+    public Timeout schedule(TimerTask task, long timeout, TimeUnit unit)
+    {
+        return timer.newTimeout(task, timeout, unit);
     }
 
     /**

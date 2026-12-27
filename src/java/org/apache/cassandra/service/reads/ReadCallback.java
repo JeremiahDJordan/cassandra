@@ -44,6 +44,7 @@ import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.AsyncRequest;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.thresholds.WarningContext;
 import org.apache.cassandra.service.reads.thresholds.WarningsSnapshot;
@@ -63,7 +64,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater;
 import static org.apache.cassandra.tracing.Tracing.isTracing;
 
-public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements ReadRequestCallback<ReadResponse>
+public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements ReadRequestCallback<ReadResponse>, AsyncRequest.Part
 {
     protected static final Logger logger = LoggerFactory.getLogger(ReadCallback.class);
 
@@ -182,6 +183,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
      * Runs the task once this read has the responses it needs, has failed or has expired, after which
      * {@link #awaitResults()} doesn't wait. Returns false if that is so already, and then doesn't run the task.
      */
+    @Override
     public boolean whenDecided(Runnable task)
     {
         return condition.whenSignalled(task);
@@ -190,6 +192,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     /**
      * Whether {@link #awaitResults()} throws, once this read is decided.
      */
+    @Override
     public boolean hasFailed()
     {
         return condition.isExpired() || blockFor > resolver.responses.size() || !resolver.isDataPresent();
@@ -198,6 +201,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     /**
      * Times out this read if it isn't decided yet. What replicas send after this doesn't change the outcome.
      */
+    @Override
     public void expire()
     {
         condition.expire();

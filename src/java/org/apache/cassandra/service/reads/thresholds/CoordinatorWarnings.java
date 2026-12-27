@@ -65,6 +65,30 @@ public class CoordinatorWarnings
         STATE.remove();
     }
 
+    /**
+     * Returns the state of this thread for {@link #install} on another thread, and leaves this one with that of
+     * {@link #init()}. Returns {@code null} if that wasn't called.
+     */
+    public static Map<ReadCommand, WarningsSnapshot> capture()
+    {
+        Map<ReadCommand, WarningsSnapshot> state = STATE.get();
+        clearState();
+        return state;
+    }
+
+    /**
+     * Makes the given state, from {@link #capture()}, that of this thread, and returns the state it replaces.
+     */
+    public static Map<ReadCommand, WarningsSnapshot> install(Map<ReadCommand, WarningsSnapshot> state)
+    {
+        Map<ReadCommand, WarningsSnapshot> previous = STATE.get();
+        if (state == null)
+            STATE.remove();
+        else
+            STATE.set(state);
+        return previous;
+    }
+
     public static void update(ReadCommand cmd, WarningsSnapshot snapshot)
     {
         logger.trace("CoordinatorTrackWarnings.update({}, {})", cmd.metadata(), snapshot);

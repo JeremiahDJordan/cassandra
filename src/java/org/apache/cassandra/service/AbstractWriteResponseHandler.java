@@ -72,7 +72,7 @@ import static org.apache.cassandra.schema.Schema.instance;
 import static org.apache.cassandra.service.StorageProxy.WritePerformer;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
-public abstract class AbstractWriteResponseHandler<T> implements RequestCallback<T>
+public abstract class AbstractWriteResponseHandler<T> implements RequestCallback<T>, AsyncRequest.Part
 {
     protected static final Logger logger = LoggerFactory.getLogger(AbstractWriteResponseHandler.class);
 
@@ -407,6 +407,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      * Runs the task once this write is acknowledged as its consistency level needs, has failed or has expired, after
      * which {@link #get()} doesn't wait. Returns false if that is so already, and then doesn't run the task.
      */
+    @Override
     public boolean whenDecided(Runnable task)
     {
         return condition.whenSignalled(task);
@@ -415,6 +416,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     /**
      * Whether {@link #get()} throws, once this write is decided.
      */
+    @Override
     public boolean hasFailed()
     {
         return condition.isExpired() || hasTooManyFailures();
@@ -424,6 +426,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      * Times out this write if it isn't decided yet. Unlike {@link #expired()}, which counts an expired request to one
      * replica, this ends the wait for all of them.
      */
+    @Override
     public void expire()
     {
         condition.expire();

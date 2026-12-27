@@ -161,6 +161,7 @@ public class NativeTransportService
             workerGroup.shutdownGracefully(3, 5, TimeUnit.SECONDS).awaitUninterruptibly();
 
         Dispatcher.shutdown();
+        AsyncRequest.shutdownTimer();
         SystemKeyspacesFiltering.shutdownEvents();
     }
 
