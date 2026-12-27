@@ -32,7 +32,6 @@ import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.ColumnsByIndex;
@@ -65,7 +64,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 /// Fast path: when every source column has the identical index in `targetMetadata` and the source cannot hold data
 /// older than or equal to any `droppedTime` in `targetMetadata`, the trie is returned unmodified (zero-copy).
 ///
-/// Compatibility path: rebuilds the partition's live cells and deletion-branch markers (including `Kind.COLUMN`
+/// Compatibility path: presents the partition's live cells and rebuilds its deletion-branch markers (including `Kind.COLUMN`
 /// and on-disk `Kind.CELL` markers) under `targetMetadata`'s column numbering while filtering out dropped columns
 /// and any data at `timestamp <= droppedTime` for dropped-and-re-added columns.
 public final class TrieSchemaNormalizer
@@ -193,10 +192,10 @@ public final class TrieSchemaNormalizer
     /// metadata, computed once for the source and the target.
     ///
     /// If the numbering of the source is that of the target and the source cannot hold data of dropped columns, the
-    /// partitions are given as they are. If the columns keep their order and are numbered below 128, so that each is a
-    /// single byte of the path and renumbering them keeps the order of the paths, the partitions are renumbered and
-    /// filtered as they are walked (see [TrieSchemaRemappingCursor]), with only their deletions rebuilt in memory.
-    /// Otherwise, each partition is rebuilt in memory.
+    /// partitions are given as they are. Otherwise, they are renumbered and filtered as they are walked, with only their
+    /// deletions rebuilt in memory. If the columns keep their order and are numbered below 128, so that each is a single
+    /// byte of the path and renumbering them keeps the order of the paths, that is done by a [TrieSchemaRemappingCursor].
+    /// If not, a [TrieSchemaRowRemappingCursor] also rebuilds each row it comes to.
     public static final class Remapping
     {
         final TableMetadata target;
@@ -241,8 +240,8 @@ public final class TrieSchemaNormalizer
             return staticMap == null;
         }
 
-        /// Whether the partitions are renumbered and filtered as they are walked.
-        public boolean isLazy()
+        /// Whether the columns are single bytes of the path that keep their order.
+        boolean isSingleBytes()
         {
             return staticBytes != null;
         }
@@ -253,9 +252,21 @@ public final class TrieSchemaNormalizer
         {
             if (isIdentity())
                 return partitionTrie;
-            if (isLazy())
-                return new TrieSchemaRemappingCursor.RemappedTrie(partitionTrie, this);
-            return materialize(partitionTrie, staticMap, regularMap, target);
+            return new TrieSchemaRemappingCursor.RemappedTrie(partitionTrie, this);
+        }
+
+        /// The row that `row` is at the root of, renumbered and filtered, or null if nothing is left of it.
+        @Nullable
+        DeletionAwareTrie<Object, TrieTombstoneMarker> rebuildRow(DeletionAwareCursor<Object, TrieTombstoneMarker> row, boolean isStatic)
+        {
+            try
+            {
+                return TrieSchemaNormalizer.rebuildRow(row, isStatic ? staticMap : regularMap);
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new IllegalStateException("Row exceeded in-memory trie capacity during schema normalization", e);
+            }
         }
 
         /// The deletion branch of `partitionTrie` renumbered and filtered, or null if none is left.
@@ -362,225 +373,54 @@ public final class TrieSchemaNormalizer
         }
     }
 
-    private static DeletionAwareTrie<Object, TrieTombstoneMarker> materialize(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
-                                                                              ColumnMapping staticMap,
-                                                                              ColumnMapping regularMap,
-                                                                              TableMetadata target)
+    @Nullable
+    private static DeletionAwareTrie<Object, TrieTombstoneMarker> rebuildRow(DeletionAwareCursor<Object, TrieTombstoneMarker> row, ColumnMapping map) throws TrieSpaceExhaustedException
     {
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> out = TrieBackedRow.newTrie();
-        InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator =
-            out.mutator((existing, ed, update, id) -> update != null ? update : existing,
-                        (existing, update, onReturn) -> existing != null ? update.mergeWith(existing) : update,
-                        false,
-                        x -> false,
-                        x -> false,
-                        null);
+        LivenessInfo liveness = (LivenessInfo) row.content();
+        out.putSingleton(ByteComparable.EMPTY, liveness, (a, b) -> b);
+        boolean isEmpty = liveness.isEmpty();
+        // The last complex column that is presented, with its path in the row and the one that it had, until it has a cell.
+        byte[] columnPath = null;
+        byte[] sourceColumnPath = null;
 
-        try
+        TriePathReconstructor path = new TriePathReconstructor();
+        for (Object content = row.advanceToContent(path); content != null; content = row.advanceToContent(path))
         {
-            // 1. Copy partition root marker (finalized below if TrieTablePartitionData).
-            Object rootContent = partitionTrie.get(ByteComparable.EMPTY);
-            if (rootContent == null)
-                rootContent = TrieBackedPartition.PARTITION_MARKER;
-            out.putSingleton(ByteComparable.EMPTY, rootContent, (a, b) -> b);
-
-            // 2. Rebuild the deletion branch.
-            InMemoryRangeTrie<TrieTombstoneMarker> rebuiltDel = remapDeletions(partitionTrie, staticMap, regularMap, target);
-
-            DeletionBranchStats deletions = new DeletionBranchStats();
-            if (rebuiltDel != null)
+            byte[] remappedPath = remapColumnPath(path.keyBytes, 0, path.keyPos, map);
+            if (remappedPath == null)
+                continue;
+            long droppedTime = dropTimeForPath(path.keyBytes, 0, path.keyPos, map);
+            if (content instanceof CellData)
             {
-                try (RangeCursor<TrieTombstoneMarker> rc = rebuiltDel.cursor(Direction.FORWARD))
-                {
-                    TriePathReconstructor rpath = new TriePathReconstructor();
-                    long rpos = rc.getPositionAndAssertFresh();
-                    while (true)
-                    {
-                        TrieTombstoneMarker m = BasicCursor.content(rc, rpos);
-                        if (m != null)
-                            deletions.add(m, rpath, Cursor.isOnReturnPath(rpos));
-                        long next = rc.advanceMultiple(rpath);
-                        if (Cursor.isExhausted(next))
-                            break;
-                        rpath.advanceTo(rpos, next);
-                        rpos = next;
-                    }
-                }
-                mutator.delete(rebuiltDel);
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                if (cell.timestamp() <= droppedTime)
+                    continue;
+                if (cell instanceof CurrentCellData)
+                    content = ((CurrentCellData) cell).copy();
+                if (sourceColumnPath != null && isPrefix(sourceColumnPath, path.keyBytes, path.keyPos))
+                    put(out, columnPath, TrieBackedRow.COMPLEX_COLUMN_MARKER);
+                sourceColumnPath = null;
             }
-            int flags = deletions.flags;
-            long maxDelTs = deletions.maxTimestamp;
-            boolean hasMaxDelTs = maxDelTs != Long.MIN_VALUE;
-
-            // 3. Walk all live content entries (LivenessInfo, COMPLEX_COLUMN_MARKER, CellData) and remap/filter.
-            int liveRows = 0;
-            try (DeletionAwareCursor<Object, TrieTombstoneMarker> c = partitionTrie.cursor(Direction.FORWARD))
+            else
             {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = c.getPositionAndAssertFresh();
-                int currentRowEnd = -1;
-                boolean currentRowIsStatic = false;
-                LivenessInfo currentRowLiveness = null;
-                byte[] currentRowPath = null;
-                boolean currentRowEmitted = false;
-                byte[] pendingRemappedComplexCol = null;
-                byte[] pendingSourceComplexCol = null;
-                boolean pendingComplexColEmitted = false;
-
-                while (true)
-                {
-                    Object content = BasicCursor.content(c, pos);
-                    if (content != null && !Cursor.isOnReturnPath(pos))
-                    {
-                        if (content instanceof LivenessInfo)
-                        {
-                            currentRowEnd = path.keyPos;
-                            currentRowPath = Arrays.copyOf(path.keyBytes, path.keyPos);
-                            currentRowIsStatic = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes, 0, path.keyPos);
-                            currentRowLiveness = (LivenessInfo) content;
-                            currentRowEmitted = false;
-                            pendingRemappedComplexCol = null;
-                            pendingSourceComplexCol = null;
-                            pendingComplexColEmitted = false;
-                            if (!currentRowLiveness.isEmpty())
-                            {
-                                out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, currentRowPath),
-                                                 currentRowLiveness,
-                                                 (a, b) -> b);
-                                currentRowEmitted = true;
-                                ++liveRows;
-                                if (currentRowLiveness.isExpiring())
-                                {
-                                    flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
-                                    if (currentRowIsStatic)
-                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-                                    if (!hasMaxDelTs || currentRowLiveness.timestamp() > maxDelTs)
-                                    {
-                                        maxDelTs = currentRowLiveness.timestamp();
-                                        hasMaxDelTs = true;
-                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-                                    }
-                                }
-                            }
-                        }
-                        else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
-                        {
-                            assert currentRowEnd >= 0;
-                            ColumnMapping map = currentRowIsStatic ? staticMap : regularMap;
-                            byte[] remappedPath = remapColumnPath(path.keyBytes, currentRowEnd, path.keyPos, map);
-                            pendingSourceComplexCol = remappedPath != null ? Arrays.copyOf(path.keyBytes, path.keyPos) : null;
-                            pendingRemappedComplexCol = remappedPath;
-                            pendingComplexColEmitted = false;
-                        }
-                        else if (content instanceof PackedCells)
-                        {
-                            assert currentRowEnd >= 0;
-                            ColumnMapping map = currentRowIsStatic ? staticMap : regularMap;
-                            byte[] remappedPath = remapColumnPath(path.keyBytes, currentRowEnd, path.keyPos, map);
-                            pendingSourceComplexCol = remappedPath != null ? Arrays.copyOf(path.keyBytes, path.keyPos) : null;
-                            pendingRemappedComplexCol = remappedPath;
-                            pendingComplexColEmitted = false;
-                            PackedCells cells = ((PackedCells) content).deletedUpTo(dropTimeForPath(path.keyBytes, currentRowEnd, path.keyPos, map));
-                            if (remappedPath != null && !cells.isEmpty())
-                            {
-                                if (!currentRowEmitted)
-                                {
-                                    out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, currentRowPath),
-                                                     currentRowLiveness,
-                                                     (a, b) -> b);
-                                    currentRowEmitted = true;
-                                    ++liveRows;
-                                }
-                                out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath), cells, (a, b) -> b);
-                                pendingComplexColEmitted = true;
-                                long maxTimestamp = cells.maxDeletionOrExpiringTimestamp();
-                                if (!cells.deletion().isLive())
-                                    flags |= TrieTablePartitionData.PARTITION_FLAG_HAS_COLUMN_DELETIONS;
-                                if (maxTimestamp != Long.MIN_VALUE)
-                                {
-                                    flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
-                                    if (currentRowIsStatic)
-                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-                                    if (!hasMaxDelTs || maxTimestamp > maxDelTs)
-                                    {
-                                        maxDelTs = maxTimestamp;
-                                        hasMaxDelTs = true;
-                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-                                    }
-                                }
-                            }
-                        }
-                        else if (content instanceof CellData)
-                        {
-                            assert currentRowEnd >= 0;
-                            ColumnMapping map = currentRowIsStatic ? staticMap : regularMap;
-                            byte[] remappedPath = remapColumnPath(path.keyBytes, currentRowEnd, path.keyPos, map);
-                            if (remappedPath != null)
-                            {
-                                CellData<?, ?> cell = (CellData<?, ?>) content;
-                                long dropTime = dropTimeForPath(path.keyBytes, currentRowEnd, path.keyPos, map);
-                                if (cell.timestamp() > dropTime)
-                                {
-                                    if (!currentRowEmitted)
-                                    {
-                                        out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, currentRowPath),
-                                                         currentRowLiveness,
-                                                         (a, b) -> b);
-                                        currentRowEmitted = true;
-                                        ++liveRows;
-                                    }
-                                    if (pendingSourceComplexCol != null && !pendingComplexColEmitted
-                                        && isPrefix(pendingSourceComplexCol, path.keyBytes, path.keyPos))
-                                    {
-                                        out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pendingRemappedComplexCol),
-                                                         TrieBackedRow.COMPLEX_COLUMN_MARKER,
-                                                         (a, b) -> b);
-                                        pendingComplexColEmitted = true;
-                                    }
-                                    if (cell instanceof CurrentCellData)
-                                        cell = ((CurrentCellData) cell).copy();
-                                    out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath),
-                                                     cell,
-                                                     (a, b) -> b);
-                                    if (cell.isTombstone() || cell.isExpiring())
-                                    {
-                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
-                                        if (currentRowIsStatic)
-                                            flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
-                                        if (!hasMaxDelTs || cell.timestamp() > maxDelTs)
-                                        {
-                                            maxDelTs = cell.timestamp();
-                                            hasMaxDelTs = true;
-                                            flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    long next = c.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    path.advanceTo(pos, next);
-                    pos = next;
-                }
+                PackedCells cells = content instanceof PackedCells ? ((PackedCells) content).deletedUpTo(droppedTime) : null;
+                boolean isMarker = cells == null || cells.isEmpty();
+                sourceColumnPath = isMarker ? Arrays.copyOf(path.keyBytes, path.keyPos) : null;
+                columnPath = remappedPath;
+                if (isMarker)
+                    continue;
+                content = cells;
             }
-
-            if (rootContent instanceof TrieTablePartitionData)
-            {
-                TrieTablePartitionData orig = (TrieTablePartitionData) rootContent;
-                out.putSingleton(ByteComparable.EMPTY,
-                                 new TrieTablePartitionData(flags, liveRows, orig.tombstoneCount, deletions.boundaryCount, maxDelTs),
-                                 (a, b) -> b);
-            }
+            put(out, remappedPath, content);
+            isEmpty = false;
         }
-        catch (TrieSpaceExhaustedException e)
-        {
-            throw new IllegalStateException("Partition exceeded in-memory trie capacity during schema normalization", e);
-        }
+        return isEmpty ? null : out;
+    }
 
-        return out;
+    private static void put(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie, byte[] path, Object content) throws TrieSpaceExhaustedException
+    {
+        trie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path), content, (a, b) -> b);
     }
 
     /// Rebuilds the deletion branch of `partitionTrie`: preserves partition, range, and row deletions verbatim, and

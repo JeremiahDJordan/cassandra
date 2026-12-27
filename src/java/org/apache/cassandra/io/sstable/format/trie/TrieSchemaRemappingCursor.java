@@ -307,7 +307,7 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
         source.close();
     }
 
-    /// The trie of a partition as a [TrieSchemaRemappingCursor] presents it.
+    /// The trie of a partition as a [TrieSchemaRemappingCursor] or a [TrieSchemaRowRemappingCursor] presents it.
     static final class RemappedTrie implements DeletionAwareTrie<Object, TrieTombstoneMarker>
     {
         private final DeletionAwareTrie<Object, TrieTombstoneMarker> source;
@@ -339,7 +339,8 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
             DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = source.cursor(direction);
             try
             {
-                return new TrieSchemaRemappingCursor(cursor, remapping, this, true, false, -1, null, Long.MIN_VALUE);
+                return remapping.isSingleBytes() ? new TrieSchemaRemappingCursor(cursor, remapping, this, true, false, -1, null, Long.MIN_VALUE)
+                                                 : new TrieSchemaRowRemappingCursor(cursor, remapping, deletions(), true);
             }
             catch (Throwable t)
             {

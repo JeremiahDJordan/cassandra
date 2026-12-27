@@ -1712,6 +1712,50 @@ public class TrieTableLayoutTest extends CQLTester
         assertTrue(e.toString(), e.getMessage().contains("in a row without any"));
     }
 
+    /// The numbers of columns from 128 on take two bytes, so that adding a column changes the length of the paths of some.
+    @Test
+    public void testRenumberedColumnsOfTwoBytes() throws Throwable
+    {
+        int columns = 140;
+        StringBuilder definitions = new StringBuilder();
+        for (int i = 0; i < columns; i++)
+            definitions.append(String.format("c%03d int, ", i));
+        createTable("CREATE TABLE %s (pk int, ck int, " + definitions + "m map<int, int>, s int static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int ck = 0; ck < 20; ck++)
+        {
+            for (int c : new int[]{ 0, 50, 126, 127, 128, 139 })
+                execute(String.format("INSERT INTO %%s (pk, ck, c%03d) VALUES (0, ?, ?) USING TIMESTAMP 100", c), ck, 1000 * ck + c);
+            // Only has the column that is dropped.
+            execute("UPDATE %s USING TIMESTAMP 100 SET c126 = 1 WHERE pk = 0 AND ck = ?", 100 + ck);
+            execute("UPDATE %s USING TIMESTAMP 100 SET m = {1: 2, 3: 4} WHERE pk = 0 AND ck = ?", ck);
+        }
+        execute("INSERT INTO %s (pk, s) VALUES (0, 5) USING TIMESTAMP 100");
+        execute("DELETE c128 FROM %s USING TIMESTAMP 101 WHERE pk = 0 AND ck = 3");
+        execute("DELETE FROM %s USING TIMESTAMP 101 WHERE pk = 0 AND ck > 5 AND ck < 8");
+        flush();
+        execute("ALTER TABLE %s ADD a int");
+        execute("ALTER TABLE %s ADD b int");
+        execute("ALTER TABLE %s DROP c126");
+
+        for (int round = 0; round < 2; round++)
+        {
+            List<Object[]> expected = new ArrayList<>();
+            for (int ck = 0; ck < 20; ck++)
+            {
+                if (ck <= 5 || ck >= 8)
+                    expected.add(row(ck, 5, null, 1000 * ck, 1000 * ck + 127, ck == 3 ? null : 1000 * ck + 128, 1000 * ck + 139, map(1, 2, 3, 4)));
+            }
+            String select = "SELECT ck, s, a, c000, c127, c128, c139, m FROM %s WHERE pk = 0";
+            assertRows(execute(select), expected.toArray(new Object[0][]));
+            assertRows(execute(select + " AND ck = 3"), expected.get(3));
+            assertRows(execute(select + " AND ck >= 4 AND ck < 9"), expected.get(4), expected.get(5), expected.get(6));
+            Collections.reverse(expected);
+            assertRows(execute(select + " ORDER BY ck DESC"), expected.toArray(new Object[0][]));
+            compact();
+        }
+    }
+
     /// The times of the first content of a partition are what the rest is encoded against, whether it is older or newer.
     @Test
     public void testContentBeforeAndAfterTimesOfFirstRow() throws Throwable
