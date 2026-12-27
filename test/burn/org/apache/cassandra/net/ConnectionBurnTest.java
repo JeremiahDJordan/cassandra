@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -271,6 +272,7 @@ public class ConnectionBurnTest
                 inbound.sockets.open().get();
 
                 CountDownLatch failed = new CountDownLatch(1);
+                AtomicReference<Throwable> senderFailure = new AtomicReference<>();
                 for (Connection connection : connections)
                     connection.startVerifier(failed::countDown, executor, deadline);
 
@@ -285,7 +287,11 @@ public class ConnectionBurnTest
                             {
                                 Connection connection = connections[random.nextInt(connections.length)];
                                 if (!connection.registerSender())
+                                {
+                                    // all connections can be syncing, which needs the CPU
+                                    Thread.sleep(1L);
                                     continue;
+                                }
 
                                 try
                                 {
@@ -317,9 +323,10 @@ public class ConnectionBurnTest
                         }
                         catch (Throwable t)
                         {
-                            if (t instanceof InterruptedException)
+                            if (t instanceof InterruptedException || executor.isShutdown())
                                 return;
                             logger.error("Unexpected exception", t);
+                            senderFailure.compareAndSet(null, t);
                             failed.countDown();
                         }
                     });
@@ -396,17 +403,17 @@ public class ConnectionBurnTest
                         logger.info("Syncing connections: {}", connections);
                         final CountDownLatch ready = new CountDownLatch(connections.size());
                         final CountDownLatch done = new CountDownLatch(1);
-                        for (Connection connection : connections)
-                        {
-                            connection.sync(() -> {
-                                ready.countDown();
-                                try { done.await(); }
-                                catch (InterruptedException e) { Thread.interrupted(); }
-                            });
-                        }
-                        ready.await();
                         try
                         {
+                            for (Connection connection : connections)
+                            {
+                                connection.sync(() -> {
+                                    ready.countDown();
+                                    // also once the test ends, as the connection can send again after this
+                                    Uninterruptibles.awaitUninterruptibly(done);
+                                });
+                            }
+                            ready.await();
                             exec.run();
                         }
                         finally
@@ -480,6 +487,12 @@ public class ConnectionBurnTest
 
                 executor.shutdownNow();
                 ExecutorUtils.awaitTermination(5L, TimeUnit.MINUTES, executor);
+
+                if (senderFailure.get() != null)
+                    throw new AssertionError("Failed to send messages", senderFailure.get());
+                for (Connection connection : connections)
+                    if (connection.verifier.failure() != null)
+                        throw new AssertionError("Verification failed for " + connection.linkId, connection.verifier.failure());
             }
             finally
             {
