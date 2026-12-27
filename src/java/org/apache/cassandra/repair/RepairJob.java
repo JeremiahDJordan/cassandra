@@ -172,7 +172,9 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
 
         TableMetadata metadata = cfs.metadata();
         Future<Void> paxosRepair;
-        Epoch repairStartingEpoch = ClusterMetadata.current().epoch;
+        ClusterMetadata startingMetadata = ClusterMetadata.current();
+        Epoch repairStartingEpoch = startingMetadata.epoch;
+        NormalizedRanges<Token> rangesInFirstPhase = ConsensusTableMigration.rangesInFirstPhase(startingMetadata, desc);
 
         Preconditions.checkArgument(session.repairData || session.repairPaxos || session.repairAccord);
         // a Paxos-only repair also runs with Paxos v1, whose other repairs leave Paxos alone
@@ -283,7 +285,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 NormalizedRanges<Token> leftOutOfMigration = NormalizedRanges.empty();
                 if (repairedAllReplicas)
                     leftOutOfMigration = session.isDone() ? NormalizedRanges.normalizedRanges(desc.ranges)
-                                                          : ConsensusTableMigration.migratingRangesWithOtherReplicas(desc, allEndpoints, repairStartingEpoch, doPaxosRepair && !session.isIncremental);
+                                                          : ConsensusTableMigration.migratingRangesWithOtherReplicas(desc, allEndpoints, repairStartingEpoch, rangesInFirstPhase, doPaxosRepair && !session.isIncremental);
 
                 logger.info("{} {}.{} Successfully did repair repairData {}, repairPaxos {}, repairAccord {}, excludedDeadNodes {}", session.previewKind.logPrefix(session.getId()), desc.keyspace, desc.columnFamily, session.repairData, session.repairPaxos, session.repairAccord, session.excludedDeadNodes);
                 state.phase.success();
@@ -297,7 +299,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 cfs.metric.repairsCompleted.inc();
                 logger.info("Completing repair with excludedDeadNodes {}", session.excludedDeadNodes);
                 ConsensusMigrationRepairResult cmrs = ConsensusMigrationRepairResult.fromRepair(repairStartingEpoch, getUnchecked(accordRepair), repairedAllReplicas, doPaxosRepair, doAccordRepair, session.excludedDeadNodes, session.isIncremental);
-                trySuccess(new RepairResult(desc, stats, cmrs, leftOutOfMigration));
+                trySuccess(new RepairResult(desc, stats, cmrs, leftOutOfMigration, rangesInFirstPhase));
             }
 
             /**
