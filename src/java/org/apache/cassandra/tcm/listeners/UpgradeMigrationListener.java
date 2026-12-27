@@ -26,6 +26,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.utils.CassandraVersion;
 
 /**
@@ -42,6 +43,10 @@ public class UpgradeMigrationListener implements ChangeListener
     private static final Logger logger = LoggerFactory.getLogger(UpgradeMigrationListener.class);
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
+        // a node that doesn't get the notification of the initiator catches up from its peers
+        if (next.epoch.isAfter(Epoch.FIRST) && Election.instance.isMigrating())
+            Election.instance.migrated();
+
         if (prev.epoch.equals(Epoch.UPGRADE_GOSSIP))
         {
             logger.info("Detected upgrade from gossip mode");
