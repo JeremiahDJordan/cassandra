@@ -954,8 +954,12 @@ public final class GossipTopologyDriver
      * which isn't a member of it, then joins through it after a restart.
      */
     @VisibleForTesting
-    static void finishJoiningRing(Collection<Token> tokens, boolean didBootstrap, InetAddressAndPort replaced)
+    public static void finishJoiningRing(Collection<Token> tokens, boolean didBootstrap, InetAddressAndPort replaced)
     {
+        // The other nodes wouldn't learn of the end of the join, and the next start would skip the bootstrap.
+        if (StorageService.instance.isShutdown())
+            throw new IllegalStateException("Unable to finish joining the ring because the node is shutting down.");
+
         logger.info("JOINING: Finish joining ring");
         if (didBootstrap)
         {

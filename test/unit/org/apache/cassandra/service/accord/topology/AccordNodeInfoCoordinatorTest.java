@@ -442,6 +442,10 @@ public class AccordNodeInfoCoordinatorTest
         Assert.assertEquals(declaration(id(0), AccordNodeInfo.Delta.status(Status.SHUTDOWN)),
                             Iterables.getOnlyElement(coordinator.capturedDeclarations));
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
+
+        // a start that is still running doesn't mark it as normal again
+        coordinator.declareStarted(READY);
+        Assert.assertEquals(1, coordinator.capturedDeclarations.size());
     }
 
     /**

@@ -165,14 +165,14 @@ public class StorageServiceDrainTest
         obsoleteSSTableRefs = Refs.ref(obsoleteSSTables);
         table.forceMajorCompaction();
         Injections.inject(Injections.newCustom("release_obsolete_sstables_after_write_barrier")
-                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("doDrain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
                                     .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("releaseObsoleteSSTables").args()))
                                     .build());
 
         // the read meter syncs of the sstables come due after drain's final write barrier
         DatabaseDescriptor.setSStableReadRatePersistenceEnabled(true);
         Injections.inject(Injections.newCustom("persist_read_meters_after_write_barrier")
-                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("doDrain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
                                     .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("persistReadMeters").args()))
                                     .build());
 
