@@ -140,7 +140,8 @@ final class Metadata
         {
             while (reader.advance())
                 ++recordsCount;
-            fsyncLimit = reader.offset;
+            // the end of the last record, or 0 if the file is empty, as the process was killed before it had mapped it
+            fsyncLimit = reader.buffer.position();
         }
 
         return new Metadata(recordsCount, fsyncLimit);
