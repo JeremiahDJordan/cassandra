@@ -59,6 +59,7 @@ import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -1351,7 +1352,7 @@ public class Paxos
                 case PROMISED: isPromised = true;
                 case READ_PERMITTED:
                 {
-                    BeginResult result = resolveBeginRead(prepare.success(), query, isWrite, isPromised, failedAttemptsDueToContention, requestTime);
+                    BeginResult result = resolveBeginRead(prepare.success(), query, consistencyForConsensus, isWrite, isPromised, failedAttemptsDueToContention, requestTime, metrics);
                     if (result == null)
                     {
                         // we need to propose an empty update to linearize our follow-up read, but only had read success
@@ -1451,10 +1452,12 @@ public class Paxos
     @Nullable
     private static BeginResult resolveBeginRead(PaxosPrepare.Success success,
                                                 SinglePartitionReadCommand query,
+                                                ConsistencyLevel consistencyForConsensus,
                                                 boolean isWrite,
                                                 boolean isPromised,
                                                 int failedAttemptsDueToContention,
-                                                Dispatcher.RequestTime requestTime)
+                                                Dispatcher.RequestTime requestTime,
+                                                ClientRequestsMetrics metrics)
     {
         // We have received a quorum of promises (or read permissions) that have all witnessed the commit of the prior paxos
         // round's proposal (if any).
@@ -1468,7 +1471,8 @@ public class Paxos
         PartitionIterator result = resolver.resolve(hadFollowUpRead);
         // the follow-up reads are done while the result is consumed, so we have to do that before the check
         if (!query.limits().isUnlimited() || !query.rowFilter().isEmpty())
-            result = PartitionIterators.readFully(result, query.nowInSec());
+            result = isWrite ? PartitionIterators.readFully(result, query.nowInSec())
+                             : readFully(result, query.nowInSec(), consistencyForConsensus, metrics);
 
         // the variants without linearizable reads don't propose after a read, so another attempt wouldn't help them
         boolean needsLinearization = hadFollowUpRead.v && (isWrite || getPaxosVariant() == Config.PaxosVariant.v2);
@@ -1477,6 +1481,30 @@ public class Paxos
             return null;
 
         return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !needsLinearization && success.isReadSafe, isPromised, success.supersededBy, false);
+    }
+
+    private static PartitionIterator readFully(PartitionIterator result, long nowInSec, ConsistencyLevel consistency, ClientRequestsMetrics metrics)
+    {
+        try
+        {
+            return PartitionIterators.readFully(result, nowInSec);
+        }
+        catch (ReadTimeoutException e)
+        {
+            mark(false, m -> m.timeouts, consistency, metrics);
+            throw e;
+        }
+        catch (ReadAbortException e)
+        {
+            metrics.casReadMetrics.markAbort(e);
+            metrics.readMetricsForLevel(consistency).markAbort(e);
+            throw e;
+        }
+        catch (ReadFailureException e)
+        {
+            mark(false, m -> m.failures, consistency, metrics);
+            throw e;
+        }
     }
 
     public static boolean isInRangeAndShouldProcess(InetAddressAndPort from, DecoratedKey key, TableMetadata table, boolean includesRead)

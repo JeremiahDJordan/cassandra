@@ -50,6 +50,7 @@ import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleSeedProvider;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.PaxosRepair;
@@ -1053,6 +1054,40 @@ public class CASTest extends CASCommonTestCases
         THREE_NODES.filters().verbs(PAXOS2_PREPARE_REQ.id).to(3).drop();
         assertRows(THREE_NODES.coordinator(1).execute("SELECT ck FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1 LIMIT 1", SERIAL), row(2));
         assertRows(THREE_NODES.coordinator(1).execute("UPDATE " + KEYSPACE + "." + tableName + " SET s = 2 WHERE pk = 1 IF s = 1", QUORUM), row(true));
+    }
+
+    /**
+     * A serial read that times out while it asks a replica for more rows is counted as a timeout.
+     */
+    @Test
+    public void testShortReadProtectionTimeout()
+    {
+        String table = KEYSPACE + "." + tableName("tbl");
+        THREE_NODES.schemaChange("CREATE TABLE " + table + " (pk int, ck int, PRIMARY KEY (pk, ck))");
+        for (int ck = 1; ck <= 2; ck++)
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + table + " (pk, ck) VALUES (1, ?)", ALL, ck);
+        THREE_NODES.get(1).executeInternal("DELETE FROM " + table + " WHERE pk = 1 AND ck = 1");
+
+        THREE_NODES.filters().outbound().verbs(PAXOS2_PREPARE_REQ.id).from(1).to(3).drop();
+        THREE_NODES.filters().outbound().verbs(READ_REQ.id).from(1).to(2)
+                   .messagesMatching((from, to, message) -> isFollowUpRead(THREE_NODES.get(1), message)).drop();
+        long timeouts = serialReadTimeouts();
+        try
+        {
+            THREE_NODES.coordinator(1).execute("SELECT ck FROM " + table + " WHERE pk = 1 LIMIT 1", SERIAL);
+            fail("The read should have timed out");
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(ReadTimeoutException.class.getName()))
+                throw t;
+        }
+        assertEquals(timeouts + 1, serialReadTimeouts());
+    }
+
+    private static long serialReadTimeouts()
+    {
+        return THREE_NODES.get(1).callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).casReadMetrics.timeouts.getCount());
     }
 
     /**

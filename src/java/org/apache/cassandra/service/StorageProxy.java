@@ -3060,7 +3060,7 @@ public class StorageProxy implements StorageProxyMBean
                     {
                         lastResult = Paxos.read(group, consistencyLevel, requestTime, decision.minHLC);
                     }
-                    catch (RequestExecutionException e)
+                    catch (RequestExecutionException | StaleTableMetadataException e)
                     {
                         readTracker.onError(e);
                         throw e;
@@ -3202,36 +3202,39 @@ public class StorageProxy implements StorageProxyMBean
 
             try
             {
-                // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
-                // that no other in-progress can get resurrected.
-                Function<Ballot, Pair<PartitionUpdate, RowIterator>> updateProposer =
-                    !Paxos.isLinearizable()
-                    ? ballot -> null
-                    : ballot -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
-                // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
-                // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
-                // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
-                // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
-                doPaxos(metadata,
-                        key,
-                        consistencyLevel,
-                        consistencyForReplayCommitsOrFetch,
-                        ConsistencyLevel.ANY,
-                        clientState,
-                        requestTime,
-                        metrics.casReadMetrics,
-                        updateProposer,
-                        true); // skip guardrail for ANY which is blocked by CNDB
-
                 // Even if replicas return the same rows, the coordinator can filter out some of them, and has to ask for more then.
-                boolean mayNeedMoreRows = command.returnsCandidateRows() && !command.limits().isUnlimited();
-                PartitionIterator result = Paxos.isLinearizable() && mayNeedMoreRows
-                                         ? null
-                                         : fetchRows(group.queries, consistencyForReplayCommitsOrFetch, ReadCoordinator.DEFAULT, requestTime, readTracker, Paxos.isLinearizable());
+                boolean readsInRound = Paxos.isLinearizable() && command.returnsCandidateRows();
+                PartitionIterator result = null;
+                if (!readsInRound)
+                {
+                    // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
+                    // that no other in-progress can get resurrected.
+                    Function<Ballot, Pair<PartitionUpdate, RowIterator>> updateProposer =
+                        !Paxos.isLinearizable()
+                        ? ballot -> null
+                        : ballot -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                    // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
+                    // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
+                    // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
+                    // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            clientState,
+                            requestTime,
+                            metrics.casReadMetrics,
+                            updateProposer,
+                            true); // skip guardrail for ANY which is blocked by CNDB
+
+                    result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, ReadCoordinator.DEFAULT, requestTime, readTracker, Paxos.isLinearizable());
+                }
 
                 // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
                 // result is consumed (for short read protection or replica filtering protection). Another update could be
                 // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                // This round also finishes the updates that are in progress.
                 if (result == null)
                 {
                     AtomicReference<PartitionIterator> read = new AtomicReference<>();

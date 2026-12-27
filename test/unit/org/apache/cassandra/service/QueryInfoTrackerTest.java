@@ -23,10 +23,12 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
+import com.datastax.driver.core.Statement;
 import com.datastax.driver.core.exceptions.NoHostAvailableException;
 import com.google.common.collect.Iterables;
 
@@ -49,6 +51,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Paxos;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -298,7 +301,27 @@ public class QueryInfoTrackerTest extends CQLTester
     action = "throw new org.apache.cassandra.exceptions.UnavailableException(\"msg\", org.apache.cassandra.db.ConsistencyLevel.SERIAL, 3, 1)")
     public void testCasReadFailureCountPaxosV2()
     {
-        String table = KEYSPACE + ".qit_cas_read_failure_v2";
+        testCasReadFailureCountPaxosV2("qit_cas_read_failure_v2",
+                                       statement -> assertThatThrownBy(() -> session.execute(statement)).isInstanceOf(NoHostAvailableException.class),
+                                       0);
+    }
+
+    @Test
+    @BMRule(name = "Simulate a changed schema during a cas read with Paxos v2",
+    targetClass = "org.apache.cassandra.service.paxos.Paxos",
+    targetMethod = "read",
+    targetLocation = "AT ENTRY",
+    condition = "!flagged(\"stale\")",
+    action = "flag(\"stale\"); throw new org.apache.cassandra.exceptions.StaleTableMetadataException($1.metadata())")
+    public void testCasReadStaleSchemaCountPaxosV2()
+    {
+        // the driver prepares the statement again and repeats the read
+        testCasReadFailureCountPaxosV2("qit_cas_read_stale_v2", statement -> session.execute(statement), 1);
+    }
+
+    private void testCasReadFailureCountPaxosV2(String name, Consumer<Statement> read, int expectedReads)
+    {
+        String table = KEYSPACE + '.' + name;
         session.execute("CREATE TABLE " + table + "(k int, c int, v int, PRIMARY KEY (k, c))");
         PreparedStatement statement = session.prepare("SELECT * FROM " + table + " WHERE k = ?")
                                              .setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.SERIAL);
@@ -307,17 +330,15 @@ public class QueryInfoTrackerTest extends CQLTester
         Paxos.setPaxosVariant(Config.PaxosVariant.v2);
         try
         {
-            session.execute(statement.bind(0));
+            read.accept(statement.bind(0));
         }
-        catch (NoHostAvailableException ex)
-        { /* NOOP */ }
         finally
         {
             Paxos.setPaxosVariant(variant);
         }
 
         assertEquals(1, tracker.errorReads.get());
-        assertEquals(0, tracker.reads.get());
+        assertEquals(expectedReads, tracker.reads.get());
     }
 
     @Test

@@ -494,12 +494,13 @@ Upgrading
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
     - SERIAL and LOCAL_SERIAL reads of a partition that filter on several columns with an index, and whose replicas can
-      relax the filter (see sai_options.non_strict_replica_filtering_enabled below), go through Paxos or Accord, as other
-      serial reads of a partition do. They could return an old value before. They can time out under contention, and each
-      page has to be read within read_request_timeout instead of range_request_timeout, with Paxos v1 also within
-      cas_contention_timeout. For an aggregation the time counts until it starts its last page. With Paxos v1 such reads
-      are unavailable while the partition has more than one pending replica. On tables that use Accord or migrate to it,
-      they are refused at LOCAL_SERIAL, which Accord doesn't support.
+      relax the filter (see sai_options.non_strict_replica_filtering_enabled below), go through Paxos or Accord, as
+      other serial reads of a partition do. They could return an old value before. They can time out under contention.
+      With Paxos v1, a read that is superseded by another operation only starts again within cas_contention_timeout.
+      Each page, also those that an aggregation reads internally, has to be read within read_request_timeout instead of
+      range_request_timeout. An aggregation as a whole has to finish within aggregation_request_timeout. With Paxos v1
+      such reads are unavailable while the partition has more than one pending replica. On tables that use Accord or
+      migrate to it, they are refused at LOCAL_SERIAL, which Accord doesn't support.
     - A SELECT in a transaction that doesn't restrict the whole partition key is refused when the transaction is prepared.
       It failed at the execution before.
     - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
