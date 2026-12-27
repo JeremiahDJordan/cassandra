@@ -120,7 +120,7 @@ public class Upgrader
     {
         public UpgradeController(ColumnFamilyStore cfs)
         {
-            super(cfs, Integer.MAX_VALUE);
+            super(cfs, CompactionManager.NO_GC);
         }
 
         @Override
