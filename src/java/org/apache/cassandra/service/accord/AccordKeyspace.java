@@ -91,8 +91,10 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.accord.RouteJournalIndex;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
@@ -115,6 +117,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock.Global;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.btree.BTreeSet;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.vint.VIntCoding;
@@ -307,9 +310,26 @@ public class AccordKeyspace
             }
             catch (Throwable t)
             {
-                logger.error("Exception loading AccordCommandsForKey " + key, t);
+                logger.error("Exception loading AccordCommandsForKey {} from {}", key, accessor.table, t);
+                logIfDamaged(accessor.table, t);
                 throw t;
             }
+        }
+
+        private static void logIfDamaged(TableMetadata table, Throwable t)
+        {
+            while (t != null && !(t instanceof CorruptSSTableException))
+                t = t.getCause();
+            if (t == null)
+                return;
+
+            File file = ((CorruptSSTableException) t).path;
+            String damaged = file == null ? table.toString() : file.toString();
+            NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, damaged, 1, TimeUnit.MINUTES,
+                             "Accord can't load its state of some keys because {} is damaged. To rebuild it from the other replicas, stop this node, empty " +
+                             "accord.journal_directory and start once with accord.journal.replay: REBOOTSTRAP_INCOMPLETE while the other nodes are up. " +
+                             "This needs a replication factor of at least 3. Remove the setting afterwards. Do this on one node at a time.",
+                             damaged);
         }
 
         // TODO (expected): garbage-free filtering, reusing encoding
@@ -433,6 +453,11 @@ public class AccordKeyspace
             catch (IOException e)
             {
                 throw new RuntimeException(e);
+            }
+            catch (Throwable t)
+            {
+                logIfDamaged(CommandsForKeys, t);
+                throw t;
             }
         }
 
