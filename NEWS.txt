@@ -257,6 +257,9 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - ALTER TABLE returns a warning when it changes transactional_mode from full to mixed_reads or off. Until the replicas
+      have applied the writes that were acknowledged before the change, reads at QUORUM can miss them. Run
+      nodetool repair --full --accord-only -pr <keyspace> <table> on all nodes before you rely on these reads.
 
 Deprecation
 -----------
