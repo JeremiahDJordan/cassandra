@@ -197,8 +197,15 @@ public class SensorsCustomParamsWithActiveSensorsFactoryTest
         sensors.registerSensor(context, type);
         sensors.incrementSensor(context, type, 17.0);
 
-        CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.setBoolean(false);
-        SensorsCustomParams.addSensorToCQLResponse(message, ProtocolVersion.V4, sensors, context, type);
+        SensorsCustomParams.setViaNativeProtocol(false);
+        try
+        {
+            SensorsCustomParams.addSensorToCQLResponse(message, ProtocolVersion.V4, sensors, context, type);
+        }
+        finally
+        {
+            SensorsCustomParams.setViaNativeProtocol(true);
+        }
 
         assertNull(message.getCustomPayload());
     }

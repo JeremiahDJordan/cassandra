@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 import com.google.common.base.Preconditions;
 
@@ -46,8 +47,16 @@ public final class SensorsCustomParams
 {
     private static final SensorEncoder SENSOR_ENCODER = SensorsFactory.instance.createSensorEncoder();
 
+    private static volatile boolean viaNativeProtocol = CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.getBoolean();
+
     private SensorsCustomParams()
     {
+    }
+
+    @VisibleForTesting
+    public static void setViaNativeProtocol(boolean enabled)
+    {
+        viaNativeProtocol = enabled;
     }
 
     /**
@@ -136,7 +145,7 @@ public final class SensorsCustomParams
                                               Context context,
                                               Type type)
     {
-        if (!CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.getBoolean())
+        if (!viaNativeProtocol)
             return;
 
         // Custom payload is not supported for protocol versions < 4
