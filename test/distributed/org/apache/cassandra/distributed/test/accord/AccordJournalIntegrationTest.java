@@ -60,6 +60,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -250,6 +251,33 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
             {
                 Assert.assertTrue(Arrays.equals(before[i], after[i]));
             }
+        }
+    }
+
+    @Test
+    public void restartWithUnfinishedRecordTest() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false"))
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            IInvokableInstance node = cluster.get(1);
+            node.runOnInstance(() -> ((AccordService) AccordService.instance()).journal().unsafeGetJournal().unsafeConsumeBytesForTesting(200, buffer -> buffer.putInt(buffer.position() + Integer.BYTES, 7)));
+            insertData(cluster, TABLE);
+            Object[][] before = cluster.coordinator(1).execute("SELECT * FROM " + TABLE + " WHERE k = ?;", ConsistencyLevel.SERIAL, 1);
+
+            ClusterUtils.stopUnchecked(node);
+            // a killed node hasn't written the stop marker, and not the metadata and the index of its last segment
+            for (File file : ClusterUtils.getJournalDirectory(node).tryList())
+                if (file.name().equals("stopped") || file.name().endsWith(".meta") || file.name().endsWith(".indx"))
+                    file.delete();
+            node.config().set("accord.journal.stop_marker_failure_policy", "ALLOW_UNSAFE_STARTUP");
+            node.startup();
+
+            Object[][] after = cluster.coordinator(1).execute("SELECT * FROM " + TABLE + " WHERE k = ?;", ConsistencyLevel.SERIAL, 1);
+            AssertUtils.assertRows(after, before);
         }
     }
 
