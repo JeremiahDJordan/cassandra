@@ -225,7 +225,9 @@ Upgrading
       deletes, such as queues, or with a short TTL need more disk space than before. Reads don't skip the tombstones, so
       they can reach tombstone_warn_threshold and tombstone_failure_threshold. gc_grace_seconds can be lowered for tables
       that are repaired often enough, but not to 0, as the hints of replayed batches are dropped then. Raise it again
-      before a table is migrated to or from Accord, and finish the repairs of the migration within it.
+      before a table is migrated to or from Accord, and finish the repairs of the migration within it. While a table
+      migrates from Accord, its tombstones are also kept, and not skipped by reads, until Accord has applied everything
+      up to their time on all replicas.
     - The Accord journal skips records that a killed process hasn't finished writing. Such a record also stopped a
       start with accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP or REBOOTSTRAP. With EXIT, the
       default, a node that was killed still doesn't start. Each skipped record is logged as a warning, with its file and

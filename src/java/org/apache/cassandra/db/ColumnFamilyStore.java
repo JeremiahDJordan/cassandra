@@ -2082,7 +2082,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public long gcBefore(long nowInSec)
     {
         TableMetadata metadata = metadata();
-        if (metadata.isAccordEnabled())
+        if (metadata.requiresAccordSupport())
             return NO_GC;
         return nowInSec - metadata.params.gcGraceSeconds;
     }
