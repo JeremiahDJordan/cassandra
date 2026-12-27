@@ -31,6 +31,7 @@ import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -597,9 +598,10 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
         long afterMigrationStart = getNextEpoch(i1).getEpoch();
         logger.info("Epoch after migration start {}", afterMigrationStart);
         long waitFori1Andi2ToEnact = afterMigrationStart;
+        Callable<?> beforeEnacted = null;
         // Migrating away from Accord need i3 to pause before enacting
         if (migrateAwayFromAccord)
-            pauseBeforeEnacting(i3, Epoch.create(afterMigrationStart));
+            beforeEnacted = pauseBeforeEnacting(i3, Epoch.create(afterMigrationStart));
         // Reads are allowed until Accord thinks it owns the range and can start doing async commit and ignoring consistency levels
         nodetool(coordinator, "consensus_admin", "begin-migration", "-st", migratingRange.left.toString(), "-et", migratingRange.right.toString(), KEYSPACE, accordTableName);
 
@@ -618,7 +620,7 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
             logger.info("Epoch after repair completion handler {}", afterRepairCompletionHandler);
             waitFori1Andi2ToEnact = afterRepairCompletionHandler;
             // Node 3 will coordinate the query and not be aware that the migration has begun
-            pauseBeforeEnacting(i3, Epoch.create(afterRepairCompletionHandler));
+            beforeEnacted = pauseBeforeEnacting(i3, Epoch.create(afterRepairCompletionHandler));
 
             // Unfortunately can't run real repair because it can't complete with i3 not responding because it's stuck waiting
             // on TCM so fake the completion of the repair by invoking the completion handler directly
@@ -648,6 +650,8 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
             int instanceIndex = i;
             Util.spinUntilTrue(() -> cluster.get(instanceIndex).callOnInstance(() -> ClusterMetadata.current().epoch.equals(Epoch.create(waitFori1Andi2ToEnactFinal))), 10);
         }
+        // unpauseEnactment does nothing for a node that isn't paused yet
+        beforeEnacted.call();
 
         return i3;
     }
