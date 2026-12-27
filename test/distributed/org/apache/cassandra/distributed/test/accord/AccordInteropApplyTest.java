@@ -146,7 +146,7 @@ public class AccordInteropApplyTest extends TestBaseImpl
         }
         finally
         {
-            cluster.get(2).nodetoolResult("accord", "mark_rejoining", Integer.toString(id)).asserts().success();
+            cluster.get(2).nodetoolResult("accord", "mark_rejoining", "--force", Integer.toString(id)).asserts().success();
         }
     }
 }
