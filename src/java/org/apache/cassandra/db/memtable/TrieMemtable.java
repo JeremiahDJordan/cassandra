@@ -566,11 +566,13 @@ public class TrieMemtable extends AbstractShardedMemtable
         return shards[boundaries.getShardForKey(key)].data.branchWithContent(key);
     }
 
-    /// Sentinel returned by [#partitionWriteEpoch] and [#totalWriteEpoch] when a concurrent shard write is in flight.
+    /// Sentinel returned by [#partitionWriteEpoch] and [#totalWriteEpoch] when a concurrent deletion or expiring shard
+    /// write is in flight.
     public static final long UNSTABLE_WRITE_EPOCH = Long.MIN_VALUE;
 
-    /// Returns the monotonic write epoch for `key` in this memtable, `0` if absent, or [#UNSTABLE_WRITE_EPOCH] if a
-    /// concurrent write is active on the owning shard.
+    /// Returns the monotonic write epoch for `key` in this memtable, `0` if absent or only written by pure live
+    /// non-expiring updates, or [#UNSTABLE_WRITE_EPOCH] if a concurrent deletion or expiring write is active on the
+    /// owning shard.
     public long partitionWriteEpoch(DecoratedKey key)
     {
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
@@ -586,7 +588,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     }
 
     /// Returns a monotonic write epoch across all shards of this memtable, or [#UNSTABLE_WRITE_EPOCH] if any shard
-    /// currently has a write in flight.
+    /// currently has a deletion or expiring write in flight.
     public long totalWriteEpoch()
     {
         long total = 0L;
@@ -845,7 +847,8 @@ public class TrieMemtable extends AbstractShardedMemtable
             if (buffer != null)
             {
                 long next = buffer.getLong(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH) + 1L;
-                buffer.putLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, next);
+                // Release store orders this after the odd shard writeEpoch and before the closing even release store.
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, next);
             }
         }
 
@@ -882,10 +885,10 @@ public class TrieMemtable extends AbstractShardedMemtable
             int flags = buffer.getInt(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
             boolean hasMax = (flags & PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0;
             if (!hasMax || ts > buffer.getLong(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS))
-                buffer.putLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, ts);
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, ts);
             int newFlags = flags | extraFlags | PARTITION_FLAG_HAS_MAX_DELETION_TS;
             if (newFlags != flags)
-                buffer.putIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
+                buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
             if (owner != null)
                 owner.recordMaxDeletionOrExpiringTimestamp(ts);
         }
@@ -895,7 +898,7 @@ public class TrieMemtable extends AbstractShardedMemtable
             int flags = buffer.getInt(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
             int newFlags = flags | extraFlags;
             if (newFlags != flags)
-                buffer.putIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
+                buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
         }
 
         @Override
@@ -990,6 +993,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         private static final AtomicLongFieldUpdater<MemtableShard> liveDataSizeUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "liveDataSize");
         private static final AtomicLongFieldUpdater<MemtableShard> currentOperationsUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "currentOperations");
         private static final AtomicLongFieldUpdater<MemtableShard> writeEpochUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "writeEpoch");
+        private static final AtomicLongFieldUpdater<MemtableShard> maxDeletionOrExpiringTsUpdater = AtomicLongFieldUpdater.newUpdater(MemtableShard.class, "maxDeletionOrExpiringTs");
 
         // The smallest timestamp for all partitions stored in this shard
         private volatile long minTimestamp = Long.MAX_VALUE;
@@ -998,7 +1002,8 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         private volatile long currentOperations = 0;
 
-        /// Seqlock-style monotonic write epoch for this shard: odd while a mutation is in flight, even when quiescent.
+        /// Seqlock-style monotonic write epoch for deletions and expiring writes on this shard; odd while one is in
+        /// flight and even when quiescent.
         private volatile long writeEpoch = 0L;
 
         private volatile int partitionCount = 0;
@@ -1033,8 +1038,9 @@ public class TrieMemtable extends AbstractShardedMemtable
         {
             if (!hasDeletionOrExpiringTs || ts > maxDeletionOrExpiringTs)
             {
-                maxDeletionOrExpiringTs = ts;
-                hasDeletionOrExpiringTs = true;
+                maxDeletionOrExpiringTsUpdater.lazySet(this, ts);
+                if (!hasDeletionOrExpiringTs)
+                    hasDeletionOrExpiringTs = true;
             }
         }
 
@@ -1141,10 +1147,14 @@ public class TrieMemtable extends AbstractShardedMemtable
                 if (mergedColumns != columns)
                     columns = mergedColumns;
 
+                // Pure live non-expiring updates skip write-epoch tracking. They add no deletions or expiring entries,
+                // publish partition updates atomically via FORCE_COPY_PARTITION_BOUNDARY, and cannot overwrite a
+                // tombstone or expiring entry at or above a Step-2 candidate's minTimestampOfInterest without placing
+                // a live entry at a higher timestamp that TrieDeletionCheckExecutor.checkCandidates detects and retries.
+                boolean trackWriteEpoch = update.mayHaveDeletionOrExpiring();
                 Throwable mergeFailure = null;
-                // Mark shard write in-flight (odd epoch) before mutating or publishing any trie data.
-                writeEpochUpdater.lazySet(this, writeEpoch + 1L);
-                VarHandle.storeStoreFence();
+                if (trackWriteEpoch)
+                    beginWriteEpoch();
                 try
                 {
                     this.cellDataBufferManager.opOrderGroup = opGroup;
@@ -1153,7 +1163,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                                                       mergableTrie,
                                                       indexer,
                                                       opGroup,
-                                                      updater);
+                                                      updater,
+                                                      trackWriteEpoch);
                     if (partitionsAdded > 0)
                         partitionCount += partitionsAdded;
                     // A failed merge leaves the trie unchanged, so the update's effects must not be applied.
@@ -1184,7 +1195,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                     {
                         // Mark shard write quiescent (even epoch) only after trie mutation and partition epoch complete,
                         // whether or not they completed normally.
-                        writeEpochUpdater.lazySet(this, writeEpoch + 1L);
+                        if (trackWriteEpoch)
+                            endWriteEpoch();
                         this.cellDataBufferManager.opOrderGroup = null;
                     }
                 }
@@ -1194,6 +1206,18 @@ public class TrieMemtable extends AbstractShardedMemtable
                 writeLock.unlock();
             }
             return updater.colUpdateTimeDelta;
+        }
+
+        private void beginWriteEpoch()
+        {
+            // Mark shard write in-flight (odd epoch) before mutating or publishing any trie data.
+            writeEpochUpdater.lazySet(this, writeEpoch + 1L);
+            VarHandle.storeStoreFence();
+        }
+
+        private void endWriteEpoch()
+        {
+            writeEpochUpdater.lazySet(this, writeEpoch + 1L);
         }
 
         long writeEpoch()
@@ -1267,6 +1291,17 @@ public class TrieMemtable extends AbstractShardedMemtable
                            OpOrder.Group opGroup,
                            TriePartitionUpdater updater)
     {
+        return mergeUpdate(dataTrie, allocator, updateTrie, indexer, opGroup, updater, true);
+    }
+
+    static int mergeUpdate(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> dataTrie,
+                           MemtableAllocator allocator,
+                           BasicDeletionAwareTrie<Object, TrieTombstoneMarker> updateTrie,
+                           UpdateTransaction indexer,
+                           OpOrder.Group opGroup,
+                           TriePartitionUpdater updater,
+                           boolean trackWriteEpoch)
+    {
         indexer.start();
         // Add the initial trie size on the first operation. This technically isn't correct (other shards
         // do take their memory share even if they are empty) but doing it during construction may cause
@@ -1275,7 +1310,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         long offHeap = dataTrie.isEmpty() ? 0 : dataTrie.usedSizeOffHeap();
         try
         {
-            updater.mergeUpdate(updateTrie);
+            updater.mergeUpdate(updateTrie, trackWriteEpoch);
         }
         catch (TrieSpaceExhaustedException e)
         {
@@ -1660,10 +1695,10 @@ public class TrieMemtable extends AbstractShardedMemtable
             if (partitionData.buffer == null)
             {
                 // We are creating a new partition. Link this buffer/inBufferPos with the argument, so that we can add
-                // statistics as we descend into the partition.
+                // statistics as we descend into the partition. The allocated cell is zero-initialized, so writeEpoch
+                // starts at 0 and is incremented by TriePartitionUpdater only for deletion or expiring updates.
                 partitionData.buffer = buffer;
                 partitionData.inBufferPos = inBufferPos;
-                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, 1L);
             }
             else
             {
@@ -1673,7 +1708,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                 buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, partitionData.maxDeletionOrExpiringTimestamp());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT, partitionData.totalDeletionBranchMarkers());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, partitionData.deletionFlags());
-                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, partitionData.writeEpoch() + 1L);
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, partitionData.writeEpoch());
             }
             return TYPE_PARTITION_DATA;
         }

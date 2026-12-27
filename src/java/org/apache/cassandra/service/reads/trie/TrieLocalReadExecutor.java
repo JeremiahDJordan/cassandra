@@ -250,8 +250,8 @@ public final class TrieLocalReadExecutor
         }
     }
 
-    /// The token that shows whether a later read sees the same data (see [TrieReadMergeResolver#computeViewToken]). It is
-    /// only of use if the response is merged.
+    /// The token that shows whether a later read sees the same view and memtable deletions (see
+    /// [TrieReadMergeResolver#computeViewToken]). It is only of use if the response is merged.
     private static long viewToken(ColumnFamilyStore cfs,
                                   ColumnFamilyStore.ViewFragment view,
                                   @Nullable DecoratedKey key,

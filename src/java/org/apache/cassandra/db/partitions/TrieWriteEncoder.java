@@ -523,7 +523,8 @@ public final class TrieWriteEncoder
                                              BYTE_COMPARABLE_VERSION,
                                              -1);
             return new TriePartitionUpdate(metadata, key, columns, stats, rows.length, 0, Ints.saturatedCast(dataSize),
-                                           DeletionTime.LIVE, hasStaticRow, onDiskTrie, serialized, columnCount, rowsColumnCount);
+                                           DeletionTime.LIVE, hasStaticRow, onDiskTrie, serialized, columnCount, rowsColumnCount,
+                                           statsCollector.hasDeletionOrExpiring());
         }
 
         private void checkSerialized(ByteBuffer trieBytes, SerializationHeader header)

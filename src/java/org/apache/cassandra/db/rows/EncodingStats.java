@@ -283,6 +283,11 @@ public class EncodingStats implements IMeasurableMemory
             // We don't care about this but this come with PartitionStatisticsCollector
         }
 
+        public boolean hasDeletionOrExpiring()
+        {
+            return isDelTimeSet || isTTLSet;
+        }
+
         public EncodingStats get()
         {
             return new EncodingStats(isTimestampSet ? minTimestamp : TIMESTAMP_EPOCH,

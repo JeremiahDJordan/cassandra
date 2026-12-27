@@ -99,6 +99,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     /// The number of columns of the rows other than the static row, or -1 if it was not counted when the update was
     /// built.
     private final int rowsColumnCount;
+    private final boolean mayHaveDeletionOrExpiring;
 
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
@@ -111,9 +112,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         int rowCountIncludingStatic,
                         int tombstoneCount,
                         int dataSize,
-                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        boolean mayHaveDeletionOrExpiring)
     {
-        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, null);
+        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, null, mayHaveDeletionOrExpiring);
     }
 
     /// Used by [TriePartitionUpdateSerializer], which gives the bytes that the trie was read from.
@@ -125,7 +127,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         int tombstoneCount,
                         int dataSize,
                         DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
-                        ByteBuffer serializedTrie)
+                        ByteBuffer serializedTrie,
+                        boolean mayHaveDeletionOrExpiring)
     {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
@@ -133,6 +136,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         this.serializedTrie = serializedTrie;
         this.columnCount = -1;
         this.rowsColumnCount = -1;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
     }
 
     /// Used by [TrieWriteEncoder], which gives the partition deletion, whether there is a static row, and the counts of
@@ -149,7 +153,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         byte[] serializedAsMutation,
                         int columnCount,
-                        int rowsColumnCount)
+                        int rowsColumnCount,
+                        boolean mayHaveDeletionOrExpiring)
     {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, partitionLevelDeletion, hasStaticRow, trie, metadata);
         this.dataSize = dataSize;
@@ -157,6 +162,13 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         this.serializedTrie = null;
         this.columnCount = columnCount;
         this.rowsColumnCount = rowsColumnCount;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    @Override
+    public boolean mayHaveDeletionOrExpiring()
+    {
+        return mayHaveDeletionOrExpiring;
     }
 
     /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts, or
@@ -205,7 +217,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        0,
                                        0,
                                        0,
-                                       newTrieWithPartitionMarker());
+                                       newTrieWithPartitionMarker(),
+                                       false);
     }
 
     /** @see PartitionUpdate.Factory#fullPartitionDelete */
@@ -221,13 +234,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        0,
                                        1,
                                        deletionTime.dataSize(),
-                                       trie);
+                                       trie,
+                                       true);
     }
 
     /** @see PartitionUpdate.Factory#singleRowUpdate */
     public static TriePartitionUpdate singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row)
     {
-        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : EncodingStats.Collector.forRow(row);
+        EncodingStats.Collector statsCollector = new EncodingStats.Collector();
+        if (!row.isEmpty())
+            Rows.collectStats(row, statsCollector);
+        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : statsCollector.get();
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie = newTrieWithPartitionMarker();
 
         RegularAndStaticColumns columns;
@@ -239,7 +256,15 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         // Only count the row if it has live data, as the other ways of building trie-backed partitions do.
         boolean hasLiveData = putInTrie(trie, makeNoConflictMutator(trie), metadata, metadata.comparator, row);
 
-        return new TriePartitionUpdate(metadata, key, columns, stats, hasLiveData ? 1 : 0, row.deletion().isLive() ? 0 : 1, row.dataSize(), trie);
+        return new TriePartitionUpdate(metadata,
+                                       key,
+                                       columns,
+                                       stats,
+                                       hasLiveData ? 1 : 0,
+                                       row.deletion().isLive() ? 0 : 1,
+                                       row.dataSize(),
+                                       trie,
+                                       statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
     }
 
     /** @see PartitionUpdate.Factory#fromIterator(UnfilteredRowIterator)  */
@@ -256,7 +281,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        builder.rowCountIncludingStatic(),
                                        builder.tombstoneCount(),
                                        builder.dataSize(),
-                                       builder.trie());
+                                       builder.trie(),
+                                       builder.hasDeletionOrExpiring() || builder.trie().hasDeletionBranchAtRoot());
     }
 
     /**
@@ -381,10 +407,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             throw new AssertionError(e);
         }
         // Note: the tombstoneCount here may be an overestimation (some boundaries become covering deletions).
-        TriePartitionUpdate updated = new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
+        TriePartitionUpdate updated = new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, t, mayHaveDeletionOrExpiring);
         // Paxos reads the proposing ballot back from stats().minTimestamp (Commit.isReproposal)
         EncodingStats updatedStats = EncodingStats.Collector.collect(updated.staticRow(), updated.rowIterator(), updated.deletionInfo());
-        return new TriePartitionUpdate(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
+        return new TriePartitionUpdate(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, tombstoneCount, dataSize, t, mayHaveDeletionOrExpiring);
     }
 
     @Override
@@ -613,7 +639,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        rowCountIncludingStatic,
                                        tombstoneCount,
                                        dataSize,
-                                       trie);
+                                       trie,
+                                       mayHaveDeletionOrExpiring);
     }
 
     /// Copies the given trie, typically one read in place from its serialized form, into a new in-memory trie that
@@ -905,7 +932,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                            rowCountIncludingStatic,
                                            tombstoneCount,
                                            Ints.saturatedCast(dataSize),
-                                           trie);
+                                           trie,
+                                           statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
         }
 
         /** Merge in live data from the update trie. This can be various markers, liveness info or cells. */

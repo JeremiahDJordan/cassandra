@@ -363,12 +363,13 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
         return matched == sourceNames.length;
     }
 
-    /// Sentinel view token indicating a concurrent memtable write was in flight while capturing the snapshot.
+    /// Sentinel view token indicating a concurrent deletion or expiring memtable write was in flight while capturing
+    /// the snapshot.
     public static final long UNSTABLE_VIEW_TOKEN = Long.MIN_VALUE;
 
     /// Computes a view-and-write stability token combining `Tracker.viewGeneration()` with per-partition (or
-    /// table-wide for range reads) memtable write epochs so concurrent atomic updates between read rounds trigger retry.
-    /// Returns [#UNSTABLE_VIEW_TOKEN] if any relevant shard has an in-flight write.
+    /// table-wide for range reads) memtable write epochs so concurrent deletion or expiring writes between read
+    /// rounds trigger retry. Returns [#UNSTABLE_VIEW_TOKEN] if any relevant shard has such a write in flight.
     public static long computeViewToken(ColumnFamilyStore cfs,
                                         ColumnFamilyStore.ViewFragment view,
                                         @Nullable DecoratedKey singleKey)

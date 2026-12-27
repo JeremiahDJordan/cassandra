@@ -73,6 +73,7 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Cell;
@@ -3067,6 +3068,310 @@ public class TrieLocalReadExecutorTest extends CQLTester
             }
         }
         assertEquals("reversed=" + reversed, Arrays.asList(expected), clusterings);
+    }
+
+    @Test
+    public void testStep2DeletionCheckWithConcurrentLiveAndDeletionWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        int origBudget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
+        DatabaseDescriptor.setTrieReadExactTombstoneBudget(8);
+        try
+        {
+            long now = FBUtilities.nowInSeconds();
+            long nowLater = now + 3600L;
+
+            // Populate enough deletions to force SUMMARIZED mode, plus targeted cell/liveness/static tombstones.
+            for (int ck = 100; ck < 130; ck++)
+                execute("DELETE FROM %s USING TIMESTAMP 500 WHERE pk = 1 AND ck = ?", ck);
+            execute("UPDATE %s USING TIMESTAMP 400 SET v = NULL WHERE pk = 1 AND ck = 10");
+            execute("UPDATE %s USING TTL 10 AND TIMESTAMP 400 SET v = 'exp' WHERE pk = 1 AND ck = 20");
+            execute("INSERT INTO %s (pk, ck) VALUES (1, 30) USING TTL 10 AND TIMESTAMP 400");
+            execute("UPDATE %s USING TIMESTAMP 400 SET s = NULL WHERE pk = 1");
+            execute("UPDATE %s USING TIMESTAMP 200 SET v = NULL WHERE pk = 1 AND ck = 40");
+
+            DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+            ReadCommand spCmd = SinglePartitionReadCommand.create(meta,
+                                                                  nowLater,
+                                                                  ColumnFilter.all(meta),
+                                                                  RowFilter.none(),
+                                                                  DataLimits.NONE,
+                                                                  dk,
+                                                                  new ClusteringIndexSliceFilter(Slices.ALL, false));
+            TrieReadResponse.TrieDataResponse spStep1;
+            try (ReadExecutionController controller = spCmd.executionController(false))
+            {
+                spStep1 = TrieLocalReadExecutor.executeData(spCmd, cfs, controller);
+            }
+            assertEquals(TrieSummaryMode.SUMMARIZED, spStep1.summaryMode());
+
+            ReadCommand rangeCmd = PartitionRangeReadCommand.allDataRead(meta, nowLater);
+            TrieReadResponse.TrieDataResponse rangeStep1;
+            try (ReadExecutionController controller = rangeCmd.executionController(false))
+            {
+                rangeStep1 = TrieLocalReadExecutor.executeData(rangeCmd, cfs, controller);
+            }
+            assertEquals(TrieSummaryMode.SUMMARIZED, rangeStep1.summaryMode());
+
+            ByteBuffer pkBuf = Int32Type.instance.decompose(1);
+            byte[] pkPrefix = TrieReadMergeResolver.toOss50Bytes(dk);
+            ColumnMetadata vCol = meta.getColumn(ByteBufferUtil.bytes("v"));
+            ColumnMetadata sCol = meta.getColumn(ByteBufferUtil.bytes("s"));
+            int vIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().regulars).getValue(vCol.name);
+            int sIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().statics).getValue(sCol.name);
+
+            byte[] ck10v = cellBytes(meta, 10, "v");
+            byte[] ck20v = cellBytes(meta, 20, "v");
+            byte[] ck30 = clusteringBytes(meta, 30);
+            byte[] ck40v = cellBytes(meta, 40, "v");
+            byte[] staticS = TrieReadMergeResolver.concat(
+                TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH),
+                TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(sIdx)));
+
+            // 1. Pure live insert on an unrelated row keeps the view token stable and Step 2 still finds all deletions.
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 999, 'live_unrelated') USING TIMESTAMP 600");
+            TrieDeletionCheckRequest req = new TrieDeletionCheckRequest(
+                meta.id,
+                spStep1.tableSchemaVersion(),
+                spStep1.viewGeneration,
+                spStep1.truncateGeneration,
+                nowLater,
+                5000,
+                TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION,
+                pkBuf,
+                new ByteBuffer[]{ sCol.name.bytes },
+                new int[]{ sIdx },
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Arrays.asList(new TrieDeletionCheckRequest.Candidate(staticS, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L),
+                              new TrieDeletionCheckRequest.Candidate(ck10v, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L),
+                              new TrieDeletionCheckRequest.Candidate(ck20v, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L),
+                              new TrieDeletionCheckRequest.Candidate(ck30, TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS, 100L),
+                              new TrieDeletionCheckRequest.Candidate(ck40v, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 300L)));
+            TrieDeletionCheckResponse rsp = TrieDeletionCheckExecutor.execute(req, cfs);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, rsp.status);
+            assertEquals(4, rsp.results.size());
+            assertEquals(TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE, rsp.results.get(0).resultKind);
+            assertEquals(TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE, rsp.results.get(1).resultKind);
+            assertEquals(TrieDeletionCheckResponse.KIND_EXPIRED_CELL, rsp.results.get(2).resultKind);
+            assertEquals(TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS, rsp.results.get(3).resultKind);
+
+            // 2. Pure live writes at equal timestamp cannot overwrite a tombstone or expired entry; Step 2 stays OK.
+            execute("UPDATE %s USING TIMESTAMP 400 SET v = 'equal_ts' WHERE pk = 1 AND ck = 10");
+            execute("UPDATE %s USING TIMESTAMP 400 SET v = 'equal_ts' WHERE pk = 1 AND ck = 20");
+            execute("INSERT INTO %s (pk, ck) VALUES (1, 30) USING TIMESTAMP 400");
+            execute("UPDATE %s USING TIMESTAMP 400 SET s = 'equal_ts' WHERE pk = 1");
+            // Live write overwriting an older tombstone (ts=200) at ts=250 < minTs=300 still returns OK with no deletion.
+            execute("UPDATE %s USING TIMESTAMP 250 SET v = 'below_min_ts' WHERE pk = 1 AND ck = 40");
+            rsp = TrieDeletionCheckExecutor.execute(req, cfs);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, rsp.status);
+            assertEquals(4, rsp.results.size());
+
+            // 3. Pure live write overwriting a tombstone at ts >= minTs triggers VIEW_OR_CONCURRENT_WRITE_RETRY
+            // on both single-partition and range Step-2 checks.
+            execute("UPDATE %s USING TIMESTAMP 500 SET v = 'overwrote_tombstone' WHERE pk = 1 AND ck = 10");
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(req, cfs).status);
+
+            TrieDeletionCheckRequest rangeReq = new TrieDeletionCheckRequest(
+                meta.id,
+                rangeStep1.tableSchemaVersion(),
+                rangeStep1.viewGeneration,
+                rangeStep1.truncateGeneration,
+                nowLater,
+                5000,
+                0,
+                null,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(
+                    TrieReadMergeResolver.concat(pkPrefix, ck10v), TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(rangeReq, cfs).status);
+
+            // 4. Unrelated candidate (ck=20.v) still succeeds until a deletion or TTL write advances writeEpoch.
+            TrieDeletionCheckRequest ck20RangeReq = new TrieDeletionCheckRequest(
+                meta.id,
+                rangeStep1.tableSchemaVersion(),
+                rangeStep1.viewGeneration,
+                rangeStep1.truncateGeneration,
+                nowLater,
+                5000,
+                0,
+                null,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(
+                    TrieReadMergeResolver.concat(pkPrefix, ck20v), TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            TrieDeletionCheckResponse ck20Rsp = TrieDeletionCheckExecutor.execute(ck20RangeReq, cfs);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, ck20Rsp.status);
+            assertEquals(1, ck20Rsp.results.size());
+            assertEquals(TrieDeletionCheckResponse.KIND_EXPIRED_CELL, ck20Rsp.results.get(0).resultKind);
+
+            // A concurrent TTL write anywhere in the partition bumps shard and partition write epochs -> retry.
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 888, 'ttl') USING TTL 60 AND TIMESTAMP 700");
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(ck20RangeReq, cfs).status);
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(origBudget);
+        }
+    }
+
+    @Test
+    public void testStep2DeletionCheckForPartitionAbsentFromMemtableAtStep1() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        int origBudget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
+        DatabaseDescriptor.setTrieReadExactTombstoneBudget(8);
+        try
+        {
+            long now = FBUtilities.nowInSeconds();
+
+            for (int ck = 100; ck < 130; ck++)
+                execute("DELETE FROM %s USING TIMESTAMP 500 WHERE pk = 1 AND ck = ?", ck);
+            execute("UPDATE %s USING TIMESTAMP 400 SET v = NULL WHERE pk = 1 AND ck = 10");
+            execute("UPDATE %s USING TIMESTAMP 400 SET v = NULL WHERE pk = 1 AND ck = 20");
+            flush();
+
+            DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+            TrieMemtable mt = (TrieMemtable) cfs.getTracker().getView().getCurrentMemtable();
+            assertEquals(0L, mt.partitionWriteEpoch(dk));
+
+            ReadCommand spCmd = SinglePartitionReadCommand.create(meta,
+                                                                  now,
+                                                                  ColumnFilter.all(meta),
+                                                                  RowFilter.none(),
+                                                                  DataLimits.NONE,
+                                                                  dk,
+                                                                  new ClusteringIndexSliceFilter(Slices.ALL, false));
+            TrieReadResponse.TrieDataResponse spStep1;
+            try (ReadExecutionController controller = spCmd.executionController(false))
+            {
+                spStep1 = TrieLocalReadExecutor.executeData(spCmd, cfs, controller);
+            }
+            assertEquals(TrieSummaryMode.SUMMARIZED, spStep1.summaryMode());
+
+            ReadCommand rangeCmd = PartitionRangeReadCommand.allDataRead(meta, now);
+            TrieReadResponse.TrieDataResponse rangeStep1;
+            try (ReadExecutionController controller = rangeCmd.executionController(false))
+            {
+                rangeStep1 = TrieLocalReadExecutor.executeData(rangeCmd, cfs, controller);
+            }
+            assertEquals(TrieSummaryMode.SUMMARIZED, rangeStep1.summaryMode());
+
+            ByteBuffer pkBuf = Int32Type.instance.decompose(1);
+            byte[] pkPrefix = TrieReadMergeResolver.toOss50Bytes(dk);
+            ColumnMetadata vCol = meta.getColumn(ByteBufferUtil.bytes("v"));
+            int vIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().regulars).getValue(vCol.name);
+            byte[] ck10v = cellBytes(meta, 10, "v");
+            byte[] ck20v = cellBytes(meta, 20, "v");
+
+            // (a) Unrelated pure-live insert creates the partition in the memtable with writeEpoch == 0;
+            // Step 2 still succeeds and returns the SSTable tombstones.
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 999, 'live_new_part') USING TIMESTAMP 600");
+            assertEquals(0L, mt.partitionWriteEpoch(dk));
+
+            TrieDeletionCheckRequest spCk10Req = new TrieDeletionCheckRequest(
+                meta.id,
+                spStep1.tableSchemaVersion(),
+                spStep1.viewGeneration,
+                spStep1.truncateGeneration,
+                now,
+                5000,
+                TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION,
+                pkBuf,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(ck10v, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            TrieDeletionCheckResponse spCk10Rsp = TrieDeletionCheckExecutor.execute(spCk10Req, cfs);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, spCk10Rsp.status);
+            assertEquals(1, spCk10Rsp.results.size());
+            assertEquals(TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE, spCk10Rsp.results.get(0).resultKind);
+            assertEquals(400L, spCk10Rsp.results.get(0).timestamp);
+
+            TrieDeletionCheckRequest rangeCk10Req = new TrieDeletionCheckRequest(
+                meta.id,
+                rangeStep1.tableSchemaVersion(),
+                rangeStep1.viewGeneration,
+                rangeStep1.truncateGeneration,
+                now,
+                5000,
+                0,
+                null,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(
+                    TrieReadMergeResolver.concat(pkPrefix, ck10v), TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            TrieDeletionCheckResponse rangeCk10Rsp = TrieDeletionCheckExecutor.execute(rangeCk10Req, cfs);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, rangeCk10Rsp.status);
+            assertEquals(1, rangeCk10Rsp.results.size());
+            assertEquals(400L, rangeCk10Rsp.results.get(0).timestamp);
+
+            // (b) Newer pure-live write to candidate ck=10 triggers VIEW_OR_CONCURRENT_WRITE_RETRY.
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 10, 'overwrote_sstable_tombstone') USING TIMESTAMP 500");
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(spCk10Req, cfs).status);
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(rangeCk10Req, cfs).status);
+
+            // (c) Unrelated candidate ck=20 still returns OK until a deletion advances writeEpoch -> retry.
+            TrieDeletionCheckRequest spCk20Req = new TrieDeletionCheckRequest(
+                meta.id,
+                spStep1.tableSchemaVersion(),
+                spStep1.viewGeneration,
+                spStep1.truncateGeneration,
+                now,
+                5000,
+                TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION,
+                pkBuf,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(ck20v, TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            TrieDeletionCheckRequest rangeCk20Req = new TrieDeletionCheckRequest(
+                meta.id,
+                rangeStep1.tableSchemaVersion(),
+                rangeStep1.viewGeneration,
+                rangeStep1.truncateGeneration,
+                now,
+                5000,
+                0,
+                null,
+                new ByteBuffer[0],
+                new int[0],
+                new ByteBuffer[]{ vCol.name.bytes },
+                new int[]{ vIdx },
+                Collections.singletonList(new TrieDeletionCheckRequest.Candidate(
+                    TrieReadMergeResolver.concat(pkPrefix, ck20v), TrieDeletionCheckRequest.ENTRY_KIND_CELL, 100L)));
+            assertEquals(TrieDeletionCheckResponse.Status.OK, TrieDeletionCheckExecutor.execute(spCk20Req, cfs).status);
+            assertEquals(TrieDeletionCheckResponse.Status.OK, TrieDeletionCheckExecutor.execute(rangeCk20Req, cfs).status);
+
+            execute("DELETE FROM %s USING TIMESTAMP 700 WHERE pk = 1 AND ck = 888");
+            assertTrue(mt.partitionWriteEpoch(dk) > 0L);
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(spCk20Req, cfs).status);
+            assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
+                         TrieDeletionCheckExecutor.execute(rangeCk20Req, cfs).status);
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(origBudget);
+        }
     }
 
     private static byte[] cellBytes(TableMetadata meta, int ck, String colName)

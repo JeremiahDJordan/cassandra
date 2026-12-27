@@ -273,11 +273,19 @@ public class PartitionTrieChecker implements OnDiskDeletionAwareTrie.ContentChec
             throw new IOException("Cell of complex column " + column.name + " that the deletion of its column deletes");
     }
 
+    private boolean hasDeletionBranch;
+
     @Override
     public void deletionBranch(byte[] key, int keyLength) throws IOException
     {
         if (keyLength != 0)
             throw new IOException("Deletion branch below the root of a partition's trie");
+        hasDeletionBranch = true;
+    }
+
+    boolean hasDeletionBranch()
+    {
+        return hasDeletionBranch;
     }
 
     @Override

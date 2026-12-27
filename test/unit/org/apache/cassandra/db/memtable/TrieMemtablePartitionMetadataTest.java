@@ -16,6 +16,10 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Collections;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
@@ -27,14 +31,25 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -54,6 +69,8 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
     {
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
         execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 10) USING TIMESTAMP 500");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 20) USING TIMESTAMP 500");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 3, 30) USING TIMESTAMP 500");
 
         TrieMemtable mt = currentTrieMemtable();
         DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(1));
@@ -61,8 +78,9 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
         assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, epoch);
 
         PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(currentTableMetadata(), 1).timestamp(600);
-        builder.row(2).add("v", 20);
+        builder.row(2).delete();
         PartitionUpdate update = builder.build();
+        assertTrue(update.mayHaveDeletionOrExpiring());
         try (OpOrder.Group group = Keyspace.writeOrder.start())
         {
             mt.put(update, new FailingCommitTransaction(), group);
@@ -73,14 +91,155 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
             assertEquals("index commit failed", e.getMessage());
         }
 
-        assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, mt.partitionWriteEpoch(key));
+        long afterFailed = mt.partitionWriteEpoch(key);
+        assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, afterFailed);
         assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, mt.totalWriteEpoch());
+        assertTrue(afterFailed > epoch);
 
-        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 3, 30) USING TIMESTAMP 700");
+        execute("DELETE FROM %s USING TIMESTAMP 700 WHERE pk = 1 AND ck = 3");
         long after = mt.partitionWriteEpoch(key);
         assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, after);
-        assertTrue(after > epoch);
-        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 10), row(2, 20), row(3, 30));
+        assertTrue(after > afterFailed);
+        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 10));
+    }
+
+    @Test
+    public void testWriteEpochSkippedForPureLiveInsertsAndBumpedForDeletionsAndExpiring() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, m map<int, text>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = currentTableMetadata();
+        TrieMemtable mt = currentTrieMemtable();
+        DecoratedKey key1 = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(1));
+        DecoratedKey key2 = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(2));
+
+        // Pure live non-expiring writes across new and existing partitions, static columns, and map element updates
+        // leave partitionWriteEpoch and totalWriteEpoch unchanged.
+        long baseTotal = mt.totalWriteEpoch();
+        assertEquals(0L, mt.partitionWriteEpoch(key1));
+        execute("INSERT INTO %s (pk, ck, s, v, m) VALUES (1, 1, 100, 10, {1: 'a'}) USING TIMESTAMP 100");
+        // A collection literal {1: 'a'} carries a complex deletion, so it advances the epoch.
+        long afterCollectionInit = mt.partitionWriteEpoch(key1);
+        long totalAfterInit = mt.totalWriteEpoch();
+        assertTrue(afterCollectionInit > 0L);
+        assertTrue(totalAfterInit > baseTotal);
+
+        execute("INSERT INTO %s (pk, ck, s, v) VALUES (1, 2, 101, 20) USING TIMESTAMP 110");
+        assertEquals(afterCollectionInit, mt.partitionWriteEpoch(key1));
+        assertEquals(totalAfterInit, mt.totalWriteEpoch());
+
+        execute("UPDATE %s USING TIMESTAMP 120 SET m[2] = 'b' WHERE pk = 1 AND ck = 1");
+        assertEquals(afterCollectionInit, mt.partitionWriteEpoch(key1));
+        assertEquals(totalAfterInit, mt.totalWriteEpoch());
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 10) USING TIMESTAMP 130");
+        assertEquals(0L, mt.partitionWriteEpoch(key2));
+        assertEquals(totalAfterInit, mt.totalWriteEpoch());
+
+        // Remote-deserialized pure live TriePartitionUpdate and BTreePartitionUpdate also skip write-epoch bumps.
+        PartitionUpdate.SimpleBuilder liveBuilder = PartitionUpdate.simpleBuilder(meta, 2).timestamp(140);
+        liveBuilder.row(2).add("v", 20);
+        TriePartitionUpdate liveTrieUpdate = TriePartitionUpdate.asTrieUpdate(liveBuilder.build());
+        assertFalse(liveTrieUpdate.mayHaveDeletionOrExpiring());
+        TriePartitionUpdate remoteLive = roundTripRemote(liveTrieUpdate, meta);
+        assertFalse(remoteLive.mayHaveDeletionOrExpiring());
+
+        ColumnMetadata vCol = meta.getColumn(ByteBuffer.wrap("v".getBytes()));
+        Row.Builder btreeRowBuilder = BTreeRow.unsortedBuilder();
+        btreeRowBuilder.newRow(Clustering.make(Int32Type.instance.decompose(3)));
+        btreeRowBuilder.addPrimaryKeyLivenessInfo(LivenessInfo.create(150L, 0));
+        btreeRowBuilder.addCell(BufferCell.live(vCol, 150L, Int32Type.instance.decompose(30)));
+        BTreePartitionUpdate.Builder btreeBuilder = new BTreePartitionUpdate.Builder(meta, key2, meta.regularAndStaticColumns(), 1);
+        btreeBuilder.add(btreeRowBuilder.build());
+        BTreePartitionUpdate builtBTreeLive = btreeBuilder.build();
+        assertFalse(builtBTreeLive.mayHaveDeletionOrExpiring());
+        try (OpOrder.Group group = Keyspace.writeOrder.start())
+        {
+            mt.put(remoteLive, UpdateTransaction.NO_OP, group);
+            assertEquals(0L, mt.partitionWriteEpoch(key2));
+            assertEquals(totalAfterInit, mt.totalWriteEpoch());
+
+            mt.put(builtBTreeLive, UpdateTransaction.NO_OP, group);
+            assertEquals(0L, mt.partitionWriteEpoch(key2));
+            assertEquals(totalAfterInit, mt.totalWriteEpoch());
+        }
+        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 2"), row(1, 10), row(2, 20), row(3, 30));
+
+        // Every deletion and expiring form advances both partitionWriteEpoch and totalWriteEpoch.
+        long prevPart = mt.partitionWriteEpoch(key1);
+        long prevTotal = mt.totalWriteEpoch();
+
+        // Cell tombstone
+        execute("UPDATE %s USING TIMESTAMP 200 SET v = NULL WHERE pk = 1 AND ck = 2");
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Expiring cell (TTL)
+        execute("UPDATE %s USING TTL 60 AND TIMESTAMP 210 SET v = 21 WHERE pk = 1 AND ck = 2");
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Expiring row liveness (INSERT USING TTL)
+        execute("INSERT INTO %s (pk, ck) VALUES (1, 3) USING TTL 60 AND TIMESTAMP 220");
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Complex column deletion (collection overwrite)
+        execute("UPDATE %s USING TIMESTAMP 230 SET m = ? WHERE pk = 1 AND ck = 1", Collections.singletonMap(3, "c"));
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Row deletion
+        execute("DELETE FROM %s USING TIMESTAMP 240 WHERE pk = 1 AND ck = 2");
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Range tombstone
+        execute("DELETE FROM %s USING TIMESTAMP 250 WHERE pk = 1 AND ck >= 3 AND ck <= 5");
+        prevPart = assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+        prevTotal = mt.totalWriteEpoch();
+
+        // Partition deletion
+        execute("DELETE FROM %s USING TIMESTAMP 260 WHERE pk = 1");
+        assertEpochAdvanced(mt, key1, prevPart, prevTotal);
+
+        // Remote-deserialized deletion update bumps writeEpoch as well.
+        PartitionUpdate.SimpleBuilder delBuilder = PartitionUpdate.simpleBuilder(meta, 2).timestamp(300);
+        delBuilder.row(2).delete();
+        TriePartitionUpdate delTrieUpdate = TriePartitionUpdate.asTrieUpdate(delBuilder.build());
+        assertTrue(delTrieUpdate.mayHaveDeletionOrExpiring());
+        TriePartitionUpdate remoteDel = roundTripRemote(delTrieUpdate, meta);
+        assertTrue(remoteDel.mayHaveDeletionOrExpiring());
+        long key2Part = mt.partitionWriteEpoch(key2);
+        long key2Total = mt.totalWriteEpoch();
+        try (OpOrder.Group group = Keyspace.writeOrder.start())
+        {
+            mt.put(remoteDel, UpdateTransaction.NO_OP, group);
+        }
+        assertEpochAdvanced(mt, key2, key2Part, key2Total);
+    }
+
+    private static long assertEpochAdvanced(TrieMemtable mt, DecoratedKey key, long prevPart, long prevTotal)
+    {
+        long part = mt.partitionWriteEpoch(key);
+        long total = mt.totalWriteEpoch();
+        assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, part);
+        assertNotEquals(TrieMemtable.UNSTABLE_WRITE_EPOCH, total);
+        assertTrue("Expected partition write epoch to advance: " + part + " <= " + prevPart, part > prevPart);
+        assertTrue("Expected total write epoch to advance: " + total + " <= " + prevTotal, total > prevTotal);
+        return part;
+    }
+
+    private static TriePartitionUpdate roundTripRemote(TriePartitionUpdate update, TableMetadata meta) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            TriePartitionUpdateSerializer.serialize(update, out, MessagingService.VERSION_DS_21);
+            ByteBuffer bytes = out.buffer();
+            try (DataInputBuffer in = new DataInputBuffer(bytes, false))
+            {
+                return TriePartitionUpdateSerializer.deserialize(in, MessagingService.VERSION_DS_21, DeserializationHelper.Flag.FROM_REMOTE, meta);
+            }
+        }
     }
 
     private static class FailingCommitTransaction implements UpdateTransaction
