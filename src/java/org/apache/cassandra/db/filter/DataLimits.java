@@ -938,6 +938,8 @@ public abstract class DataLimits
             protected final boolean countPartitionsWithOnlyStaticData;
 
             protected int staticRowBytes;
+            private DecoratedKey currentKey;
+            private boolean isStaticRowCharged;
 
             protected boolean hasLiveStaticRow;
 
@@ -961,7 +963,11 @@ public abstract class DataLimits
             {
                 rowsInCurrentPartition = 0;
                 hasLiveStaticRow = !staticRow.isEmpty() && isLive(staticRow);
-                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT ? rowSize(staticRow) : 0;
+                // replica filtering protection can return a partition in several parts, which all have the static row
+                if (isStaticRowCharged && !partitionKey.equals(currentKey))
+                    isStaticRowCharged = false;
+                currentKey = partitionKey;
+                staticRowBytes = hasLiveStaticRow && bytesLimit != NO_LIMIT && !isStaticRowCharged ? rowSize(staticRow) : 0;
             }
 
             @Override
@@ -1002,6 +1008,7 @@ public abstract class DataLimits
                 if (!dataStax50BytesCount)
                 {
                     bytesCounted += staticRowBytes;
+                    isStaticRowCharged |= staticRowBytes > 0;
                     staticRowBytes = 0;
                 }
                 rowsCounted++;
