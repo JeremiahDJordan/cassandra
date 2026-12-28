@@ -66,10 +66,13 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetrics;
 import static org.apache.cassandra.metrics.ClientRequestsMetricsHolder.readMetricsForLevel;
+import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.mayReadRangeThroughAccord;
+import static org.apache.cassandra.service.reads.range.RangeCommands.MAX_CONCURRENT_RANGE_REQUESTS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 @VisibleForTesting
@@ -170,7 +173,26 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
     {
         liveReturned += counter.counted();
 
+        // neither the estimate nor the rows returned so far say what a transaction costs, so only increase their number step by step
+        if (mayReadRangeThroughAccord(ClusterMetadata.current(), command, readCoordinator))
+        {
+            concurrencyFactor = Math.min(maxConcurrencyFactor, 2 * concurrencyFactor);
+            return;
+        }
+
+        // the table can have stopped using Accord since maxConcurrencyFactor was set
+        int maxConcurrencyFactor = Math.min(this.maxConcurrencyFactor, MAX_CONCURRENT_RANGE_REQUESTS);
         concurrencyFactor = computeConcurrencyFactor(totalRangeCount, rangesQueried, maxConcurrencyFactor, command.limits().count(), liveReturned);
+    }
+
+    /**
+     * Each request through Accord is a transaction, so send at most one per processor at a time. During a migration, a request can
+     * be split into several.
+     */
+    int maxConcurrentRequests(ClusterMetadata cm)
+    {
+        return mayReadRangeThroughAccord(cm, command, readCoordinator) ? Math.min(FBUtilities.getAvailableProcessors(), MAX_CONCURRENT_RANGE_REQUESTS)
+                                                                       : Integer.MAX_VALUE;
     }
 
     @VisibleForTesting
@@ -331,13 +353,14 @@ public class RangeCommandIterator extends AbstractIterator<RowIterator> implemen
 
     PartitionIterator sendNextRequests()
     {
-        List<PartitionIterator> concurrentQueries = new ArrayList<>(concurrencyFactor);
-        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(concurrencyFactor);
-
         ClusterMetadata cm = ClusterMetadata.current();
+        int maxConcurrentRequests = maxConcurrentRequests(cm);
+        List<PartitionIterator> concurrentQueries = new ArrayList<>(Math.min(concurrencyFactor, maxConcurrentRequests));
+        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(Math.min(concurrencyFactor, maxConcurrentRequests));
+
         try
         {
-            for (int i = 0; i < concurrencyFactor && replicaPlans.hasNext(); )
+            for (int i = 0; i < concurrencyFactor && replicaPlans.hasNext() && concurrentQueries.size() < maxConcurrentRequests; )
             {
                 ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
                 boolean isFirst = i == 0;

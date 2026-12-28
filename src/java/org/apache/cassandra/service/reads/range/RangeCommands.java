@@ -36,9 +36,12 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.ReadCoordinator;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
+
+import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.mayReadRangeThroughAccord;
 
 public class RangeCommands
 {
@@ -53,7 +56,7 @@ public class RangeCommands
      * don't want a burst of range requests that will back up, hurting all other queries. At the same time,
      * we want to give range queries a chance to run if resources are available.
      */
-    private static final int MAX_CONCURRENT_RANGE_REQUESTS = Math.max(1, CassandraRelevantProperties.MAX_CONCURRENT_RANGE_REQUESTS.getInt(FBUtilities.getAvailableProcessors() * 10));
+    static final int MAX_CONCURRENT_RANGE_REQUESTS = Math.max(1, CassandraRelevantProperties.MAX_CONCURRENT_RANGE_REQUESTS.getInt(FBUtilities.getAvailableProcessors() * 10));
 
     public static PartitionIterator partitions(PartitionRangeReadCommand command,
                                                ConsistencyLevel consistencyLevel,
@@ -86,10 +89,18 @@ public class RangeCommands
         if (command.isTopK())
             return new ScanAllRangesCommandIterator(keyspace, replicaPlans, command, readCoordinator, replicaPlans.size(), requestTime);
 
-        int maxConcurrencyFactor = Math.min(replicaPlans.size(), MAX_CONCURRENT_RANGE_REQUESTS);
+        boolean mayUseAccord = mayReadRangeThroughAccord(ClusterMetadata.current(), command, readCoordinator);
+        // RangeCommandIterator limits the transactions of a batch, which can read many ranges each
+        int maxConcurrencyFactor = mayUseAccord ? replicaPlans.size() : Math.min(replicaPlans.size(), MAX_CONCURRENT_RANGE_REQUESTS);
         int concurrencyFactor = maxConcurrencyFactor;
         Index.QueryPlan queryPlan = command.indexQueryPlan();
-        if (queryPlan == null || queryPlan.shouldEstimateInitialConcurrency())
+        if (mayUseAccord)
+        {
+            // each request is a transaction, so begin with one, see RangeCommandIterator#updateConcurrencyFactor
+            concurrencyFactor = 1;
+            Tracing.trace("Submitting range requests on {} ranges with a concurrency of {}", replicaPlans.size(), concurrencyFactor);
+        }
+        else if (queryPlan == null || queryPlan.shouldEstimateInitialConcurrency())
         {
             // our estimate of how many result rows there will be per-range
             float resultsPerRange = estimateResultsPerRange(command, keyspace);
@@ -112,7 +123,10 @@ public class RangeCommands
             Tracing.trace("Submitting range requests on {} ranges with a concurrency of {}", replicaPlans.size(), concurrencyFactor);
         }
 
-        ReplicaPlanMerger mergedReplicaPlans = new ReplicaPlanMerger(replicaPlans, keyspace, command.metadata().id(), consistencyLevel);
+        // a transaction depends on all recent writes to its range, also to keys that the read doesn't get to because of its limit,
+        // so begin with a small range
+        int maxRanges = mayUseAccord ? 1 : Integer.MAX_VALUE;
+        ReplicaPlanMerger mergedReplicaPlans = new ReplicaPlanMerger(replicaPlans, keyspace, command.metadata().id(), consistencyLevel, maxRanges);
         return new RangeCommandIterator(mergedReplicaPlans,
                                         command,
                                         readCoordinator,

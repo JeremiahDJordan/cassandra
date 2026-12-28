@@ -712,16 +712,25 @@ public class ConsensusRequestRouter
     }
 
     /**
+     * Whether Accord may read some of the ranges of this table. During a migration, others can still be read without it.
+     */
+    public static boolean mayReadRangeThroughAccord(ClusterMetadata cm, PartitionRangeReadCommand read, ReadCoordinator readCoordinator)
+    {
+        if (!readCoordinator.isEventuallyConsistent())
+            return false;
+        TableMetadata tm = getTableMetadata(cm, read.metadata().id);
+        return tm != null && (tm.params.transactionalMode.nonSerialReadsThroughAccord || tm.params.transactionalMigrationFrom.nonSerialReadsThroughAccord());
+    }
+
+    /**
      * While it's possible to map the Accord read to a single txn it doesn't seem worth it since it's a pretty unusual
      * scenario where we do this during migration and have a lot of different read commands.
      */
     public static List<RangeReadWithTarget> splitReadIntoAccordAndNormal(ClusterMetadata cm, PartitionRangeReadCommand read, ReadCoordinator readCoordinator, Dispatcher.RequestTime requestTime)
     {
-        if (!readCoordinator.isEventuallyConsistent())
+        if (!mayReadRangeThroughAccord(cm, read, readCoordinator))
             return ImmutableList.of(new RangeReadWithTarget(read, RangeReadTarget.normal));
         TableMetadata tm = getTableMetadata(cm, read.metadata().id);
-        if (tm == null || (!tm.params.transactionalMode.nonSerialReadsThroughAccord && !tm.params.transactionalMigrationFrom.nonSerialReadsThroughAccord()))
-            return ImmutableList.of(new RangeReadWithTarget(read, RangeReadTarget.normal));
 
         List<RangeReadWithTarget> result = null;
         TransactionalMode transactionalMode = tm.params.transactionalMode;

@@ -340,6 +340,22 @@ parts that execute outside of Accord and the results are merged. If the
 splitting process races with migration then the operations is re-split
 and retried without surfacing an error to the client.
 
+== Partition range reads of whole tables
+
+With transactional mode `full`, a page of a partition range read is one or
+several transactions. The first one reads one token range, and each one
+that follows up to twice as many. A transaction goes through all keys of
+its ranges that Accord has in its cache, which are mostly those used since
+the node was started. So a page that has to read many ranges, for instance
+as few rows match a filter, takes longer if many keys have been used, and
+other requests on the table wait for it.
+
+With `mixed++_++reads`, partition range reads don't go through Accord and
+don't have this cost, but transactions are slower. After a table was
+changed from `full` to `mixed++_++reads`, reads can miss earlier writes
+until `nodetool repair --full --accord-only -pr <keyspace> <table>` has
+run on all nodes.
+
 == Partition range read with LIMIT performance
 
 Partition range reads with a limit use more memory and CPU at the nodes
