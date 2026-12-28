@@ -948,7 +948,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
-    private QueryView getOrderingQueryView()
+    QueryView getOrderingQueryView()
     {
         try
         {
@@ -1324,7 +1324,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Preconditions.checkArgument(limit > 0, "limit must be > 0");
 
-        QueryView queryView = getQueryView(orderer.context);
+        QueryView queryView = getOrderingQueryView();
 
         int memoryRerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
         double cost = 0;
