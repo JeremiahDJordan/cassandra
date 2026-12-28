@@ -679,6 +679,11 @@ Upgrading
       the area of the points. With a small radius they read about three times as many graph nodes from the index files.
       The restriction no longer makes ORDER BY ... ANN OF in the same query skip the best rows. No index rebuild is
       needed.
+    - GEO_DISTANCE queries miss fewer matching rows in dense areas after a compaction or an index build. An existing
+      storage-attached index on a two-dimensional vector column with the euclidean similarity function has to be written
+      again for this. Once every node runs this release, run nodetool rebuild_index on one node at a time, or wait until
+      the SSTables are compacted. Compactions and builds of such an index keep the coordinates of an index segment in
+      memory, about 45 bytes for each distinct vector.
     - Storage-attached indexes (SAI) of new SSTables are written at the on-disk version "ga" instead of "ec" in
       storage_compatibility_mode UPGRADING and NONE, by nodes and by the tools and clients that write for these modes
       (see the entry about what they write). HCD_1 and CASSANDRA_4 still write "ec", which every HCD 1.2 release reads,
