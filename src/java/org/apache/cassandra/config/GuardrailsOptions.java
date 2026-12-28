@@ -109,6 +109,7 @@ public class GuardrailsOptions implements GuardrailsConfig
         validateMaxLongThreshold(config.partition_tombstones_warn_threshold, config.partition_tombstones_fail_threshold, "partition_tombstones", false);
         validateSizeThreshold(config.column_value_size_warn_threshold, config.column_value_size_fail_threshold, false, "column_value_size");
         validateSizeThreshold(config.collection_size_warn_threshold, config.collection_size_fail_threshold, false, "collection_size");
+        validateSizeThreshold(config.facet_buckets_size_warn_threshold, config.facet_buckets_size_fail_threshold, false, "facet_buckets_size");
         validateMaxIntThreshold(config.items_per_collection_warn_threshold, config.items_per_collection_fail_threshold, "items_per_collection");
         validateMaxIntThreshold(config.fields_per_udt_warn_threshold, config.fields_per_udt_fail_threshold, "fields_per_udt");
         validateMaxIntThreshold(config.vector_dimensions_warn_threshold, config.vector_dimensions_fail_threshold, "vector_dimensions");
@@ -142,6 +143,10 @@ public class GuardrailsOptions implements GuardrailsConfig
 
         enforceDefault("in_select_cartesian_product_fail_threshold", (IntConsumer) (v -> config.in_select_cartesian_product_fail_threshold = v), NO_LIMIT, 25, 25);
         enforceDefault("partition_keys_in_select_fail_threshold", (IntConsumer) (v -> config.partition_keys_in_select_fail_threshold = v), NO_LIMIT, 20, 20);
+
+        // the default number of native transport threads can take an eighth of the heap
+        DataStorageSpec.LongBytesBound facetBucketsSize = new DataStorageSpec.LongBytesBound(Math.max(1, Runtime.getRuntime().maxMemory() >> 20), KIBIBYTES);
+        enforceDefault("facet_buckets_size_fail_threshold", v -> config.facet_buckets_size_fail_threshold = v, facetBucketsSize, facetBucketsSize, facetBucketsSize);
 
         enforceDefault("tombstone_warn_threshold", (IntConsumer) (v -> config.tombstone_warn_threshold = v), 1000, 1000, 1000);
         enforceDefault("tombstone_failure_threshold", (IntConsumer) (v -> config.tombstone_failure_threshold = v), 100000, 100000, 100000);
@@ -1007,6 +1012,33 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.collection_size_fail_threshold,
                                   x -> config.collection_size_fail_threshold = x);
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getFacetBucketsSizeWarnThreshold()
+    {
+        return config.facet_buckets_size_warn_threshold;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getFacetBucketsSizeFailThreshold()
+    {
+        return config.facet_buckets_size_fail_threshold;
+    }
+
+    public void setFacetBucketsSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, false, "facet_buckets_size");
+        updatePropertyWithLogging("facet_buckets_size_warn_threshold",
+                                  warn,
+                                  () -> config.facet_buckets_size_warn_threshold,
+                                  x -> config.facet_buckets_size_warn_threshold = x);
+        updatePropertyWithLogging("facet_buckets_size_fail_threshold",
+                                  fail,
+                                  () -> config.facet_buckets_size_fail_threshold,
+                                  x -> config.facet_buckets_size_fail_threshold = x);
     }
 
     @Override

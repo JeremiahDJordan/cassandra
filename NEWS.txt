@@ -512,9 +512,40 @@ New features
       SSTables with overlapping partitions, deletions or TTLs, tables with static columns, and indexes of other formats or
       with empty, too long or `NaN` values. The table metric `TotalCountPushdowns` counts the queries answered from the
       index. Their request sensors have the execution time, but no read bytes.
+    - `SELECT FACET(...)` counts the rows that match the `WHERE` clause in buckets, for example
+      `SELECT FACET(brand TOP 10, price RANGES (< 10, >= 10 AND < 50, >= 50), QUERIES (stock > 0 AS available)) FROM products WHERE category = 'shoes'`.
+      A request can have several facets, which are counted in one read of the rows:
+        * `column [TOP n]` has a bucket for each distinct value of a column, or only for the `n` values with the most rows.
+          The values of a list or a set are its elements, and those of a map are the values of its entries. A row counts
+          once for each distinct value that it has.
+        * `column RANGES (range, ...)` has a bucket for each range. A range has a lower bound (`>` or `>=`), an upper bound
+          (`<` or `<=`), or both joined with `AND`. Ranges may overlap, and a value outside of all of them isn't counted.
+        * `QUERIES (condition, ...)` has a bucket for each condition, which is written as in a `WHERE` clause, also with
+          `OR`, and can use any column without `ALLOW FILTERING`. `token()` isn't supported.
+      `AS name` after a facet, a range or a condition names it. Otherwise a facet has the name of its column or `queries`,
+      and a range or condition its text. Two facets of a request can't have the same name.
+      The result has a row for each bucket, with the columns `facet text`, `value text` and `count bigint`. The text of a
+      value is the one that `SELECT JSON` returns, without quotes. The facets come in the order of the query, and their
+      buckets by descending count. Buckets with equal counts are in the order of the values, or as written for ranges and
+      conditions. The rows without a value for the column, or with an empty collection, are in a bucket with the value
+      null, which is last, whatever its count is, and isn't one of the `TOP n`. Ranges and conditions without rows have the
+      count 0. `LIMIT` limits the rows of the result, and the page size doesn't apply to it. `ORDER BY`, `GROUP BY`,
+      `PER PARTITION LIMIT` and `OFFSET` are refused. The guardrail `query_filters` counts the conditions of facets together
+      with the filters of the `WHERE` clause.
+    - Facets are exact at the consistency level of the request. The coordinator reads the columns of the facets of all the
+      rows that match, so the cost of a request is that of an aggregate such as `count(*)` with the same `WHERE` clause, and
+      it has the same timeout (`aggregation_request_timeout`). No node needs to be upgraded but the coordinator. Facets of
+      `counter` and `vector` columns, of non-frozen user-defined types, and ranges of collections and durations are refused.
+      Users need the `UNMASK` permission to count a masked column.
+    - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
+      the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
+      for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.
 
 Upgrading
 ---------
+    - `facet`, `ranges`, `queries` and `top` are keywords of CQL, which can still be used as names. In a `SELECT` that starts
+      with a call of a user-defined function named `facet`, quote the name or add its keyspace, as `SELECT facet(...)` counts
+      facets.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

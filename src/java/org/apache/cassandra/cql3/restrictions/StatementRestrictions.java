@@ -1255,6 +1255,18 @@ public class StatementRestrictions
 
     public RowFilter getRowFilter(IndexRegistry indexRegistry, QueryOptions options, ClientState clientState, SelectOptions selectOptions)
     {
+        return getRowFilter(indexRegistry, options, clientState, selectOptions, true);
+    }
+
+    /**
+     * @param guardFilters whether to check the {@code query_filters} guardrail, or leave that to the caller
+     */
+    public RowFilter getRowFilter(IndexRegistry indexRegistry,
+                                  QueryOptions options,
+                                  ClientState clientState,
+                                  SelectOptions selectOptions,
+                                  boolean guardFilters)
+    {
         boolean hasAnnOptions = selectOptions.hasANNOptions();
 
         if (filterRestrictions.isEmpty() && children.isEmpty())
@@ -1277,7 +1289,7 @@ public class StatementRestrictions
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
-        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions)
+        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 

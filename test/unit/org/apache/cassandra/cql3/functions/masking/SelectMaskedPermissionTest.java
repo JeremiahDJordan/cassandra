@@ -395,6 +395,25 @@ public class SelectMaskedPermissionTest extends CQLTester
         assertAuthorizedQuery("SELECT k, count(*) FROM %s GROUP BY k, floor(c, 10m) LIMIT 2", row(0, 10L), row(0, 10L));
     }
 
+    /**
+     * The buckets of a facet have the clear values, so SELECT_MASKED isn't enough.
+     */
+    @Test
+    public void testFacets() throws Throwable
+    {
+        alterTable("ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> {
+            assertAuthorizedQuery("SELECT FACET(c) FROM %s", row("c", "7", 1L));
+            for (String facet : new String[]{ "v", "v RANGES (> 1)", "QUERIES (v = 7)" })
+                assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot count masked column v in a facet",
+                                               USER, KEYSPACE, currentTable()), "SELECT FACET(" + facet + ") FROM %s");
+        });
+
+        executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> assertAuthorizedQuery("SELECT FACET(v) FROM %s", row("v", "7", 1L)));
+    }
+
     private void assertAuthorizedQuery(String query, Object[]... rows) throws Throwable
     {
         assertRowsNet(executeNet(query), rows);

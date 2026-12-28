@@ -260,13 +260,17 @@ selectStatement returns [SelectStatement.RawStatement expr]
         Term.Raw offset = null;
         List<Ordering.Raw> orderings = new ArrayList<>();
         List<Selectable.Raw> groups = new ArrayList<>();
+        List<Facet.Raw> facets = new ArrayList<>();
         boolean allowFiltering = false;
         boolean isJson = false;
         SelectOptions options = new SelectOptions();
     }
     : K_SELECT
+        // facet is a valid function name. By consequence, FACET followed by a parenthesis is always the facets
+      ( (K_FACET '(')=> facetClause[facets] ( ',' facetClause[facets] )*
         // json is a valid column name. By consequence, we need to resolve the ambiguity for "json - json"
-      ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      | ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      )
       K_FROM cf=columnFamilyName
       ( K_WHERE wclause=whereClause )?
       ( K_GROUP K_BY groupByClause[groups] ( ',' groupByClause[groups] )* )?
@@ -282,8 +286,48 @@ selectStatement returns [SelectStatement.RawStatement expr]
                                                                              allowFiltering,
                                                                              isJson);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
-          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options);
+          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options, facets);
       }
+    ;
+
+facetClause[List<Facet.Raw> facets]
+    : K_FACET '(' facet[facets] ( ',' facet[facets] )* ')'
+    ;
+
+/**
+ * column [TOP n] [AS name]
+ * column RANGES ( >= 10 AND < 20 [AS name], ... ) [AS name]
+ * QUERIES ( condition [AS name], ... ) [AS name]
+ */
+facet[List<Facet.Raw> facets]
+    @init {
+        Facet.Raw f = null;
+        Term.Raw top = null;
+        QueryFacet.Raw queries = new QueryFacet.Raw();
+        List<RangeFacet.RawRange> ranges = new ArrayList<>();
+    }
+    : ( (K_QUERIES '(')=> K_QUERIES '(' facetQuery[queries] ( ',' facetQuery[queries] )* ')' { f = queries; }
+      | c=cident
+        ( K_RANGES '(' facetRange[ranges] ( ',' facetRange[ranges] )* ')' { f = new RangeFacet.Raw(c, ranges); }
+        | ( K_TOP n=intValue { top = n; } )? { f = new FieldFacet.Raw(c, top); }
+        )
+      )
+      ( K_AS a=noncol_ident { f.setAlias(a); } )?
+      { facets.add(f); }
+    ;
+
+facetRange[List<RangeFacet.RawRange> ranges]
+    @init { RangeFacet.RawRange range = new RangeFacet.RawRange(); }
+    : facetBound[range] ( K_AND facetBound[range] )? ( K_AS a=noncol_ident { range.setAlias(a); } )? { ranges.add(range); }
+    ;
+
+facetBound[RangeFacet.RawRange range]
+    : op=relationType t=term { range.add(op, t); }
+    ;
+
+facetQuery[QueryFacet.Raw queries]
+    @init { ColumnIdentifier alias = null; }
+    : condition=whereClause ( K_AS a=noncol_ident { alias = a; } )? { queries.add(condition.build(), alias); }
     ;
 
 selectClause returns [boolean isDistinct, List<RawSelector> selectors]
@@ -2004,12 +2048,14 @@ vector_type returns [CQL3Type.Raw vt]
 
 username
     : IDENT
+    | facet_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
+    | facet_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
@@ -2117,4 +2163,10 @@ basic_unreserved_keyword returns [String str]
         | K_DETERMINISTIC
         | K_MONOTONIC
         ) { $str = $k.text; }
+    | f=facet_keyword { $str = f; }
+    ;
+
+// in lowercase, as the names of functions keep the case of the other keywords
+facet_keyword returns [String str]
+    : k=( K_FACET | K_RANGES | K_QUERIES | K_TOP ) { $str = $k.text.toLowerCase(); }
     ;

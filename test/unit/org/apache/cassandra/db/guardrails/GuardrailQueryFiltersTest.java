@@ -16,12 +16,20 @@
 package org.apache.cassandra.db.guardrails;
 
 
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
 
@@ -176,6 +184,16 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
         assertFails("SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND c2 = 0 AND x : '1 2 3 4 5' ALLOW FILTERING", 6);
         assertFails("SELECT * FROM %s WHERE k1 = 0 AND k2 = 0 AND c2 = 0 AND x : '1 2 3 4 5 6' ALLOW FILTERING", 7);
 
+        // the conditions of facets count together with the filters
+        assertValid("SELECT FACET(QUERIES (x : '1', z = '1')) FROM %s WHERE k1 = 0 AND k2 = 0");
+        assertValid("SELECT FACET(z, c1 RANGES (< 1, < 2, < 3, < 4, < 5)) FROM %s WHERE k1 = 0 AND k2 = 0 AND x : '1 2'");
+        assertWarns("SELECT FACET(QUERIES (x : '1 2')) FROM %s WHERE k1 = 0 AND k2 = 0 AND y : '3'", 3);
+        assertWarns("SELECT FACET(QUERIES (x : '1' OR x : '2'), QUERIES (k1 = 1, z = '1') AS q) FROM %s WHERE k1 = 0 AND k2 = 0", 4);
+        assertWarns("SELECT FACET(z) FROM %s WHERE k1 = 0 AND k2 = 0 AND x : '1 2 3'", 3);
+        // there is a single warning, also if the filters exceed the threshold by themselves
+        assertWarns("SELECT FACET(QUERIES (z = '1')) FROM %s WHERE k1 = 0 AND k2 = 0 AND x : '1 2 3'", 4);
+        assertFails("SELECT FACET(QUERIES (x : '1 2 3')) FROM %s WHERE k1 = 0 AND k2 = 0 AND y : '4 5'", 5);
+
         // without the analyzed indexes
         dropIndex("DROP INDEX %s." + x);
         dropIndex("DROP INDEX %s." + y);
@@ -188,6 +206,27 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
         assertWarns("SELECT * FROM %s WHERE x = '1' AND y = '2' AND z = '3' ALLOW FILTERING", 3);
         assertWarns("SELECT * FROM %s WHERE x = '1 2' AND y = '3 4' AND z = '5 6' ALLOW FILTERING", 3);
         assertWarns("SELECT * FROM %s WHERE x = '1 2 3' AND y = '4 5 6' AND z = '7 8 9' ALLOW FILTERING", 3);
+    }
+
+    /**
+     * A read that is built by the caller of the statement has the same guardrail.
+     */
+    @Test
+    public void testQueryFiltersWithFacetsOfSuppliedQuery() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, x text, z text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        assertWarns(() -> executeWithReadQuery("SELECT FACET(QUERIES (z = '1')) FROM %s WHERE x : '1 2 3' AND k = 1"), 4);
+        assertFails(() -> executeWithReadQuery("SELECT FACET(QUERIES (z = '1', z = '2')) FROM %s WHERE x : '1 2 3' AND k = 1"), 5);
+    }
+
+    private void executeWithReadQuery(String query)
+    {
+        SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(formatQuery(query), userClientState);
+        QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
+        ReadQuery readQuery = statement.getQuery(options, FBUtilities.nowInSeconds());
+        statement.executeWithReadQuery(new QueryState(userClientState), options, readQuery, Dispatcher.RequestTime.forImmediateExecution());
     }
 
     @Test
@@ -257,17 +296,25 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
 
     private void assertWarns(String query, int operations) throws Throwable
     {
-        assertWarns(query,
+        assertWarns(() -> execute(userClientState, query), operations);
+    }
+
+    private void assertWarns(CheckedFunction function, int operations) throws Throwable
+    {
+        assertWarns(function,
                     format("Select query has %s column value filters after analysis, this exceeds the warning threshold of %s.",
                            operations, WARN_THRESHOLD));
-//                    query);
     }
 
     private void assertFails(String query, int operations) throws Throwable
     {
-        assertFails(query,
+        assertFails(() -> execute(userClientState, query), operations);
+    }
+
+    private void assertFails(CheckedFunction function, int operations) throws Throwable
+    {
+        assertFails(function,
                     format("Select query has %s column value filters after analysis, this exceeds the failure threshold of %s.",
                            operations, FAIL_THRESHOLD));
-//                    query);
     }
 }

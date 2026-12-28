@@ -352,6 +352,18 @@ public interface GuardrailsConfig
     DataStorageSpec.LongBytesBound getCollectionSizeFailThreshold();
 
     /**
+     * @return The threshold to warn when the buckets of the facets of a query take more memory than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getFacetBucketsSizeWarnThreshold();
+
+    /**
+     * @return The threshold to fail queries whose facet buckets take more memory than threshold.
+     */
+    @Nullable
+    DataStorageSpec.LongBytesBound getFacetBucketsSizeFailThreshold();
+
+    /**
      * @return The threshold to warn when encountering more elements in a collection than threshold.
      */
     int getItemsPerCollectionWarnThreshold();

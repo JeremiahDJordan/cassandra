@@ -239,6 +239,10 @@ K_COLUMN:      C O L U M N;
 K_RECORD:      R E C O R D;
 K_ANN:         A N N;
 K_BM25:        B M '2' '5';
+K_FACET:       F A C E T;
+K_RANGES:      R A N G E S;
+K_QUERIES:     Q U E R I E S;
+K_TOP:         T O P;
 
 // Case-insensitive alpha characters
 fragment A: ('a'|'A');

@@ -96,6 +96,15 @@ public class PartitionKeyBindVariableIndexesTest extends CQLTester
     }
 
     @Test
+    public void testFacetsAreNotReported() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertPartitionKeyBindIndexes(null, "SELECT FACET(QUERIES (k = ?)) FROM %s");
+        assertPartitionKeyBindIndexes(null, "SELECT FACET(k RANGES (< ?)) FROM %s");
+        assertPartitionKeyBindIndexes(new short[]{ 2 }, "SELECT FACET(k RANGES (< ?), QUERIES (k = ?)) FROM %s WHERE k = ?");
+    }
+
+    @Test
     public void testModificationStatements() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");

@@ -2227,6 +2227,15 @@ drop_compact_storage_enabled: false
 # Min unit: B
 # collection_size_fail_threshold:
 #
+# Guardrail to warn or fail when the buckets that the facets of a SELECT count take more memory on the coordinator than
+# threshold. A facet has a bucket per distinct value of its column, of 128 bytes and the size of the value.
+# The warn threshold defaults to null to disable. The fail threshold defaults to 1/1024 of the heap; set it to null to
+# disable it.
+# Min unit: B
+# facet_buckets_size_warn_threshold:
+# Min unit: B
+# facet_buckets_size_fail_threshold:
+#
 # Guardrail to warn or fail when encountering more elements in collection than threshold.
 # At query time this guardrail is applied only to the collection fragment that is being written, even though in the case
 # of non-frozen collections there could be unaccounted parts of the collection on the sstables. This is done this way to
