@@ -329,6 +329,20 @@ public abstract class Selection
 
     public abstract boolean isAggregate();
 
+    /**
+     * Returns the synthetic column of the {@code score()} calls in this selection, or {@code null} if it has none.
+     */
+    @Nullable
+    public ColumnMetadata scoreColumn()
+    {
+        for (ColumnMetadata column : columnMapping.getMappings().values())
+        {
+            if (column.isSynthetic())
+                return column;
+        }
+        return null;
+    }
+
     /// Whether this selects nothing but `count(*)`.
     public boolean isRowCount()
     {

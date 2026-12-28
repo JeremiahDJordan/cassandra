@@ -56,6 +56,11 @@ public class PartitionInfo
         this.encodingStats = encodingStats;
     }
 
+    public PartitionInfo withStaticRow(Row staticRow)
+    {
+        return new PartitionInfo(key, staticRow, columns, partitionDeletion, encodingStats);
+    }
+
     public static <U extends Unfiltered, R extends BaseRowIterator<U>> PartitionInfo create(R baseRowIterator)
     {
         // only unfiltered row iterators have a partition deletion time and encoding stats

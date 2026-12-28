@@ -92,6 +92,26 @@ is equivalent to `WRITETIME`. In the other cases, it returns the largest timesta
 The `WRITETIME` and `TTL` functions can be used on multi-cell columns such as non-frozen collections or non-frozen
 user-defined types. In that case, the functions will return the list of timestamps or TTLs for each selected cell.
 
+[[score-function]]
+==== `SCORE` function
+
+In queries with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`, `SCORE()` selects the score that orders each row, as a
+`float`. Higher scores are better:
+
+[source,cql]
+----
+include::cassandra:example$CQL/query_with_score.cql[]
+----
+
+With `ANN OF`, the score is the exact similarity of the vectors for the similarity function of the index, also if the
+ANN option `rerank_k` is 0. With `BM25 OF`, scores are only meant to order the rows of one result, because each replica
+computes them from the statistics of its own data.
+
+`SCORE()` can't be used in other queries, with aggregate functions, `GROUP BY` or `SELECT DISTINCT`, or outside of the
+selection. If the keyspace of the table has a user-defined function `score()` without arguments, use `system.score()`.
+Statements that were prepared before the function was created keep selecting the score while they are in the cache of
+prepared statements, also if a client prepares the same text again.
+
 [[where-clause]]
 === The `WHERE` clause
 
