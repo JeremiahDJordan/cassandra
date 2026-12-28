@@ -50,6 +50,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.net.MessagingService;
@@ -70,6 +71,11 @@ public final class TrieReadResult implements AutoCloseable
     /// For a top-k read, result position `i` holds the row at key order `rowOrder[i]` of the only segment.
     @Nullable
     private final int[] rowOrder;
+    /// For a top-k read ordered by score, the synthetic column of the scores and the score of each row in key order.
+    @Nullable
+    private final ColumnMetadata scoreColumn;
+    @Nullable
+    private final float[] rowScores;
     private final AtomicBoolean released = new AtomicBoolean();
     private final AtomicBoolean converted = new AtomicBoolean();
 
@@ -85,11 +91,24 @@ public final class TrieReadResult implements AutoCloseable
                           List<TrieReadResponse.TrieDataResponse> segments,
                           @Nullable int[] rowOrder)
     {
+        this(command, metadata, segments, rowOrder, null, null);
+    }
+
+    TrieReadResult(ReadCommand command,
+                   TableMetadata metadata,
+                   List<TrieReadResponse.TrieDataResponse> segments,
+                   @Nullable int[] rowOrder,
+                   @Nullable ColumnMetadata scoreColumn,
+                   @Nullable float[] rowScores)
+    {
         assert rowOrder == null || (segments.size() == 1 && rowOrder.length == segments.get(0).rowCount);
+        assert rowScores == null || (rowOrder != null && rowScores.length == rowOrder.length);
         this.command = command;
         this.metadata = metadata;
         this.segments = segments;
         this.rowOrder = rowOrder;
+        this.scoreColumn = scoreColumn;
+        this.rowScores = rowScores;
     }
 
     public static TrieReadResult single(ReadCommand command,
@@ -184,7 +203,7 @@ public final class TrieReadResult implements AutoCloseable
         return PartitionIterators.filteredRowTrackingIterator(toPartitionIterator(), readTracker::onPartition, readTracker::onRow, readTracker::onRow);
     }
 
-    /// Returns the rows of `partitions` in `rowOrder` order, grouping consecutive rows of the same partition.
+    /// Returns the rows of `partitions` in `rowOrder` order with their scores, grouping consecutive rows of the same partition.
     private List<MaterializedPartition> reorder(List<MaterializedPartition> partitions, int[] rowOrder)
     {
         List<MaterializedPartition> rowPartitions = new ArrayList<>(rowOrder.length);
@@ -194,13 +213,15 @@ public final class TrieReadResult implements AutoCloseable
             MaterializedPartition partition = partitions.get(p);
             if (partition.rows.isEmpty())
             {
+                if (rowScores != null)
+                    partition = new MaterializedPartition(metadata, partition.key, withScore(partition.staticRow, rows.size()), partition.rows, partition.reversed);
                 rowPartitions.add(partition);
                 rows.add(null);
             }
             for (int r = 0; r < partition.rows.size(); r++)
             {
                 rowPartitions.add(partition);
-                rows.add(partition.rows.get(r));
+                rows.add(withScore(partition.rows.get(r), rows.size()));
             }
         }
         if (rows.size() != rowOrder.length)
@@ -223,6 +244,11 @@ public final class TrieReadResult implements AutoCloseable
                 currentRows.add(row);
         }
         return out;
+    }
+
+    private Row withScore(Row row, int index)
+    {
+        return rowScores == null ? row : TopKProcessor.withScore(row, scoreColumn, rowScores[index]);
     }
 
     /// Decodes the partitions of one segment in order, one at a time.

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
@@ -61,10 +62,12 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.cql3.selection.SelectorFactories.createFactoriesAndCollectColumnDefinitions;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 public interface Selectable extends AssignmentTestable
@@ -182,7 +185,15 @@ public interface Selectable extends AssignmentTestable
 
     interface Raw
     {
-        Selectable prepare(TableMetadata table);
+        /**
+         * @param scoreColumn the synthetic column that {@code score()} selects, or {@code null} if the rows have no score
+         */
+        Selectable prepare(TableMetadata table, @Nullable ColumnMetadata scoreColumn);
+
+        default Selectable prepare(TableMetadata table)
+        {
+            return prepare(table, null);
+        }
     }
 
     class WithTerm implements Selectable
@@ -287,7 +298,7 @@ public interface Selectable extends AssignmentTestable
                 this.term = term;
             }
 
-            public Selectable prepare(TableMetadata table)
+            public Selectable prepare(TableMetadata table, ColumnMetadata scoreColumn)
             {
                 return new WithTerm(term);
             }
@@ -384,9 +395,9 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public WritetimeOrTTL prepare(TableMetadata table)
+            public WritetimeOrTTL prepare(TableMetadata table, ColumnMetadata scoreColumn)
             {
-                return new WritetimeOrTTL((ColumnMetadata) column.prepare(table), selected.prepare(table), kind);
+                return new WritetimeOrTTL((ColumnMetadata) column.prepare(table), selected.prepare(table, scoreColumn), kind);
             }
         }
     }
@@ -455,11 +466,15 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public Selectable prepare(TableMetadata table)
+            public Selectable prepare(TableMetadata table, ColumnMetadata scoreColumn)
             {
                 List<Selectable> preparedArgs = new ArrayList<>(args.size());
                 for (Selectable.Raw arg : args)
-                    preparedArgs.add(arg.prepare(table));
+                    preparedArgs.add(arg.prepare(table, scoreColumn));
+
+                boolean isScore = functionName.equalsNativeFunction(WithScore.FUNCTION_NAME);
+                if (isScore && preparedArgs.isEmpty() && !hasUserFunctionWithoutArguments(table.keyspace))
+                    return new WithScore(scoreColumn);
 
                 FunctionName name = functionName;
                 // COUNT(x) is equivalent to COUNT(*) for any non-null term x (since count(x) don't care about its
@@ -479,13 +494,63 @@ public interface Selectable extends AssignmentTestable
                 Function fun = FunctionResolver.get(table.keyspace, name, preparedArgs, table.keyspace, table.name, null);
 
                 if (fun == null)
-                    throw new InvalidRequestException(String.format("Unknown function '%s'", functionName));
+                    throw new InvalidRequestException(isScore ? "score() doesn't accept arguments"
+                                                              : String.format("Unknown function '%s'", functionName));
 
                 if (fun.returnType() == null)
                     throw new InvalidRequestException(String.format("Unknown function %s called in selection clause", functionName));
 
                 return new WithFunction(fun, preparedArgs);
             }
+
+            private boolean hasUserFunctionWithoutArguments(String keyspace)
+            {
+                return !functionName.hasKeyspace()
+                       && Schema.instance.findUserFunction(new FunctionName(keyspace, functionName.name), Collections.emptyList()).isPresent();
+            }
+        }
+    }
+
+    /**
+     * {@code score()}, the score of each row of a query ordered by {@code BM25 OF} or {@code ANN OF}. A user-defined
+     * function with the same signature in the keyspace of the table hides it, unless it's called as
+     * {@code system.score()}.
+     */
+    class WithScore implements Selectable
+    {
+        static final String NAME = "score";
+        private static final FunctionName FUNCTION_NAME = FunctionName.nativeFunction(NAME);
+
+        private final ColumnMetadata column;
+
+        private WithScore(@Nullable ColumnMetadata column)
+        {
+            this.column = checkNotNull(column, "score() can only be selected in queries with ORDER BY ... BM25 OF or ORDER BY ... ANN OF");
+        }
+
+        @Override
+        public String toString()
+        {
+            return NAME + "()";
+        }
+
+        @Override
+        public Selector.Factory newSelectorFactory(TableMetadata table, AbstractType<?> expectedType, List<ColumnMetadata> defs, VariableSpecifications boundNames)
+        {
+            return ScoreSelector.newFactory(column, addAndGetIndex(column, defs));
+        }
+
+        @Override
+        public AbstractType<?> getExactTypeIfKnown(String keyspace)
+        {
+            return column.type;
+        }
+
+        @Override
+        public boolean selectColumns(Predicate<ColumnMetadata> predicate)
+        {
+            // It's not a column of the table, so it doesn't change which rows a query returns
+            return false;
         }
     }
 
@@ -551,9 +616,9 @@ public interface Selectable extends AssignmentTestable
                 this.type = type;
             }
 
-            public WithCast prepare(TableMetadata table)
+            public WithCast prepare(TableMetadata table, ColumnMetadata scoreColumn)
             {
-                return new WithCast(arg.prepare(table), type);
+                return new WithCast(arg.prepare(table, scoreColumn), type);
             }
         }
     }
@@ -641,9 +706,9 @@ public interface Selectable extends AssignmentTestable
                 this.field = field;
             }
 
-            public WithFieldSelection prepare(TableMetadata table)
+            public WithFieldSelection prepare(TableMetadata table, ColumnMetadata scoreColumn)
             {
-                return new WithFieldSelection(selected.prepare(table), field);
+                return new WithFieldSelection(selected.prepare(table, scoreColumn), field);
             }
         }
     }
@@ -820,9 +885,9 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public Selectable prepare(TableMetadata cfm)
+            public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new BetweenParenthesesOrWithTuple(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
+                return new BetweenParenthesesOrWithTuple(raws.stream().map(p -> p.prepare(cfm, scoreColumn)).collect(Collectors.toList()));
             }
         }
     }
@@ -927,9 +992,9 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public Selectable prepare(TableMetadata cfm)
+            public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new WithArrayLiteral(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
+                return new WithArrayLiteral(raws.stream().map(p -> p.prepare(cfm, scoreColumn)).collect(Collectors.toList()));
             }
         }
     }
@@ -1163,9 +1228,9 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public Selectable prepare(TableMetadata cfm)
+            public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new WithSet(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
+                return new WithSet(raws.stream().map(p -> p.prepare(cfm, scoreColumn)).collect(Collectors.toList()));
             }
         }
     }
@@ -1189,10 +1254,14 @@ public interface Selectable extends AssignmentTestable
          */
         private final List<Pair<Selectable.Raw, Selectable.Raw>> raws;
 
-        public WithMapOrUdt(TableMetadata cfm, List<Pair<Selectable.Raw, Selectable.Raw>> raws)
+        @Nullable
+        private final ColumnMetadata scoreColumn;
+
+        public WithMapOrUdt(TableMetadata cfm, List<Pair<Selectable.Raw, Selectable.Raw>> raws, @Nullable ColumnMetadata scoreColumn)
         {
             this.cfm = cfm;
             this.raws = raws;
+            this.scoreColumn = scoreColumn;
         }
 
         @Override
@@ -1265,7 +1334,7 @@ public interface Selectable extends AssignmentTestable
 
                 AbstractType<?> fieldType = ut.fieldType(fieldPosition);
                 factories.put(fieldName,
-                              raw.right.prepare(cfm).newSelectorFactory(cfm, fieldType, defs, boundNames));
+                              raw.right.prepare(cfm, scoreColumn).newSelectorFactory(cfm, fieldType, defs, boundNames));
             }
 
             return UserTypeSelector.newFactory(expectedType, factories);
@@ -1290,10 +1359,10 @@ public interface Selectable extends AssignmentTestable
         {
             for (Pair<Selectable.Raw, Selectable.Raw> raw : raws)
             {
-                if (!(raw.left instanceof RawIdentifier) && raw.left.prepare(cfm).selectColumns(predicate))
+                if (!(raw.left instanceof RawIdentifier) && raw.left.prepare(cfm, scoreColumn).selectColumns(predicate))
                     return true;
 
-                if (!raw.right.prepare(cfm).selectColumns(predicate))
+                if (!raw.right.prepare(cfm, scoreColumn).selectColumns(predicate))
                     return true;
             }
             return false;
@@ -1304,15 +1373,15 @@ public interface Selectable extends AssignmentTestable
         {
             return raws.stream()
                        .map(p -> String.format("%s: %s",
-                                               p.left instanceof RawIdentifier ? p.left : p.left.prepare(cfm),
-                                               p.right.prepare(cfm)))
+                                               p.left instanceof RawIdentifier ? p.left : p.left.prepare(cfm, scoreColumn),
+                                               p.right.prepare(cfm, scoreColumn)))
                        .collect(Collectors.joining(", ", "{", "}"));
         }
 
         private List<Pair<Selectable, Selectable>> getMapEntries(TableMetadata cfm)
         {
             return raws.stream()
-                       .map(p -> Pair.create(p.left.prepare(cfm), p.right.prepare(cfm)))
+                       .map(p -> Pair.create(p.left.prepare(cfm, scoreColumn), p.right.prepare(cfm, scoreColumn)))
                        .collect(Collectors.toList());
         }
 
@@ -1335,7 +1404,7 @@ public interface Selectable extends AssignmentTestable
                                          fieldName,
                                          ut.getNameAsString());
 
-                fields.put(fieldName, raw.right.prepare(cfm));
+                fields.put(fieldName, raw.right.prepare(cfm, scoreColumn));
             }
 
             return fields;
@@ -1351,9 +1420,9 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
-            public Selectable prepare(TableMetadata cfm)
+            public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new WithMapOrUdt(cfm, raws);
+                return new WithMapOrUdt(cfm, raws, scoreColumn);
             }
         }
     }
@@ -1459,9 +1528,9 @@ public interface Selectable extends AssignmentTestable
                 this.raw = raw;
             }
 
-            public Selectable prepare(TableMetadata cfm)
+            public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                Selectable selectable = raw.prepare(cfm);
+                Selectable selectable = raw.prepare(cfm, scoreColumn);
                 AbstractType<?> type = this.typeRaw.prepare(cfm.keyspace).getType().unwrap().freeze();
                 return new WithTypeHint(typeRaw.toString(), type, selectable);
             }
@@ -1507,7 +1576,7 @@ public interface Selectable extends AssignmentTestable
         }
 
         @Override
-        public Selectable prepare(TableMetadata cfm)
+        public Selectable prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
         {
             return columnMetadata(cfm);
         }
@@ -1592,9 +1661,9 @@ public interface Selectable extends AssignmentTestable
                 this.element = element;
             }
 
-            public WithElementSelection prepare(TableMetadata cfm)
+            public WithElementSelection prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new WithElementSelection(selected.prepare(cfm), element);
+                return new WithElementSelection(selected.prepare(cfm, scoreColumn), element);
             }
 
             @Override
@@ -1682,9 +1751,9 @@ public interface Selectable extends AssignmentTestable
                 this.to = to;
             }
 
-            public WithSliceSelection prepare(TableMetadata cfm)
+            public WithSliceSelection prepare(TableMetadata cfm, ColumnMetadata scoreColumn)
             {
-                return new WithSliceSelection(selected.prepare(cfm), from, to);
+                return new WithSliceSelection(selected.prepare(cfm, scoreColumn), from, to);
             }
 
             @Override

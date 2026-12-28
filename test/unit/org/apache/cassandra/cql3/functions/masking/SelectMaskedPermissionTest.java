@@ -479,6 +479,36 @@ public class SelectMaskedPermissionTest extends CQLTester
         assertWithUser(() -> assertAuthorizedQuery("SELECT FACET(v) FROM %s", row("v", "7", 1L)));
     }
 
+    /**
+     * The scores of a value for a few queries give the value, so selecting them needs UNMASK.
+     */
+    @Test
+    public void testScoreOfMaskedColumn() throws Throwable
+    {
+        testScoreOfMaskedColumn("vector<float, 2>", "{'similarity_function': 'euclidean'}", "[1, 1]", "ANN OF [1, 0]");
+        testScoreOfMaskedColumn("text", "{'index_analyzer': 'standard'}", "'red'", "BM25 OF 'red'");
+    }
+
+    private void testScoreOfMaskedColumn(String type, String indexOptions, String value, String order) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s int static, v " + type + ", PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = " + indexOptions);
+        executeNet("INSERT INTO %s(k, c, v) VALUES (7, 7, " + value + ')');
+        alterTable("ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+        String select = " FROM %s ORDER BY v " + order + " LIMIT 1";
+
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> {
+            assertAuthorizedQuery("SELECT k" + select, row(7));
+            assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot select the score of masked column v",
+                                           USER, KEYSPACE, currentTable()), "SELECT k, score()" + select);
+        });
+
+        executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> assertRowCountNet(executeNet("SELECT k, score()" + select), 1));
+        executeNet(format("REVOKE UNMASK, SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+    }
+
     private void assertAuthorizedQuery(String query, Object[]... rows) throws Throwable
     {
         assertRowsNet(executeNet(query), rows);

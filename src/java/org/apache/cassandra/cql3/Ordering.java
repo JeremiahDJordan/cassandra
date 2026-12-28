@@ -58,9 +58,20 @@ public class Ordering
 
         ColumnMetadata getColumn();
 
+        /**
+         * @return whether the replicas send the score of each row in a synthetic column
+         */
         default boolean isScored()
         {
             return false;
+        }
+
+        /**
+         * @return whether the rows have a score, which the coordinator computes if {@link #isScored()} is false
+         */
+        default boolean hasScore()
+        {
+            return isScored();
         }
     }
 
@@ -182,6 +193,12 @@ public class Ordering
         public boolean isScored()
         {
             return useSyntheticScore;
+        }
+
+        @Override
+        public boolean hasScore()
+        {
+            return true;
         }
     }
 

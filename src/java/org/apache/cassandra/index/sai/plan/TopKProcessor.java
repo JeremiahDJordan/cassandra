@@ -41,16 +41,20 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.BTreeComplexColumn;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BaseRowIterator;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.SecondaryIndexManager;
@@ -62,9 +66,9 @@ import org.apache.cassandra.index.sai.utils.InMemoryUnfilteredPartitionIterator;
 import org.apache.cassandra.index.sai.utils.PartitionInfo;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TopKSelector;
+import org.apache.cassandra.utils.btree.BTree;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
@@ -143,7 +147,7 @@ public class TopKProcessor
             {
                 try (BaseRowIterator<?> partitionRowIterator = partitions.next())
                 {
-                    if (expression.operator() == Operator.ANN || expression.operator() == Operator.BM25)
+                    if (isScored())
                     {
                         addPartitionRows(topK, processScoredPartition(partitionRowIterator), comparator);
                     }
@@ -163,9 +167,47 @@ public class TopKProcessor
             // Convert the topK results to a PartitionIterator
             List<Pair<PartitionInfo, Row>> sortedRows = new ArrayList<>(topK.size());
             for (Triple<PartitionInfo, Row, ?> triple : topK.getShared())
-                sortedRows.add(Pair.create(triple.getLeft(), triple.getMiddle()));
+                sortedRows.add(isScored() ? withScore(triple.getLeft(), triple.getMiddle(), (Float) triple.getRight())
+                                          : Pair.create(triple.getLeft(), triple.getMiddle()));
             return InMemoryPartitionIterator.create(command, sortedRows);
         }
+    }
+
+    private boolean isScored()
+    {
+        return expression.operator() == Operator.ANN || expression.operator() == Operator.BM25;
+    }
+
+    /**
+     * Leaves the score that a row was sorted by in its synthetic score column, which {@code score()} selects. A partition
+     * with only static content, represented by an empty static row, has it in its static content.
+     */
+    private Pair<PartitionInfo, Row> withScore(PartitionInfo partitionInfo, Row row, float score)
+    {
+        if (row.isStatic())
+            return Pair.create(partitionInfo.withStaticRow(withScore(partitionInfo.staticRow, scoreColumn, score)), row);
+        return Pair.create(partitionInfo, withScore(row, scoreColumn, score));
+    }
+
+    /**
+     * Adds a score to a row on the coordinator, after the versions of the row are merged.
+     *
+     * @return the row with the score in its synthetic score column, in place of any other score it has
+     */
+    public static Row withScore(Row row, ColumnMetadata scoreColumn, float score)
+    {
+        Cell<?> cell = row.getCell(scoreColumn);
+        if (row.isEmpty() || (cell != null && Float.compare(FloatType.instance.compose(cell.buffer()), score) == 0))
+            return row;
+
+        BTree.Builder<ColumnData> data = BTree.builder(ColumnData.comparator);
+        data.add(BufferCell.live(scoreColumn, LivenessInfo.NO_TIMESTAMP, FloatType.instance.decompose(score)));
+        for (ColumnData columnData : row)
+        {
+            if (!columnData.column().equals(scoreColumn))
+                data.add(columnData instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) columnData) : columnData);
+        }
+        return BTreeRow.create(row.clustering(), row.primaryKeyLivenessInfo(), row.deletion(), data.build());
     }
 
     /**
@@ -340,7 +382,7 @@ public class TopKProcessor
      */
     private Comparator<Triple<PartitionInfo, Row, ?>> comparator()
     {
-        if (expression.operator() == Operator.ANN || expression.operator() == Operator.BM25)
+        if (isScored())
         {
             // For similarity, higher is better, so reversed
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
@@ -443,7 +485,7 @@ public class TopKProcessor
 
         // Replicas send no ANN score if the query doesn't use synthetic scores (see Ordering.Ann), or if they are on a
         // messaging version below DS 10 (see ReadCommand#columnFilter(int)).
-        ByteBuffer value = indexContext.getValueOf(key, row, FBUtilities.nowInSeconds());
+        ByteBuffer value = indexContext.getValueOf(key, row, command.nowInSec());
         if (value != null)
         {
             // The replica sends the BM25 score of a row with the row: there is nothing to compute it from here.

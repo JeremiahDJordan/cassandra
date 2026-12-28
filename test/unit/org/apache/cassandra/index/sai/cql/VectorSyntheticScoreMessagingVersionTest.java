@@ -26,6 +26,10 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadResponse;
@@ -33,7 +37,9 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.RepairedDataInfo;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -43,6 +49,7 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.serializers.SerializationUtils.cycleSerialization;
@@ -102,6 +109,35 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
         }
     }
 
+    /**
+     * A row can have the score that one replica computed from an older vector, and a newer vector from a replica that
+     * sends no score.
+     */
+    @Test
+    public void testSelectedScoreOfNewerVector() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        execute("INSERT INTO %s (k, v) VALUES (1, [1, 0])");
+        execute("INSERT INTO %s (k, v) VALUES (2, [1, 1])");
+
+        String query = "SELECT k, score() FROM %s ORDER BY v ANN OF [1, 0] LIMIT 2";
+        SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(formatQuery(query), ClientState.forInternalCalls());
+        ReadCommand command = parseReadCommand(query);
+        ReadResponse older = responseOfNode(command, MessagingService.current_version);
+        execute("UPDATE %s SET v = [1, 2] WHERE k = 1");
+        ReadResponse newer = responseOfNode(command, MessagingService.VERSION_50);
+
+        List<UnfilteredPartitionIterator> responses = List.of(older.makeIterator(command), newer.makeIterator(command));
+        ResultSet result;
+        try (PartitionIterator merged = UnfilteredPartitionIterators.filter(UnfilteredPartitionIterators.merge(responses, UnfilteredPartitionIterators.MergeListener.NOOP), command.nowInSec());
+             PartitionIterator ordered = command.postReconciliationProcessing(merged))
+        {
+            result = statement.process(ordered, command.nowInSec(), true, ClientState.forInternalCalls());
+        }
+        assertRows(UntypedResultSet.create(result), row(2, 0.5f), row(1, 0.2f));
+    }
+
     private static void assertSentForVersions(String query, ReadCommand command, ColumnMetadata vector)
     {
         Assertions.assertThat(hasSyntheticColumns(command.columnFilter())).as(query).isTrue();
@@ -127,15 +163,7 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
      */
     private void assertResponseOfNodeBelowDS10(String query, ReadCommand command, ColumnMetadata vector)
     {
-        int messagingVersion = MessagingService.VERSION_50;
-        ReadCommand received = cycleSerialization(command, ReadCommand.serializer, messagingVersion);
-        ReadResponse response;
-        try (ReadExecutionController controller = received.executionController();
-             UnfilteredPartitionIterator partitions = received.executeLocally(controller))
-        {
-            response = received.createResponse(partitions, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO);
-        }
-        response = cycleSerialization(response, ReadResponse.serializer, messagingVersion);
+        ReadResponse response = responseOfNode(command, MessagingService.VERSION_50);
 
         ColumnMetadata score = ColumnMetadata.syntheticScoreColumn(vector, FloatType.instance);
         List<Row> rows = new ArrayList<>();
@@ -163,6 +191,18 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
             Assertions.assertThat(cell).as(query).isNotNull();
             Assertions.assertThat(vector.type.compose(cell.buffer())).as(query).isNotNull();
         }
+    }
+
+    private static ReadResponse responseOfNode(ReadCommand command, int messagingVersion)
+    {
+        ReadCommand received = cycleSerialization(command, ReadCommand.serializer, messagingVersion);
+        ReadResponse response;
+        try (ReadExecutionController controller = received.executionController();
+             UnfilteredPartitionIterator partitions = received.executeLocally(controller))
+        {
+            response = received.createResponse(partitions, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO);
+        }
+        return cycleSerialization(response, ReadResponse.serializer, messagingVersion);
     }
 
     private static boolean hasSyntheticColumns(ColumnFilter filter)

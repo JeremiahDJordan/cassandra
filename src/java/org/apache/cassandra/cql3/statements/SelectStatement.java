@@ -440,6 +440,26 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                        "cannot query masked columns %s",
                                                        state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
         }
+
+        if (table.hasMaskedColumns())
+            authorizeScore(state);
+    }
+
+    /**
+     * The scores for some chosen vectors or terms give the value of the ordered column, which only users with UNMASK can
+     * see. If masking is disabled, all users see the values anyway.
+     */
+    private void authorizeScore(ClientState state)
+    {
+        ColumnMetadata scoreColumn = selection.scoreColumn();
+        if (scoreColumn == null || !DatabaseDescriptor.getDynamicDataMaskingEnabled() || state.hasTablePermission(table, Permission.UNMASK))
+            return;
+
+        ColumnMetadata column = table.getColumn(scoreColumn.sythenticSourceColumn);
+        if (column != null && column.isMasked())
+            throw new UnauthorizedException(format("User %s has no UNMASK permission on table %s.%s, " +
+                                                   "cannot select the score of masked column %s",
+                                                   state.getUser().getName(), keyspace(), table(), column.name));
     }
 
     /**
@@ -2206,6 +2226,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                         case PARTITION_KEY:
                             result.add(keyComponents[def.position()]);
                             break;
+                        case SYNTHETIC:
+                            // the score of a static or partition key column
                         case STATIC:
                             result.add(partition.staticRow().getColumnData(def), nowInSec);
                             break;
@@ -2361,14 +2383,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 return prepareFacets(state, table, whereClause, indexHints, options, prepareLimit(bindVariables, limit, ks, limitReceiver()), false);
             }
 
-            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table);
+            List<Ordering> orderings = getOrderings(table);
+            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table, getScoreColumn(orderings));
             boolean containsOnlyStaticColumns = selectOnlyStaticColumns(table, selectables);
 
             // Besides actual restrictions (where clauses), prepareRestrictions will include pseudo-restrictions
             // on indexed columns to allow pushing ORDER BY into the index; see StatementRestrictions::addOrderingRestrictions.
             // Therefore, we don't want to convert an ANN Ordering column into a +score column until after that.
-            List<Ordering> orderings = getOrderings(table);
-
             StatementRestrictions restrictions = prepareRestrictions(
                     state, table, bindVariables, orderings, indexHints, containsOnlyStaticColumns, forView);
 
@@ -2388,6 +2409,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                    bindVariables,
                                                    resultSetOrderingColumns,
                                                    restrictions);
+
+            if (selection.scoreColumn() != null)
+            {
+                checkFalse(parameters.isDistinct, "score() is not supported with SELECT DISTINCT");
+                checkTrue(parameters.groups.isEmpty(), "score() is not supported with GROUP BY");
+                checkFalse(selection.isAggregate(), "score() is not supported with aggregate functions");
+            }
 
             if (parameters.isDistinct)
             {
@@ -2516,6 +2544,17 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        options,
                                        prepared,
                                        null);
+        }
+
+        /**
+         * Returns the synthetic column that {@code score()} selects, or {@code null} if the rows have no score.
+         */
+        @Nullable
+        private static ColumnMetadata getScoreColumn(List<Ordering> orderings)
+        {
+            if (orderings.isEmpty() || !orderings.get(0).expression.hasScore())
+                return null;
+            return ColumnMetadata.syntheticScoreColumn(orderings.get(0).expression.getColumn(), FloatType.instance);
         }
 
         private Map<ColumnMetadata, Ordering> getScoreOrdering(List<Ordering> orderings)

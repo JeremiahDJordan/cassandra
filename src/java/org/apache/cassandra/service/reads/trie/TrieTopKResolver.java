@@ -33,6 +33,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -73,6 +74,7 @@ public final class TrieTopKResolver
     private final IndexContext sortContext;
     private final ColumnMetadata sortColumn;
     private final boolean scored;
+    private final ColumnMetadata scoreColumn;
     private final boolean descending;
     private final AbstractType<?> valueType;
     private final int limit;
@@ -84,6 +86,7 @@ public final class TrieTopKResolver
         this.sortContext = orderer.context;
         this.sortColumn = sortContext.getDefinition();
         this.scored = orderer.isANN() || orderer.isBM25();
+        this.scoreColumn = ColumnMetadata.syntheticScoreColumn(sortColumn, FloatType.instance);
         this.descending = !orderer.isAscending();
         this.valueType = orderer.context.getValidator();
         this.limit = command.limits().count();
@@ -179,7 +182,7 @@ public final class TrieTopKResolver
         {
             if (!rsp.hasRowScores() || rsp.rowScores.length != rsp.rowCount)
                 throw new FallbackException("Response to an ANN or BM25 read has no row scores");
-            return new TrieReadResult(command, metadata, Collections.singletonList(rsp), orderByScore(rsp.rowScores));
+            return new TrieReadResult(command, metadata, Collections.singletonList(rsp), orderByScore(rsp.rowScores), scoreColumn, rsp.rowScores);
         }
 
         int sortIdx = rsp.columnIndex(sortColumn);
@@ -416,9 +419,15 @@ public final class TrieTopKResolver
                 inKeyOrder.get(i).copiedIndex = i;
             }
             int[] rowOrder = new int[paths.length];
+            float[] rowScores = new float[paths.length];
             for (int i = 0; i < paths.length; i++)
-                rowOrder[i] = selected.get(i).copiedIndex;
-            return new TrieReadResult(command, metadata, Collections.singletonList(copyRows(merged, paths, TrieReadResponse.DeletionSummary.NONE)), rowOrder);
+            {
+                ResultRow row = selected.get(i);
+                rowOrder[i] = row.copiedIndex;
+                rowScores[row.copiedIndex] = row.score;
+            }
+            return new TrieReadResult(command, metadata, Collections.singletonList(copyRows(merged, paths, TrieReadResponse.DeletionSummary.NONE)), rowOrder,
+                                      scoreColumn, scored ? rowScores : null);
         }
         finally
         {

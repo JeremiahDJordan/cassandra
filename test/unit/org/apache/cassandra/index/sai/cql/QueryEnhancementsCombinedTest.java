@@ -35,6 +35,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -59,8 +60,8 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 /**
- * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates, negated matches and patterns, and
- * an ORDER BY on several columns.
+ * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates, negated matches and patterns,
+ * score() and an ORDER BY on several columns.
  */
 @RunWith(Parameterized.class)
 public class QueryEnhancementsCombinedTest extends SAITester
@@ -309,6 +310,59 @@ public class QueryEnhancementsCombinedTest extends SAITester
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}]}");
         });
         assertInvalidMessage(SelectStatement.FACET_BY_DISJUNCTIVE_BM25_ERROR, "SELECT k FROM %s" + order + " FACET BY dept" + or);
+    }
+
+    @Test
+    public void testScores() throws Throwable
+    {
+        requireNetwork();
+        properties.set(SAI_ENABLE_DEEP_PAGING, true);
+        boolean hasPositions = version == Version.JA;
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, tag text, a int, b int)");
+        createSAIIndex("body", hasPositions ? "{'index_analyzer': 'standard', 'positions': 'true'}" : "{'index_analyzer': 'standard'}");
+        createSAIIndex("tag", null);
+        createSAIIndex("a", null);
+        insert("{\"k\": 1, \"body\": \"red shoe\", \"tag\": \"xa\", \"a\": 1, \"b\": 1}");
+        insert("{\"k\": 2, \"body\": \"red red hat\", \"tag\": \"ya\", \"a\": 1, \"b\": 2}");
+        insert("{\"k\": 3, \"body\": \"shoe red red red\", \"a\": 2, \"b\": 1}");
+        insert("{\"k\": 4, \"body\": \"blue shoe\", \"tag\": \"xb\", \"a\": 2, \"b\": 2}");
+
+        beforeAndAfterFlush(() -> {
+            assertScored("WHERE NOT (tag LIKE 'x%%') ORDER BY body BM25 OF 'red'", 3, 2);
+            assertScored("WHERE NOT (body TOKEN_LIKE 'h%%') ORDER BY body BM25 OF 'red'", 3, 1);
+            assertScored("WHERE tag IS NOT NULL AND a BETWEEN 1 AND 2 ORDER BY body BM25 OF 'red'", 2, 1);
+            if (hasPositions)
+            {
+                assertScored("WHERE body : '\"shoe red\"~2' ORDER BY body BM25 OF 'shoe'", 1, 3);
+                assertScored("WHERE NOT (body : '\"red shoe\"') ORDER BY body BM25 OF 'red'", 3, 2);
+            }
+
+            // an ordering by a score isn't paged, whatever the fetch size is
+            String select = "SELECT k, score() FROM %s ORDER BY body BM25 OF 'red' LIMIT ";
+            ResultSet rows = executeNetWithPaging(select + 10, 1);
+            assertTrue(rows.isFullyFetched());
+            assertEquals(List.of(3, 2, 1), rows.all().stream().map(row -> row.getInt(0)).collect(Collectors.toList()));
+            assertThatThrownBy(() -> executeNetWithPaging(select + 1001, 1)).hasMessageContaining("requires a LIMIT that is not greater than 1000");
+        });
+
+        for (String order : List.of("a ASC, b DESC", "a NULLS FIRST, b"))
+            assertInvalidMessage("score() can only be selected in queries with ORDER BY ... BM25 OF or ORDER BY ... ANN OF",
+                                 "SELECT k, score() FROM %s ORDER BY " + order + " LIMIT 5");
+        assertInvalidMessage(StatementRestrictions.SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE,
+                             "SELECT k, score() FROM %s ORDER BY body BM25 OF 'red', a LIMIT 5");
+    }
+
+    private void assertScored(String query, Integer... keys) throws Throwable
+    {
+        Object[][] rows = getRows(execute("SELECT k, score() FROM %s " + query + " LIMIT 5"));
+        assertEquals(query, List.of(keys), Arrays.stream(rows).map(row -> row[0]).collect(Collectors.toList()));
+        float previous = Float.POSITIVE_INFINITY;
+        for (Object[] row : rows)
+        {
+            float score = (Float) row[1];
+            assertTrue(query, score > 0 && score < previous);
+            previous = score;
+        }
     }
 
     @Test
