@@ -43,7 +43,7 @@ import org.apache.cassandra.io.storage.StorageProvider;
  * that hasn't begun, because the chunk isn't in the cache until then and is read as any other. Closing drops the loads
  * that haven't begun. Those that run go on, and keep their file open until they end.
  * <p>
- * For one thread.
+ * For one thread, which also uses all parts of the request.
  */
 public final class Prefetches implements Closeable
 {
@@ -56,12 +56,17 @@ public final class Prefetches implements Closeable
     private final PrefetchPool pool;
     final int maxRunning;
     private final long maxInFlight;
-    private final AtomicLong inFlight = new AtomicLong();
-    /** What was asked for since the last start. */
-    private final Map<FileHandle, Asked> asked = new IdentityHashMap<>();
+    /** The same one for a request and its parts. */
+    private final AtomicLong inFlight;
+    /** What was asked for since the last start, by what the handles of a file have in common. */
+    private final Map<RebuffererFactory, Asked> asked = new IdentityHashMap<>();
     private boolean isClosed;
+    /** The request that this is a part of, or this. */
+    final Prefetches whole;
+    /** Of a request, those that aren't closed. */
+    private final List<Prefetches> parts = new ArrayList<>(0);
 
-    /** Those that haven't begun. Guarded by the pool, as all below. */
+    /** Those that haven't begun, also of the parts of this request. Guarded by the pool, as all below. */
     final Queue<Load> waiting = new ArrayDeque<>();
     int running;
     boolean isReady;
@@ -80,9 +85,31 @@ public final class Prefetches implements Closeable
     @VisibleForTesting
     Prefetches(PrefetchPool pool, int maxRunning, long maxInFlight)
     {
+        this(pool, Math.max(1, maxRunning), maxInFlight, new AtomicLong(), null);
+    }
+
+    private Prefetches(PrefetchPool pool, int maxRunning, long maxInFlight, AtomicLong inFlight, @Nullable Prefetches whole)
+    {
         this.pool = pool;
-        this.maxRunning = Math.max(1, maxRunning);
+        this.maxRunning = maxRunning;
         this.maxInFlight = maxInFlight;
+        this.inFlight = inFlight;
+        this.whole = whole == null ? this : whole;
+    }
+
+    /**
+     * For a search of a request that can end before the others. A request and its parts can together load as much at once
+     * as a request without parts, and take turns with other requests as one. A part is closed with the request at the
+     * latest. A part of a part is another part of the request, so it doesn't end with the part that it comes from.
+     */
+    public Prefetches part()
+    {
+        Prefetches part = new Prefetches(pool, maxRunning, maxInFlight, inFlight, whole);
+        if (isClosed || whole.isClosed)
+            part.isClosed = true;
+        else
+            whole.parts.add(part);
+        return part;
     }
 
     private void release(FileHandle file, int chunks)
@@ -133,7 +160,7 @@ public final class Prefetches implements Closeable
             file.loads++;
         }
 
-        Prefetches request()
+        Prefetches part()
         {
             return Prefetches.this;
         }
@@ -173,8 +200,12 @@ public final class Prefetches implements Closeable
 
         int chunkSize = factory.chunkSize();
         int size = bytesOfChunk(file);
-        Asked ofFile = asked.get(file);
-        for (long position = factory.firstMissingChunk(start, end); position < end; position = factory.firstMissingChunk(position + chunkSize, end))
+        long missing = factory.firstMissingChunk(start, end);
+        PageCheck check = factory.pageCheck();
+        if (missing < end && check != null && size <= available())
+            check.ask(this, file, missing, end);
+        Asked ofFile = asked.get(factory);
+        for (long position = missing; position < end; position = factory.firstMissingChunk(position + chunkSize, end))
         {
             if (ofFile != null && ofFile.positions.contains(position))
                 continue;
@@ -190,7 +221,7 @@ public final class Prefetches implements Closeable
             }
             inFlight.addAndGet(size);
             ofFile.positions.add(position);
-            asked.put(file, ofFile);
+            asked.putIfAbsent(factory, ofFile);
         }
         return to;
     }
@@ -275,16 +306,14 @@ public final class Prefetches implements Closeable
     @Override
     public void close()
     {
+        if (isClosed)
+            return;
         isClosed = true;
-        drop();
-    }
-
-    /**
-     * Drops the loads that haven't begun and what was asked for since the last start, for a request that goes on with
-     * something else.
-     */
-    public void drop()
-    {
+        whole.parts.remove(this);
+        // of a request with those of its parts, so that none begins meanwhile
+        pool.stop(this);
+        while (!parts.isEmpty())
+            parts.get(parts.size() - 1).close();
         List<FileHandle> unneeded = new ArrayList<>(asked.size());
         for (Asked ofFile : asked.values())
         {
@@ -292,7 +321,6 @@ public final class Prefetches implements Closeable
             unneeded.add(ofFile.file);
         }
         asked.clear();
-        pool.stop(this);
         PrefetchPool.closeFiles(unneeded);
     }
 }

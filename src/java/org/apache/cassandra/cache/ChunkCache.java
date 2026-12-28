@@ -62,6 +62,7 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.PageCheck;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.metrics.ChunkCacheMetrics;
@@ -800,6 +801,12 @@ public class ChunkCache
         {
             CompletableFuture<Chunk> chunk = cache.getIfPresent(new Key(readerId, position & alignmentMask));
             return chunk == null || !chunk.isDone() || chunk.isCompletedExceptionally() ? null : chunk.join().getReferencedBuffer(position);
+        }
+
+        @Override
+        public PageCheck pageCheck()
+        {
+            return source.pageCheck();
         }
 
         @Override

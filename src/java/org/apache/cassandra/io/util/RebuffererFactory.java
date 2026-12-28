@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.io.util;
 
+import javax.annotation.Nullable;
+
 /**
  * Interface for the classes that can be used to instantiate rebufferers over a given file.
  *
@@ -116,6 +118,15 @@ public interface RebuffererFactory extends ReaderFileProxy
      */
     default void prefetch(long[] positions)
     {
+    }
+
+    /**
+     * @return what compares the pages of the file before a reader gets them, {@code null} if nothing does
+     */
+    @Nullable
+    default PageCheck pageCheck()
+    {
+        return null;
     }
 
     /**

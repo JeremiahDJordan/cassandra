@@ -20,6 +20,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.primitives.Ints;
@@ -50,6 +51,18 @@ public class LimitingRebufferer extends WrappingRebufferer
     public BufferHolder rebuffer(long position)
     {
         super.rebuffer(position);
+        return limit(position);
+    }
+
+    @Override
+    @Nullable
+    public BufferHolder rebufferIfLoaded(long position)
+    {
+        return super.rebufferIfLoaded(position) == null ? null : limit(position);
+    }
+
+    private BufferHolder limit(long position)
+    {
         try
         {
             int posInBuffer = Ints.checkedCast(position - offset);

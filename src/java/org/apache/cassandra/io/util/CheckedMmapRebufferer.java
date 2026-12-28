@@ -55,6 +55,23 @@ class CheckedMmapRebufferer extends MmapRebufferer
     }
 
     @Override
+    public void willNeed(long from, long to)
+    {
+        long start = Math.max(from, 0);
+        long end = Math.min(to, fileLength);
+        if (start >= end)
+            return;
+        super.willNeed(start, end);
+        check.ask(null, null, start, end);
+    }
+
+    @Override
+    public PageCheck pageCheck()
+    {
+        return check;
+    }
+
+    @Override
     public boolean supportsConcurrentHolders()
     {
         return false;
@@ -144,6 +161,19 @@ class CheckedMmapRebufferer extends MmapRebufferer
             bytes.position((int) (offset - region.offset));
             buffer = bytes.slice();
             return this;
+        }
+
+        @Override
+        public BufferHolder rebufferIfLoaded(long position)
+        {
+            // it isn't in the chunk cache
+            return rebuffer(position);
+        }
+
+        @Override
+        public boolean isCrcVerified()
+        {
+            return true;
         }
 
         @Override

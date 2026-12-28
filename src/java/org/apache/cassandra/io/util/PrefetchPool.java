@@ -141,8 +141,12 @@ final class PrefetchPool
         return inFlight.get();
     }
 
-    void start(Prefetches request, List<Prefetches.Load> loads)
+    /**
+     * @param part a request or a part of one, whose loads wait together
+     */
+    void start(Prefetches part, List<Prefetches.Load> loads)
     {
+        Prefetches request = part.whole;
         int more;
         synchronized (this)
         {
@@ -206,24 +210,30 @@ final class PrefetchPool
     }
 
     /**
-     * Drops the loads of a request that haven't begun.
+     * Drops the loads of a request or of a part of it that haven't begun.
      */
-    void stop(Prefetches request)
+    void stop(Prefetches part)
     {
+        Prefetches request = part.whole;
         List<FileHandle> unneeded;
         synchronized (this)
         {
             if (request.waiting.isEmpty())
                 return;
-            if (request.isReady)
-                ready.remove(request);
-            request.isReady = false;
             unneeded = new ArrayList<>();
-            for (Prefetches.Load load : request.waiting)
+            for (int i = request.waiting.size(); i > 0; i--)
             {
-                addIfNotNull(unneeded, load.end());
+                Prefetches.Load load = request.waiting.poll();
+                if (part == request || load.part() == part)
+                    addIfNotNull(unneeded, load.end());
+                else
+                    request.waiting.add(load);
             }
-            request.waiting.clear();
+            if (request.isReady && request.waiting.isEmpty())
+            {
+                ready.remove(request);
+                request.isReady = false;
+            }
         }
         closeFiles(unneeded);
     }
@@ -307,12 +317,12 @@ final class PrefetchPool
         FileHandle unneeded;
         synchronized (this)
         {
-            load.request().running--;
+            load.part().whole.running--;
             unneeded = load.end();
-            addIfReady(load.request());
+            addIfReady(load.part().whole);
         }
         if (unneeded != null)
             closeFiles(List.of(unneeded));
-        stopAfterShutdown(load.request());
+        stopAfterShutdown(load.part().whole);
     }
 }
