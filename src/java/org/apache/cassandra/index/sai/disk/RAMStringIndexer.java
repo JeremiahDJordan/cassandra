@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.index.sai.disk;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -104,6 +105,32 @@ public class RAMStringIndexer
     public boolean isEmpty()
     {
         return docLengths.isEmpty();
+    }
+
+    public int termCount()
+    {
+        return termsHash.size();
+    }
+
+    @FunctionalInterface
+    public interface SortedTermConsumer
+    {
+        void accept(byte[] termBytes, int offset, int length, PostingList postings) throws IOException;
+    }
+
+    public void forEachSortedTerm(SortedTermConsumer consumer) throws IOException
+    {
+        int valueCount = termsHash.size();
+        int[] sortedTermIDs = termsHash.sort();
+        BytesRef br = new BytesRef();
+        ByteSliceReader sliceReader = new ByteSliceReader();
+        for (int i = 0; i < valueCount; i++)
+        {
+            int termID = sortedTermIDs[i];
+            termsHash.get(termID, br);
+            PostingList postings = slices.postingList(termID, sliceReader, lastSegmentRowID[termID]);
+            consumer.accept(br.bytes, br.offset, br.length, postings);
+        }
     }
 
     public Int2IntHashMap getDocLengths()

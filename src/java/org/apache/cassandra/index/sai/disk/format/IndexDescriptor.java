@@ -61,6 +61,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageCheck;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -865,6 +866,9 @@ public class IndexDescriptor
                                  file, FBUtilities.prettyPrintMemory(file.length()));
                 }
                 FileHandle.Builder b = builder.order(byteOrder());
+                PageCheck pageCheck = version().onDiskFormat().pageCheckFor(componentType(), parent().context(), file());
+                if (pageCheck != null)
+                    b.comparePages(pageCheck);
                 return b.complete();
             }
 
@@ -872,7 +876,11 @@ public class IndexDescriptor
             public FileHandle createIndexBuildTimeFileHandle()
             {
                 final FileHandle.Builder builder = StorageProvider.instance.indexBuildTimeFileHandleBuilderFor(this);
-                return builder.order(byteOrder()).complete();
+                FileHandle.Builder b = builder.order(byteOrder());
+                PageCheck pageCheck = version().onDiskFormat().pageCheckFor(componentType(), parent().context(), file());
+                if (pageCheck != null)
+                    b.comparePages(pageCheck);
+                return b.complete();
             }
 
             @Override
