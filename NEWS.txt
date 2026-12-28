@@ -1410,9 +1410,10 @@ Upgrading
       needs replica reconciliation, !=, NOT IN, NOT CONTAINS and NOT CONTAINS KEY.
       Entry filters on frozen partition keys are refused toward Apache even without SAI.
     - != and NOT IN on a non-primary-key column whose analyzed index serves = as a match (equals_behaviour_when_analyzed
-      MATCH, the default) compare analyzed values, as =. DataStax 5.0 nodes before 5.0.10 compare the raw values, so
-      during a rolling upgrade from them a query with these restrictions can return different rows depending on the
-      nodes that serve it. Such queries aren't rejected while those nodes can be contacted.
+      MATCH, the default) compare analyzed values, as =. With a case-insensitive index, v != 'quick fox' no longer
+      returns a row with 'Quick fox'. DataStax 5.0 nodes before 5.0.10 compare the raw values, so during a rolling
+      upgrade from them a query with these restrictions can return different rows depending on the nodes that serve
+      it. Such queries aren't rejected while those nodes can be contacted.
     - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
       messaging version below DS 22 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
       features above, except that no down node whose version isn't known counts. Apache Cassandra 5.0 nodes, and
@@ -1637,10 +1638,6 @@ Upgrading
       the coordinator filters the reconciled rows. Other partition-restricted queries are single-partition reads, with
       digest reads and speculative retry, which run Paxos at SERIAL and LOCAL_SERIAL. Queries of full primary keys of
       that kind use the index instead of skipping it.
-    - != and NOT IN on a regular or static column with an analyzed storage-attached index (SAI) that = uses as a match
-      (equals_behaviour_when_analyzed: match, the default) compare analyzed values, as = does. They compared raw
-      values. With a case-insensitive index, v != 'quick fox' no longer returns a row with 'Quick fox'. Until every
-      node runs this release, nodes of an earlier release still compare raw values.
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left
