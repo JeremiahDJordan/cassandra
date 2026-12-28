@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Log the exception if an Accord task fails after it has changed something (CASSANDRA-XXXXX)
  * Order the list elements of plain writes by the execution time if Accord executes them (CASSANDRA-XXXXX)
  * Don't let nodetool wait five minutes for a repair that ended at once (CASSANDRA-XXXXX)
  * Let a replica catch up before it refuses a Paxos v1 request for a token it doesn't own yet (CASSANDRA-XXXXX)
