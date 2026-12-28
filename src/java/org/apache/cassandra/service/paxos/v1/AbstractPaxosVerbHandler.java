@@ -31,6 +31,8 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 public abstract class AbstractPaxosVerbHandler implements IVerbHandler<Commit>
@@ -42,7 +44,15 @@ public abstract class AbstractPaxosVerbHandler implements IVerbHandler<Commit>
     {
         Commit commit = message.payload;
         DecoratedKey key = commit.update.partitionKey();
-        if (isOutOfRangeCommit(commit.update.metadata().keyspace, key))
+        boolean outOfRange = isOutOfRangeCommit(commit.update.metadata().keyspace, key);
+        if (outOfRange && message.epoch().isAfter(Epoch.FIRST))
+        {
+            // the coordinator may know of more recent placements, so catch up before deciding
+            ClusterMetadataService.instance().fetchLogFromPeerOrCMS(message.from(), message.epoch());
+            outOfRange = isOutOfRangeCommit(commit.update.metadata().keyspace, key);
+        }
+
+        if (outOfRange)
         {
             StorageService.instance.incOutOfRangeOperationCount();
             Keyspace keyspace = Keyspace.openIfExists(commit.update.metadata().keyspace);
