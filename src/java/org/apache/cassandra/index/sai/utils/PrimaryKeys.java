@@ -34,11 +34,6 @@ import org.apache.cassandra.utils.ObjectSizes;
  */
 public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
 {
-    private static final long EMPTY_SIZE = ObjectSizes.measure(new PrimaryKeys());
-
-    // from https://github.com/gaul/java-collection-overhead
-    private static final long MAP_ENTRY_OVERHEAD = 40 + Integer.BYTES;
-
     /**
      * Comparator for the internal map. It extends the natural {@link PrimaryKey} order with one extra rule:
      * when a STATIC key and a WIDE key (one with real clustering values) compare as equal via
@@ -60,40 +55,90 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
         return 0;
     };
 
+    // Matches the JVM's default Integer cache upper bound; under non-default -XX:AutoBoxCacheMax
+    // values any over-estimate is at most one boxed Integer (16 B) per high-frequency entry.
+    private static final int INTEGER_CACHE_HIGH = 127;
+    private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
+
+    // Measured once on a populated-then-emptied ConcurrentSkipListMap with a null comparator so
+    // lazily allocated head Index, sentinel Node, and LongAdder are counted without pulling in the
+    // shared KEY_COMPARATOR.
+    private static final long EMPTY_SIZE;
+    private static final long MAP_ENTRY_OVERHEAD;
+
+    static
+    {
+        long minPopulatedEmptyMap = Long.MAX_VALUE;
+        long minSingleEntryMap = Long.MAX_VALUE;
+        Integer probe = Integer.valueOf(1);
+        long probeSize = ObjectSizes.measure(probe);
+        // Take the minimum across trials to exclude random extra head index levels that
+        // ConcurrentSkipListMap#tryReduceLevel does not collapse below height 3.
+        for (int i = 0; i < 32; i++)
+        {
+            ConcurrentSkipListMap<Integer, Integer> map = new ConcurrentSkipListMap<>();
+            map.put(probe, probe);
+            minSingleEntryMap = Math.min(minSingleEntryMap, ObjectSizes.measureDeep(map));
+            map.remove(probe);
+            minPopulatedEmptyMap = Math.min(minPopulatedEmptyMap, ObjectSizes.measureDeep(map));
+        }
+        EMPTY_SIZE = ObjectSizes.measure(new PrimaryKeys()) + minPopulatedEmptyMap;
+        // Node (key, val, next) and Index (node, down, right) each hold three references and share
+        // the same shallow size. OpenJDK ConcurrentSkipListMap adds index levels with probabilities
+        // 1/4, 1/8, ... for an expected 0.5 Index nodes per entry.
+        long nodeSize = minSingleEntryMap - minPopulatedEmptyMap - probeSize;
+        MAP_ENTRY_OVERHEAD = nodeSize + (nodeSize / 2);
+    }
+
     private final ConcurrentSkipListMap<PrimaryKey, Integer> keys = new ConcurrentSkipListMap<>(KEY_COMPARATOR);
+
+    private static long boxedFrequencySize(int frequency)
+    {
+        return frequency > INTEGER_CACHE_HIGH ? BOXED_INTEGER_SIZE : 0;
+    }
 
     /**
      * Adds the specified {@link PrimaryKey} incrementing its frequency.
      *
      * @param key a primary key
-     * @return the bytes allocated for the key (0 if it already existed in the set)
+     * @return the net bytes allocated for the key entry and any uncached boxed frequency
      */
     public long addAndIncrementFrequency(PrimaryKey key)
     {
-        return keys.compute(key, (k, v) -> v == null ? 1 : v + 1) == 1 ? MAP_ENTRY_OVERHEAD : 0;
+        int frequency = keys.compute(key, (k, v) -> v == null ? 1 : v + 1);
+        if (frequency == 1)
+            return MAP_ENTRY_OVERHEAD;
+        if (frequency == INTEGER_CACHE_HIGH + 1)
+            return BOXED_INTEGER_SIZE;
+        return 0;
     }
 
     /**
      * Adds the specified {@link PrimaryKey} resetting its frequency to 1.
      *
      * @param key a primary key
-     * @return the bytes allocated for the key (0 if it already existed in the set)
+     * @return the net bytes allocated or released for the key entry and any uncached boxed frequency
      */
     public long addAndResetFrequency(PrimaryKey key)
     {
-        Object prev = keys.put(key, 1);
-        return prev == null ? MAP_ENTRY_OVERHEAD : 0;
+        Integer prev = keys.put(key, 1);
+        if (prev == null)
+            return MAP_ENTRY_OVERHEAD;
+        return -boxedFrequencySize(prev.intValue());
     }
 
     /**
      * Removes the specified {@link PrimaryKey}.
      *
      * @param key the key to remove
-     * @return
+     * @return the negative bytes released if the key was present, or 0 otherwise
      */
     public long remove(PrimaryKey key)
     {
-        return keys.remove(key) != null ? -MAP_ENTRY_OVERHEAD : 0;
+        Integer prev = keys.remove(key);
+        if (prev == null)
+            return 0;
+        return -MAP_ENTRY_OVERHEAD - boxedFrequencySize(prev.intValue());
     }
 
     public SortedSet<PrimaryKey> keys()

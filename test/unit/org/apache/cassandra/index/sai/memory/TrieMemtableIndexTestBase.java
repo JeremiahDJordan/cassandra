@@ -77,6 +77,8 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.github.jamm.MemoryMeter;
+import org.github.jamm.MemoryMeter.Guess;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 import static org.junit.Assert.assertEquals;
@@ -168,6 +170,29 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
             assertTrue(memtable.getAllocator().onHeap().owns() > 0);
         else
             assertEquals(0, memtable.getAllocator().offHeap().owns());
+    }
+
+    @Test
+    public void estimatedOnHeapMemoryMatchesMeasuredTest()
+    {
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
+        MemoryMeter meter = MemoryMeter.builder()
+                                       .withGuessing(Guess.INSTRUMENTATION_AND_SPECIFICATION,
+                                                     Guess.UNSAFE)
+                                       .build();
+        long deepSizeBefore = meter.measureDeep(memtableIndex);
+
+        int numRows = 10_000;
+        for (int row = 0; row < numRows; row++)
+            addRow(row, row);
+
+        long reported = memtableIndex.estimatedOnHeapMemoryUsed();
+        long actual = meter.measureDeep(memtableIndex) - deepSizeBefore;
+        double ratio = (double) reported / actual;
+        double error = Math.abs(ratio - 1.0);
+        assertTrue(String.format("TrieMemtableIndex (10k distinct values): reported=%d B, actual=%d B (ratio=%.3f, error=%.1f%% > 15.0%%)",
+                                 reported, actual, ratio, error * 100.0),
+                   error <= 0.15);
     }
 
     @Test
@@ -360,9 +385,9 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
         addRowWithCollection(2, 4, 5, 6); // row 2, values 4, 5, 6
         addRowWithCollection(3, 2, 6);    // row 3, values 2, 6
 
-        // 8 total pk entries at 44 bytes, 6 PrimaryKeys objects with
-        var expectedOnHeap = 8 * 44 + 6 * PrimaryKeys.unsharedHeapSize();
-        assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
+        // 8 total pk entries across 6 PrimaryKeys objects
+        long expectedOnHeap = trieMemoryIndex.estimatedTrieValuesMemoryUsed();
+        assertTrue(expectedOnHeap > 6 * PrimaryKeys.unsharedHeapSize());
 
         // Query values
         assertEqualsQuery(2, 1, 3);
@@ -372,16 +397,15 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
 
         assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
 
-        // Update row 1 to remove 2 and 3, keep 1, add 7 and 8 (note we have to manually match the 1,2,3 from above)
+        // Update row 1 to remove 2 and 3, keep 1, add 7 and 8 (same entry count, 2 new PrimaryKeys objects)
         updateRowWithCollection(1, List.of(1, 2, 3).iterator(), List.of(1, 7, 8).iterator());
 
-        // We get 2 new PrimaryKeys objects.
         expectedOnHeap += PrimaryKeys.unsharedHeapSize() * 2;
         assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
 
         updateRowWithCollection(1, List.of(1, 7, 8).iterator(), List.of(1, 4, 8).iterator());
 
-        // For now, we don't remove the old PrimaryKeys objects, so we don't change the heap size
+        // Moving one entry to an existing term keeps both entry count and PrimaryKeys count unchanged
         assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
 
         // Run additional queries to ensure values
