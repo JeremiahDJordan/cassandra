@@ -517,6 +517,7 @@ orderByClause[List<Ordering.Raw> orderings]
         boolean normalized = false;
     }
     : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
+      | K_GEO_DISTANCE '(' g=cident ',' p=term ')' { expr = new Ordering.Raw.GeoDistance(g, p); }
       | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }

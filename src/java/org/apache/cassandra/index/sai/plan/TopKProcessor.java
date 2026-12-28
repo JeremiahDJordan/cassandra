@@ -55,6 +55,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher.ScoreOrderedResultRetriever;
 import org.apache.cassandra.index.sai.utils.InMemoryPartitionIterator;
 import org.apache.cassandra.index.sai.utils.InMemoryUnfilteredPartitionIterator;
@@ -93,6 +94,9 @@ public class TopKProcessor
     private final IndexContext indexContext;
     private final RowFilter.Expression expression;
     private final ColumnMetadata scoreColumn;
+    // The distance the rows are ordered by, if they are
+    @Nullable
+    private final GeoOrder order;
     // Lazily compute this value, if needed.
     private VectorFloat<?> queryVector = null;
 
@@ -113,6 +117,7 @@ public class TopKProcessor
         this.expression = indexAndExpression.right;
         this.limit = command.limits().count();
         this.perPartitionLimit = command.limits().perPartitionCount();
+        this.order = expression instanceof RowFilter.GeoExpression ? ((RowFilter.GeoExpression) expression).predicate().order() : null;
         this.scoreColumn = ColumnMetadata.syntheticScoreColumn(expression.column(), FloatType.instance);
     }
 
@@ -151,7 +156,7 @@ public class TopKProcessor
                             Row row = (Row) partitionRowIterator.next();
                             Cell<?> cell = row.getCell(expression.column());
                             ByteBuffer value = cell == null ? null : indexContext.sortKey(cell.buffer());
-                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
+                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, order == null ? value : (Object) order.distance(value)));
                         }
                         addPartitionRows(topK, rows, comparator);
                     }
@@ -233,6 +238,9 @@ public class TopKProcessor
             // For similarity, higher is better, so reversed
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
         }
+
+        if (order != null)
+            return Comparator.comparingDouble(t -> (Double) t.getRight());
 
         Comparator<ByteBuffer> values = indexContext.getValidator();
         if (expression.operator().termOperator() == Operator.ORDER_BY_DESC)

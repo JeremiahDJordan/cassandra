@@ -1623,13 +1623,13 @@ abstract public class Plan
         }
 
         /**
-         * Returns the index scan of the WHERE clause that is a range predicate on the ordering column, or null if
+         * Returns the index scan of the WHERE clause that is a range or geo predicate on the ordering column, or null if
          * there is none. The ordered scan that replaces this node after a switch uses that range to read only the
          * matching part of the ordering index, as when {@link Factory#sort} merges the sort into the index scan.
          * <p>
-         * Only a range predicate is returned. Other predicates on the ordering column, such as LIKE, are checked by
-         * the post-filter: if the ordered scan applied them, it would skip the index terms they don't match without
-         * checking the query timeout.
+         * No other predicate is returned. Those on the ordering column, such as LIKE, are checked by the post-filter: if
+         * the ordered scan applied them, it would skip the index terms they don't match without checking the query
+         * timeout.
          * <p>
          * Returns null for ANN and BM25 ordering: their ordered scans (graph search and BM25 scoring) can't be
          * restricted to a range of the ordering column.
@@ -1647,7 +1647,7 @@ abstract public class Plan
                 {
                     IndexScan scan = (IndexScan) restriction;
                     if (scan.predicate != null
-                        && scan.predicate.getOp() == Expression.Op.RANGE
+                        && (scan.predicate.getOp() == Expression.Op.RANGE || scan.predicate.getOp() == Expression.Op.GEO)
                         && scan.getIndexName().equals(ordering.getIndexName()))
                         return scan;
                 }

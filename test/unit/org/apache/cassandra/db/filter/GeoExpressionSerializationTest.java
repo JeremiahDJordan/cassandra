@@ -47,8 +47,9 @@ public class GeoExpressionSerializationTest
 {
     private static final int VERSION = MessagingService.VERSION_DS_23;
 
-    // the kind (101), the column loc and the operator (114)
+    // the kind (101), the column loc and the operator (114, or 115 for an order)
     private static final String PREFIX = "65" + "00036c6f63" + "00000072";
+    private static final String ORDER_PREFIX = "65" + "00036c6f63" + "00000073";
 
     private static TableMetadata table;
 
@@ -68,16 +69,16 @@ public class GeoExpressionSerializationTest
     {
         ByteBuffer radius = DoubleType.instance.decompose(1000.0);
         String arguments = "4013000000000000" + "404a000000000000" + "408f400000000000";
-        assertSerialized("19" + "01" + arguments, GeoPredicate.distance(point("POINT(4.75 52)"), radius, false),
+        assertSerialized(PREFIX + "19" + "01" + arguments, GeoPredicate.distance(point("POINT(4.75 52)"), radius, false),
                          "GEO_DISTANCE(loc, 'POINT (4.75 52)') < 1000.0");
-        assertSerialized("19" + "02" + arguments, GeoPredicate.distance(point("POINT(4.75 52)"), radius, true),
+        assertSerialized(PREFIX + "19" + "02" + arguments, GeoPredicate.distance(point("POINT(4.75 52)"), radius, true),
                          "GEO_DISTANCE(loc, 'POINT (4.75 52)') <= 1000.0");
     }
 
     @Test
     public void testBox() throws IOException
     {
-        assertSerialized("21" + "04" + "c000000000000000" + "bff0000000000000" + "4000000000000000" + "3ff0000000000000",
+        assertSerialized(PREFIX + "21" + "04" + "c000000000000000" + "bff0000000000000" + "4000000000000000" + "3ff0000000000000",
                          GeoPredicate.withinBox(point("POINT(-2 -1)"), point("POINT(2 1)")),
                          "GEO_WITHIN_BOX(loc, 'POINT (-2 -1)', 'POINT (2 1)')");
     }
@@ -85,13 +86,24 @@ public class GeoExpressionSerializationTest
     @Test
     public void testPolygon() throws IOException
     {
-        assertSerialized("4e" + "03" + "0103000000" + "01000000" + "04000000" +
+        assertSerialized(PREFIX + "4e" + "03" + "0103000000" + "01000000" + "04000000" +
                          "0000000000000000" + "0000000000000000" +
                          "000000000000f03f" + "0000000000000000" +
                          "0000000000000000" + "000000000000f03f" +
                          "0000000000000000" + "0000000000000000",
                          GeoPredicate.withinPolygon(PolygonType.instance.fromString("POLYGON((0 0, 1 0, 0 1, 0 0))")),
                          "GEO_WITHIN(loc, 'POLYGON ((0 0, 1 0, 0 1, 0 0))')");
+    }
+
+    @Test
+    public void testOrder() throws IOException
+    {
+        assertSerialized(ORDER_PREFIX + "11" + "07" + "4013000000000000" + "404a000000000000",
+                         GeoPredicate.nearest(point("POINT(4.75 52)")), "ORDER BY GEO_DISTANCE(loc, 'POINT (4.75 52)')");
+        // an order as a filter, and the other way round
+        assertThatThrownBy(() -> deserialize(PREFIX + "11" + "07" + "4013000000000000" + "404a000000000000")).hasMessageContaining("Unexpected operator of a geo function: GEO");
+        assertThatThrownBy(() -> deserialize(ORDER_PREFIX + "19" + "01" + "4013000000000000" + "404a000000000000" + "408f400000000000"))
+        .hasMessageContaining("Unexpected operator of a geo function: GEO_DISTANCE");
     }
 
     @Test
@@ -120,6 +132,8 @@ public class GeoExpressionSerializationTest
         assertInvalidArguments("02" + longitude + latitude + nan);
         assertInvalidArguments("02" + longitude + latitude + infinity);
         assertInvalidArguments("04" + longitude + latitude + longitude + outOfRange);
+        assertInvalidArguments("07" + longitude + outOfRange);
+        assertInvalidArguments("07" + longitude);
         // the second corner is south of the first one
         assertInvalidArguments("04" + longitude + latitude + longitude + longitude);
 
@@ -165,10 +179,10 @@ public class GeoExpressionSerializationTest
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             RowFilter.Expression.serializer.serialize(expression, out, VERSION);
-            assertThat(ByteBufferUtil.bytesToHex(out.asNewBuffer())).isEqualTo(PREFIX + expected);
+            assertThat(ByteBufferUtil.bytesToHex(out.asNewBuffer())).isEqualTo(expected);
             assertThat(RowFilter.Expression.serializer.serializedSize(expression, VERSION)).isEqualTo(out.getLength());
         }
-        RowFilter.Expression read = deserialize(PREFIX + expected);
+        RowFilter.Expression read = deserialize(expected);
         assertThat(read).isEqualTo(expression);
         assertThat(read.toCQLString(Redaction.NONE)).isEqualTo(cql);
     }

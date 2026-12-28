@@ -933,6 +933,8 @@ public class StatementRestrictions
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
                     throw new InvalidRequestException("Descending ANN ordering is not supported");
+                if (ordering.direction != Ordering.Direction.ASC && ordering.expression instanceof Ordering.GeoDistance)
+                    throw new InvalidRequestException("Descending GEO_DISTANCE ordering is not supported");
                 if (!ENABLE_SAI_GENERAL_ORDER_BY && ordering.expression instanceof Ordering.SingleColumn)
                     throw new InvalidRequestException("SAI based ORDER BY on non-vector column is not supported");
 
