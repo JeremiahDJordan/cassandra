@@ -22,12 +22,17 @@ package org.apache.cassandra.io.util;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.utils.INativeLibrary;
+
 /**
  * Rebufferer for memory-mapped files. Thread-safe and shared among reader instances.
  * This is simply a thin wrapper around MmappedRegions as the buffers there can be used directly after duplication.
  */
 class MmapRebufferer extends AbstractReaderFileProxy implements Rebufferer, RebuffererFactory
 {
+    /** Linux reads no more for one call than the device can at once, or than it reads ahead by itself. */
+    private static final int BYTES_OF_ADVICE = 1 << 17;
+
     protected final MmappedRegions regions;
     /** Reads the file with its checksums, or null if it has none. */
     @Nullable
@@ -86,6 +91,19 @@ class MmapRebufferer extends AbstractReaderFileProxy implements Rebufferer, Rebu
     @Override
     public void invalidateIfCached(long position)
     {
+    }
+
+    @Override
+    public void willNeed(long from, long to)
+    {
+        long end = Math.min(to, fileLength);
+        for (long position = Math.max(from, regions.start()); position < end; )
+        {
+            MmappedRegions.Region region = regions.floor(position);
+            long limit = Math.min(Math.min(end, region.end()), position + BYTES_OF_ADVICE);
+            INativeLibrary.instance.adviseWillNeed(region.buffer, position - region.offset, limit - position, channel.filePath());
+            position = limit;
+        }
     }
 
     @Override

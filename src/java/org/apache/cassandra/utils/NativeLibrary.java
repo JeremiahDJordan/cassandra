@@ -20,6 +20,7 @@ package org.apache.cassandra.utils;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
@@ -34,8 +35,8 @@ import org.slf4j.LoggerFactory;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
 import org.apache.cassandra.io.FSWriteError;
-import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.utils.NativeLibraryWrapper.NativeError;
+import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MISSING_NATIVE_FILE_HINTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.OS_ARCH;
@@ -269,25 +270,32 @@ public class NativeLibrary implements INativeLibrary
      * adviseRandom works even on buffers that are not aligned to page boundaries (which is the
      * common case for how MmappedRegions is used).
      */
-    public void adviseRandom(MappedByteBuffer buffer, long length, String filename) {
+    public void adviseRandom(MappedByteBuffer buffer, long length, String filename)
+    {
+        advise(buffer, 0, length, filename, MADV_RANDOM);
+    }
+
+    @Override
+    public void adviseWillNeed(ByteBuffer buffer, long offset, long length, String filename)
+    {
+        advise(buffer, offset, length, filename, MADV_WILLNEED);
+    }
+
+    private void advise(ByteBuffer buffer, long offset, long length, String filename, int advice)
+    {
         assert buffer != null;
 
-        var rawAddress = Native.getDirectBufferPointer(buffer);
-        // align to the nearest lower page boundary
-        var alignedAddress = new Pointer(Pointer.nativeValue(rawAddress) & -PageAware.PAGE_SIZE);
-        // we want to advise the whole buffer, so if the aligned address is lower than the raw one,
-        // we need to pad the length accordingly.  (we do not need to align `length`, Linux
-        // takes care of rounding it up for us.)
-        length += Pointer.nativeValue(rawAddress) - Pointer.nativeValue(alignedAddress);
+        long address = Pointer.nativeValue(Native.getDirectBufferPointer(buffer)) + offset;
+        // the advice is for whole pages, and Linux takes care of rounding the length up
+        long aligned = address & -MemoryUtil.pageSize();
 
         try
         {
-            wrappedLibrary.callPosixMadvise(alignedAddress, length, MADV_RANDOM);
+            wrappedLibrary.callPosixMadvise(new Pointer(aligned), length + address - aligned, advice);
         }
         catch (UnsatisfiedLinkError e)
         {
-            // if JNA is unavailable just skipping Direct I/O
-            // instance of this class will act like normal RandomAccessFile
+            // without JNA the pages are read when they are used
         }
         catch (NativeError e)
         {

@@ -119,6 +119,13 @@ public interface RebuffererFactory extends ReaderFileProxy
     }
 
     /**
+     * Lets the system read a part of a mapped file that a reader will need soon.
+     */
+    default void willNeed(long from, long to)
+    {
+    }
+
+    /**
      * @return how much can be loaded with one read, the size of a chunk or a larger power of 2
      */
     default int prefetchSize()

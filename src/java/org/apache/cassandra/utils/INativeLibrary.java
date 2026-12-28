@@ -18,6 +18,7 @@
 package org.apache.cassandra.utils;
 
 import java.io.FileDescriptor;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
@@ -88,6 +89,15 @@ public interface INativeLibrary
      * advise the OS to expect random i/o performed against the mapped address
      */
     void adviseRandom(MappedByteBuffer buffer, long len, String s);
+
+    /**
+     * Starts to read a part of a mapped file that isn't in memory yet, if the system can.
+     *
+     * @param buffer a mapped buffer; the offset is from its first byte, whatever its position is
+     */
+    default void adviseWillNeed(ByteBuffer buffer, long offset, long length, String filename)
+    {
+    }
 
     /**
      * execute OS file control command
