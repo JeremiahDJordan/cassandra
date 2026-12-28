@@ -51,6 +51,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
@@ -135,6 +136,8 @@ public class PageCheckTest
     private final class Check implements PageCheck
     {
         private final int[] checksums = new int[LENGTH / PAGE + 1];
+        /** The parts whose checksums were asked for. */
+        private final List<String> asked = new ArrayList<>();
 
         private Check()
         {
@@ -161,6 +164,13 @@ public class PageCheckTest
         public CorruptSSTableException damaged(long position)
         {
             return new CorruptSSTableException(new IOException("at " + position), path);
+        }
+
+        @Override
+        public void ask(Prefetches prefetches, FileHandle file, long from, long to)
+        {
+            assertEquals(isMapped, prefetches == null && file == null);
+            asked.add(from + "-" + to);
         }
     }
 
@@ -274,6 +284,45 @@ public class PageCheckTest
             assertRead(reader, 0, end);
             assertRead(reader, last, LENGTH - last);
             assertEquals(pages, compared.get());
+        }
+    }
+
+    /**
+     * The checksums of all that a reader needs next can be loaded together with it, unless it's there already.
+     */
+    @Test
+    public void testChecksumsAreAskedFor() throws Exception
+    {
+        Check check = new Check();
+        try (FileHandle file = builder().comparePages(check).complete(); RandomAccessReader reader = file.createReader())
+        {
+            if (isMapped)
+            {
+                file.rebuffererFactory().willNeed(PAGE + 1, LENGTH + PAGE);
+                file.rebuffererFactory().willNeed(LENGTH, LENGTH + PAGE);
+                file.rebuffererFactory().willNeed(PAGE, PAGE);
+                assertEquals(List.of(PAGE + 1 + "-" + LENGTH), check.asked);
+                assertEquals(0, compared.get());
+            }
+            else if (isCached)
+            {
+                // not if the request can't load the pages themselves
+                try (Prefetches prefetches = new Prefetches(new PrefetchPool(Runnable::run, 1, Long.MAX_VALUE), 1, chunkSize - 1))
+                {
+                    prefetches.ask(file, 0, chunkSize);
+                    assertEquals(List.of(), check.asked);
+                }
+                try (Prefetches prefetches = new Prefetches(new PrefetchPool(Runnable::run, 1, Long.MAX_VALUE), 1, Long.MAX_VALUE))
+                {
+                    assertRead(reader, 0, 1);
+                    prefetches.ask(file, 0, 3 * chunkSize);
+                    prefetches.start();
+                    prefetches.ask(file, 0, 3 * chunkSize);
+                    assertEquals(List.of(chunkSize + "-" + 3 * chunkSize), check.asked);
+                }
+            }
+            assertSame(check, file.rebuffererFactory().pageCheck());
+            assertRead(reader, 0, 4 * PAGE);
         }
     }
 
@@ -400,6 +449,10 @@ public class PageCheckTest
         assumeTrue(isMapped);
         try (FileHandle file = builder().complete())
         {
+            Rebufferer.BufferHolder page = file.instantiateRebufferer(null, ReadPattern.RANDOM).rebufferIfLoaded(0);
+            assertTrue(page.isCrcVerified());
+            page.release();
+            assertEquals(1, compared.get());
             for (int i = 0; i < 3; i++)
             {
                 try (RandomAccessReader reader = file.createReader())

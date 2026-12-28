@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.base.Throwables;
+import com.google.common.util.concurrent.RateLimiter;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -62,6 +63,7 @@ import org.awaitility.Awaitility;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -277,29 +279,164 @@ public class PrefetchesTest
     }
 
     /**
-     * What a request drops doesn't count any more, but what runs does.
+     * Both load at the same time, and what the one that ends hasn't loaded yet doesn't count any more.
      */
     @Test
-    public void testRequestGoesOnAfterDrop() throws IOException
+    public void testPartEndsBeforeAnother() throws IOException
     {
-        try (TestFile file = new TestFile(4);
-             Prefetches prefetches = prefetches(threads, 1, 2 * CHUNK))
+        try (TestFile file = new TestFile(6);
+             Prefetches request = prefetches(threads, 2, 4 * CHUNK);
+             Prefetches other = request.part())
         {
             file.hold();
-            ask(prefetches, file.handle, 0, CHUNK);
-            file.awaitReads(1);
-            ask(prefetches, file.handle, CHUNK, 2 * CHUNK);
-            assertEquals(0, prefetches.available());
-            prefetches.drop();
-            assertEquals(CHUNK, prefetches.available());
+            try (Prefetches ending = request.part())
+            {
+                ask(ending, file.handle, 0, CHUNK);
+                ask(other, file.handle, 2 * CHUNK, 3 * CHUNK);
+                file.awaitReads(2);
+                ask(ending, file.handle, CHUNK, 2 * CHUNK);
+                ask(other, file.handle, 3 * CHUNK, 4 * CHUNK);
+                assertEquals(0, request.available());
+                assertEquals(4 * CHUNK, other.ask(file.handle, 4 * CHUNK, 5 * CHUNK));
+            }
+            assertEquals(CHUNK, other.available());
+            ask(other, file.handle, 4 * CHUNK, 5 * CHUNK);
 
-            assertEquals(3 * CHUNK, prefetches.ask(file.handle, 2 * CHUNK, 4 * CHUNK));
-            prefetches.start();
             file.release();
-            Awaitility.await().until(() -> prefetches.inFlight() == 0);
-            assertFalse(file.handle.rebuffererFactory().isLoaded(CHUNK));
-            assertTrue(file.handle.rebuffererFactory().isLoaded(2 * CHUNK));
+            Awaitility.await().until(() -> request.inFlight() == 0);
+            for (int i = 0; i < 6; i++)
+                assertEquals("chunk " + i, i != 1 && i != 5, file.handle.rebuffererFactory().isLoaded(i * CHUNK));
         }
+    }
+
+    /**
+     * Another part has its turn when a load has ended, also one of a part that is closed.
+     */
+    @Test
+    public void testPartsRunAsManyLoadsAsOneRequest() throws IOException
+    {
+        List<Runnable> workers = new ArrayList<>();
+        AtomicInteger readsMeanwhile = new AtomicInteger();
+        try (TestFile file = new TestFile(5); Prefetches request = prefetches(workers::add, 1, NO_LIMIT))
+        {
+            Prefetches first = request.part();
+            Prefetches second = request.part();
+            ask(first, file.handle, 0, CHUNK);
+            ask(second, file.handle, 2 * CHUNK, 3 * CHUNK);
+            file.onRead = () -> {
+                file.onRead = () -> {};
+                first.close();
+                ask(request.part(), file.handle, 4 * CHUNK, 5 * CHUNK);
+                // the other threads find nothing that they may load while this read runs
+                for (int i = 1; i < workers.size(); i++)
+                    workers.get(i).run();
+                readsMeanwhile.set(file.reads.get());
+            };
+            workers.get(0).run();
+            assertEquals(1, readsMeanwhile.get());
+            for (int i = 0; i < 5; i++)
+                assertEquals("chunk " + i, i % 2 == 0, file.handle.rebuffererFactory().isLoaded(i * CHUNK));
+        }
+    }
+
+    @Test
+    public void testRequestEndsWithItsParts() throws IOException
+    {
+        for (boolean isRequestFirst : new boolean[]{ true, false })
+        {
+            TestFile running = new TestFile(3);
+            TestFile queued = new TestFile(1);
+            TestFile asked = new TestFile(1);
+            Prefetches request = prefetches(threads, 1, NO_LIMIT);
+            Prefetches part = request.part();
+            running.hold();
+            ask(part, running.handle, 0, CHUNK);
+            running.awaitReads(1);
+            ask(part, queued.handle, 0, CHUNK);
+            part.ask(asked.handle, 0, CHUNK);
+            queued.close();
+            asked.close();
+            assertTrue(queued.channel.isOpen() && asked.channel.isOpen());
+
+            (isRequestFirst ? request : part).close();
+            assertFalse(queued.channel.isOpen() || asked.channel.isOpen());
+            assertEquals(CHUNK, pool.inFlight());
+            for (Prefetches closed : isRequestFirst ? List.of(part, request.part()) : List.of(part))
+            {
+                assertEquals(0, closed.available());
+                ask(closed, running.handle, CHUNK, 3 * CHUNK);
+            }
+            (isRequestFirst ? part : request).close();
+            assertEquals(CHUNK, pool.inFlight());
+
+            running.release();
+            running.close();
+            Awaitility.await().until(() -> pool.inFlight() == 0);
+            assertEquals(1, running.reads.get());
+            assertEquals(0, queued.reads.get() + asked.reads.get());
+        }
+    }
+
+    @Test
+    public void testTwoHandlesOfOneFile() throws IOException
+    {
+        try (TestFile file = new TestFile(2);
+             FileHandle other = file.handle.sharedCopy();
+             Prefetches prefetches = prefetches(Runnable::run, 1, NO_LIMIT))
+        {
+            prefetches.ask(file.handle, 0, CHUNK);
+            prefetches.ask(other, 0, 2 * CHUNK);
+            assertEquals(2 * CHUNK, prefetches.inFlight());
+            prefetches.start();
+            assertEquals(1, file.reads.get());
+            assertEquals(0, prefetches.inFlight());
+        }
+    }
+
+    /**
+     * Also if the chunk was there when it was asked for, and by readers that change what they get.
+     */
+    @Test
+    public void testReadersThatDoNotWait() throws IOException
+    {
+        long cutoff = CHUNK + 10;
+        ByteBuffer tail = ByteBuffer.wrap(new byte[]{ 1, 2, 3 });
+        try (TestFile file = new TestFile(2);
+             Prefetches prefetches = prefetches(threads, 1, NO_LIMIT))
+        {
+            RateLimiter limiter = RateLimiter.create(1);
+            Rebufferer cut = new TailOverridingRebufferer(file.handle.instantiateRebufferer(null, ReadPattern.RANDOM), cutoff, tail);
+            Rebufferer limited = new LimitingRebufferer(file.handle.instantiateRebufferer(null, ReadPattern.RANDOM), limiter, 100);
+            Rebufferer[] readers = { file.handle.instantiateRebufferer(null, ReadPattern.RANDOM), cut, limited };
+            for (Rebufferer reader : readers)
+                assertNull(reader.rebufferIfLoaded(CHUNK));
+            assertEquals(3, limitOf(cut.rebufferIfLoaded(cutoff)));
+
+            file.hold();
+            ask(prefetches, file.handle, CHUNK, 2 * CHUNK);
+            file.awaitReads(1);
+            for (Rebufferer reader : readers)
+                assertNull(reader.rebufferIfLoaded(CHUNK));
+            file.release();
+            Awaitility.await().until(() -> file.handle.rebuffererFactory().isLoaded(CHUNK));
+            assertEquals(CHUNK, limitOf(readers[0].rebufferIfLoaded(CHUNK)));
+            assertEquals(10, limitOf(cut.rebufferIfLoaded(CHUNK)));
+            assertEquals(100, limitOf(limited.rebufferIfLoaded(CHUNK)));
+            // the next one has to wait for what this one took
+            assertFalse(limiter.tryAcquire());
+
+            file.handle.rebuffererFactory().invalidateIfCached(CHUNK);
+            for (Rebufferer reader : readers)
+                assertNull(reader.rebufferIfLoaded(CHUNK));
+            assertEquals(1, file.reads.get());
+        }
+    }
+
+    private static long limitOf(Rebufferer.BufferHolder holder)
+    {
+        int limit = holder.buffer().limit();
+        holder.release();
+        return limit;
     }
 
     @Test

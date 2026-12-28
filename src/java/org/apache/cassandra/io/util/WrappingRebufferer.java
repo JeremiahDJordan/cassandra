@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.util;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 /**
@@ -49,7 +50,24 @@ public abstract class WrappingRebufferer implements Rebufferer, Rebufferer.Buffe
     public BufferHolder rebuffer(long position)
     {
         assert buffer == null;
-        bufferHolder = wrapped.rebuffer(position);
+        return hold(wrapped.rebuffer(position));
+    }
+
+    /**
+     * A subclass that changes what {@link #rebuffer} gives has to do the same here.
+     */
+    @Override
+    @Nullable
+    public BufferHolder rebufferIfLoaded(long position)
+    {
+        assert buffer == null;
+        BufferHolder loaded = wrapped.rebufferIfLoaded(position);
+        return loaded == null ? null : hold(loaded);
+    }
+
+    private BufferHolder hold(BufferHolder holder)
+    {
+        bufferHolder = holder;
         buffer = bufferHolder.buffer();
         offset = bufferHolder.offset();
 

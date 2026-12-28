@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.util;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 
@@ -39,6 +40,16 @@ public interface PageCheck extends AutoCloseable
      * @return the exception for the reader
      */
     CorruptSSTableException damaged(long position);
+
+    /**
+     * Asks for the checksums of a part of the file that is read soon, if they aren't in its pages.
+     *
+     * @param prefetches of the request that reads it, {@code null} if the file is mapped
+     * @param file that is read, {@code null} without these
+     */
+    default void ask(@Nullable Prefetches prefetches, @Nullable FileHandle file, long from, long to)
+    {
+    }
 
     @Override
     default void close()

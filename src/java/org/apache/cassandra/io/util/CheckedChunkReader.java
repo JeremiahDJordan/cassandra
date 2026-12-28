@@ -75,6 +75,12 @@ class CheckedChunkReader extends SimpleChunkReader
     }
 
     @Override
+    public PageCheck pageCheck()
+    {
+        return check;
+    }
+
+    @Override
     public ReaderType type()
     {
         return ReaderType.CHECKED;
