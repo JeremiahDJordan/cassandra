@@ -432,6 +432,74 @@ public class PrefetchesTest
         }
     }
 
+    @Test
+    public void testLoadedPages() throws IOException
+    {
+        try (TestFile file = new TestFile(2))
+        {
+            LoadedPages pages = new LoadedPages(file.handle);
+            for (int i = 0; i < 2; i++)
+            {
+                assertEquals(CHUNK + 1, assertThrows(LoadedPages.NotLoadedException.class, () -> pages.rebuffer(CHUNK + 1)).position);
+                assertEquals(i, file.reads.get());
+
+                pages.setWaiting(true);
+                pages.rebuffer(CHUNK + 1).release();
+                pages.setWaiting(false);
+                Rebufferer.BufferHolder page = pages.rebuffer(CHUNK + 1);
+                assertEquals(valueOf(1), page.buffer().get((int) (CHUNK + 1 - page.offset())));
+                page.release();
+                assertEquals(i + 1, file.reads.get());
+                file.handle.rebuffererFactory().invalidateIfCached(CHUNK);
+            }
+        }
+    }
+
+    @Test
+    public void testLoadedPagesOfMappedFile() throws IOException
+    {
+        try (FileHandle file = new FileHandle.Builder(createFile(2)).mmapped(true).complete())
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                try (LoadedPages pages = new LoadedPages(file))
+                {
+                    assertEquals(valueOf(0), pages.rebuffer(0).buffer().get(0));
+                    pages.release();
+                }
+            }
+        }
+    }
+
+    /**
+     * The one that made the look-up closes the reader, too, and a page can still be there after an error.
+     */
+    @Test
+    public void testLoadedPagesAreClosedTwiceWithAPage() throws IOException
+    {
+        try (TestFile cached = new TestFile(1); FileHandle uncached = new FileHandle.Builder(createFile(1)).complete())
+        {
+            for (FileHandle file : List.of(cached.handle, uncached))
+            {
+                long inCache = BufferPools.forChunkCache().usedSizeInBytes();
+                long ofReaders = BufferPools.forNetworking().usedSizeInBytes();
+                LoadedPages pages = new LoadedPages(file);
+                pages.setWaiting(true);
+                assertEquals(valueOf(0), pages.rebuffer(0).buffer().get(0));
+                pages.closeReader();
+                // gets the buffer that was given back
+                Rebufferer next = file.instantiateRebufferer(null, ReadPattern.RANDOM);
+                long ofNext = BufferPools.forNetworking().usedSizeInBytes();
+                pages.close();
+                assertEquals(ofNext, BufferPools.forNetworking().usedSizeInBytes());
+                next.closeReader();
+                file.rebuffererFactory().invalidateIfCached(0);
+                Awaitility.await().untilAsserted(() -> assertEquals(inCache, BufferPools.forChunkCache().usedSizeInBytes()));
+                assertEquals(ofReaders, BufferPools.forNetworking().usedSizeInBytes());
+            }
+        }
+    }
+
     private static long limitOf(Rebufferer.BufferHolder holder)
     {
         int limit = holder.buffer().limit();
