@@ -338,6 +338,7 @@ public class TokenMetadata
             topology = topologyBuilder.build();
 
             sortedTokens = sortTokens();
+            invalidateCachedRingsUnsafe();
         }
         finally
         {
@@ -644,6 +645,7 @@ public class TokenMetadata
         {
             bootstrapTokens.removeValue(endpoint);
 
+            boolean wasInTopology = topology.getLocation(endpoint) != null;
             topology = topology.unbuild().removeEndpoint(endpoint).build();
             leavingEndpoints.remove(endpoint);
             if (replacementToOriginal.remove(endpoint) != null)
@@ -652,11 +654,12 @@ public class TokenMetadata
             }
             endpointToHostIdMap.remove(endpoint);
             Collection<Token> removedTokens = tokenToEndpointMap.removeValue(endpoint);
-            if (removedTokens != null && !removedTokens.isEmpty())
-            {
+            boolean hadTokens = removedTokens != null && !removedTokens.isEmpty();
+            if (hadTokens)
                 sortedTokens = sortTokens();
+            // a node whose tokens were taken over by another one still counts for its rack and datacenter
+            if (hadTokens || wasInTopology)
                 invalidateCachedRingsUnsafe();
-            }
         }
         finally
         {
@@ -842,9 +845,18 @@ public class TokenMetadata
             if ((tm = cachedTokenMap.get()) != null)
                 return tm;
 
-            tm = cloneOnlyTokenMap();
-            cachedTokenMap.set(tm);
-            return tm;
+            // under the lock, so that the ring can't change before the copy is cached
+            lock.readLock().lock();
+            try
+            {
+                tm = cloneOnlyTokenMap();
+                cachedTokenMap.set(tm);
+                return tm;
+            }
+            finally
+            {
+                lock.readLock().unlock();
+            }
         }
     }
 
