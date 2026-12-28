@@ -36,6 +36,36 @@ public class PartitionKeyBindVariableIndexesTest extends CQLTester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         assertPartitionKeyBindIndexes(new short[]{ 0 }, "SELECT * FROM %s WHERE k = ?");
         assertPartitionKeyBindIndexes(new short[]{ 0 }, "SELECT * FROM %s WHERE k IN (?)");
+        assertPartitionKeyBindIndexes(new short[]{ 1 }, "SELECT * FROM %s WHERE k IN (?, ?)");
+
+        createTable("CREATE TABLE %s (a int, b int, v int, PRIMARY KEY ((a, b)))");
+        assertPartitionKeyBindIndexes(new short[]{ 0, 1 }, "SELECT * FROM %s WHERE (a, b) IN ((?, ?))");
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE (a, b) IN ?");
+        assertPartitionKeyBindIndexes(new short[]{ 1, 2 }, "SELECT * FROM %s WHERE a IN (?, ?) AND b = ?");
+        // the markers of different tuples aren't a selected key
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE (a, b) IN ((?, 2), (3, ?))");
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE (a, b) IN ((?, ?), (?, ?))");
+    }
+
+    @Test
+    public void testDisjunctionIsNotReported() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s(k) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE k = ? OR v = ?");
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s WHERE v = ? OR (k = ? AND v = ?)");
+        assertPartitionKeyBindIndexes(new short[]{ 1 }, "SELECT * FROM %s WHERE k IN (?, ?) AND v = ?");
+        assertPartitionKeyBindIndexes(new short[]{ 0 }, "SELECT * FROM %s WHERE k = ? AND (v = ? OR v = ?)");
+    }
+
+    @Test
+    public void testAnnOrderingIsNotReported() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k vector<float, 2> PRIMARY KEY)");
+        createIndex("CREATE INDEX ON %s(k) USING 'sai'");
+        assertPartitionKeyBindIndexes(null, "SELECT * FROM %s ORDER BY k ANN OF ? LIMIT 1");
+        assertPartitionKeyBindIndexes(new short[]{ 0 }, "SELECT * FROM %s WHERE k = ? ORDER BY k ANN OF ? LIMIT 1");
     }
 
     @Test

@@ -55,8 +55,8 @@ You can create a table that is most natural for you, write to just that table, a
 
 SAI makes it possible to define multiple indexes on the same database table.
 Each SAI index can be based on any column in the table.
-Exception: there is no need to define an SAI index based on the partition key when it's comprised of only one column;
-in this case, SAI issues an `invalid query` message.
+Queries that restrict a partition key comprised of only one column with `=` or `IN` outside `OR` read the partitions directly, so an SAI index on it is only needed for other queries, such as ranges.
+Under `OR`, `=` and `IN` on the partition key don't select partitions: SAI combines the indexes of the branches, or the query filters with `ALLOW FILTERING`.
 You can also define an SAI index using a single column in the table's composite partition key.
 A composite partition key means that the partition is based on two or more columns.
 In this case with an SAI index, you would specify just one of the columns that comprises the composite partition key.
@@ -108,8 +108,8 @@ See xref:developing/cql/indexing/sai/operations/monitoring.adoc[Monitor SAI inde
 == On which column in a database table can I base an SAI index?
 
 Define each SAI index on any table column.
-Exception: there is no need to define an SAI index based on the partition key when it's comprised of only one column;
-in this case, SAI issues an `invalid query` message.
+Queries that restrict a partition key comprised of only one column with `=` or `IN` outside `OR` read the partitions directly, so an SAI index on it is only needed for other queries, such as ranges.
+Under `OR`, `=` and `IN` on the partition key don't select partitions: SAI combines the indexes of the branches, or the query filters with `ALLOW FILTERING`.
 
 You can also define an SAI index using a single column in the table's composite partition key.
 A composite partition key means that the partition is based on two or more columns.

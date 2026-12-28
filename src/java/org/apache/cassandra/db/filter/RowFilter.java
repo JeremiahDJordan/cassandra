@@ -183,6 +183,10 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String PARTITION_KEY_UNDER_OR_ERROR =
+    "A partition key restriction under OR is not supported while the query can contact nodes on a messaging version " +
+    "below DS 23, or DataStax 6.0 nodes";
+
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
@@ -245,9 +249,10 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing.
+     * gate. A partition key restriction under OR is rejected in the same way while such a node doesn't support it (see
+     * {@link MessagingService#supportsPartitionKeyUnderOr}). At NODE_LOCAL only this node's own version counts;
+     * otherwise this doesn't know whether the query is sent to other nodes, so queries that only run locally are
+     * rejected too. A filter that matches no row is accepted, as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -263,6 +268,10 @@ public class RowFilter
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
         if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        if (root.hasPartitionKeyUnderDisjunction()
+            && !DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsPartitionKeyUnderOr).isEmpty())
+            throw new InvalidRequestException(PARTITION_KEY_UNDER_OR_ERROR);
     }
 
     /**
@@ -967,12 +976,13 @@ public class RowFilter
     }
 
     /**
-     * Returns true if all the expressions within this filter that apply to the partition key are satisfied by
-     * the given key, false otherwise.
+     * Returns true if all the expressions that every matching row must satisfy and that apply to the partition key are
+     * satisfied by the given key, false otherwise. Expressions under a disjunction are not required, so they are
+     * ignored.
      */
     public boolean partitionKeyRestrictionsAreSatisfiedBy(DecoratedKey key, AbstractType<?> keyValidator)
     {
-        for (Expression e : expressions())
+        for (Expression e : root.requiredExpressions())
         {
             if (!e.column.isPartitionKey())
                 continue;
@@ -1304,10 +1314,23 @@ public class RowFilter
         private static FilterElement flattenOrBuild(FilterElement.Builder element)
         {
             // A disjunction/conjunction with no expressions and exactly one child is redundant, so flatten it.
-            if (element.expressions.isEmpty() && element.children.size() == 1)
+            if (element.expressions.isEmpty() && element.children.size() == 1
+                && !(element.isDisjunction && requiresPartitionKeyIN(element.children.get(0))))
                 return element.children.get(0);
 
             return element.build();
+        }
+
+        /**
+         * Whether an IN on a partition key column would no longer be under OR without the disjunction that holds the
+         * given element. SAI compares whole values only for those under OR (see Operation.WholeKeyExpression).
+         */
+        private static boolean requiresPartitionKeyIN(FilterElement element)
+        {
+            for (Expression expression : element.requiredExpressions())
+                if (expression.operator() == Operator.IN && expression.column().isPartitionKey())
+                    return true;
+            return false;
         }
 
         /**
@@ -1576,6 +1599,23 @@ public class RowFilter
 
             for (FilterElement child : children)
                 if (child.containsDisjunctions())
+                    return true;
+
+            return false;
+        }
+
+        private boolean hasPartitionKeyUnderDisjunction()
+        {
+            if (isDisjunction)
+            {
+                for (Expression expression : traversedExpressions())
+                    if (expression.column.isPartitionKey())
+                        return true;
+                return false;
+            }
+
+            for (FilterElement child : children)
+                if (child.hasPartitionKeyUnderDisjunction())
                     return true;
 
             return false;
@@ -1999,14 +2039,21 @@ public class RowFilter
         {
             /**
              * Refuses to serialize disjunctions and nested elements for nodes below DS 10, which would read a
-             * different filter (see {@link RowFilter#validateForPeers}). Only checked by {@link #serialize}, as for
-             * expressions (see Expression.Serializer#checkSerializable).
+             * different filter, and partition key restrictions under a disjunction for those that don't support them
+             * (see {@link RowFilter#validateForPeers}). Only checked by {@link #serialize}, as for expressions (see
+             * Expression.Serializer#checkSerializable).
              */
             private static void checkSerializable(FilterElement operation, int version)
             {
                 boolean hasDisjunctions = operation.isDisjunction || !operation.children.isEmpty();
                 if (version < MessagingService.VERSION_DS_10 && hasDisjunctions)
                     throw incompatibleVersion(version, "The OR operator");
+
+                if (operation.isDisjunction
+                    && !MessagingService.supportsPartitionKeyUnderOr(version)
+                    && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none
+                    && operation.hasPartitionKeyUnderDisjunction())
+                    throw serializationRefused(version, "a partition key restriction under OR needs DS 23");
             }
 
             public void serialize(FilterElement operation, DataOutputPlus out, int version) throws IOException

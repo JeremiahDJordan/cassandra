@@ -297,6 +297,49 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     /**
+     * A partition key restriction under OR isn't sent to nodes below DS 23 nor to DataStax 6.0 nodes, which may apply it
+     * to the whole filter, unless new_feature_peer_version_check is none. Computing the size of the filter doesn't fail.
+     */
+    @Test
+    public void testPartitionKeyUnderOrForNodesBelowDS23() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+
+        Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        try
+        {
+            RowFilter otherOr = rowFilter("SELECT * FROM %s WHERE k > 1 AND (c = 1 OR v = 2) ALLOW FILTERING");
+            for (String query : new String[]{ "SELECT * FROM %s WHERE k = 1 OR v = 2 ALLOW FILTERING",
+                                              "SELECT * FROM %s WHERE v = 2 OR (k = 1 AND v = 3) ALLOW FILTERING",
+                                              "SELECT * FROM %s WHERE v = 2 AND (k > 1 OR c = 3) ALLOW FILTERING" })
+            {
+                RowFilter filter = rowFilter(query);
+                serialize(filter, MessagingService.VERSION_DS_23);
+                for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12,
+                                              MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22,
+                                              MessagingService.VERSION_DS_30, MessagingService.VERSION_DSE_68 })
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                    serialize(otherOr, version);
+                    RowFilter.serializer.serializedSize(filter, version);
+                    assertThatThrownBy(() -> serialize(filter, version))
+                        .as(query + " for " + version)
+                        .isInstanceOf(IncompatibleMessagingVersionException.class)
+                        .hasMessage("Cannot serialize a row filter for messaging version " + version +
+                                    ": a partition key restriction under OR needs DS 23");
+
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                    serialize(filter, version);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        }
+    }
+
+    /**
      * Checks that the given filter is serialized for Apache Cassandra 5.0 nodes with only the expression kinds that it
      * reads as we mean them (simple, map equality, custom and user expressions) and the operators it knows.
      */

@@ -450,6 +450,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes on the given messaging version evaluate a partition key restriction under OR as a branch of the
+     * disjunction. DataStax nodes below {@link #VERSION_DS_23} and DataStax 6.0 nodes may apply it to the whole filter.
+     */
+    public static boolean supportsPartitionKeyUnderOr(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
      * Whether this node and {@code endpoint} both speak a messaging version that {@link #supportsTrieReads}. An endpoint
      * whose version isn't known doesn't.
      */

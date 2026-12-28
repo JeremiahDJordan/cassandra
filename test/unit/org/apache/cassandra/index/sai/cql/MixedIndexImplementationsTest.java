@@ -21,6 +21,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.index.ExpressionFilteringIndex;
@@ -52,6 +53,71 @@ public class MixedIndexImplementationsTest extends SAITester
         // drop storage-attached index when a non-SAI exists
         createIndex("CREATE INDEX ON %s(v1)");
         dropIndex("DROP INDEX %s." + ndiIndex);
+    }
+
+    /**
+     * Tests that an IN on the partition key can be combined with the restrictions that a storage-attached index serves
+     * when other indexes serve some of them too, unless the index hints select one of the other indexes.
+     */
+    @Test
+    public void shouldAcceptPartitionKeyINWithOtherIndex()
+    {
+        createTable("CREATE TABLE %s (k int, c int, n int, v int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX c_legacy ON %s(c) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX n_legacy ON %s(n) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX n_sai ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX v_sai ON %s(v) USING 'sai'");
+
+        String insert = "INSERT INTO %s(k, c, n, v) VALUES (?, ?, ?, ?)";
+        execute(insert, 0, 0, 0, 0);
+        execute(insert, 0, 1, 1, 0);
+        execute(insert, 1, 0, 1, 1);
+        execute(insert, 1, 1, 0, 0);
+        execute(insert, 2, 1, 1, 0);
+
+        String select = "SELECT k, c FROM %s WHERE k IN (0, 1) AND ";
+        assertRowsIgnoringOrder(execute(select + "c = 1 AND v = 0"), row(0, 1), row(1, 1));
+        assertRowsIgnoringOrder(execute(select + "n = 1"), row(0, 1), row(1, 0));
+        assertRowsIgnoringOrder(execute(select + "n = 1 AND v = 0"), row(0, 1));
+        assertRowsIgnoringOrder(execute(select + "n = 1 WITH included_indexes = {n_sai}"), row(0, 1), row(1, 0));
+
+        assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1 WITH included_indexes = {n_legacy}");
+        assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1 WITH excluded_indexes = {n_sai}");
+
+        DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(false);
+        try
+        {
+            assertRowsIgnoringOrder(execute(select + "c = 1 AND v = 0"), row(0, 1), row(1, 1));
+            assertRowsIgnoringOrder(execute(select + "n = 1 WITH included_indexes = {n_sai}"), row(0, 1), row(1, 0));
+            assertRowsIgnoringOrder(execute(select + "n = 1 WITH excluded_indexes = {n_legacy}"), row(0, 1), row(1, 0));
+            assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1");
+            assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1 AND v = 0");
+        }
+        finally
+        {
+            DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(true);
+        }
+    }
+
+    /**
+     * Tests that an IN on the partition key is rejected if a storage-attached index only serves the restrictions that
+     * select the clusterings to read, and another index the rest.
+     */
+    @Test
+    public void shouldRejectPartitionKeyINWithClusteringSliceAndOtherIndex()
+    {
+        createTable("CREATE TABLE %s (k int, c int, n int, v int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s(c) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'legacy_local_table'");
+        execute("INSERT INTO %s(k, c, n, v) VALUES (0, 1, 1, 1)");
+        execute("INSERT INTO %s(k, c, n, v) VALUES (1, 0, 1, 1)");
+        execute("INSERT INTO %s(k, c, n, v) VALUES (1, 2, 0, 1)");
+
+        String select = "SELECT k, c FROM %s WHERE k IN (0, 1) AND c > 0 AND ";
+        assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1");
+        assertInvalidMessage(StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE, select + "n = 1 AND v = 1 ALLOW FILTERING");
+        // no index serves v
+        assertRowsIgnoringOrder(execute(select + "v = 1 ALLOW FILTERING"), row(0, 1), row(1, 2));
     }
 
     /**
