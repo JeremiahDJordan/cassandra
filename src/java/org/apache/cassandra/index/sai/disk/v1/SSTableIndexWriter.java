@@ -50,6 +50,7 @@ import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
@@ -84,6 +85,8 @@ public class SSTableIndexWriter implements PerIndexWriter
     private final BooleanSupplier isIndexUnloaded;
     private final long keyCount;
     private final boolean isFlush;
+    private boolean checkCount;
+    private long indexedCells;
 
     private boolean aborted = false;
 
@@ -111,6 +114,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         this.isIndexUnloaded = isIndexUnloaded;
         this.keyCount = keyCount;
         this.isFlush = isFlush;
+        this.checkCount = perIndexComponents.version() == Version.JA && V10OnDiskFormat.supportsCount(indexContext);
     }
 
     @Override
@@ -158,6 +162,11 @@ public class SSTableIndexWriter implements PerIndexWriter
             ByteBuffer value = indexContext.getValueOf(key.partitionKey(), row, nowInSec);
             if (value != null)
             {
+                if (checkCount)
+                {
+                    checkCount = V10OnDiskFormat.hasExactOrder(indexContext.getValidator(), value);
+                    indexedCells++;
+                }
                 addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
             }
         }
@@ -397,6 +406,19 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         if (segments.isEmpty())
             return;
+
+        // A scalar cell supplies at most one term. Empty or oversized values can leave it without one.
+        if (checkCount)
+        {
+            long terms = 0;
+            for (SegmentMetadata segment : segments)
+                terms += segment.totalTermCount;
+            if (terms == indexedCells)
+            {
+                for (SegmentMetadata segment : segments)
+                    segment.componentMetadatas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
+            }
+        }
 
         try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
         {

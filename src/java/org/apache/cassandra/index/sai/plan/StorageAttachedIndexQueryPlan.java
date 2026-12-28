@@ -17,37 +17,94 @@
  */
 package org.apache.cassandra.index.sai.plan;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.SSTableIdFactory;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.DseReadGuard;
+import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.reads.range.RangeCommands;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 
 public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 {
+    private static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexQueryPlan.class);
+    private static final Comparator<SSTableIndex> SSTABLE_INDEX_ORDER =
+        Comparator.comparing((SSTableIndex s) -> s.getSSTable().first)
+                  .thenComparing(s -> s.getSSTable().last)
+                  .thenComparing(s -> s.getSSTable().descriptor.id, SSTableIdFactory.COMPARATOR);
+
     public static final String UNSUPPORTED_NON_STRICT_OPERATOR =
     "Operator %s is only supported in intersections for reads that do not require replica reconciliation.";
 
@@ -212,6 +269,212 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     public boolean shouldEstimateInitialConcurrency()
     {
         return false;
+    }
+
+    /** A null consistency denotes internal execution, which reads only local data. */
+    public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    {
+        if (indexes.size() != 1 || isTopK() || !command.limits().isUnlimited()
+            || command.dataRange().isPaging() || !command.dataRange().isUnrestricted(command.metadata())
+            || command.metadata().hasStaticColumns() || command.metadata().enforceStrictLiveness())
+            return OptionalLong.empty();
+
+        StorageAttachedIndex index = (StorageAttachedIndex) getFirst();
+        IndexContext context = index.getIndexContext();
+        if (!V10OnDiskFormat.supportsCount(context) || cfs.metadata().getDroppedColumn(context.getDefinition().name.bytes) != null
+            || cfs.indexManager.getIndex(index.getIndexMetadata()) != index || !allIndexesQueryable())
+            return OptionalLong.empty();
+
+        Expression expression = countExpression(command.rowFilter().root, context);
+        if (expression == null || (consistency != null && !readsOnlyLocalData(command, consistency)))
+            return OptionalLong.empty();
+
+        try (ReadExecutionController controller = consistency == null ? null : command.executionController())
+        {
+            return countLocal(command, expression, consistency, requestTime);
+        }
+    }
+
+    private static boolean readsOnlyLocalData(PartitionRangeReadCommand command, ConsistencyLevel consistency)
+    {
+        if (consistency.isSerialConsistency() || DatabaseDescriptor.getPartitionDenylistEnabled()
+            || StorageProxy.queryTracker() != QueryInfoTracker.NOOP)
+            return false;
+
+        DseReadGuard.checkReadCommand(command);
+        Iterator<ReplicaPlan.ForRangeRead> plans = RangeCommands.rangePlans(command, consistency);
+        boolean sawAny = false;
+        while (plans.hasNext())
+        {
+            sawAny = true;
+            ReplicaPlan.ForRangeRead plan = plans.next();
+            if (plan.contacts().size() != 1 || !plan.contacts().get(0).isSelf() || !plan.contacts().get(0).isFull())
+                return false;
+        }
+        return sawAny;
+    }
+
+    @Nullable
+    private static Expression countExpression(RowFilter.FilterElement filter, IndexContext context)
+    {
+        if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().isEmpty())
+            return null;
+
+        Expression expression = new Expression(context);
+        for (RowFilter.Expression predicate : filter.expressions())
+        {
+            Operator op = predicate.operator();
+            if (!(predicate instanceof RowFilter.SimpleExpression) || !context.getDefinition().equals(predicate.column())
+                || predicate.analyzer() != null || (op != Operator.EQ && (!op.isSlice() || context.isLiteral()))
+                || !V10OnDiskFormat.hasExactOrder(context.getValidator(), predicate.getIndexValue()))
+                return null;
+
+            if (op == Operator.EQ)
+                return filter.expressions().size() == 1 ? expression.add(op, predicate.getIndexValue()) : null;
+
+            boolean lower = op == Operator.GT || op == Operator.GTE;
+            if (lower ? expression.lower != null : expression.upper != null)
+                return null;
+            expression.add(op, predicate.getIndexValue());
+        }
+        return expression;
+    }
+
+    private OptionalLong countLocal(PartitionRangeReadCommand command, Expression expression,
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    {
+        View view = cfs.getTracker().getView();
+        for (Memtable memtable : view.getAllMemtables())
+            if (!memtable.isClean())
+                return OptionalLong.empty();
+
+        if (view.liveSSTables().isEmpty() || Guardrails.saiSSTableIndexesPerQuery.triggersOn(view.liveSSTables().size(), null))
+            return OptionalLong.empty();
+
+        // Flush and compaction publish the table and index views separately. Match the readers by identity.
+        org.apache.cassandra.index.sai.view.View indexView = expression.context.getView();
+        if (!indexView.reference())
+            return OptionalLong.empty();
+        try
+        {
+            List<SSTableIndex> ordered = new ArrayList<>(indexView.getIndexes());
+            if (ordered.size() != view.liveSSTables().size())
+                return OptionalLong.empty();
+
+            ordered.sort(SSTABLE_INDEX_ORDER);
+            DecoratedKey last = null;
+            for (SSTableIndex index : ordered)
+            {
+                SSTableReader reader = index.getSSTable();
+                if (index.getVersion() != Version.JA || index.isEmpty() || view.getLiveSSTable(reader.getDataFile().name()) != reader
+                    || reader.openReason != SSTableReader.OpenReason.NORMAL || reader.getDataFileSliceDescriptor().exists()
+                    || reader.mayHaveTombstones() || reader.getMaxTTL() != Cell.NO_TTL
+                    || (last != null && last.compareTo(reader.first) >= 0))
+                    return OptionalLong.empty();
+                last = reader.last;
+                for (Segment segment : index.getSegments())
+                {
+                    String exact = segment.metadata.componentMetadatas.get(IndexComponentType.TERMS_DATA).attributes.get(V10OnDiskFormat.EXACT_COUNT);
+                    if (!"1".equals(exact))
+                        return OptionalLong.empty();
+                }
+            }
+
+            return OptionalLong.of(count(ordered, command, expression, consistency, requestTime));
+        }
+        finally
+        {
+            indexView.release();
+        }
+    }
+
+    private long count(List<SSTableIndex> ordered, PartitionRangeReadCommand command, Expression expression,
+                       @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    {
+        long startNanos = Clock.Global.nanoTime();
+        if (consistency != null)
+            command.setMonitoringTime(requestTime.baseTimeNanos(), false,
+                                      DatabaseDescriptor.getAggregationRpcTimeout(TimeUnit.NANOSECONDS),
+                                      DatabaseDescriptor.getSlowQueryTimeout(TimeUnit.NANOSECONDS));
+
+        ClientRangeRequestMetrics rangeMetrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace).rangeMetrics;
+        QueryContext context = new QueryContext(command);
+        SSTableIndex current = null;
+        try
+        {
+            long count = 0;
+            for (SSTableIndex index : ordered)
+            {
+                current = index;
+                context.addSstablesHit(1);
+                for (Segment segment : index.getSegments())
+                {
+                    context.addSegmentsHit(1);
+                    IndexSearcher searcher = segment.getIndexSearcher();
+                    count += expression.context.isLiteral()
+                             ? ((V10LiteralIndexSearcher) searcher).count(expression, context)
+                             : ((V10NumericIndexSearcher) searcher).count(expression, context);
+                }
+            }
+
+            context.checkpoint();
+            if (consistency != null)
+            {
+                command.complete();
+                trackSensors(command, Clock.Global.nanoTime() - startNanos);
+            }
+            queryMetrics.recordCountPushdown();
+            return count;
+        }
+        catch (Throwable t)
+        {
+            // the chunk cache wraps the failure of a read that another thread has begun
+            if (Throwables.isCausedBy(t, AbortedOperationException.class))
+            {
+                if (consistency == null)
+                    throw Throwables.throwAsUncheckedException(t);
+                rangeMetrics.timeouts.mark();
+                ReadTimeoutException timeout = new ReadTimeoutException(consistency);
+                StorageProxy.logRequestException(timeout, Collections.singleton(command));
+                throw timeout;
+            }
+            if (!Throwables.anyCauseMatches(t, c -> c instanceof IOException || c instanceof CorruptSSTableException || c instanceof FSReadError))
+                throw Throwables.throwAsUncheckedException(t);
+
+            logger.error(expression.context.logMessage("Failed to count the rows of the index of SSTable {}"), current.getSSTable().getFilename(), t);
+            JVMStabilityInspector.inspectThrowable(t);
+            if (consistency == null)
+                throw Throwables.throwAsUncheckedException(t);
+            rangeMetrics.failures.mark();
+            throw new ReadFailureException(consistency, 0, 1, false,
+                                           Collections.singletonMap(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t)));
+        }
+        finally
+        {
+            queryMetrics.record(context, command);
+            if (consistency != null)
+            {
+                long latency = Clock.Global.nanoTime() - requestTime.startedAtNanos();
+                rangeMetrics.executionTimeMetrics.addNano(latency);
+                rangeMetrics.serviceTimeMetrics.addNano(latency);
+                cfs.metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
+        }
+    }
+
+    /** Sets the sensors that a range read has. The bytes read stay 0, as they are those of the rows. */
+    private static void trackSensors(PartitionRangeReadCommand command, long executionTimeNanos)
+    {
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
+        Context tableContext = Context.from(command);
+        sensors.registerSensor(tableContext, Type.READ_BYTES);
+        sensors.registerSensor(tableContext, Type.READ_EXECUTION_TIME);
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        sensors.incrementSensor(tableContext, Type.READ_EXECUTION_TIME, executionTimeNanos);
+        CostCalculator.populateCostSensors(sensors);
+        RequestTracker.instance.set(sensors);
     }
 
     @Override

@@ -837,6 +837,8 @@ public enum CassandraRelevantProperties
     SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ga"),
 
     SAI_CUSTOM_COMPONENTS_DISCOVERY_CLASS("cassandra.sai.custom_components_discovery_class"),
+    /** Build scalar JA indexes from SSTable rows at flush and allow local COUNT(*) from their dictionaries. */
+    SAI_ENABLE_COUNT_PUSHDOWN("cassandra.sai.enable_count_pushdown", "false"),
     SAI_ENABLE_EDGES_CACHE("cassandra.sai.enable_edges_cache", "false"),
     SAI_ENABLE_GENERAL_ORDER_BY("cassandra.sai.general_order_by", "true"),
     SAI_ENABLE_JVECTOR_DELETES("cassandra.sai.enable_jvector_deletes", "true"),

@@ -97,6 +97,13 @@ public final class V10NumericIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
+    public long count(Expression expression, QueryContext context) throws IOException
+    {
+        checkTermsWidth();
+        return reader.count(encodeBound(expression.lower), expression.lower == null || expression.lower.inclusive,
+                            encodeBound(expression.upper), expression.upper == null || expression.upper.inclusive, context);
+    }
+
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
     {
         if (logger.isTraceEnabled())

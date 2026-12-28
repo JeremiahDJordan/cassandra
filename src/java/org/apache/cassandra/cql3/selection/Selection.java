@@ -431,6 +431,11 @@ public abstract class Selection
          */
         boolean isAggregate();
 
+        default boolean isCountStar()
+        {
+            return false;
+        }
+
         /**
          * Returns the number of fetched columns
          * @return the number of fetched columns
@@ -689,6 +694,13 @@ public abstract class Selection
             return new Selectors()
             {
                 private final List<Selector> selectors = factories.newInstances(options);
+
+                @Override
+                public boolean isCountStar()
+                {
+                    return !isJson && selectors.size() == 1 && selectors.get(0) instanceof AggregateFunctionSelector
+                           && ((AggregateFunctionSelector) selectors.get(0)).fun == AggregateFcts.countRowsFunction;
+                }
 
                 public void reset()
                 {

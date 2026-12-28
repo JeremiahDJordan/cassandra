@@ -609,12 +609,23 @@ public final class V10DictionaryReader implements Closeable
         return cmp > 0 || (cmp == 0 && (!lowerInclusive || !upperInclusive));
     }
 
+    /** Counts rows only when each row contributes at most one term. */
+    public long count(@Nullable byte[] lower, boolean lowerInclusive, @Nullable byte[] upper, boolean upperInclusive,
+                      QueryContext context) throws IOException
+    {
+        if (isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
+            return 0L;
+        CountCollector collector = new CountCollector();
+        collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
+        return collector.count;
+    }
+
     private void collectRange(@Nullable byte[] lower,
                               boolean lowerInclusive,
                               @Nullable byte[] upper,
                               boolean upperInclusive,
                               QueryContext context,
-                              RangeCollector collector) throws IOException
+                              RangeVisitor collector) throws IOException
     {
         try (V10RebuffererCursor cursor = new V10RebuffererCursor(termsFile);
              V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
@@ -674,8 +685,7 @@ public final class V10DictionaryReader implements Closeable
                         {
                             context.checkpoint();
                             V10BlockCodec.readSectionBOnly(cursor, curPos, meta.blocksEnd, view);
-                            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                     0, view.entryCount, collector, termsPath);
+                            collector.collectBlock(view, 0, view.entryCount, termsPath);
                             curPos = view.nextBlockStart;
                         }
                     }
@@ -719,7 +729,7 @@ public final class V10DictionaryReader implements Closeable
                                                long curPos,
                                                V10BlockCodec.BlockView view,
                                                QueryContext context,
-                                               RangeCollector collector) throws IOException
+                                               RangeVisitor collector) throws IOException
     {
         int cur = fromBlock;
         int end = toBlockExclusive;
@@ -760,8 +770,7 @@ public final class V10DictionaryReader implements Closeable
             if (!matchedPyramid)
             {
                 V10BlockCodec.readSectionBOnly(cursor, curPos, meta.blocksEnd, view);
-                V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                         0, view.entryCount, collector, termsPath);
+                collector.collectBlock(view, 0, view.entryCount, termsPath);
                 curPos = view.nextBlockStart;
                 cur++;
             }
@@ -775,7 +784,7 @@ public final class V10DictionaryReader implements Closeable
                                      @Nullable byte[] upper,
                                      boolean upperInclusive,
                                      V10BlockCodec.BlockView view,
-                                     RangeCollector collector) throws IOException
+                                     RangeVisitor collector) throws IOException
     {
         V10BlockCodec.readBlock(cursor, blockPos, meta.blocksEnd, meta.compression, view);
 
@@ -807,8 +816,7 @@ public final class V10DictionaryReader implements Closeable
         if (fromIdx >= toIdx)
             return;
 
-        V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                 fromIdx, toIdx, collector, termsPath);
+        collector.collectBlock(view, fromIdx, toIdx, termsPath);
     }
 
     /**
@@ -841,11 +849,55 @@ public final class V10DictionaryReader implements Closeable
         }
     }
 
+    private interface RangeVisitor extends V10SectionB.RowCollector
+    {
+        default void collectBlock(V10BlockCodec.BlockView view, int from, int to, String path) throws IOException
+        {
+            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                     from, to, this, path);
+        }
+    }
+
+    private static final class CountCollector implements RangeVisitor
+    {
+        private final V10SectionB.BlockCursor cursor = new V10SectionB.BlockCursor();
+        private final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+        private long count;
+
+        @Override
+        public void collectBlock(V10BlockCodec.BlockView view, int from, int to, String path) throws IOException
+        {
+            cursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, path);
+            if ((view.flags & V10BlockCodec.FLAG_ALL_SINGLETONS) != 0)
+            {
+                count += to - from;
+                return;
+            }
+            for (int i = from; i < to; i++)
+            {
+                cursor.readEntry(i, entry);
+                count += entry.docFreq();
+            }
+        }
+
+        @Override
+        public void addRowId(int rowId)
+        {
+            count++;
+        }
+
+        @Override
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        {
+            count += totalCount;
+        }
+    }
+
     /**
      * Range collector that accumulates inline rows in {@link V10RowIdSet} and external descriptors in
      * primitive arrays, freezing directly as the {@link LazyMergePostingList.Source} when a lazy merge runs.
      */
-    private static final class RangeCollector implements V10SectionB.RowCollector, LazyMergePostingList.Source
+    private static final class RangeCollector implements RangeVisitor, LazyMergePostingList.Source
     {
         private final LazyMergePostingList.Rows rows;
         private final V10RowIdSet inlineSet = new V10RowIdSet(false);

@@ -17,12 +17,17 @@
 package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.EnumSet;
 import java.util.Set;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -59,6 +64,28 @@ public class V10OnDiskFormat extends V9OnDiskFormat
                                                                                       IndexComponentType.DOC_LENGTHS);
 
     public static final V10OnDiskFormat instance = new V10OnDiskFormat();
+    public static final String EXACT_COUNT = "exact_count";
+
+    public static boolean supportsCount(IndexContext context)
+    {
+        AbstractType<?> type = context.getValidator();
+        return CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN.getBoolean()
+               && context.getDefinition().isRegular() && !context.isCollection() && !context.isAnalyzed()
+               && (TypeUtil.isUTF8OrAscii(type) || TypeUtil.isBytes(type)
+                   || (type instanceof NumberType && !TypeUtil.supportsRounding(type) && !type.isCounter()));
+    }
+
+    // CQL compares all NaNs as equal, but JA orders their bit patterns separately.
+    public static boolean hasExactOrder(AbstractType<?> type, ByteBuffer value)
+    {
+        if (!value.hasRemaining())
+            return false;
+        if (type == FloatType.instance)
+            return !Float.isNaN(value.getFloat(value.position()));
+        if (type == DoubleType.instance)
+            return !Double.isNaN(value.getDouble(value.position()));
+        return true;
+    }
 
     protected V10OnDiskFormat()
     {

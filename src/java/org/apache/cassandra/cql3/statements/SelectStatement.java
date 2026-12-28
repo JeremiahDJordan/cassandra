@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
@@ -134,6 +135,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -614,6 +616,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         QueryPager pager = getPager(query, options);
         return execute(state,
+                       query,
                        Pager.forDistributedQuery(pager, cl, state.getClientState()),
                        options,
                        selectors,
@@ -993,6 +996,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     }
 
     private ResultMessage.Rows execute(QueryState state,
+                                       ReadQuery query,
                                        Pager pager,
                                        QueryOptions options,
                                        Selectors selectors,
@@ -1027,6 +1031,25 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkFalse(pageSize.isDefined() && needsPostQueryOrdering(),
                   "Cannot page queries with both ORDER BY and a IN restriction on the partition key;"
                   + " you must either remove the ORDER BY or the IN and sort client side, or disable paging for this query");
+
+        if (aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selectors.isCountStar()
+            && userOffset == NO_OFFSET && userLimit == NO_LIMIT && !parameters.isDistinct
+            && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
+            && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
+            && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
+        {
+            StorageAttachedIndexQueryPlan plan = (StorageAttachedIndexQueryPlan) query.indexQueryPlan();
+            ConsistencyLevel consistency = pager instanceof Pager.InternalPager ? null : options.getConsistency();
+            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, consistency, requestTime);
+            if (count.isPresent())
+            {
+                ResultSet result = new ResultSet(getResultMetadata().copy());
+                result.addRow(Collections.singletonList(ByteBufferUtil.bytes(count.getAsLong())));
+                ResultMessage.Rows msg = new ResultMessage.Rows(result);
+                addSensors(msg, options);
+                return msg;
+            }
+        }
 
         // If the query has an offset we silently ignore user-facing paging and return all the rows specified by the
         // limit/offset constraints in one go, since regular key-based paging is not supported when using limit/offest
@@ -1140,6 +1163,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             QueryPager pager = getPager(query, options);
 
             return execute(state,
+                           query,
                            Pager.forInternalQuery(pager, executionController),
                            options,
                            selectors,
