@@ -533,6 +533,15 @@ Upgrading
       its tables stayed empty until a repair. A 4.0 node doesn't get the schema from nodes of another major version, so
       during an upgrade to 5.0 or a rollback a new 4.0 node needs another 4.0 node that is up, and can need one of these
       properties to skip the 5.0 nodes. If no 4.0 node is up, bootstrap or replace with a 5.0 node.
+    - GEO_DISTANCE queries miss fewer matching rows: with a large radius away from the equator, with a radius of about
+      15 to 100 m for rows close to the radius, with a radius that is small compared with the area of the points of an
+      sstable, and in dense areas after a compaction or an index build. For the dense areas, an existing
+      storage-attached index on a two-dimensional vector column with the euclidean similarity function has to be written
+      again. Once every node runs this release, run nodetool rebuild_index on one node at a time, or wait until the
+      sstables are compacted. Compactions and builds of such an index keep the coordinates of an index segment in
+      memory, about 45 bytes for each distinct vector. Queries with a small radius read about three times as many graph
+      nodes from the index file, and queries whose search area contains a pole read more of the index. Queries that
+      also order by ANN can return better-ranked rows.
 
 4.0.20
 ======
