@@ -27,6 +27,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -260,6 +261,69 @@ public class StorageServiceTest extends TestBaseImpl
         catch (IllegalArgumentException e)
         {
             assertEquals("Cannot set source data center to be local data center, when excludeLocalDataCenter flag is set", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testSetConcurrencyOfBothSizes()
+    {
+        Stage stage = Stage.INTERNAL_RESPONSE;
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            StorageService.instance.setConcurrency(stage.jmxName, max + 2, max + 3);
+            assertEquals(max + 2, stage.getCorePoolSize());
+            assertEquals(max + 3, stage.getMaximumPoolSize());
+
+            StorageService.instance.setConcurrency(stage.jmxName, max, max + 1);
+            assertEquals(max, stage.getCorePoolSize());
+            assertEquals(max + 1, stage.getMaximumPoolSize());
+        }
+        finally
+        {
+            stage.setCorePoolSize(core);
+            stage.setMaximumPoolSize(max);
+        }
+    }
+
+    @Test
+    public void testRefusedSetConcurrencyChangesNothing()
+    {
+        Stage stage = Stage.INTERNAL_RESPONSE;
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            stage.setMaximumPoolSize(max + 2);
+            assertSetConcurrencyRefused(stage, 0, 0);
+            assertSetConcurrencyRefused(stage, max + 2, max + 1);
+        }
+        finally
+        {
+            stage.setCorePoolSize(core);
+            stage.setMaximumPoolSize(max);
+        }
+
+        // the core size of these stages is fixed
+        int mutationMax = Stage.MUTATION.getMaximumPoolSize();
+        assertSetConcurrencyRefused(Stage.MUTATION, mutationMax + 1, mutationMax + 2);
+        assertSetConcurrencyRefused(Stage.GOSSIP, 0, 1);
+    }
+
+    private static void assertSetConcurrencyRefused(Stage stage, int newCore, int newMax)
+    {
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            StorageService.instance.setConcurrency(stage.jmxName, newCore, newMax);
+            fail("Expected " + stage.jmxName + " to refuse " + newCore + ' ' + newMax);
+        }
+        catch (IllegalArgumentException | UnsupportedOperationException e)
+        {
+            assertEquals(core, stage.getCorePoolSize());
+            assertEquals(max, stage.getMaximumPoolSize());
         }
     }
 
