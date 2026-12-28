@@ -40,10 +40,13 @@ import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.Uninterruptibles;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
@@ -54,18 +57,27 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.sequences.InProgressSequences;
+import org.apache.cassandra.tcm.sequences.SequenceState;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_REPLACE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SKIP_SCHEMA_CHECK;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_ACCORD_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_QUARANTINE_DELAY;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.addInstance;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertInRing;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertRingIs;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingHealthy;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.getCurrentEpoch;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getTokenMetadataTokens;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.replaceHostAndStart;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.startHostReplacement;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.updateAddress;
+import static org.apache.cassandra.tcm.Transformation.Kind.START_REPLACE;
 import static org.junit.Assert.fail;
 
 public class HostReplacementTest extends TestBaseImpl
@@ -130,6 +142,118 @@ public class HostReplacementTest extends TestBaseImpl
             validateGossipStatusNormal(replacingNode, replacingNodeAddress);
             validatePeersTables(seed, replacingNode, even);
         }
+    }
+
+    @Test
+    public void replaceDownedHostInAnotherRack() throws IOException
+    {
+        try (Cluster cluster = threeRackCluster())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(3);
+            setupCluster(cluster);
+            stopUnchecked(nodeToRemove);
+
+            IInvokableInstance replacement = addInstance(cluster, cluster.get(2).config(), c -> c.set("auto_bootstrap", true));
+            long epoch = getCurrentEpoch(seed).getEpoch();
+            Assertions.assertThatThrownBy(() -> startHostReplacement(nodeToRemove, replacement))
+                      .hasMessageContaining("Cannot replace " + nodeToRemove.config().broadcastAddress())
+                      .hasMessageContaining("in datacenter datacenter1 and rack rack3 with a node in datacenter datacenter1 and rack rack2")
+                      .hasMessageContaining("-Dcassandra.allow_unsafe_replace=true");
+
+            Assertions.assertThat(getCurrentEpoch(seed).getEpoch()).isEqualTo(epoch);
+            assertRows(seed.executeInternal("SELECT state FROM system_views.peers WHERE peer = ?",
+                                            nodeToRemove.config().broadcastAddress().getAddress()),
+                       row(NodeState.JOINED.toString()));
+
+            stopUnchecked(replacement);
+            IInstanceConfig config = replacement.config();
+            config.networkTopology().put(config.broadcastAddress(),
+                                         NetworkTopology.dcAndRack(config.localDatacenter(), nodeToRemove.config().localRack()));
+            startHostReplacement(nodeToRemove, replacement);
+            awaitRingJoin(seed, replacement);
+            assertRingIs(seed, seed, cluster.get(2), replacement);
+        }
+    }
+
+    @Test
+    public void replaceDownedHostInAnotherRackWithUnsafeReplace() throws IOException
+    {
+        try (Cluster cluster = threeRackCluster())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(3);
+            setupCluster(cluster);
+            Object[][] expected = seed.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl");
+            stopUnchecked(nodeToRemove);
+
+            IInvokableInstance replacement = addInstance(cluster, cluster.get(2).config(), c -> c.set("auto_bootstrap", true));
+            startHostReplacement(nodeToRemove, replacement, (inst, props) -> props.set(ALLOW_UNSAFE_REPLACE, true));
+            Assertions.assertThat(replacement.logs().grep("WARN.*Replacement fails if other nodes have to take over ranges").getResult()).isNotEmpty();
+            awaitRingJoin(seed, replacement);
+            assertRingIs(seed, seed, cluster.get(2), replacement);
+            assertRows(replacement.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl"), expected);
+        }
+    }
+
+    @Test
+    public void replaceDownedHostAtSameAddressWithAnotherRackConfigured() throws IOException
+    {
+        try (WithProperties properties = new WithProperties().set(DTEST_ACCORD_ENABLED, false);
+             Cluster cluster = threeRackCluster())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(3);
+            setupCluster(cluster);
+            InetAddress address = nodeToRemove.config().broadcastAddress().getAddress();
+            String query = "SELECT host_id, rack FROM system_views.peers WHERE peer = ?";
+            Object[][] previous = seed.executeInternal(query, address);
+            Object[][] expected = seed.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl");
+            stopUnchecked(nodeToRemove);
+
+            IInvokableInstance replacement = addInstance(cluster, cluster.get(2).config(), c -> c.set("auto_bootstrap", true));
+            updateAddress(replacement, address.getHostAddress());
+            startHostReplacement(nodeToRemove, replacement);
+            awaitRingJoin(seed, replacement);
+            assertRows(replacement.executeInternal(query, address), previous);
+            assertRows(replacement.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl"), expected);
+        }
+    }
+
+    @Test
+    public void resumeReplacementInAnotherRackWithoutUnsafeReplace() throws IOException
+    {
+        try (Cluster cluster = threeRackCluster())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(3);
+            setupCluster(cluster);
+            Object[][] expected = seed.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl");
+            stopUnchecked(nodeToRemove);
+
+            IInvokableInstance replacement = addInstance(cluster, cluster.get(2).config(), c -> c.set("auto_bootstrap", true));
+            replacement.runOnInstance(() -> InProgressSequences.replaceListener((sequence, state) ->
+                sequence.nextStep() == START_REPLACE ? SequenceState.halted() : state));
+            startHostReplacement(nodeToRemove, replacement, (inst, props) -> props.set(ALLOW_UNSAFE_REPLACE, true));
+            Assertions.assertThat(replacement.callOnInstance(() -> ClusterMetadata.current().myNodeState().name()))
+                      .isEqualTo(NodeState.BOOT_REPLACING.name());
+            stopUnchecked(replacement);
+
+            startHostReplacement(nodeToRemove, replacement);
+            awaitRingJoin(seed, replacement);
+            assertRingIs(seed, seed, cluster.get(2), replacement);
+            assertRows(replacement.executeInternal("SELECT * FROM " + KEYSPACE + ".tbl"), expected);
+        }
+    }
+
+    private static Cluster threeRackCluster() throws IOException
+    {
+        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(3);
+        return Cluster.build().withRacks(1, 3, 1)
+                      .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
+                                        .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                      .withTokenSupplier(node -> even.token(node == 4 ? 3 : node))
+                      .start();
     }
 
     /**

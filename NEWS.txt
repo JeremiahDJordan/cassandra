@@ -234,6 +234,12 @@ Upgrading
       position. After a power failure it can also be one that the node had finished and answered. A node that always
       runs with ALLOW_UNSAFE_STARTUP then goes on with this warning only. To fail such a start as before, set
       accord.journal.crc_failure_on_rebuild_policy to FAIL. The default is IGNORE_CRC_ZERO_RECORDS now.
+    - To start a replacement at a different address with cassandra.replace_address or cassandra.replace_address_first_boot,
+      use a node in the same datacenter and rack as the old node. Replacement fails if other nodes have to take over
+      ranges. If startup is refused, correct the configuration and restart, or remove the old node and bootstrap the new
+      one. Use -Dcassandra.allow_unsafe_replace=true to override the check only if no other node gains ranges.
+      The property also allows a replacement without bootstrap, so make sure that the new node isn't one of its
+      seeds and that auto_bootstrap isn't false. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
