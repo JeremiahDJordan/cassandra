@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.utils.Pair;
 
@@ -39,6 +40,7 @@ public class DocBm25Stats
     private long totalTermCount;
     private double avgDocLength;
     private boolean hasOldFormatIndex;
+    private final Map<Memtable, Double> avgDocLengths = new HashMap<>();
 
     public long getDocCount()
     {
@@ -64,6 +66,23 @@ public class DocBm25Stats
     public void setHasOldFormatIndex()
     {
         this.hasOldFormatIndex = true;
+    }
+
+    /**
+     * Keeps the average length of the documents of a memtable that have all query terms, if {@link #hasOldFormatIndex()}.
+     */
+    public void setAvgDocLength(Memtable memtable, double avgDocLength)
+    {
+        avgDocLengths.put(memtable, avgDocLength);
+    }
+
+    /**
+     * @return the average length that the search of the memtable has used for its scores, or the length of the
+     * document itself if the search found no other one there
+     */
+    public double getAvgDocLength(Memtable memtable, int docLength)
+    {
+        return hasOldFormatIndex ? avgDocLengths.getOrDefault(memtable, (double) docLength) : avgDocLength;
     }
 
     public void add(long docCount, long totalTermCount, List<Pair<ByteBuffer, Expression>> termAndExpressions, DocumentFrequencyEstimator estimator)
