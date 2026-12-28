@@ -223,6 +223,10 @@ K_JSON:        J S O N;
 K_DEFAULT:     D E F A U L T;
 K_UNSET:       U N S E T;
 K_LIKE:        L I K E;
+K_BETWEEN:     B E T W E E N;
+K_REGEX:       R E G E X;
+K_RLIKE:       R L I K E;
+K_FUZZY:       F U Z Z Y;
 K_ESCAPE:      E S C A P E;
 
 K_MASKED:      M A S K E D;
@@ -349,6 +353,10 @@ fragment DURATION_UNIT
 
 INTEGER
     : '-'? DIGIT+
+    ;
+
+TILDE
+    : '~'
     ;
 
 QMARK

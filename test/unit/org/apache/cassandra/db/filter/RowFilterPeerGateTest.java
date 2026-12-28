@@ -124,6 +124,37 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     @Test
+    public void testRegexAndFuzzyPeers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 'the')");
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        EndpointMessagingVersions versions = MessagingService.instance().versions;
+        addToRing(peer);
+        try
+        {
+            for (String query : new String[]{ "SELECT k FROM %s WHERE v REGEX 'th.' ALLOW FILTERING",
+                                              "SELECT k FROM %s WHERE v FUZZY 'teh'~1 ALLOW FILTERING",
+                                              "SELECT k FROM %s WHERE v = 'x' OR v FUZZY 'teh' ALLOW FILTERING" })
+            {
+                versions.set(peer, MessagingService.VERSION_DS_23);
+                assertRows(execute(query), row(1));
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    versions.set(peer, version);
+                    assertThatThrownBy(() -> execute(query)).isInstanceOf(InvalidRequestException.class)
+                                                            .hasMessageContaining("DS 23");
+                }
+            }
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            versions.reset(peer);
+        }
+    }
+
+    @Test
     public void testPeers() throws Throwable
     {
         // with gossip enabled, the failure detector logs an error when asked about an endpoint gossip doesn't know

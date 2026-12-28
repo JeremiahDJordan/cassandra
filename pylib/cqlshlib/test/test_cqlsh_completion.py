@@ -379,7 +379,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonel",
                             immediate='ykey ')
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey ",
-                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '['])
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 ",
                             choices=['AND', 'IF', ';'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 AND ",
@@ -462,7 +462,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             choices=['a', 'b', 'TOKEN('])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE a ',
-                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>'])
+                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>', 'BETWEEN'])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE TOKEN(',
                             immediate='a ')
@@ -1078,6 +1078,12 @@ class TestCqlshCompletion(CqlshCompletionCase):
 
     def test_complete_in_tracing(self):
         self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON', 'FULL', 'COMPACT'])
+
+    def test_complete_in_select_patterns(self):
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey ',
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN', 'REGEX', 'RLIKE', 'FUZZY'])
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey BETWEEN 1 ', immediate='AND ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol FUZZY 'abc'~1 LI", immediate='MIT ')
 
     def test_complete_in_select_limit_clause(self):
         self.trycompletions('SELECT * FROM system.peers LI', immediate='MIT ')

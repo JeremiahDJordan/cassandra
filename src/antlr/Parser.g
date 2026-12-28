@@ -1825,6 +1825,14 @@ relationType returns [Operator op]
 
 relation[WhereClause.Builder clauses]
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
+    | name=cident K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.add(SingleColumnRelation.createBetweenStart(name, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new SingleColumnRelation(name, Operator.LTE, hi));
+        }
+    | name=cident (K_REGEX | K_RLIKE) t=term { $clauses.add(new SingleColumnRelation(name, Operator.REGEX, t)); }
+    | name=cident K_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(SingleColumnRelation.createFuzzyRelation(name, t, edits)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
@@ -2004,12 +2012,20 @@ vector_type returns [CQL3Type.Raw vt]
 
 username
     : IDENT
+    | K_BETWEEN
+    | K_REGEX
+    | K_RLIKE
+    | K_FUZZY
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
+    | K_BETWEEN
+    | K_REGEX
+    | K_RLIKE
+    | K_FUZZY
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
@@ -2038,7 +2054,8 @@ unreserved_function_keyword returns [String str]
     ;
 
 basic_unreserved_keyword returns [String str]
-    : k=( K_KEYS
+    : p=(K_BETWEEN | K_REGEX | K_RLIKE | K_FUZZY) { $str = $p.text.toLowerCase(java.util.Locale.ROOT); }
+    | k=( K_KEYS
         | K_AS
         | K_CLUSTER
         | K_CLUSTERING

@@ -566,6 +566,19 @@ public interface Index
     }
 
     /**
+     * Returns the {@link Analyzer} for a query with the given operator, if any. An index overrides this if it analyzes
+     * the queried values of some operators differently.
+     *
+     * @param operator the operator of the query
+     * @param queriedValue the value of the query, as stored in its {@link RowFilter}
+     * @return the transforming column value analyzer for the index, if any
+     */
+    default Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        return getAnalyzer(queriedValue);
+    }
+
+    /**
      * Class representing a transformation of the indexed values done by the index.
      * </p>
      * This is used by the CQL operators when a filtering expression supported by an index is evaluated outside the

@@ -28,6 +28,7 @@ import org.apache.cassandra.serializers.ListSerializer;
 
 import org.apache.cassandra.db.marshal.*;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 public enum Operator
 {
@@ -496,7 +497,39 @@ public enum Operator
         {
             throw new UnsupportedOperationException();
         }
+    },
+    REGEX(126)
+    {
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
+        }
+    },
+    FUZZY(127)
+    {
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            if (rightTokens.isEmpty())
+                return false;
+
+            CompiledAutomaton automaton = LikePatterns.forPatternOperator(this, rightTokens.get(0), null);
+            for (ByteBuffer token : leftTokens)
+            {
+                if (LikePatterns.accepts(automaton, token))
+                    return true;
+            }
+            return false;
+        }
     };
+
     /**
      * The binary representation of this <code>Enum</code> value.
      */
@@ -608,6 +641,11 @@ public enum Operator
     public boolean isAnyContains()
     {
         return this == CONTAINS || this == CONTAINS_KEY || this == NOT_CONTAINS || this == NOT_CONTAINS_KEY;
+    }
+
+    public boolean prefersUnanalyzedIndex()
+    {
+        return isAnyContains() || this == FUZZY;
     }
 
     /**

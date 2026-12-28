@@ -61,6 +61,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
@@ -1691,11 +1692,19 @@ public class StorageAttachedIndex implements Index
     @Override
     public Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
     {
+        return getAnalyzer(Operator.ANALYZER_MATCHES, queriedValue);
+    }
+
+    @Override
+    public Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
         if (!indexContext.isAnalyzed())
             return Optional.empty();
 
         // memoize the analyzed queried value, so we don't have to re-analyze it for every evaluated column value
-        List<ByteBuffer> queriedTokens = analyze(indexContext.getQueryAnalyzerFactory(), queriedValue);
+        List<ByteBuffer> queriedTokens = operator == Operator.FUZZY
+                                        ? Collections.singletonList(normalizeFuzzyTerm(queriedValue))
+                                        : analyze(indexContext.getQueryAnalyzerFactory(), queriedValue);
 
         return Optional.of(new Analyzer() {
             @Override
@@ -1710,6 +1719,25 @@ public class StorageAttachedIndex implements Index
                 return queriedTokens;
             }
         });
+    }
+
+    private ByteBuffer normalizeFuzzyTerm(ByteBuffer value)
+    {
+        AbstractAnalyzer analyzer = indexContext.getQueryAnalyzerFactory().create();
+        ByteBuffer term = null;
+        try
+        {
+            analyzer.reset(LikePatterns.fuzzyTerm(value));
+            if (analyzer.hasNext())
+                term = analyzer.nextNormalized();
+            if (term == null || analyzer.hasNext())
+                throw new InvalidRequestException("FUZZY requires a single analyzed term");
+        }
+        finally
+        {
+            analyzer.end();
+        }
+        return LikePatterns.fuzzyValue(term, LikePatterns.maxEdits(value), indexContext.getColumnName());
     }
 
     private static List<ByteBuffer> analyze(AbstractAnalyzer.AnalyzerFactory factory, ByteBuffer value)

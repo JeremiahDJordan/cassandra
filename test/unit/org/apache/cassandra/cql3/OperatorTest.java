@@ -111,7 +111,7 @@ public class OperatorTest
         // test that all other operators don't support the analyzer
         for (Operator operator : Operator.values())
         {
-            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES)
+            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.FUZZY)
                 continue;
 
             try

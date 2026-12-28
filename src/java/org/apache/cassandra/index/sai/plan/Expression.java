@@ -114,6 +114,8 @@ public class Expression
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
+                case REGEX:
+                case FUZZY:
                     return AUTOMATON;
 
                 case ANALYZER_MATCHES:
@@ -171,9 +173,8 @@ public class Expression
     public Bound lower, upper;
 
     /**
-     * For {@link Op#AUTOMATON} expressions, the pattern operator ({@link Operator#LIKE_SUFFIX},
-     * {@link Operator#LIKE_CONTAINS} or {@link Operator#LIKE_MATCHES} with wildcards) the pattern in {@link #lower}
-     * came from; it defines the pattern syntax. {@code null} for all other operations.
+     * For {@link Op#AUTOMATON} expressions, the operator that defines the pattern syntax in {@link #lower}.
+     * {@code null} for all other operations.
      */
     private Operator patternOperator;
 
@@ -329,6 +330,8 @@ public class Expression
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
+            case REGEX:
+            case FUZZY:
             case ANALYZER_MATCHES:
             case EQ:
             case CONTAINS:
@@ -737,9 +740,9 @@ public class Expression
                         // pattern matching over the (possibly normalized) term: a suffix or contains literal by its
                         // bytes, as its automaton may not compile (see StorageAttachedIndexQueryPlan#validatePatterns),
                         // any other pattern with the automaton of the index searchers
-                        isMatch = patternOperator == Operator.LIKE_MATCHES
-                                  ? LikePatterns.accepts(getAutomaton(), term)
-                                  : patternOperator.isSatisfiedBy(validator, term, requestedValue);
+                        isMatch = patternOperator == Operator.LIKE_SUFFIX || patternOperator == Operator.LIKE_CONTAINS
+                                  ? patternOperator.isSatisfiedBy(validator, term, requestedValue)
+                                  : LikePatterns.accepts(getAutomaton(), term);
                         break;
                 }
 

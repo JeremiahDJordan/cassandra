@@ -1,14 +1,18 @@
 * Numerics (`tinyint`, `smallint`, `int`, `bigint`, `varint`, `float`, `double`, `decimal`), `date`, `time`,
 `timestamp`, `timeuuid` and `inet`: `=`, `!=`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`
 * Strings (`text`, `varchar`, `ascii`): `=`, `IN`, and, without an analyzer, `!=`, `NOT IN`, `<`, `>`, `<=`, `>=`
-in the order of their bytes, and `LIKE` with the `%` and `_` wildcards (for example `LIKE 'ab%'`, `LIKE '%bc'` or
-`LIKE '%b%'`)
+in the order of their bytes, `LIKE` with the `%` and `_` wildcards (for example `LIKE 'ab%'`, `LIKE '%bc'` or
+`LIKE '%b%'`), and `REGEX` or `RLIKE` with a regular expression that matches the whole value (for example
+`REGEX 'item-[0-9]+'`)
+* Strings, with or without an analyzer: `FUZZY`, which matches the terms within 0, 1 or 2 edits (2 by default) of the
+given one (for example `FUZZY 'teh'~1`)
 * Strings with the `case_sensitive`, `normalize`, `ascii` or `index_analyzer` options: also `:`, which matches any
 term the analyzer makes of a value, and `ORDER BY ... BM25 OF`
 * `boolean` and `uuid`: `=`, `!=`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`
 * `blob`: `=`, `IN`
 * Frozen collections indexed with `FULL`: `=`
 * Frozen tuples and user-defined types: `=`, `!=`, `IN`, `NOT IN`
+* Every type above with `>=` and `<=`: `BETWEEN ... AND ...`, which includes both bounds
 * Lists and sets: `CONTAINS`, `NOT CONTAINS`
 * Maps: `CONTAINS KEY`, `NOT CONTAINS KEY` (`KEYS` index), `CONTAINS`, `NOT CONTAINS` (`VALUES` index), and
 `map[key] = value`, `!=`, `<`, `>`, `<=`, `>=` (`ENTRIES` index)

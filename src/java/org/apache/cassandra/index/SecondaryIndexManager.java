@@ -1941,13 +1941,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
     {
-        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     @Override
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
     {
-        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     public boolean isSaiIndexed(RowFilter.Expression expression, IndexHints hints)
@@ -1959,7 +1959,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         return hints.getBestIndexFor(indexes.values(),
                                      i -> i.supportsExpression(expression) && indexType.isInstance(i),
-                                     expression.isAnyContains())
+                                     expression.operator().prefersUnanalyzedIndex())
                          .map(indexType::cast);
     }
 

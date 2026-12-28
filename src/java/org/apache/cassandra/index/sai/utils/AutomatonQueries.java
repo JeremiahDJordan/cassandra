@@ -24,7 +24,7 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 
 /**
- * Helpers for intersecting the Lucene {@link CompiledAutomaton}s of the CQL {@code LIKE} patterns (compiled by
+ * Helpers for intersecting the Lucene {@link CompiledAutomaton}s of the CQL patterns (compiled by
  * {@link LikePatterns}) with the SAI terms dictionaries (see {@code TermsReader#intersect} and
  * {@code TrieMemoryIndex#automatonMatch}).
  * <p>
@@ -35,7 +35,8 @@ import org.apache.lucene.util.automaton.Operations;
  * <p>
  * The CQL surface riding this engine consists of the non-prefix {@code LIKE} variants
  * ({@link org.apache.cassandra.cql3.Operator#LIKE_SUFFIX}, {@link org.apache.cassandra.cql3.Operator#LIKE_CONTAINS},
- * {@link org.apache.cassandra.cql3.Operator#LIKE_MATCHES}); see {@link LikePatterns#forPatternOperator}.
+ * {@link org.apache.cassandra.cql3.Operator#LIKE_MATCHES}), {@link org.apache.cassandra.cql3.Operator#REGEX} and
+ * {@link org.apache.cassandra.cql3.Operator#FUZZY}; see {@link LikePatterns#forPatternOperator}.
  * ({@code LIKE '<term>%'} keeps its dedicated bounded range scan.) The intersections scan the terms starting with
  * the common prefix of the automaton ({@link #commonPrefixBytes}), filtered by the automaton.
  */

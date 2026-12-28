@@ -45,6 +45,7 @@ import org.apache.cassandra.db.MultiClusteringBuilder;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
@@ -1050,14 +1051,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final Operator operator;
         private final Term value;
         @Nullable
-        private final Term escape;
+        private final Term modifier;
 
-        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term escape)
+        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term modifier)
         {
             super(columnDef);
             this.operator = operator;
             this.value = value;
-            this.escape = escape;
+            this.modifier = modifier;
         }
 
         /**
@@ -1075,8 +1076,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public void addFunctionsTo(List<Function> functions)
         {
             value.addFunctionsTo(functions);
-            if (escape != null)
-                escape.addFunctionsTo(functions);
+            if (modifier != null)
+                modifier.addFunctionsTo(functions);
         }
 
         @Override
@@ -1106,7 +1107,19 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             ByteBuffer pattern = value.bindAndGet(options);
             if (pattern == null || pattern == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                throw invalidRequest("Invalid null or unset value for LIKE on column %s", columnDef.name);
+                throw invalidRequest("Invalid null or unset value for %s on column %s", operator, columnDef.name);
+
+            if (operator == Operator.REGEX || operator == Operator.FUZZY)
+            {
+                if (operator == Operator.FUZZY)
+                    pattern = LikePatterns.fuzzyValue(pattern, bindMaxEdits(options), columnDef.name);
+
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
+                if (expression.analyzer() != null)
+                    pattern = expression.analyzer().queriedTokens().get(0);
+                LikePatterns.forPatternOperator(operator, pattern, columnDef.name);
+                return;
+            }
 
             Pair<Operator, ByteBuffer> operation = makeSpecific(pattern, bindEscape(options));
 
@@ -1156,16 +1169,27 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 throw invalidRequest(LIKE_UNSUPPORTED_BY_NODES_MESSAGE, columnDef.name, unsupported);
         }
 
+        private int bindMaxEdits(QueryOptions options)
+        {
+            if (modifier == null)
+                return LikePatterns.MAX_EDITS;
+
+            ByteBuffer bound = modifier.bindAndGet(options);
+            if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER || !bound.hasRemaining())
+                throw invalidRequest("Invalid null, empty or unset edit limit for FUZZY on column %s", columnDef.name);
+            return Int32Type.instance.compose(bound);
+        }
+
         /**
          * Returns the UTF-8 bytes of the bound escape character, {@code null} if there is no {@code ESCAPE} clause.
          */
         @Nullable
         private ByteBuffer bindEscape(QueryOptions options)
         {
-            if (escape == null)
+            if (modifier == null)
                 return null;
 
-            ByteBuffer bound = escape.bindAndGet(options);
+            ByteBuffer bound = modifier.bindAndGet(options);
             if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER)
                 throw invalidRequest("Invalid null or unset ESCAPE for LIKE on column %s", columnDef.name);
             String escapeChar = UTF8Type.instance.compose(bound);

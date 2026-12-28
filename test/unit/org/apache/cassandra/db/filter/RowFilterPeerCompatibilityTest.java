@@ -86,6 +86,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         Map<String, String> queries = new LinkedHashMap<>();
         queries.put("SELECT * FROM %s WHERE n = 1", null);
         queries.put("SELECT * FROM %s WHERE n > 1 AND n <= 5", null);
+        queries.put("SELECT * FROM %s WHERE n BETWEEN 1 AND 5", null);
+        queries.put("SELECT * FROM %s WHERE t REGEX 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b FUZZY 'abc'~1", "The FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n IN (1, 2)", null);
         queries.put("SELECT * FROM %s WHERE n NOT IN (1, 2)", null); // sent as != expressions
         queries.put("SELECT * FROM %s WHERE n != 1", null);
@@ -252,6 +255,36 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             }
         }
         assertThat(failures).isEmpty();
+    }
+
+    @Test
+    public void testRegexAndFuzzyVersions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t text, a text)");
+        createIndex("CREATE INDEX ON %s(t) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(a) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (String query : new String[]{ "SELECT * FROM %s WHERE t RLIKE 'ab.*'",
+                                          "SELECT * FROM %s WHERE t FUZZY 'abc'~0",
+                                          "SELECT * FROM %s WHERE a FUZZY 'ABC'~1",
+                                          "SELECT * FROM %s WHERE t REGEX 'a' OR a FUZZY 'xyz'" })
+        {
+            RowFilter filter = rowFilter(query);
+            assertReadRequestSize(query, MessagingService.VERSION_DS_23);
+            byte[] bytes = serialize(filter, MessagingService.VERSION_DS_23);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter copy = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23, currentTableMetadata(),
+                                                                  filter.needsReconciliation());
+                assertThat(copy.toString()).as(query).isEqualTo(filter.toString());
+            }
+            for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                RowFilter.serializer.serializedSize(filter, version);
+                assertThatThrownBy(() -> serialize(filter, version)).as(query)
+                                                                   .isInstanceOf(IncompatibleMessagingVersionException.class)
+                                                                   .hasMessageContaining("DS 23");
+            }
+        }
     }
 
     /**

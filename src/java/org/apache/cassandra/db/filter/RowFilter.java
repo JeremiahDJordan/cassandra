@@ -245,9 +245,9 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing.
+     * gate, and REGEX and FUZZY need {@link MessagingService#supportsRegexAndFuzzy}. At NODE_LOCAL only
+     * this node's own version counts; otherwise this doesn't know whether the query is sent to other nodes, so queries
+     * that only run locally are rejected too. A filter that matches no row is accepted, as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -261,8 +261,21 @@ public class RowFilter
 
         // going through the filter is cheaper than checking the peers
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
-        if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
+        if (feature == null)
+            return;
+        if (mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        for (Expression expression : expressions())
+        {
+            Operator operator = expression.operator();
+            if (operator == Operator.REGEX || operator == Operator.FUZZY)
+            {
+                if (!DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsRegexAndFuzzy).isEmpty())
+                    throw new InvalidRequestException(operator + " requires messaging version DS 23");
+                break;
+            }
+        }
     }
 
     /**
@@ -2441,7 +2454,7 @@ public class RowFilter
             }
             catch (InvalidPatternException e)
             {
-                // a LIKE pattern that can't be compiled; the operator evaluating it doesn't know the column
+                // a pattern that can't be compiled; the operator evaluating it doesn't know the column
                 throw e.withColumn(column.name);
             }
         }
@@ -2596,10 +2609,11 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
-             * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
-             * The read then fails for that replica, right away.
+             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, LIKE
+             * for nodes below DS 22, which may evaluate it with other semantics, and REGEX and FUZZY for nodes that
+             * don't support them. The coordinator normally rejects such queries first (see {@link
+             * RowFilter#validateForPeers}), but it may not know the version of a node yet. The read then fails for that
+             * replica, right away.
              * <p>
              * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
              * handles a failed serialization by computing the size of the message again, which must not fail too.
@@ -2612,6 +2626,11 @@ public class RowFilter
                     String feature = dataStaxOnlyFeature(expression, !DseCompat.isPre40Layout(version));
                     if (feature != null)
                         throw incompatibleVersion(version, feature);
+                }
+                else if ((expression.operator == Operator.REGEX || expression.operator == Operator.FUZZY)
+                         && !MessagingService.supportsRegexAndFuzzy(version))
+                {
+                    throw serializationRefused(version, expression.operator + " requires messaging version DS 23");
                 }
                 else if (expression.operator.isLike()
                          && !MessagingService.isDataStax22OrLater(version)
@@ -2860,6 +2879,8 @@ public class RowFilter
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
+                case REGEX:
+                case FUZZY:
                 case ANALYZER_MATCHES:
                 case ANN:
                 case BM25:
@@ -2995,6 +3016,12 @@ public class RowFilter
                     return String.format("ORDER BY %s %s", column.name.toCQLString(), operator);
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
+                case FUZZY:
+                    if (redaction.shouldRedact())
+                        return String.format("%s FUZZY ?", column.name.toCQLString());
+                    return String.format("%s FUZZY %s~%d", column.name.toCQLString(),
+                                         truncateValue(type.toCQLString(LikePatterns.fuzzyTerm(value), redaction)),
+                                         LikePatterns.maxEdits(value));
                 case LIKE_PREFIX:
                     return likeToCQLString("'%s%%'", type, redaction, true);
                 case LIKE_SUFFIX:
