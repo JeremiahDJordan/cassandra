@@ -441,7 +441,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
             return super.newIndexSearcher(sstableContext, indexContext, indexFiles, segmentMetadata);
         if (indexContext.isLiteral())
             return new V10LiteralIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
-        return new V10NumericIndexSearcher(sstableContext.primaryKeyMapFactory(), indexFiles, segmentMetadata, indexContext);
+        return new V10NumericIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
     }
 
     @Override

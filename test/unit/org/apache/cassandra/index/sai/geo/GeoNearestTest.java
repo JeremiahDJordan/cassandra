@@ -72,11 +72,12 @@ public class GeoNearestTest extends SAITester
         DatabaseDescriptor.setSAISegmentWriteBufferSpace(savedSegmentWriteBufferSpace);
     }
 
-    private void createGeoIndex()
+    private String createGeoIndex()
     {
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-        createIndex(CREATE_INDEX);
+        String index = createIndex(CREATE_INDEX);
         DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        return index;
     }
 
     @Test
@@ -224,6 +225,25 @@ public class GeoNearestTest extends SAITester
         }
     }
 
+    @Test
+    public void testPlannedWithFilter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType', v int, w int)");
+        disableCompaction();
+        String geo = createGeoIndex();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        String w = createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex'");
+        Random random = new Random(8);
+        for (int i = 0; i < 5000; i++)
+            execute("INSERT INTO %s (k, loc, v, w) VALUES (?, ?, ?, ?)", i, GeoUtils.toPoint(4 + random.nextDouble(), 52 + random.nextDouble()), i % 2, i % 50);
+        flush();
+
+        // few rows are skipped to find the nearest ones, or very many
+        String order = " ORDER BY GEO_DISTANCE(loc, 'POINT(4.5 52.5)') LIMIT ";
+        assertThatPlanFor("SELECT k FROM %s WHERE v = 1" + order + 5, 5).uses(geo);
+        assertThatPlanFor("SELECT k FROM %s WHERE w = 1" + order + 1, 1).usesAtLeast(w);
+    }
+
     /**
      * Places close to the opposite side of the earth, whose haversines are all the same.
      */
@@ -241,6 +261,7 @@ public class GeoNearestTest extends SAITester
             {
                 String nearest = "SELECT c FROM %s " + where + " ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)') LIMIT ";
                 assertRows(execute(nearest + 1), row(4));
+                assertRows(execute(nearest + 4), row(4), row(3), row(2), row(1));
                 assertRows(execute(nearest + 5), row(4), row(3), row(2), row(1), row(0));
             }
             assertRows(execute("SELECT c FROM %s WHERE GEO_WITHIN_BOX(loc, 'POINT(179.99999899 -1)', 'POINT(180 1)') ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)') LIMIT 1"), row(1));
@@ -337,6 +358,22 @@ public class GeoNearestTest extends SAITester
             }
             assertRows(execute("SELECT c FROM %s WHERE k = -1 ORDER BY GEO_DISTANCE(loc, '" + AMSTERDAM + "') LIMIT 10"));
         });
+    }
+
+    /**
+     * So many rows that the index is used, which finds the nearer rows of the other partitions too.
+     */
+    @Test
+    public void testLargePartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, loc 'PointType', PRIMARY KEY (k, c))");
+        createGeoIndex();
+        for (int i = 0; i < 1000; i++)
+        {
+            execute("INSERT INTO %s (k, c, loc) VALUES (0, ?, ?)", i, GeoUtils.toPoint(20 - i * 0.01, 0));
+            execute("INSERT INTO %s (k, c, loc) VALUES (?, 0, ?)", 1 + i, GeoUtils.toPoint(i * 0.001, 0));
+        }
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE k = 0 ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)') LIMIT 3"), row(0, 999), row(0, 998), row(0, 997)));
     }
 
     @Test

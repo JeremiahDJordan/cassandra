@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
 
@@ -55,6 +56,7 @@ import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 /**
@@ -1002,20 +1004,26 @@ public final class V10DictionaryReader implements Closeable
      * distance in the order of their ids.
      *
      * @param slice what the places have to match too, or null
-     * @param segmentRows those that the read selects, others can be returned too
+     * @param accepted which rows to return, or null for all
+     * @param segmentRows those that the read selects, no others are returned
      */
     public CloseableIterator<RowIdWithDistance> nearest(GeoOrder order,
                                                         @Nullable GeoPredicate slice,
+                                                        @Nullable BitSet accepted,
                                                         LazyMergePostingList.Rows segmentRows,
                                                         QueryContext context)
     {
-        return new NearestIterator(order, slice, segmentRows, context);
+        return new NearestIterator(order, slice, accepted, segmentRows, context);
     }
 
     private final class NearestIterator extends AbstractIterator<RowIdWithDistance> implements GeoNearest.Keys<EntryRows>
     {
         private final GeoOrder order;
+        @Nullable
+        private final BitSet accepted;
         private final LazyMergePostingList.Rows segmentRows;
+        private final int firstRow;
+        private final int lastRow;
         private final QueryContext context;
         private final GeoNearest<EntryRows> places;
         private final BlockPositions positions;
@@ -1028,14 +1036,19 @@ public final class V10DictionaryReader implements Closeable
         private long loadedPos = -1;
         private PostingList rows = PostingList.EMPTY;
         private double distance;
+        private int skipped;
 
         private NearestIterator(GeoOrder order,
                                 @Nullable GeoPredicate slice,
+                                @Nullable BitSet accepted,
                                 LazyMergePostingList.Rows segmentRows,
                                 QueryContext context)
         {
             this.order = order;
+            this.accepted = accepted;
             this.segmentRows = segmentRows;
+            this.firstRow = segmentRows.firstRow();
+            this.lastRow = segmentRows.lastRow();
             this.context = context;
             this.positions = new BlockPositions(context);
             this.places = new GeoNearest<>(order, slice, this);
@@ -1048,7 +1061,7 @@ public final class V10DictionaryReader implements Closeable
             {
                 while (true)
                 {
-                    int rowId = rows.nextPosting();
+                    int rowId = nextRow();
                     if (rowId != PostingList.END_OF_STREAM)
                         return new RowIdWithDistance(rowId, order, distance);
 
@@ -1066,6 +1079,27 @@ public final class V10DictionaryReader implements Closeable
             {
                 throw new UncheckedIOException(e);
             }
+        }
+
+        private int nextRow() throws IOException
+        {
+            int rowId = rows.nextPosting();
+            while (rowId != PostingList.END_OF_STREAM && !isSelected(rowId))
+            {
+                context.checkpointPeriodically(++skipped);
+                int next = Math.max(rowId, firstRow);
+                if (accepted != null && next <= lastRow)
+                    next = accepted.nextSetBit(next);
+                if (next > lastRow)
+                    return PostingList.END_OF_STREAM;
+                rowId = rows.advance(next);
+            }
+            return rowId;
+        }
+
+        private boolean isSelected(int rowId)
+        {
+            return rowId >= firstRow && rowId <= lastRow && (accepted == null || accepted.get(rowId));
         }
 
         private PostingList open(List<EntryRows> places) throws IOException
@@ -1126,9 +1160,10 @@ public final class V10DictionaryReader implements Closeable
                     {
                         terms.decodeAt(i, key);
                         entries.readEntry(i, entry);
-                        EntryRows rows = new EntryRows();
+                        EntryRows rows = new EntryRows(this::isSelected);
                         entry.collectInto(rows);
-                        places.visit(ByteArrayUtil.getLong(key, 0), rows);
+                        if (rows.count > 0)
+                            places.visit(ByteArrayUtil.getLong(key, 0), rows);
                     }
                     if (pos == blocks[1])
                         return;
@@ -1161,6 +1196,7 @@ public final class V10DictionaryReader implements Closeable
      */
     private static final class EntryRows implements V10SectionB.RowCollector
     {
+        private final IntPredicate isSelected;
         private int[] rowIds = EMPTY;
         private int count;
         private long blocksStart;
@@ -1170,9 +1206,16 @@ public final class V10DictionaryReader implements Closeable
 
         private static final int[] EMPTY = new int[0];
 
+        private EntryRows(IntPredicate isSelected)
+        {
+            this.isSelected = isSelected;
+        }
+
         @Override
         public void addRowId(int rowId)
         {
+            if (!isSelected.test(rowId))
+                return;
             if (count == rowIds.length)
                 rowIds = Arrays.copyOf(rowIds, Math.max(1, 2 * count));
             rowIds[count++] = rowId;

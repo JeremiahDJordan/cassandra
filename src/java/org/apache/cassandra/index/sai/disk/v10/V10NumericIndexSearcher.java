@@ -20,11 +20,14 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +38,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -52,13 +56,18 @@ import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.Plan;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.SparseFixedBitSet;
 
 /**
  * Executes 1D numeric {@link Expression} and {@link Orderer} queries against a SAI format JA
@@ -79,18 +88,20 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     // so many small key ranges are counted for an estimate
     private static final int MAX_COUNTED_KEY_RANGES = 16;
 
+    private final SSTableReader sstable;
     private final V10DictionaryReader reader;
     private final QueryEventListener.BKDIndexEventListener perColumnEventListener;
     private final ByteComparable.Version encodingVersion;
     private final int fixedValueLength;
     private final int expectedWidth;
 
-    public V10NumericIndexSearcher(PrimaryKeyMap.Factory primaryKeyMapFactory,
+    public V10NumericIndexSearcher(SSTableContext sstableContext,
                                    PerIndexFiles perIndexFiles,
                                    SegmentMetadata segmentMetadata,
                                    IndexContext indexContext) throws IOException
     {
-        super(primaryKeyMapFactory, perIndexFiles, segmentMetadata, indexContext);
+        super(sstableContext.primaryKeyMapFactory(), perIndexFiles, segmentMetadata, indexContext);
+        this.sstable = sstableContext.sstable;
         this.reader = V10OnDiskFormat.openDictionaryReader(indexContext, perIndexFiles, segmentMetadata);
         this.encodingVersion = perIndexFiles.usedPerIndexComponents().byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         this.fixedValueLength = reader.meta().fixedValueLength;
@@ -291,10 +302,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     {
         checkTermsWidth();
         if (orderer.isGeo())
-        {
-            GeoPredicate predicate = slice == null ? null : slice.getGeoPredicate();
-            return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), predicate, new SegmentRows(keyRange), queryContext), queryContext);
-        }
+            return nearestPlaces(orderer, slice, keyRange, queryContext, limit);
 
         byte[] lower = null;
         boolean lowerInc = true;
@@ -309,6 +317,79 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         }
         return toMetaSortedIterator(reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(),
                                                             queryContext, orderer.resumeTerm, resumeRow(orderer)), queryContext);
+    }
+
+    /**
+     * Orders the rows of the key range by distance. Reads the places of all of them if they are so few, such as those of
+     * a partition, that this is cheaper than looking for them in the index.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> nearestPlaces(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext context, int limit) throws IOException
+    {
+        SegmentRows rows = new SegmentRows(keyRange);
+        int count = rows.lastRow() - rows.firstRow() + 1;
+        if (count <= 0)
+            return CloseableIterator.emptyIterator();
+
+        if (count <= rows.lastSegmentRow() && !isNearestCheaper(count, limit))
+        {
+            // the keys are read while the map is open
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            {
+                List<PrimaryKey> keys = new ArrayList<>(count);
+                for (int row = rows.firstRow(); row <= rows.lastRow(); row++)
+                {
+                    context.checkpointPeriodically(row - rows.firstRow());
+                    PrimaryKey key = primaryKeyMap.primaryKeyFromRowId(metadata.segmentRowIdOffset + row);
+                    if (!key.isStaticRow())
+                        keys.add(key);
+                }
+                return super.orderResultsBy(sstable, context, keys, orderer, limit);
+            }
+        }
+        GeoPredicate predicate = slice == null ? null : slice.getGeoPredicate();
+        return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), predicate, null, rows, context), context);
+    }
+
+    /**
+     * Orders by distance without reading the rows if that is cheaper. It looks at the places around until enough of them
+     * are of the given rows, so it isn't for few rows, whose places can be anywhere.
+     */
+    @Override
+    public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader sstable, QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
+    {
+        if (!orderer.isGeo())
+            return super.orderResultsBy(sstable, context, keys, orderer, limit);
+
+        checkTermsWidth();
+        IntArrayList rowsOfSegment = new IntArrayList();
+        List<PrimaryKey> keysOfSegment = new ArrayList<>();
+        try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+        {
+            for (int i = 0; i < keys.size(); i++)
+            {
+                context.checkpointPeriodically(i);
+                long row = primaryKeyMap.exactRowIdOrInvertedCeiling(keys.get(i));
+                if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
+                {
+                    rowsOfSegment.addInt(metadata.toSegmentRowId(row));
+                    keysOfSegment.add(keys.get(i));
+                }
+            }
+        }
+        if (keysOfSegment.isEmpty())
+            return CloseableIterator.emptyIterator();
+        if (!isNearestCheaper(keysOfSegment.size(), limit))
+            return super.orderResultsBy(sstable, context, keysOfSegment, orderer, limit);
+
+        BitSet rows = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
+        for (int i = 0; i < rowsOfSegment.size(); i++)
+            rows.set(rowsOfSegment.getInt(i));
+        return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), null, rows, new SegmentRows(null), context), context);
+    }
+
+    private boolean isNearestCheaper(int rows, int limit)
+    {
+        return Plan.CostCoefficients.geoWalkCost(rows, limit, reader.meta().postingCount) < Plan.CostCoefficients.geoReadCost(rows);
     }
 
     private byte[] borrowEqScratch()

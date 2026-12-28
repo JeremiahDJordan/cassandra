@@ -1531,6 +1531,8 @@ abstract public class Plan
                 return estimateAnnSortCost();
             else if (ordering.isBM25())
                 return estimateBm25SortCost();
+            else if (ordering.isGeo())
+                return estimateGeoSortCost();
             else
                 return estimateGlobalSortCost();
         }
@@ -1562,6 +1564,20 @@ abstract public class Plan
                               + source.expectedKeys() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
             return new KeysIterationCost(expectedKeys, initCost, 0);
+        }
+
+        /**
+         * The index walks from place to place until enough are of the rows of the source, without reading them, or reads
+         * the places of all the rows if that is cheaper (see V10NumericIndexSearcher#orderResultsBy).
+         */
+        private KeysIterationCost estimateGeoSortCost()
+        {
+            double keys = source.expectedKeys();
+            double walkCost = geoWalkCost(keys, access.expectedAccessCount(keys), factory.tableMetrics.rows);
+            double expectedKeys = access.expectedAccessCount(keys);
+            return new KeysIterationCost(expectedKeys,
+                                         source.fullCost() + min(walkCost, geoReadCost(keys)),
+                                         expectedKeys * SAI_KEY_COST);
         }
 
         private KeysIterationCost estimateGlobalSortCost()
@@ -2486,6 +2502,29 @@ abstract public class Plan
 
         /** Cost to load the neighbor list for a DiskANN node. Affected by cache hit rate */
         public final static double ANN_EDGELIST_COST = 20.0;
+
+        /** Cost to look up the row of a key in the index of an sstable, to order the rows of a filter by distance */
+        public final static double GEO_SORT_KEY_COST = 0.5;
+
+        /** Cost to look at one place of a geo index when ordering by distance */
+        public final static double GEO_PLACE_COST = 0.5;
+
+        /**
+         * Cost to look up the rows of the given keys in an index, and to walk from place to place until so many of them
+         * are found.
+         */
+        public static double geoWalkCost(double keys, double limit, double allRows)
+        {
+            return keys * GEO_SORT_KEY_COST + min(allRows, limit * allRows / max(1, keys)) * GEO_PLACE_COST;
+        }
+
+        /**
+         * Cost to read the places of so many rows.
+         */
+        public static double geoReadCost(double rows)
+        {
+            return rows * hrs(ROW_COST);
+        }
 
         /** Cost to fetch one row from storage. Affected by cache hit rate */
         public final static double ROW_COST = 100.0;
