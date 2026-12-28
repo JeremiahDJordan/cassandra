@@ -26,7 +26,6 @@ import java.util.List;
 import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
@@ -74,6 +73,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -83,6 +83,7 @@ import org.apache.cassandra.utils.btree.BTreeSet;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_GENERAL_ORDER_BY;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
@@ -133,6 +134,13 @@ public class StatementRestrictions
                                                                                "Only regular columns are supported.";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE =
     "Ordering on non-clustering column %s requires the column to be indexed with a non-analyzed index.";
+    public static final String NORMALIZED_ORDERING_REQUIRES_INDEX_MESSAGE =
+    "ORDER BY NORMALIZED requires a non-tokenizing normalized index on regular column %s";
+    public static final String UNSUPPORTED_ORDERING_TYPE_MESSAGE = "SAI based ordering on column %s of type %s is not supported";
+    public static final String MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE =
+    "Ordering by several columns requires the first one, %s, to be a regular column with a non-analyzed SAI index";
+    public static final String SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE =
+    "ORDER BY with ANN OF or BM25 OF doesn't support other ordering columns";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE =
     "Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys " +
     "and, in a single fully-specified partition, clustering columns restricted by =, IN or a range that doesn't require filtering";
@@ -921,22 +929,30 @@ public class StatementRestrictions
          */
         private void addOrderingRestrictions(List<Ordering> orderings, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
         {
-            List<Ordering> indexOrderings = orderings.stream().filter(o -> o.expression.hasNonClusteredOrdering()).collect(Collectors.toList());
+            boolean hasNonClusteredOrdering = false;
+            for (Ordering ordering : orderings)
+                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
 
-            if (indexOrderings.size() > 1)
-                throw new InvalidRequestException("Cannot specify more than one ordering column when using SAI indexes");
-            else if (indexOrderings.size() == 1)
+            if (hasNonClusteredOrdering)
             {
-                if (orderings.size() > 1)
-                    throw new InvalidRequestException("Cannot combine clustering column ordering with non-clustering column ordering");
-                Ordering ordering = indexOrderings.get(0);
+                Ordering ordering = orderings.get(0);
+                List<Ordering> tieBreakers = orderings.subList(1, orderings.size());
+                if (!tieBreakers.isEmpty())
+                {
+                    for (Ordering o : orderings)
+                        checkTrue(o.expression instanceof Ordering.SingleColumn, SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE);
+                    ColumnMetadata first = ordering.expression.getColumn();
+                    checkTrue(first.isRegular(), MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, first);
+                }
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
                     throw new InvalidRequestException("Descending ANN ordering is not supported");
                 if (!ENABLE_SAI_GENERAL_ORDER_BY && ordering.expression instanceof Ordering.SingleColumn)
                     throw new InvalidRequestException("SAI based ORDER BY on non-vector column is not supported");
 
-                SingleRestriction restriction = ordering.expression.toRestriction();
+                SingleRestriction restriction = tieBreakers.isEmpty()
+                                                ? ordering.expression.toRestriction()
+                                                : ((Ordering.SingleColumn) ordering.expression).toRestriction(tieBreakers);
 
                 ColumnMetadata column = restriction.getFirstColumn();
 
@@ -945,12 +961,10 @@ public class StatementRestrictions
                     var type = column.type.asCQL3Type().getType();
                     // This is a slight hack, but once we support a way to order these types, we can remove it.
                     if (type instanceof IntegerType || type instanceof DecimalType || type.isTuple() || type.isUDT())
-                        throw new InvalidRequestException(String.format("SAI based ordering on column %s of type %s is not supported",
-                                                                        column,
-                                                                        column.type.asCQL3Type()));
+                        throw new InvalidRequestException(String.format(UNSUPPORTED_ORDERING_TYPE_MESSAGE, column, column.type.asCQL3Type()));
                     if (restriction instanceof SingleColumnRestriction.OrderRestriction
                         && ((SingleColumnRestriction.OrderRestriction) restriction).getDirection().isNormalized())
-                        throw invalidRequest("ORDER BY NORMALIZED requires a non-tokenizing normalized index on regular column %s", column);
+                        throw invalidRequest(NORMALIZED_ORDERING_REQUIRES_INDEX_MESSAGE, column);
                     if (ordering.expression instanceof Ordering.Bm25)
                         throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, column));
                     else
@@ -962,7 +976,25 @@ public class StatementRestrictions
                                                                     column.kind.name().toLowerCase().replace("_", " "),
                                                                     column.name));
 
+                if (restriction instanceof SingleColumnRestriction.OrderRestriction)
+                    validateTieBreakers(((SingleColumnRestriction.OrderRestriction) restriction).getTieBreakers(), indexRegistry);
+
                 receiver.addRestriction(restriction, false);
+            }
+        }
+
+        /**
+         * The columns after the first one are read from the rows, so they only need an index for NORMALIZED, whose
+         * analyzer normalizes them.
+         */
+        private void validateTieBreakers(List<SingleColumnRestriction.OrderRestriction> tieBreakers, IndexRegistry indexRegistry)
+        {
+            for (SingleColumnRestriction.OrderRestriction tieBreaker : tieBreakers)
+            {
+                ColumnMetadata column = tieBreaker.getFirstColumn();
+                checkTrue(IndexContext.supportsOrdering(column.type), UNSUPPORTED_ORDERING_TYPE_MESSAGE, column, column.type.asCQL3Type());
+                if (tieBreaker.getDirection().isNormalized())
+                    checkTrue(tieBreaker.hasSupportingIndex(indexRegistry, indexHints), NORMALIZED_ORDERING_REQUIRES_INDEX_MESSAGE, column);
             }
         }
 
@@ -1154,14 +1186,14 @@ public class StatementRestrictions
     }
 
     /**
-     * @return true if column is restricted by some restriction, false otherwise
+     * @return true if column is restricted by some restriction, or orders the rows by an index, false otherwise
      */
     public boolean isRestricted(ColumnMetadata column)
     {
         if (notNullColumns().contains(column))
             return true;
 
-        if (getRestrictions(column.kind).getColumnDefs().contains(column))
+        if (getRestrictions(column.kind).getColumnDefs().contains(column) || isTieBreaker(column))
             return true;
 
         for (StatementRestrictions child : children)
@@ -1174,6 +1206,24 @@ public class StatementRestrictions
                 return true;
         }
 
+        return false;
+    }
+
+    /**
+     * Whether the column is one of those after the first one of a multi-column ordering by an index, which the
+     * restriction of the first one holds.
+     */
+    private boolean isTieBreaker(ColumnMetadata column)
+    {
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+        {
+            if (!(restriction instanceof SingleColumnRestriction.OrderRestriction))
+                continue;
+
+            for (SingleColumnRestriction.OrderRestriction tieBreaker : ((SingleColumnRestriction.OrderRestriction) restriction).getTieBreakers())
+                if (tieBreaker.getFirstColumn().equals(column))
+                    return true;
+        }
         return false;
     }
 

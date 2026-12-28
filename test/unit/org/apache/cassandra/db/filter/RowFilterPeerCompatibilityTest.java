@@ -489,6 +489,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             queries.put("SELECT * FROM %s WHERE s CONTAINS " + operator + " 1", "The CONTAINS " + operator + " operator");
             queries.put("SELECT * FROM %s WHERE m CONTAINS KEY " + operator + " 'a'", "The CONTAINS KEY " + operator + " operator");
         }
+        queries.put("SELECT * FROM %s ORDER BY n, b DESC LIMIT 1", "ORDER BY on several columns");
+        queries.put("SELECT * FROM %s WHERE n > 1 AND b : 'x' ORDER BY n DESC NULLS LAST, b NULLS FIRST, k LIMIT 1", "ORDER BY on several columns");
 
         Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         try

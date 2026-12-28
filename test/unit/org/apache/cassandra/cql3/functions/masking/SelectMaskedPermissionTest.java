@@ -405,6 +405,59 @@ public class SelectMaskedPermissionTest extends CQLTester
     }
 
     /**
+     * The order of the rows tells the order of the clear values of every ordering column, not only of the first one.
+     */
+    @Test
+    public void testMultiColumnOrdering() throws Throwable
+    {
+        createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+        executeNet("INSERT INTO %s(k, c, s, v) VALUES (7, 8, 7, 7)");
+        String select = "SELECT k, c, s FROM %s ORDER BY v, ";
+        for (String column : new String[]{ "k", "c", "s", "b" })
+        {
+            if (column.equals("b"))
+            {
+                alterTable("ALTER TABLE %s ADD b int");
+                executeNet("INSERT INTO %s(k, c, b) VALUES (7, 7, 1)");
+            }
+            alterTable("ALTER TABLE %s ALTER " + column + " MASKED WITH DEFAULT");
+            String query = select + (column.equals("c") ? "c DESC" : column + ", c DESC") + " LIMIT 5";
+            boolean tied = !column.equals("b"); // only one of the rows has a value for b
+            int first = tied ? 8 : 7;
+            int second = tied ? 7 : 8;
+            Object[][] clear = { row(7, first, 7), row(7, second, 7) };
+            Object[][] masked = { maskedRow(column, first), maskedRow(column, second) };
+
+            // the masked column isn't selected
+            String unselected = query.replace("k, c, s FROM", "v FROM");
+
+            assertWithUser(() -> {
+                assertUnauthorizedQuery(query, '[' + column + ']');
+                assertUnauthorizedQuery(unselected, '[' + column + ']');
+                assertAuthorizedQuery("SELECT v FROM %s ORDER BY v LIMIT 5", row(7), row(7));
+            });
+
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> {
+                assertAuthorizedQuery(query, masked);
+                assertAuthorizedQuery(unselected, row(7), row(7));
+            });
+
+            executeNet(format("REVOKE SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+            executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertAuthorizedQuery(query, clear));
+
+            executeNet(format("REVOKE UNMASK ON ALL KEYSPACES FROM %s", USER));
+            alterTable("ALTER TABLE %s ALTER " + column + " DROP MASKED");
+        }
+    }
+
+    private static Object[] maskedRow(String column, int c)
+    {
+        return row(column.equals("k") ? 0 : 7, column.equals("c") ? 0 : c, column.equals("s") ? 0 : 7);
+    }
+
+    /**
      * The buckets of a facet have the clear values, so SELECT_MASKED isn't enough.
      */
     @Test
