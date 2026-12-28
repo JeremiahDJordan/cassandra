@@ -273,6 +273,16 @@ public class ConsensusMigrationMutationHelper
                                                                  Dispatcher.RequestTime requestTime,
                                                                  AccordTimestamps accordTimestamps)
     {
+        return mutateWithAccordAsync(cm, mutations, consistencyLevel, requestTime, accordTimestamps, null);
+    }
+
+    public static IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm,
+                                                                 Collection<? extends IMutation> mutations,
+                                                                 @Nullable ConsistencyLevel consistencyLevel,
+                                                                 Dispatcher.RequestTime requestTime,
+                                                                 AccordTimestamps accordTimestamps,
+                                                                 @Nullable TxnWrite.FragmentFactory fragmentFactory)
+    {
         if (consistencyLevel != null && !IAccordService.SUPPORTED_COMMIT_CONSISTENCY_LEVELS.contains(consistencyLevel))
             throw UnsupportedTransactionConsistencyLevel.commit(consistencyLevel);
 
@@ -285,7 +295,7 @@ public class ConsensusMigrationMutationHelper
 
         // Potentially ignore commit consistency level if the TransactionalMode specifies full
         ConsistencyLevel clForCommit = consistencyLevelForCommit(cm, mutations, consistencyLevel);
-        Txn.InMemory txn = toAccordTxn(cm, mutations, clForCommit, accordTimestamps);
+        Txn.InMemory txn = toAccordTxn(cm, mutations, clForCommit, accordTimestamps, fragmentFactory);
         return AccordService.instance().coordinateAsync(minEpoch, txn, clForCommit, requestTime);
     }
 
@@ -295,9 +305,11 @@ public class ConsensusMigrationMutationHelper
      *                         them to the execution time as they are deserialized), or {@link AccordTimestamps#DECLARED}
      *                         or {@link AccordTimestamps#MIXED} to preserve them. Mutations are never already normalised,
      *                         so {@link AccordTimestamps#NORMALISED} is invalid.
+     * @param fragmentFactory makes the fragments if parts of the mutations need the execution time for more than their times. It isn't
+     *                        used if the times are preserved.
      */
     @VisibleForTesting
-    static Txn.InMemory toAccordTxn(ClusterMetadata cm, Collection<? extends IMutation> mutations, @Nullable ConsistencyLevel clForCommit, AccordTimestamps accordTimestamps)
+    static Txn.InMemory toAccordTxn(ClusterMetadata cm, Collection<? extends IMutation> mutations, @Nullable ConsistencyLevel clForCommit, AccordTimestamps accordTimestamps, @Nullable TxnWrite.FragmentFactory fragmentFactory)
     {
         requireArgument(accordTimestamps != AccordTimestamps.NORMALISED, "Mutations are never normalised; use %s to overwrite their times", AccordTimestamps.OVERWRITE);
         boolean normalise = accordTimestamps == AccordTimestamps.OVERWRITE;
@@ -322,6 +334,11 @@ public class ConsensusMigrationMutationHelper
             for (PartitionUpdate update : mutation.getPartitionUpdates())
             {
                 PartitionKey pk = keyCollector.collect(update.metadata(), update.partitionKey());
+                if (normalise && fragmentFactory != null)
+                {
+                    fragments.add(fragmentFactory.create(pk, fragmentIndex++, update));
+                    continue;
+                }
                 // normalise once here rather than rebasing on each replica (see TxnWrite.TimeOffsetHeaderDeserializer)
                 PartitionUpdate baseUpdate = normalise ? TxnWrite.Fragment.normaliseBaseUpdateTimes(update) : update;
                 fragments.add(new TxnWrite.Fragment(pk, fragmentIndex++, baseUpdate, TxnReferenceOperations.empty(), TxnWrite.NO_TIMESTAMP));

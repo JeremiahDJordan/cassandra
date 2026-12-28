@@ -267,11 +267,9 @@ public class ConsensusRequestRouter
 
             if (tms.targetProtocol == paxos)
             {
-                // Run the Accord barrier txn now so replicas don't start independent
-                // barrier transactions to accomplish the migration
-                // They still might need to go through the fast local path for barrier txns
-                // at each replica, but they won't create their own txn since we created it here
-                long maxHLC = ConsensusKeyMigrationState.repairKeyAccord(key, tms.tableId, tms.minMigrationEpoch(token).getEpoch(), requestTime, true, isForWrite);
+                // Run the Accord barrier txn now, so that the ones that the replicas may still have to create
+                // don't have much left to wait for
+                long maxHLC = ConsensusKeyMigrationState.repairKeyAccord(key, tms.tableId, tms.minMigrationEpoch(token).getEpoch(), requestTime, isForWrite);
                 return pickPaxos(maxHLC);
             }
             // Fall through for repairKeyPaxos
@@ -337,12 +335,15 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isRangeManagedByAccordForReadAndWrite(ClusterMetadata cm, TableId tableId, TokenRange range)
+    public boolean isRangeManagedByAccordForReadAndWrite(TableMigrationHistory.State state, TokenRange range)
     {
-        TableMetadata metadata = getTableMetadata(cm, tableId);
+        if (!state.isOnAccord())
+            return false;
+
+        TableMetadata metadata = state.metadata;
         TransactionalMode transactionalMode = metadata.params.transactionalMode;
         TransactionalMigrationFromMode transactionalMigrationFromMode = metadata.params.transactionalMigrationFrom;
-        TableMigrationState tms = cm.consensusMigrationState.tableStates.get(tableId);
+        TableMigrationState tms = state.migrationState;
         if (tms == null)
         {
             checkState(transactionalMigrationFromMode == TransactionalMigrationFromMode.none, "TableMigrationState shouldn't be null during migration");
@@ -379,9 +380,7 @@ public class ConsensusRequestRouter
         }
         else
         {
-            return isRangeManagedByAccordForReadAndWrite(metadata,
-                                                         cm.consensusMigrationState.tableStates.get(tableId),
-                                                         range.toKeyspaceRange());
+            return isRangeManagedByAccordForReadAndWrite(metadata, tms, range.toKeyspaceRange());
         }
     }
 
@@ -420,11 +419,9 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isKeyManagedByAccordForReadAndWrite(ClusterMetadata cm, TableId tableId, DecoratedKey key)
+    public boolean isKeyManagedByAccordForReadAndWrite(TableMigrationHistory.State state, DecoratedKey key)
     {
-        return isTokenManagedByAccordForReadAndWrite(getTableMetadata(cm, tableId),
-                                                   cm.consensusMigrationState.tableStates.get(tableId),
-                                                   key.getToken());
+        return state.isOnAccord() && isTokenManagedByAccordForReadAndWrite(state.metadata, state.migrationState, key.getToken());
     }
 
     /*
@@ -461,11 +458,9 @@ public class ConsensusRequestRouter
         return false;
     }
 
-    public boolean isKeyManagedByAccordForWrite(ClusterMetadata cm, TableId tableId, DecoratedKey key)
+    public boolean isKeyManagedByAccordForWrite(TableMigrationHistory.State state, DecoratedKey key)
     {
-        return isKeyManagedByAccordForWrite(getTableMetadata(cm, tableId),
-                                            cm.consensusMigrationState.tableStates.get(tableId),
-                                            key);
+        return state.isOnAccord() && isKeyManagedByAccordForWrite(state.metadata, state.migrationState, key);
     }
 
     /*
@@ -897,10 +892,7 @@ public class ConsensusRequestRouter
             {
                 checkState(!keysNeedingBarrier.isEmpty());
                 checkState(maxRequiredEpoch != Long.MIN_VALUE);
-                // Local barriers don't support multiple keys so create a global one unless there is a single key
-                // See BarrierType enum for explanation of global vs local
-                boolean global = keysNeedingBarrier.size() > 1 ? true : false;
-                ConsensusKeyMigrationState.repairKeysAccord(keysNeedingBarrier, tm.id, maxRequiredEpoch, requestTime, global, false);
+                ConsensusKeyMigrationState.repairKeysAccord(keysNeedingBarrier, tm.id, maxRequiredEpoch, requestTime, false);
             }
         }
 

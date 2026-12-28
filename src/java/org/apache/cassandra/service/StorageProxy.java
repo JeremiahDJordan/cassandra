@@ -155,6 +155,7 @@ import org.apache.cassandra.service.accord.txn.TxnRangeReadResult;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
+import org.apache.cassandra.service.accord.txn.TxnWrite;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.UnsupportedTransactionConsistencyLevel;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitConsumer;
@@ -1228,7 +1229,8 @@ public class StorageProxy implements StorageProxyMBean
                                           ConsistencyLevel consistencyLevel,
                                           boolean mutateAtomically,
                                           Dispatcher.RequestTime requestTime,
-                                          AccordTimestamps accordTimestamps)
+                                          AccordTimestamps accordTimestamps,
+                                          @Nullable TxnWrite.FragmentFactory fragmentFactory)
     throws WriteTimeoutException, WriteFailureException, UnavailableException, OverloadedException, InvalidRequestException
     {
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistWritesEnabled())
@@ -1263,10 +1265,10 @@ public class StorageProxy implements StorageProxyMBean
         if (augmented != null || mutateAtomically || updatesView)
             mutateAtomically(augmented != null ? augmented : (List<Mutation>)mutations, consistencyLevel, updatesView, requestTime);
         else
-            dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps);
+            dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps, fragmentFactory);
     }
 
-    public static void dispatchMutationsWithRetryOnDifferentSystem(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+    public static void dispatchMutationsWithRetryOnDifferentSystem(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps, @Nullable TxnWrite.FragmentFactory fragmentFactory)
     {
         // mutations are never normalised; they are normalised (if necessary) once their consensus system is known
         Preconditions.checkArgument(accordTimestamps != AccordTimestamps.NORMALISED, "Mutations are never normalised; use %s to overwrite their times", AccordTimestamps.OVERWRITE);
@@ -1288,7 +1290,7 @@ public class StorageProxy implements StorageProxyMBean
                 // which is not linearizable for the writes to Accord tables.
                 if (accordMutations != null && accordTimestamps == AccordTimestamps.MIXED)
                     checkMixedTimeSourceHandling();
-                IAccordResult<TxnResult> accordResult = accordMutations != null ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, accordTimestamps) : null;
+                IAccordResult<TxnResult> accordResult = accordMutations != null ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, accordTimestamps, fragmentFactory) : null;
                 Tracing.trace("Split mutations into Accord {} and normal {}", accordMutations, normalMutations);
 
                 Throwable failure = null;
