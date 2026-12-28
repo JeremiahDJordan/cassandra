@@ -48,6 +48,7 @@ import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.slf4j.Logger;
@@ -718,8 +719,52 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     QueryView getQueryView(IndexContext context) throws QueryView.Builder.MissingIndexException
     {
-        return queryViews.computeIfAbsent(context,
-                                          c -> new QueryView.Builder(c, mergeRange).build());
+        QueryView view = queryViews.get(context);
+        while (view == null)
+        {
+            QueryView taken = new QueryView.Builder(context, mergeRange).build();
+            try
+            {
+                if (isUsable(taken, context))
+                    view = taken;
+            }
+            finally
+            {
+                if (view == null)
+                    taken.close();
+            }
+
+            if (view == null)
+                queryContext.checkpoint();
+        }
+        queryViews.put(context, view);
+        return view;
+    }
+
+    /**
+     * A full rebuild makes the index non-queryable, takes sstables out of its view, and publishes other views until it
+     * ends, so a view that lacks them is either refused or not the current one anymore.
+     *
+     * @return false if the query has to take another view, because this isn't the current one anymore
+     */
+    private boolean isUsable(QueryView view, IndexContext context)
+    {
+        for (Index index : command.indexQueryPlan().getIndexes())
+        {
+            if (((StorageAttachedIndex) index).getIndexContext() != context)
+                continue;
+
+            if (!cfs.indexManager.isIndexQueryable(index))
+            {
+                // A dropped index leaves the index manager before it becomes non-queryable
+                if (cfs.indexManager.getIndexByName(context.getIndexName()) != index)
+                    throw new QueryView.Builder.MissingIndexException(context, true);
+                cfs.indexManager.checkQueryability(index);
+            }
+            return view.saiView == context.getView();
+        }
+        // The planner also estimates the selectivity of indexes that the query doesn't use
+        return true;
     }
 
     private float avgCellsPerRow()
@@ -1204,7 +1249,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (orderer.context.isDropped())
+            if (e.isDropped)
                 throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
             else
                 throw new IllegalStateException("Index not found but hasn't been dropped", e);
