@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
+import com.google.common.base.Preconditions;
+
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.CorruptBlockException;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -29,6 +31,16 @@ import org.apache.cassandra.io.storage.StorageProvider;
 
 public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkReader
 {
+    private static final class PrefetchSize
+    {
+        private static final int VALUE = StorageProvider.instance.prefetchSize();
+
+        static
+        {
+            Preconditions.checkState(VALUE > 0 && Integer.bitCount(VALUE) == 1, "The size of the reads of the storage provider isn't a power of 2: %s", VALUE);
+        }
+    }
+
     private final int bufferSize;
     private final BufferType bufferType;
     private final long startOffset;
@@ -126,6 +138,15 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
     public int chunkSize()
     {
         return bufferSize;
+    }
+
+    /**
+     * {@link #readChunk} fills a buffer of any size.
+     */
+    @Override
+    public int prefetchSize()
+    {
+        return Math.max(bufferSize, PrefetchSize.VALUE);
     }
 
     @Override

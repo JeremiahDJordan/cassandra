@@ -75,7 +75,8 @@ public final class MeasuredChunkCache extends ChunkCache
         public boolean readChunk(long position, ByteBuffer buffer)
         {
             boolean verified = wrapped.readChunk(position, buffer);
-            reads.addLoaded(channel().filePath(), position, buffer.limit());
+            for (int from = 0; from < buffer.limit(); from += chunkSize())
+                reads.addLoaded(channel().filePath(), position + from, Math.min(chunkSize(), buffer.limit() - from));
             return verified;
         }
 
@@ -115,6 +116,15 @@ public final class MeasuredChunkCache extends ChunkCache
                 {
                     BufferHolder chunk = super.rebuffer(position);
                     reads.addUsed(channel().filePath(), position & -chunkSize());
+                    return chunk;
+                }
+
+                @Override
+                public BufferHolder rebufferIfLoaded(long position)
+                {
+                    BufferHolder chunk = wrapped.rebufferIfLoaded(position);
+                    if (chunk != null)
+                        reads.addUsed(channel().filePath(), position & -chunkSize());
                     return chunk;
                 }
             };
@@ -170,6 +180,36 @@ public final class MeasuredChunkCache extends ChunkCache
         public void invalidateIfCached(long position)
         {
             wrapped.invalidateIfCached(position);
+        }
+
+        @Override
+        public boolean usesChunkCache()
+        {
+            return wrapped.usesChunkCache();
+        }
+
+        @Override
+        public boolean isLoaded(long position)
+        {
+            return wrapped.isLoaded(position);
+        }
+
+        @Override
+        public long firstMissingChunk(long from, long to)
+        {
+            return wrapped.firstMissingChunk(from, to);
+        }
+
+        @Override
+        public void prefetch(long[] positions)
+        {
+            wrapped.prefetch(positions);
+        }
+
+        @Override
+        public int prefetchSize()
+        {
+            return wrapped.prefetchSize();
         }
 
         @Override
