@@ -36,6 +36,7 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.nio.ByteBuffer.allocate;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_ANALYZED_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_STRING_TERM_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_VECTOR_TERM_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR;
@@ -322,7 +323,7 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
         disableCompaction();
 
         // the write is accepted, with a warning that the value isn't indexed, given once by the coordinator and the replica
-        String document = words(IndexContext.MAX_ANALYZED_SIZE + 4000);
+        String document = words(Math.toIntExact(IndexContext.MAX_ANALYZED_SIZE + 4000));
         assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
                               () -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(document)));
         assertAnalyzedRows("w7", 0);
@@ -385,6 +386,122 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
             assertValid(() -> execute(userClientState, "DELETE FROM %s WHERE k = 1"));
             assertEquals(memtable, 0, rows("SELECT k FROM %s WHERE k = 1"));
         }
+    }
+
+    /**
+     * Raising the analyzed-value limit allows indexing long analyzed text while each individual token remains bounded
+     * by sai_string_term_size and cassandra.sai.max_string_term_size_kb.
+     */
+    @Test
+    public void testAnalyzedLimitDecoupledFromSingleTermLimit() throws Throwable
+    {
+        // Explicit legacy max_analyzed_size_kb keeps exclusive (<) boundary semantics (limit - 1 indexed, limit and limit + 1 skipped)
+        try (WithProperties properties = new WithProperties().set(SAI_MAX_ANALYZED_SIZE, 16))
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'whitespace'}");
+            disableCompaction();
+
+            int limit = 16 * 1024;
+            String belowLimit = GuardrailSaiAnalyzedValueSizeTest.tokensWithExactBytes("exactunder", limit - 1);
+            assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(belowLimit));
+            assertAnalyzedRows("exactunder", 1);
+
+            String atLimit = GuardrailSaiAnalyzedValueSizeTest.tokensWithExactBytes("exactat", limit);
+            assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                                  () -> execute("INSERT INTO %s (k, v) VALUES (1, ?)", ByteBufferUtil.bytes(atLimit)));
+            assertAnalyzedRows("exactat", 0);
+
+            String overLimit = GuardrailSaiAnalyzedValueSizeTest.tokensWithExactBytes("exactover", limit + 1);
+            assertWarnsNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, index,
+                                  () -> execute("INSERT INTO %s (k, v) VALUES (2, ?)", ByteBufferUtil.bytes(overLimit)));
+            assertAnalyzedRows("exactover", 0);
+        }
+
+        // Raised via legacy system property alone with default (disabled) analyzed guardrail
+        try (WithProperties properties = new WithProperties().set(SAI_MAX_ANALYZED_SIZE, 1024))
+        {
+            verifyAnalyzedLimitDecoupledFromSingleTermLimit();
+        }
+
+        // Raised via guardrail thresholds alone
+        guardrails().setSaiAnalyzedValueSizeThreshold("512KiB", "1MiB");
+        try
+        {
+            verifyAnalyzedLimitDecoupledFromSingleTermLimit();
+        }
+        finally
+        {
+            guardrails().setSaiAnalyzedValueSizeThreshold(null, null);
+        }
+
+        // Legacy max_string_term_size_kb governs single terms on analyzed columns even when max_analyzed_size_kb is raised
+        try (WithProperties properties = new WithProperties().set(SAI_MAX_ANALYZED_SIZE, 1024)
+                                                             .set(SAI_MAX_STRING_TERM_SIZE, 2))
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            String tokenizedIndex = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " +
+                                                "{'index_analyzer': '{\"tokenizer\": {\"name\": \"standard\", \"args\": {\"maxTokenLength\": \"16384\"}}}'}");
+            disableCompaction();
+
+            // 110 KiB of small tokens is indexed under the 1 MiB analyzed limit
+            assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(words(110 * 1024)));
+            assertAnalyzedRows("w7", 1);
+
+            // A 2049-byte token is under sai_string_term_size_fail_threshold (4 KiB) but over max_string_term_size_kb (2 KiB)
+            String overPropertyToken = "a".repeat(2049);
+            assertThatThrownBy(() -> execute("INSERT INTO %s (k, v) VALUES (1, ?)",
+                                             ByteBufferUtil.bytes("beta " + overPropertyToken)))
+            .isInstanceOf(InvalidRequestException.class)
+            .isNotInstanceOf(GuardrailViolatedException.class)
+            .hasMessage("Term of column v exceeds the byte limit for index. Term size 2.001KiB. Max allowed size 2.000KiB.");
+            assertWarnsNotIndexed(IndexContext.TERM_NOT_INDEXED_WARNING, tokenizedIndex,
+                                  () -> execute(superClientState, "INSERT INTO %s (k, v) VALUES (2, ?)",
+                                                Collections.singletonList(ByteBufferUtil.bytes("beta " + overPropertyToken))));
+            assertEquals(1, rows("SELECT k FROM %s WHERE v : 'beta'"));
+            assertEquals(0, rows("SELECT k FROM %s WHERE v : '" + overPropertyToken + "'"));
+
+            // Non-tokenizing analyzed index also follows max_string_term_size_kb rather than max_analyzed_size_kb
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            String nonTokenizingIndex = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+            ByteBuffer atLimit = value(2048);
+            ByteBuffer overLimit = value(2049);
+            assertWarns(() -> execute("INSERT INTO %s (k, v) VALUES (0, ?)", atLimit), "Value of column 'v' has size 2048");
+            assertThatThrownBy(() -> execute("INSERT INTO %s (k, v) VALUES (1, ?)", overLimit))
+            .isInstanceOf(InvalidRequestException.class)
+            .isNotInstanceOf(GuardrailViolatedException.class)
+            .hasMessage("Term of column v exceeds the byte limit for index. Term size 2.001KiB. Max allowed size 2.000KiB.");
+            assertWarnsNotIndexed(IndexContext.TERM_NOT_INDEXED_WARNING, nonTokenizingIndex,
+                                  () -> execute(superClientState, "INSERT INTO %s (k, v) VALUES (2, ?)",
+                                                Collections.singletonList(overLimit)));
+            assertIndexedRows(atLimit, 1);
+            assertIndexedRows(overLimit, 0);
+        }
+    }
+
+    private void verifyAnalyzedLimitDecoupledFromSingleTermLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = " +
+                                   "{'index_analyzer': '{\"tokenizer\": {\"name\": \"standard\", \"args\": {\"maxTokenLength\": \"16384\"}}}'}");
+        disableCompaction();
+
+        // A 110 KiB analyzed document with short tokens is accepted and indexed
+        String longDoc = words(110 * 1024);
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", ByteBufferUtil.bytes(longDoc));
+        assertAnalyzedRows("w7", 1);
+
+        // A single token over sai_string_term_size_fail_threshold inside a long document is still rejected
+        String oversizedToken = "a".repeat(FAIL_THRESHOLD + 1);
+        String docWithOversizedToken = "alpha " + oversizedToken + " " + words(100 * 1024);
+        assertFails("v", "INSERT INTO %s (k, v) VALUES (1, ?)", ByteBufferUtil.bytes(docWithOversizedToken));
+
+        // Superuser bypasses the guardrail failure, but the single oversized token is still skipped while small tokens are indexed
+        assertWarnsNotIndexed(IndexContext.TERM_NOT_INDEXED_WARNING, index,
+                              () -> execute(superClientState, "INSERT INTO %s (k, v) VALUES (2, ?)",
+                                            Collections.singletonList(ByteBufferUtil.bytes(docWithOversizedToken))));
+        assertEquals(1, rows("SELECT k FROM %s WHERE v : 'alpha'"));
+        assertEquals(0, rows("SELECT k FROM %s WHERE v : '" + oversizedToken + "'"));
     }
 
     /** Checks that the write gives exactly the warning of the given format that a value of v isn't indexed. */

@@ -110,9 +110,10 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         this.rangeIndexes = new TrieMemoryIndex[boundaries.shardCount()];
         this.indexContext = indexContext;
         this.validator = indexContext.getValidator();
+        IndexContext.AnalyzedSizeLimit analyzedSizeLimit = indexContext.maxAnalyzedSizeLimit();
         for (int shard = 0; shard < boundaries.shardCount(); shard++)
         {
-            this.rangeIndexes[shard] = new TrieMemoryIndex(indexContext, memtable, boundaries.getBounds(shard), version, keyFactory);
+            this.rangeIndexes[shard] = new TrieMemoryIndex(indexContext, memtable, boundaries.getBounds(shard), version, keyFactory, analyzedSizeLimit);
         }
         this.sensorContext = Context.from(indexContext);
         this.requestTracker = RequestTracker.instance;

@@ -566,6 +566,19 @@ New features
       CONTAINS conditions need every node on this version. They are refused while a node that the query or the schema
       change can reach is on a messaging version below DS 23 or on DS 30 (DataStax 6.0), unless
       new_feature_peer_version_check is none. Drop analyzed ENTRIES indexes before a downgrade.
+    - Storage-attached indexes (SAI) decouple the cumulative analyzed-value size limit from the per-term size limit
+      sai_string_term_size. Analyzed columns use sai_string_term_size_fail_threshold (8KiB by default, capped at
+      32766 bytes) and cassandra.sai.max_string_term_size_kb for individual terms, while
+      cassandra.sai.max_analyzed_size_kb and the new sai_analyzed_value_size guardrail apply only to the cumulative
+      size of multi-term analyzed values. Both sai_analyzed_value_size_warn_threshold and
+      sai_analyzed_value_size_fail_threshold default to disabled (null), keeping the existing 8KiB cumulative limit
+      where values reaching it are accepted without being indexed and warn the client. Setting
+      sai_analyzed_value_size_fail_threshold rejects client writes above it and sets the inclusive maximum indexed
+      cumulative analyzed size; setting only sai_analyzed_value_size_warn_threshold sets that inclusive limit without
+      rejecting writes. If -Dcassandra.sai.max_analyzed_size_kb is set, it overrides both guardrail thresholds for the
+      maximum indexed analyzed size. Live JMX changes to sai_analyzed_value_size_* apply to coordinator checks, new
+      memtables, compactions and index rebuilds, while existing open memtables and their flushes retain their
+      creation-time limit until compacted or rebuilt.
     - Storage-attached indexes (SAI) support blob columns, and the elements, keys, values and entries of non-frozen
       collections of blobs. They serve equality (=, IN, CONTAINS, CONTAINS KEY, map entry equality) and ORDER BY;
       other operators on blobs are filtered. A new guardrail, sai_blob_term_size_warn_threshold and
@@ -1068,6 +1081,11 @@ Upgrading
       read data from all the replicas they contact, so that the coordinator filters the reconciled rows. Other
       partition-restricted queries are single-partition reads, with digest reads and speculative retry, which run
       Paxos at SERIAL and LOCAL_SERIAL. Queries of full primary keys of that kind use the index instead of skipping it.
+    - Analyzed SAI columns, including non-tokenizing ones such as case_sensitive: false, normalize: true and
+      ascii: true, now use cassandra.sai.max_string_term_size_kb and sai_string_term_size_fail_threshold for
+      individual term limits instead of cassandra.sai.max_analyzed_size_kb. Operators who raised only
+      cassandra.sai.max_analyzed_size_kb to allow individual analyzed terms above 8KiB should also raise
+      sai_string_term_size_fail_threshold or cassandra.sai.max_string_term_size_kb (still capped at 32766 bytes).
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left

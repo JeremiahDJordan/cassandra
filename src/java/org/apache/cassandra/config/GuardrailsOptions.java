@@ -42,6 +42,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.disk.usage.DiskUsageMonitor;
+import org.apache.cassandra.utils.Pair;
 
 import static java.lang.String.format;
 import static java.util.stream.Collectors.toSet;
@@ -72,10 +73,13 @@ public class GuardrailsOptions implements GuardrailsConfig
     public static final int DEFAULT_INDEXES_TOTAL_THRESHOLD = 100;
 
     private final Config config;
+    private volatile Pair<DataStorageSpec.LongBytesBound, DataStorageSpec.LongBytesBound> saiAnalyzedValueSizeThresholds;
 
     public GuardrailsOptions(Config config)
     {
         this.config = config;
+        this.saiAnalyzedValueSizeThresholds = Pair.create(config.sai_analyzed_value_size_warn_threshold,
+                                                          config.sai_analyzed_value_size_fail_threshold);
     }
 
     /**
@@ -124,6 +128,10 @@ public class GuardrailsOptions implements GuardrailsConfig
                                  config.sai_sstable_indexes_per_query_fail_threshold,
                                  "sai_sstable_indexes_per_query",
                                  false);
+        validateSizeThreshold(config.sai_analyzed_value_size_warn_threshold,
+                              config.sai_analyzed_value_size_fail_threshold,
+                              false,
+                              "sai_analyzed_value_size");
         validateMaxIntThreshold(config.tombstone_warn_threshold, config.tombstone_failure_threshold, "tombstone_threshold");
     }
 
@@ -1484,6 +1492,41 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.sai_vector_term_size_fail_threshold,
                                   x -> config.sai_vector_term_size_fail_threshold = x);
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getSaiAnalyzedValueSizeWarnThreshold()
+    {
+        return saiAnalyzedValueSizeThresholds.left;
+    }
+
+    @Override
+    @Nullable
+    public DataStorageSpec.LongBytesBound getSaiAnalyzedValueSizeFailThreshold()
+    {
+        return saiAnalyzedValueSizeThresholds.right;
+    }
+
+    @Override
+    public Pair<DataStorageSpec.LongBytesBound, DataStorageSpec.LongBytesBound> getSaiAnalyzedValueSizeThresholds()
+    {
+        return saiAnalyzedValueSizeThresholds;
+    }
+
+    @Override
+    public synchronized void setSaiAnalyzedValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail)
+    {
+        validateSizeThreshold(warn, fail, false, "sai_analyzed_value_size");
+        updatePropertyWithLogging("sai_analyzed_value_size_warn_threshold",
+                                  warn,
+                                  () -> config.sai_analyzed_value_size_warn_threshold,
+                                  x -> config.sai_analyzed_value_size_warn_threshold = x);
+        updatePropertyWithLogging("sai_analyzed_value_size_fail_threshold",
+                                  fail,
+                                  () -> config.sai_analyzed_value_size_fail_threshold,
+                                  x -> config.sai_analyzed_value_size_fail_threshold = x);
+        saiAnalyzedValueSizeThresholds = Pair.create(warn, fail);
     }
 
     @Override

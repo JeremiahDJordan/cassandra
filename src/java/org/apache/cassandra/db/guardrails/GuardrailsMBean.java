@@ -1023,6 +1023,32 @@ public interface GuardrailsMBean
     void setSaiVectorTermSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
+     * @return The warning threshold for the cumulative size of analyzed terms of a value written to an SAI index, as a
+     *         human-readable string. (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}) A {@code null}
+     *         value means disabled.
+     */
+    @Nullable
+    String getSaiAnalyzedValueSizeWarnThreshold();
+
+    /**
+     * @return The failure threshold for the cumulative size of analyzed terms of a value written to an SAI index, as a
+     *         human-readable string. (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}) A {@code null}
+     *         value means disabled.
+     */
+    @Nullable
+    String getSaiAnalyzedValueSizeFailThreshold();
+
+    /**
+     * @param warnSize The warning threshold for the cumulative size of analyzed terms of a value written to an SAI
+     *                 index, as a human-readable string. (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B})
+     *                 A {@code null} value means disabled.
+     * @param failSize The failure threshold for the cumulative size of analyzed terms of a value written to an SAI
+     *                 index, as a human-readable string. (ex. {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B})
+     *                 A {@code null} value means disabled.
+     */
+    void setSaiAnalyzedValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
      * Returns whether it is possible to execute a query against secondary indexes without specifying
      * any partition key restrictions.
      *

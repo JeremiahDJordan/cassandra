@@ -522,6 +522,19 @@ public class YamlConfigurationLoaderTest
         assertTrue(config.authenticator.parameters.isEmpty());
     }
 
+    @Test
+    public void testSaiAnalyzedValueSizeNullWarnWithFailThreshold()
+    {
+        Map<String, Object> map = new HashMap<>();
+        map.put("sai_analyzed_value_size_warn_threshold", null);
+        map.put("sai_analyzed_value_size_fail_threshold", "1MiB");
+        Config config = YamlConfigurationLoader.fromMap(map, true, Config.class);
+        assertThat(config.sai_analyzed_value_size_warn_threshold).isNull();
+        assertThat(config.sai_analyzed_value_size_fail_threshold).isEqualTo(new DataStorageSpec.LongBytesBound("1MiB"));
+        new GuardrailsOptions(config).setSaiAnalyzedValueSizeThreshold(config.sai_analyzed_value_size_warn_threshold,
+                                                                      config.sai_analyzed_value_size_fail_threshold);
+    }
+
     public static Config load(String path)
     {
         URL url = YamlConfigurationLoaderTest.class.getClassLoader().getResource(path);

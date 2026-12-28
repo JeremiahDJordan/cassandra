@@ -53,22 +53,10 @@ public class ByteLimitedMaterializer
     public static final List<ByteBuffer> NOT_INDEXED = Collections.unmodifiableList(new ArrayList<>(0));
 
     /**
-     * Whether the analyzed tokens of a value, given their number and total size, are too large to index the value:
-     * when there are several of them and they add up to {@link IndexContext#MAX_ANALYZED_SIZE}. A single token is not
-     * concerned, as it is already bounded by the max term size of the index (see {@link IndexContext#maxTermSize()}),
-     * like the term of an index without analyzer.
-     */
-    public static boolean exceedsMaxAnalyzedSize(int tokenCount, long bytesCount)
-    {
-        return tokenCount > 1 && bytesCount >= IndexContext.MAX_ANALYZED_SIZE;
-    }
-
-    /**
      * Using the configured analyzer, materialize the tokens for the given term. If the cumulative size of the analyzed
-     * term exceeds the configured maximum (see {@link #exceedsMaxAnalyzedSize}), an empty list is returned to prevent
-     * excessive memory/disk usage for a
-     * single term. If the analyzer does not transform the value, the analyzer's byte limit is ignored because indexes
-     * already have a limit on the size of a single term.
+     * term exceeds the configured maximum (see {@link IndexContext.AnalyzedSizeLimit#exceeds}), {@link #NOT_INDEXED}
+     * is returned to prevent excessive memory/disk usage for a single term. If the analyzer does not transform the
+     * value, the analyzer's byte limit is ignored because indexes already have a limit on the size of a single term.
      * @param analyzer the analyzer to use
      * @param term the term to analyze
      * @param indexContext the index context used for logging
@@ -78,11 +66,18 @@ public class ByteLimitedMaterializer
      */
     public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext, PrimaryKey primaryKey)
     {
-        return materializeTokens(analyzer, term, indexContext, primaryKey, null);
+        return materializeTokens(analyzer, term, indexContext, primaryKey, null, indexContext.maxAnalyzedSizeLimit());
     }
 
     public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext,
-                                                      PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions)
+                                                     PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions)
+    {
+        return materializeTokens(analyzer, term, indexContext, primaryKey, positions, indexContext.maxAnalyzedSizeLimit());
+    }
+
+    public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext,
+                                                     PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions,
+                                                     IndexContext.AnalyzedSizeLimit analyzedSizeLimit)
     {
         try
         {
@@ -92,7 +87,7 @@ public class ByteLimitedMaterializer
 
             List<ByteBuffer> tokens = new ArrayList<>();
             int position = 0;
-            int bytesCount = 0;
+            long bytesCount = 0;
             while (analyzer.hasNext())
             {
                 final ByteBuffer token = analyzer.next();
@@ -103,13 +98,13 @@ public class ByteLimitedMaterializer
                     positions.computeIfAbsent(token, ignored -> new IntArrayList()).addInt(position);
                 }
                 bytesCount += token.remaining();
-                if (exceedsMaxAnalyzedSize(tokens.size(), bytesCount))
+                if (analyzedSizeLimit.exceeds(tokens.size(), bytesCount))
                 {
                     noSpamLogger.warn(indexContext.logMessage(ANALYZED_TERM_OVERSIZE_MESSAGE),
                                       indexContext.getColumnName(),
                                       indexContext.keyValidator().getString(primaryKey.partitionKey().getKey()),
                                       FBUtilities.prettyPrintMemory(bytesCount),
-                                      FBUtilities.prettyPrintMemory(IndexContext.MAX_ANALYZED_SIZE));
+                                      FBUtilities.prettyPrintMemory(analyzedSizeLimit.maxBytes));
                     return NOT_INDEXED;
                 }
             }

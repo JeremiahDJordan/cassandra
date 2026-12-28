@@ -665,6 +665,18 @@ public final class Guardrails implements GuardrailsMBean
                      format("Value of column '%s' has size %s, this exceeds the %s threshold of %s.",
                             what, value, isWarning ? "warning" : "failure", threshold));
 
+    /**
+     * Guardrail on the cumulative size of the analyzed terms of a value written to an SAI index.
+     */
+    public static final MaxThreshold saiAnalyzedValueSize =
+    new MaxThreshold("sai_analyzed_value_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getSaiAnalyzedValueSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getSaiAnalyzedValueSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("Analyzed value of column '%s' has size %s, this exceeds the %s threshold of %s.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
     public static final EnableFlag nonPartitionRestrictedIndexQueryEnabled =
     new EnableFlag("non_partition_restricted_index_query_enabled",
                    "Executing a query on secondary indexes without partition key restriction might degrade performance",
@@ -1678,6 +1690,26 @@ public final class Guardrails implements GuardrailsMBean
     public void setSaiVectorTermSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
     {
         DEFAULT_CONFIG.setSaiVectorTermSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getSaiAnalyzedValueSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getSaiAnalyzedValueSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getSaiAnalyzedValueSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getSaiAnalyzedValueSizeFailThreshold());
+    }
+
+    @Override
+    public void setSaiAnalyzedValueSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setSaiAnalyzedValueSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
     }
 
     @Override

@@ -73,7 +73,6 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
-import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -136,7 +135,9 @@ public class IndexContext
     public static final int MAX_STRING_TERM_SIZE = SAI_MAX_STRING_TERM_SIZE.getInt() * 1024;
     public static final int MAX_FROZEN_TERM_SIZE = SAI_MAX_FROZEN_TERM_SIZE.getInt() * 1024;
     public static final int MAX_VECTOR_TERM_SIZE = SAI_MAX_VECTOR_TERM_SIZE.getInt() * 1024;
-    public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
+    public static final long MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getLong() * 1024L;
+    private static final long DEFAULT_MAX_ANALYZED_SIZE = Long.parseLong(SAI_MAX_ANALYZED_SIZE.getDefaultValue()) * 1024L;
+    private static final AnalyzedSizeLimit DEFAULT_MAX_ANALYZED_SIZE_LIMIT = new AnalyzedSizeLimit(DEFAULT_MAX_ANALYZED_SIZE, false);
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
@@ -145,7 +146,7 @@ public class IndexContext
     "Term of column %s exceeds the byte limit for index. Term size %s. Max allowed size %s.";
 
     public static final String ANALYZED_VALUE_NOT_INDEXED_WARNING =
-    "The analyzed terms of the value of column %s reach the limit of cassandra.sai.max_analyzed_size_kb: the value " +
+    "The analyzed terms of the value of column %s exceed the maximum analyzed size, so the value " +
     "is written, but not indexed by %s.%s.";
 
     public static final String TERM_NOT_INDEXED_WARNING =
@@ -207,6 +208,7 @@ public class IndexContext
     private final Function<GuardrailsConfig, DataStorageSpec.LongBytesBound> termSizeFailThreshold;
     private final long maxTermSizeOverride;
     private final long maxTermSizeWithoutGuardrail;
+    private final long maxAnalyzedSizeOverride;
 
     private volatile boolean dropped = false;
     private volatile boolean usesApacheComponents = true;
@@ -302,10 +304,11 @@ public class IndexContext
         {
             this.termSizeGuardrail = Guardrails.saiStringTermSize;
             this.termSizeFailThreshold = GuardrailsConfig::getSaiStringTermSizeFailThreshold;
-            maxTermSizeProperty = isAnalyzed ? SAI_MAX_ANALYZED_SIZE : SAI_MAX_STRING_TERM_SIZE;
+            maxTermSizeProperty = SAI_MAX_STRING_TERM_SIZE;
         }
         this.maxTermSizeOverride = maxTermSizeOverride(maxTermSizeProperty);
         this.maxTermSizeWithoutGuardrail = maxTermSizeWithoutGuardrail(maxTermSizeProperty, isVector());
+        this.maxAnalyzedSizeOverride = maxAnalyzedSizeOverride();
 
 
         logger.debug(logMessage("Initialized index context with index writer config: {}"), indexWriterConfig);
@@ -502,6 +505,64 @@ public class IndexContext
         return withoutGuardrail;
     }
 
+    /**
+     * Effective cumulative analyzed-value size limit and whether {@link #maxBytes} is inclusive (guardrail thresholds)
+     * or exclusive (legacy {@code cassandra.sai.max_analyzed_size_kb} property and default cutoff).
+     */
+    public static final class AnalyzedSizeLimit
+    {
+        public final long maxBytes;
+        public final boolean inclusive;
+
+        public AnalyzedSizeLimit(long maxBytes, boolean inclusive)
+        {
+            this.maxBytes = maxBytes;
+            this.inclusive = inclusive;
+        }
+
+        public boolean exceeds(int tokenCount, long bytesCount)
+        {
+            return tokenCount > 1 && (inclusive ? bytesCount > maxBytes : bytesCount >= maxBytes);
+        }
+
+        public boolean fitsBound(long maxTermsBound)
+        {
+            return inclusive ? maxTermsBound <= maxBytes : maxTermsBound < maxBytes;
+        }
+    }
+
+    /**
+     * The maximum cumulative size of the analyzed terms of a value of this index, together with its boundary semantics.
+     * Uses {@code cassandra.sai.max_analyzed_size_kb} (exclusive) if set, else the failure threshold of the
+     * {@code sai_analyzed_value_size} guardrail (inclusive) if enabled, else its warning threshold (inclusive) if
+     * enabled, else the property's default (exclusive).
+     */
+    public AnalyzedSizeLimit maxAnalyzedSizeLimit()
+    {
+        if (maxAnalyzedSizeOverride >= 0)
+            return new AnalyzedSizeLimit(maxAnalyzedSizeOverride, false);
+
+        GuardrailsConfig config = Guardrails.CONFIG_PROVIDER.getOrCreate(null);
+        if (config != null)
+        {
+            Pair<DataStorageSpec.LongBytesBound, DataStorageSpec.LongBytesBound> thresholds = config.getSaiAnalyzedValueSizeThresholds();
+            DataStorageSpec.LongBytesBound fail = thresholds.right;
+            if (fail != null && fail.toBytes() > 0)
+                return new AnalyzedSizeLimit(fail.toBytes(), true);
+
+            DataStorageSpec.LongBytesBound warn = thresholds.left;
+            if (warn != null && warn.toBytes() > 0)
+                return new AnalyzedSizeLimit(warn.toBytes(), true);
+        }
+
+        return DEFAULT_MAX_ANALYZED_SIZE_LIMIT;
+    }
+
+    private static long maxAnalyzedSizeOverride()
+    {
+        return SAI_MAX_ANALYZED_SIZE.isPresent() ? SAI_MAX_ANALYZED_SIZE.getLong() * 1024L : -1L;
+    }
+
     private static long maxTermSizeOverride(CassandraRelevantProperties property)
     {
         return property.isPresent() ? property.getInt() * 1024L : -1;
@@ -561,15 +622,18 @@ public class IndexContext
         // Only literal and vector terms have a max term size: the others are indexed with a fixed size (see
         // TypeUtil#asIndexBytes), whatever the size of the value, so only the guardrail applies to them.
         long maxTermSize = maxTermSize();
+        AnalyzedSizeLimit maxAnalyzedSizeLimit = null;
         boolean hasMaxTermSize = (isLiteral() || isVector()) && (state == null || state.isOrdinaryUser());
         if (isAnalyzed)
         {
+            maxAnalyzedSizeLimit = maxAnalyzedSizeLimit();
             // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
             // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
             // its size.
             long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
             long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
-            if (maxTermsBound >= 0 && maxTermsBound < MAX_ANALYZED_SIZE
+            if (maxTermsBound >= 0 && maxAnalyzedSizeLimit.fitsBound(maxTermsBound)
+                && !Guardrails.saiAnalyzedValueSize.triggersOn(maxTermsBound, state)
                 && (!hasMaxTermSize || maxTermBound <= maxTermSize)
                 && !termSizeGuardrail.triggersOn(maxTermBound, state))
                 return;
@@ -587,6 +651,7 @@ public class IndexContext
         {
             int termCount = 0;
             long termsSize = 0;
+            boolean analyzedFailTriggered = false;
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
@@ -606,12 +671,26 @@ public class IndexContext
                                       FBUtilities.prettyPrintMemory(maxTermSize)));
 
                 termSizeGuardrail.guard(size, getColumnName(), false, state);
+
+                if (isAnalyzed && !analyzedFailTriggered && termCount > 1 && Guardrails.saiAnalyzedValueSize.failsOn(termsSize, state))
+                {
+                    Guardrails.saiAnalyzedValueSize.guard(termsSize, getColumnName(), false, state);
+                    analyzedFailTriggered = true;
+                }
             }
 
-            // A value whose analyzed terms add up to the max analyzed size is accepted, but not indexed (see
-            // ByteLimitedMaterializer): tell the client, since we've analyzed the value anyway.
-            if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize))
-                warnNotIndexed(ANALYZED_VALUE_NOT_INDEXED_WARNING);
+            if (isAnalyzed && termCount > 1)
+            {
+                if (!analyzedFailTriggered)
+                    Guardrails.saiAnalyzedValueSize.guard(termsSize, getColumnName(), false, state);
+
+                // Coordinator validation checks the live limit, while existing open memtables and their flushes retain
+                // their creation-time snapshot until compacted or rebuilt. A value whose analyzed terms exceed the
+                // limit is accepted unindexed (see ByteLimitedMaterializer), so tell the client since we've analyzed
+                // the value anyway.
+                if (maxAnalyzedSizeLimit.exceeds(termCount, termsSize))
+                    warnNotIndexed(ANALYZED_VALUE_NOT_INDEXED_WARNING);
+            }
         }
         finally
         {
@@ -693,6 +772,7 @@ public class IndexContext
         {
             // the same limits as when indexing (see ByteLimitedMaterializer#materializeTokens and
             // SegmentBuilder#analyzeAndAdd): each term is bounded by the max term size, several by the max analyzed size
+            AnalyzedSizeLimit maxAnalyzedSizeLimit = maxAnalyzedSizeLimit();
             int tokenCount = 0;
             long bytesCount = 0;
             while (analyzer.hasNext())
@@ -710,10 +790,10 @@ public class IndexContext
 
                 tokenCount++;
                 bytesCount += size;
-                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(tokenCount, bytesCount))
+                if (maxAnalyzedSizeLimit.exceeds(tokenCount, bytesCount))
                 {
                     String error = String.format(ANALYZED_TERM_OVERSIZE_ERROR_MESSAGE,
-                                                 column.name, FBUtilities.prettyPrintMemory(MAX_ANALYZED_SIZE));
+                                                 column.name, FBUtilities.prettyPrintMemory(maxAnalyzedSizeLimit.maxBytes));
                     throw new InvalidRequestException(error);
                 }
             }

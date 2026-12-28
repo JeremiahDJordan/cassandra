@@ -2340,6 +2340,17 @@ drop_compact_storage_enabled: false
 # sai_vector_term_size_warn_threshold: 16KiB
 # sai_vector_term_size_fail_threshold: 32KiB
 
+# Guardrail specifying warn/fail thresholds for the cumulative size of analyzed terms of a value written to an SAI index.
+# Both thresholds default to null (disabled), leaving the maximum indexed cumulative analyzed size at 8KiB where values
+# reaching the limit are accepted without being indexed and warn the client. When set, the failure threshold rejects
+# client writes above it and sets the maximum indexed analyzed size; if only the warning threshold is set, it sets that
+# limit without rejecting writes. If -Dcassandra.sai.max_analyzed_size_kb is set, it takes precedence over both
+# thresholds for the maximum indexed analyzed size. Live JMX updates apply to coordinator checks, new memtables,
+# compactions and index rebuilds; existing open memtables and their flushes retain their creation-time limit until
+# compacted or rebuilt.
+# sai_analyzed_value_size_warn_threshold:
+# sai_analyzed_value_size_fail_threshold:
+
 # The default secondary index implementation when CREATE INDEX does not specify one via USING.
 # ex. "legacy_local_table" - (default) legacy secondary index, implemented as a hidden table
 # ex. "sai" - "storage-attached" index, implemented via optimized SSTable/Memtable-attached indexes

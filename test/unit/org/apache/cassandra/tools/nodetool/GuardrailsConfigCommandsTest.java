@@ -241,6 +241,7 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "partition_size_threshold                  [null, 100MiB] \n" +
     "partition_tombstones_threshold            [-1, -1]      \n" +
     "query_filters_threshold                   [-1, -1]      \n" +
+    "sai_analyzed_value_size_threshold         [null, null]  \n" +
     "sai_ann_rerank_k_threshold                [4000, -1]    \n" +
     "sai_blob_term_size_threshold              [8KiB, 1KiB]  \n" +
     "sai_frozen_term_size_threshold            [8KiB, 1KiB]  \n" +
@@ -297,6 +298,8 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "partition_tombstones_warn_threshold          -1   \n" +
     "query_filters_fail_threshold                 -1   \n" +
     "query_filters_warn_threshold                 -1   \n" +
+    "sai_analyzed_value_size_fail_threshold       null \n" +
+    "sai_analyzed_value_size_warn_threshold       null \n" +
     "sai_ann_rerank_k_fail_threshold              4000 \n" +
     "sai_ann_rerank_k_warn_threshold              -1   \n" +
     "sai_blob_term_size_fail_threshold            8KiB \n" +

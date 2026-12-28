@@ -124,6 +124,8 @@ public class TrieMemoryIndex extends MemoryIndex
     private ByteBuffer maxTerm;
     private final Version version;
     private final PrimaryKey.Factory keyFactory;
+    // Snapshot once per memtable so additions and removals of the same value make the same indexing decision.
+    private final IndexContext.AnalyzedSizeLimit analyzedSizeLimit;
 
     private static final FastThreadLocal<Integer> lastQueueSize = new FastThreadLocal<Integer>()
     {
@@ -136,18 +138,21 @@ public class TrieMemoryIndex extends MemoryIndex
     @VisibleForTesting
     public TrieMemoryIndex(IndexContext indexContext)
     {
-        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()), indexContext.version(), indexContext.keyFactory());
+        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()), indexContext.version(),
+             indexContext.keyFactory(), indexContext.maxAnalyzedSizeLimit());
     }
 
     /**
      * @param keyFactory the primary key factory of {@code version}, which the caller shares
+     * @param analyzedSizeLimit the analyzed-value size limit snapshotted once for the enclosing memtable
      */
     TrieMemoryIndex(IndexContext indexContext, Memtable memtable, AbstractBounds<PartitionPosition> keyBounds,
-                    Version version, PrimaryKey.Factory keyFactory)
+                    Version version, PrimaryKey.Factory keyFactory, IndexContext.AnalyzedSizeLimit analyzedSizeLimit)
     {
         super(indexContext);
         this.version = version;
         this.keyFactory = keyFactory;
+        this.analyzedSizeLimit = analyzedSizeLimit;
         this.keyBounds = keyBounds;
         this.primaryKeysHeapAllocations = new LongAdder();
         this.primaryKeysAccumulator = new PrimaryKeysAccumulator(primaryKeysHeapAllocations);
@@ -278,7 +283,8 @@ public class TrieMemoryIndex extends MemoryIndex
         // in memtables and sstables.
         value = indexContext.asIndexTerm(value, indexContext.version());
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && transformer == primaryKeysAccumulator ? new HashMap<>() : null;
-        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
+        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(),
+                                                                           value, indexContext, primaryKey, positions, analyzedSizeLimit);
         boolean warn = row != null && transformer == primaryKeysAccumulator;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);

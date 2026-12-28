@@ -26,6 +26,7 @@ import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DataStorageSpec.IntBytesBound;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.utils.Pair;
 
 /**
  * Configuration settings for guardrails.
@@ -636,6 +637,33 @@ public interface GuardrailsConfig
      * @param fail value to set for fail threshold
      */
     void setSaiVectorTermSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail);
+
+    /**
+     * @return the warning threshold for the cumulative size of analyzed terms of a value written to an SAI index
+     */
+    DataStorageSpec.LongBytesBound getSaiAnalyzedValueSizeWarnThreshold();
+
+    /**
+     * @return the failure threshold for the cumulative size of analyzed terms of a value written to an SAI index
+     */
+    DataStorageSpec.LongBytesBound getSaiAnalyzedValueSizeFailThreshold();
+
+    /**
+     * @return the warning and failure thresholds for the cumulative size of analyzed terms of a value written to an
+     *         SAI index as a coherent pair ({@code left} is warn, {@code right} is fail)
+     */
+    default Pair<DataStorageSpec.LongBytesBound, DataStorageSpec.LongBytesBound> getSaiAnalyzedValueSizeThresholds()
+    {
+        return Pair.create(getSaiAnalyzedValueSizeWarnThreshold(), getSaiAnalyzedValueSizeFailThreshold());
+    }
+
+    /**
+     * Sets warning and failure thresholds for the cumulative size of analyzed terms of a value written to an SAI index
+     *
+     * @param warn value to set for warn threshold
+     * @param fail value to set for fail threshold
+     */
+    void setSaiAnalyzedValueSizeThreshold(@Nullable DataStorageSpec.LongBytesBound warn, @Nullable DataStorageSpec.LongBytesBound fail);
 
     /**
      * Returns whether it is possible to execute a query against secondary indexes without specifying
