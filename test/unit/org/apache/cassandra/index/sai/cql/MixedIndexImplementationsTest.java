@@ -189,6 +189,37 @@ public class MixedIndexImplementationsTest extends SAITester
         Assert.assertEquals(4, customIndex.searches.get());
     }
 
+    /**
+     * Tests that the storage-attached indexes are selected if the hints include the index of a NORMALIZED column that
+     * only orders the rows, although the legacy index of the restricted column is preferred.
+     */
+    @Test
+    public void shouldSelectIncludedIndexOfNormalizedOrdering()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b text, e int)");
+        createIndex("CREATE INDEX ON %s(e) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX ON %s(e) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+        String index = createIndex("CREATE INDEX ON %s(b) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
+        execute("INSERT INTO %s (k, a, b, e) VALUES (1, 1, 'b', 1)");
+        execute("INSERT INTO %s (k, a, b, e) VALUES (2, 1, 'A', 1)");
+
+        boolean prioritizeSAI = DatabaseDescriptor.getPrioritizeSAIOverLegacyIndex();
+        try
+        {
+            for (boolean prioritize : new boolean[]{ true, false })
+            {
+                DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(prioritize);
+                assertRows(execute("SELECT k FROM %s WHERE e = 1 ORDER BY a, NORMALIZED(b) LIMIT 2 WITH included_indexes = {" + index + '}'),
+                           row(2), row(1));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(prioritizeSAI);
+        }
+    }
+
     @Test
     public void shouldRequireAllowFilteringWithOtherIndex()
     {

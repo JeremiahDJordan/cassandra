@@ -1677,15 +1677,23 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
         private final NullPlacement nulls;
 
-        public OrderRestriction(ColumnMetadata columnDef, Operator direction, NullPlacement nulls)
+        // The orderings of the columns that follow this one in the ORDER BY clause, which don't need an index
+        private final List<OrderRestriction> tieBreakers;
+
+        public OrderRestriction(ColumnMetadata columnDef, Operator direction, NullPlacement nulls, List<OrderRestriction> tieBreakers)
         {
-            this(columnDef, null, direction, nulls);
+            this(columnDef, null, direction, nulls, tieBreakers);
         }
 
-        private OrderRestriction(ColumnMetadata columnDef, SingleColumnRestriction otherRestriction, Operator direction, NullPlacement nulls)
+        private OrderRestriction(ColumnMetadata columnDef,
+                                 SingleColumnRestriction otherRestriction,
+                                 Operator direction,
+                                 NullPlacement nulls,
+                                 List<OrderRestriction> tieBreakers)
         {
             super(columnDef);
             this.nulls = nulls;
+            this.tieBreakers = tieBreakers;
             this.otherRestriction = otherRestriction;
             this.direction = direction;
 
@@ -1696,6 +1704,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public Operator getDirection()
         {
             return direction;
+        }
+
+        public List<OrderRestriction> getTieBreakers()
+        {
+            return tieBreakers;
         }
 
         @Override
@@ -1718,7 +1731,10 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            filter.add(columnDef, direction, nulls.encode());
+            List<RowFilter.Expression> expressions = new ArrayList<>(tieBreakers.size());
+            for (OrderRestriction tieBreaker : tieBreakers)
+                expressions.add(new RowFilter.SimpleExpression(tieBreaker.columnDef, tieBreaker.direction, tieBreaker.nulls.encode(), null, null));
+            filter.addOrdering(columnDef, direction, nulls.encode(), expressions);
             if (otherRestriction != null)
                 otherRestriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
         }
@@ -1732,7 +1748,15 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return String.format("ORDER BY %s %s%s", columnDef.name, direction, nulls.suffix());
+            StringBuilder sb = new StringBuilder("ORDER BY ").append(orderingToString());
+            for (OrderRestriction tieBreaker : tieBreakers)
+                sb.append(", ").append(tieBreaker.orderingToString());
+            return sb.toString();
+        }
+
+        private String orderingToString()
+        {
+            return String.format("%s %s%s", columnDef.name, direction, nulls.suffix());
         }
 
         @Override
@@ -1744,9 +1768,9 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                      otherRestriction.toString());
             var otherSingleColumnRestriction = (SingleColumnRestriction) otherRestriction;
             if (this.otherRestriction == null)
-                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction, nulls);
+                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction, nulls, tieBreakers);
             var mergedOtherRestriction = this.otherRestriction.doMergeWith(otherSingleColumnRestriction);
-            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction, nulls);
+            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction, nulls, tieBreakers);
         }
 
         @Override

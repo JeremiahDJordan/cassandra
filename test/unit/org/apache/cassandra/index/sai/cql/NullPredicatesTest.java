@@ -538,9 +538,11 @@ public class NullPredicatesTest extends SAITester.Versioned
         createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         for (String nulls : List.of(" NULLS FIRST", " NULLS LAST"))
         {
-            for (String column : List.of("k", "c", "s"))
-                assertInvalidMessage("NULLS FIRST and NULLS LAST require an indexed regular column",
+            for (String column : List.of("k", "c"))
+                assertInvalidMessage("NULLS FIRST and NULLS LAST are not supported on PRIMARY KEY column " + column,
                                      "SELECT * FROM %s ORDER BY " + column + nulls + " LIMIT 1");
+            assertInvalidMessage("NULLS FIRST and NULLS LAST require an indexed regular column",
+                                 "SELECT * FROM %s ORDER BY s" + nulls + " LIMIT 1");
             for (String column : List.of("x", "body"))
                 assertInvalidMessage(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, column),
                                      "SELECT * FROM %s ORDER BY " + column + nulls + " LIMIT 1");

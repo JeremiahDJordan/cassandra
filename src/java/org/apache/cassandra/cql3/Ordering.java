@@ -19,6 +19,8 @@
 package org.apache.cassandra.cql3;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -84,8 +86,8 @@ public class Ordering
             this.column = column;
             this.direction = direction;
             this.nulls = nulls;
-            if (nulls != NullPlacement.DEFAULT && !column.isRegular())
-                throw new InvalidRequestException("NULLS FIRST and NULLS LAST require an indexed regular column");
+            if (nulls != NullPlacement.DEFAULT && column.isPrimaryKeyColumn())
+                throw new InvalidRequestException(String.format("NULLS FIRST and NULLS LAST are not supported on PRIMARY KEY column %s", column));
         }
 
         @Override
@@ -97,9 +99,28 @@ public class Ordering
         @Override
         public SingleRestriction toRestriction()
         {
+            return toRestriction(List.of());
+        }
+
+        /**
+         * @param tieBreakers the orderings that follow this one in the {@code ORDER BY} clause
+         */
+        public SingleColumnRestriction.OrderRestriction toRestriction(List<Ordering> tieBreakers)
+        {
+            if (nulls != NullPlacement.DEFAULT && !column.isRegular())
+                throw new InvalidRequestException("NULLS FIRST and NULLS LAST require an indexed regular column");
+
+            List<SingleColumnRestriction.OrderRestriction> restrictions = new ArrayList<>(tieBreakers.size());
+            for (Ordering tieBreaker : tieBreakers)
+                restrictions.add(((SingleColumn) tieBreaker.expression).orderRestriction(List.of()));
+            return orderRestriction(restrictions);
+        }
+
+        private SingleColumnRestriction.OrderRestriction orderRestriction(List<SingleColumnRestriction.OrderRestriction> tieBreakers)
+        {
             Operator operator = normalized ? (direction == Direction.DESC ? Operator.NORMALIZED_DESC : Operator.NORMALIZED_ASC)
                                            : (direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
-            return new SingleColumnRestriction.OrderRestriction(column, operator, nulls);
+            return new SingleColumnRestriction.OrderRestriction(column, operator, nulls, tieBreakers);
         }
 
         @Override

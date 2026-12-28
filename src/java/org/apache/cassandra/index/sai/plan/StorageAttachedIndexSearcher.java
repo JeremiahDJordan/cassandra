@@ -910,9 +910,18 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return rowsByPartition != null && rowsByPartition.getOrDefault(partitionKey, 0) >= maxRowsPerPartition;
         }
 
+        /**
+         * Skips the next keys of a partition, because the per-partition limit doesn't let more of its rows in the
+         * results. With tie breakers, {@link TopKProcessor} tells it, as it compares the rows that tie.
+         */
+        void skipPartition(DecoratedKey partitionKey)
+        {
+            rowsByPartition.put(partitionKey, maxRowsPerPartition);
+        }
+
         private void countReturnedRow(DecoratedKey partitionKey)
         {
-            if (rowsByPartition != null)
+            if (rowsByPartition != null && !controller.getOrderer().hasTieBreakers())
                 rowsByPartition.merge(partitionKey, 1, Integer::sum);
         }
 

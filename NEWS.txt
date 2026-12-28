@@ -76,9 +76,9 @@ is smaller, and the page size guardrail applies to it. A query is paged if it ha
 LIMIT, or one above that size.
 
 Paged reads return equal values in token, partition key and clustering order in both
-directions; other reads return them in any order. Each page reads current data after the
-last value and primary key. Changing a row's sort value between pages can make it appear
-twice or move it behind the cursor and omit it. A query that filters on other columns can
+directions; other reads ordered by one column return them in any order. Each page reads
+current data after the last value and primary key. Changing a row's sort value between
+pages can make it appear twice or move it behind the cursor and omit it. A query that filters on other columns can
 collect and sort all the matching keys for every page, up to
 cassandra.sai.max_filter_then_sort_keys when it reads the whole ring, as an unpaged one does.
 Paged reads leave out rows whose numeric sort value is empty, which the index doesn't hold.
@@ -88,11 +88,11 @@ values, and all nonzero booleans, as equal, so paging a column with such values 
 omit rows.
 
 Paging with a masked sort column or primary key requires UNMASK. Without it, with native
-protocol v3, with NULLS FIRST or NULLS LAST, or while a node that the query may contact
-runs an earlier release, a query with LIMIT 1000 or less returns all its rows in one page
-as before, and one that needs paging is refused. Unpaged reads, byte paging, reads limited
-by the page_weight_fail_threshold guardrail, DISTINCT, PER PARTITION LIMIT, ANN OF and
-BM25 OF keep the top-K limit. OFFSET remains unsupported.
+protocol v3, with an ORDER BY on several columns, with NULLS FIRST or NULLS LAST, or while
+a node that the query may contact runs an earlier release, a query with LIMIT 1000 or less
+returns all its rows in one page as before, and one that needs paging is refused. Unpaged
+reads, byte paging, reads limited by the page_weight_fail_threshold guardrail, DISTINCT,
+PER PARTITION LIMIT, ANN OF and BM25 OF keep the top-K limit. OFFSET remains unsupported.
 
 A query ordered by an SAI column that comes with a paging state is refused if it can't be
 paged, also with cassandra.sai.enable_deep_paging=false, where earlier releases ignored the
@@ -455,14 +455,34 @@ New features
       order. Omitting the clause keeps the existing behavior of returning only rows with a value. The empty value of a
       type for which it has no meaning, such as int, is a value for IS NULL and IS NOT NULL, but SAI doesn't index it,
       so no form of the ordering returns its row.
+    - SAI ordering accepts several scalar columns, as in ORDER BY dept, NORMALIZED(name) DESC NULLS LAST, price LIMIT 5.
+      The first column must be a regular column with an SAI index that can order by it. The others only order the rows
+      with the same value of the columns before them, and can be regular, static, clustering or partition key columns.
+      They are read from the rows, so they need an index only for NORMALIZED, which included_indexes can name. Their
+      types must be among those that SAI can order by, which excludes inet, decimal, varint, duration, counters,
+      vectors, collections, tuples and user-defined types. ANN OF and BM25 OF can't be combined with other columns.
+      Rows without a value for the first column are only returned with NULLS FIRST or NULLS LAST, as above. Rows without
+      a value for another column are always returned, last unless it has NULLS FIRST. There, an empty value that SAI
+      doesn't index, such as an empty int, counts as no value, and static columns accept NULLS FIRST and NULLS LAST too.
+      Rows equal in all the columns come in primary key order. The results can't be paged past the top-K limit with
+      cassandra.sai.enable_deep_paging. If one of the columns is masked, the query needs the UNMASK or SELECT_MASKED
+      permission.
+    - An SAI ordering by several columns can read many more rows than its LIMIT. Each replica reads all the rows with
+      the same value of the first column as the last row it needs, so a first column with few distinct values makes
+      these queries expensive. If the replica scans the index of the first column and filters the rows afterwards, it
+      also reads the rows with that value that don't match the WHERE clause. With a selective WHERE clause,
+      WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'} only reads the rows that its indexes find.
+    - A column that appears more than once in ORDER BY, also as ORDER BY NORMALIZED(name), name, is refused with an
+      invalid request error. For clustering columns this was a server error.
     - NOT (body : 'red car') on an analyzed SAI column matches rows missing at least one of the query terms,
       including rows without a body. A query that produces no terms matches nothing, so its negation matches every
       live row. On an index with positions, NOT (body : '"red shoe"') matches the rows without the phrase.
-    - IS NULL and IS NOT NULL in a SELECT, NULLS FIRST, NULLS LAST, NOT (column : term), TOKEN_LIKE and NORMALIZED need
-      every node that the query can contact on DataStax 5.0 messaging version DS 23. Until the nodes on DataStax 4.0 or
-      an earlier 5.0 release are upgraded, such a query is rejected. DataStax 6.0 nodes don't support them. With
-      new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query or leave out
-      rows. IS NOT NULL in CREATE MATERIALIZED VIEW is unchanged.
+    - IS NULL and IS NOT NULL in a SELECT, NULLS FIRST, NULLS LAST, NOT (column : term), TOKEN_LIKE, NORMALIZED and SAI
+      ordering by several columns need every node that the query can contact on DataStax 5.0 messaging version DS 23.
+      Until the nodes on DataStax 4.0 or an earlier 5.0 release are upgraded, such a query is rejected. DataStax 6.0
+      nodes don't support them. With new_feature_peer_version_check: none the coordinator doesn't check, and those nodes
+      fail the query, leave out rows or order them only by the first column. IS NOT NULL in CREATE MATERIALIZED VIEW is
+      unchanged.
     - WHERE c BETWEEN low AND high is inclusive, equivalent to c >= low AND c <= high. It uses the same range
       scans and filtering rules. Reversed bounds match no rows. BETWEEN rejects blobs, collections and
       columns outside of the primary key whose only index is analyzed.
@@ -622,8 +642,10 @@ New features
       `local_read_size_warn_threshold` or `local_read_size_fail_threshold`, so that all counts towards those.
       SAI queries on tables using trie memtables or `trie` SSTables also run on the trie read path: vector `ANN`, `BM25`
       and `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a single replica (for example at
-      `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, and filtering queries read
-      from several replicas or in the reverse of the clustering order, keep using the existing path.
+      `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, SAI `ORDER BY` queries on
+      several columns or with `NULLS FIRST` or `NULLS LAST` on the first one, those paged with
+      `cassandra.sai.enable_deep_paging`, and filtering queries read from several replicas or in the reverse of the
+      clustering order, keep using the existing path.
     - An opt-in trie native protocol extension (`trie_native_protocol_enabled`, default `false`) is available on native
       protocol V5+ connections when clients negotiate `TRIE_FORMAT=1` in `STARTUP` (when enabled, other `TRIE_FORMAT`
       versions are rejected with a `ProtocolException`). When enabled alongside `trie_read_path_enabled: true`, eligible
@@ -638,9 +660,9 @@ New features
       partition updates in the trie encoding. This applies to standard `QUERY`, `EXECUTE` and `BATCH` requests from any
       client. Conditional and counter updates, list operations that read before writing, and `DELETE` statements, and
       batches holding any of them, keep the existing path.
-      Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
-      and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
-      the row order.
+      Clients that negotiate `TRIE_FORMAT=1` receive the results of the SAI `ORDER BY` queries on the trie read path as
+      `TRIE_ROWS`. Such a response is not paged and has a single segment with flag `0x08` set, followed after its trie
+      bytes by one unsigned vint per row giving the row order.
     - SAI queries with ORDER BY body BM25 OF 'red running shoe' still require all distinct analyzed terms by
       default (operator AND). After LIMIT, add WITH bm25_options = {'operator': 'OR'} to match any term, or
       WITH bm25_options = {'minimum_should_match': '2'} to require at least two distinct terms. The minimum

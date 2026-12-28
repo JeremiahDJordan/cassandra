@@ -189,7 +189,8 @@ public class NullPredicatesDistributedTest extends TestBaseImpl
                                               "SELECT k FROM %s.t WHERE n IS NOT NULL",
                                               "SELECT k FROM %s.t WHERE NOT (body : 'red')",
                                               "SELECT k FROM %s.t ORDER BY n NULLS FIRST LIMIT 1",
-                                              "SELECT k FROM %s.t ORDER BY n NULLS LAST LIMIT 1" })
+                                              "SELECT k FROM %s.t ORDER BY n NULLS LAST LIMIT 1",
+                                              "SELECT k FROM %s.t ORDER BY n, k LIMIT 1" })
                 assertThatThrownBy(() -> coordinator.execute(withKeyspace(query), ConsistencyLevel.ONE))
                     .hasMessageContaining("is not supported while the query can contact nodes on a messaging version without it");
             assertRows(coordinator.execute(withKeyspace("SELECT k FROM %s.t ORDER BY n LIMIT 1"), ConsistencyLevel.ONE));

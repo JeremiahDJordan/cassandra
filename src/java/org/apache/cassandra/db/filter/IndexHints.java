@@ -343,16 +343,7 @@ public class IndexHints
 
         for (IndexMetadata indexMetadata : included)
         {
-            boolean found = false;
-            for (Index i : queryPlan.getIndexes())
-            {
-                if (i.getIndexMetadata().equals(indexMetadata))
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
+            if (!queryPlan.uses(indexMetadata))
                 throw new InvalidRequestException(NON_INCLUDABLE_INDEXES_ERROR);
         }
 
@@ -506,7 +497,18 @@ public class IndexHints
      */
     public Comparator<Index.QueryPlan> comparator()
     {
-        return Comparator.comparing(plan -> Sets.intersection(included, metadata(plan.getIndexes())).size());
+        return Comparator.comparingInt(this::countUsedIncludedIndexes);
+    }
+
+    private int countUsedIncludedIndexes(Index.QueryPlan plan)
+    {
+        int count = 0;
+        for (IndexMetadata index : included)
+        {
+            if (plan.uses(index))
+                count++;
+        }
+        return count;
     }
 
     @Override

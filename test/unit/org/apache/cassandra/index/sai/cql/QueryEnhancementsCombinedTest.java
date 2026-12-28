@@ -24,6 +24,8 @@ import java.util.stream.Collectors;
 
 import com.codahale.metrics.Counter;
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.Statement;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -55,7 +57,8 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 /**
- * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates and negated matches.
+ * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates, negated matches and an ORDER BY
+ * on several columns.
  */
 @RunWith(Parameterized.class)
 public class QueryEnhancementsCombinedTest extends SAITester
@@ -199,6 +202,38 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name) NULLS LAST", 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name)");
+
+        assertOrdered("body : '\"red shoe\"' ORDER BY category NULLS LAST, price", 1, 8, 6);
+        assertOrdered("NOT (body : '\"red shoe\"') ORDER BY category DESC, price NULLS FIRST", 7, 2, 4, 3, 5);
+        assertOrdered("body TOKEN_LIKE 'sh%%' AND dept IS NULL ORDER BY category, NORMALIZED(name) DESC", 8, 4, 2);
+    }
+
+    @Test
+    public void testOrderBySeveralColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text, label text, price int, dept text)");
+        createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        createSAIIndex("name", "{'case_sensitive': 'false'}");
+        for (String column : List.of("k", "label", "price", "dept"))
+            createSAIIndex(column, null);
+        insert("{\"k\": 1, \"body\": \"red shoe\", \"name\": \"Bee\", \"label\": \"abc\", \"price\": 10, \"dept\": \"sport\"}");
+        insert("{\"k\": 2, \"body\": \"blue shoes\", \"name\": \"bee\", \"label\": \"abd\", \"price\": 5, \"dept\": \"sport\"}");
+        insert("{\"k\": 3, \"body\": \"red hat\", \"name\": \"Cat\", \"label\": \"xyz\", \"price\": 10, \"dept\": \"home\"}");
+        insert("{\"k\": 4, \"body\": \"green shoe\", \"label\": \"abcd\", \"price\": 7}");
+        insert("{\"k\": 5, \"name\": \"ant\", \"label\": \"abx\", \"dept\": \"home\"}");
+        insert("{\"k\": 6, \"body\": \"red shirt\", \"name\": \"Ant\", \"price\": 7, \"dept\": \"sport\"}");
+
+        beforeAndAfterFlush(() -> {
+            assertOrdered("price BETWEEN 5 AND 10 ORDER BY dept NULLS LAST, price DESC", 3, 1, 6, 2, 4);
+            assertOrdered("price BETWEEN 6 AND 10 ORDER BY price, dept DESC NULLS FIRST", 4, 6, 1, 3);
+            assertOrdered("label REGEX 'ab.' ORDER BY dept DESC, NORMALIZED(name) DESC, k DESC", 2, 1, 5);
+            assertOrdered("label FUZZY 'abc'~1 ORDER BY dept NULLS FIRST, price", 4, 5, 2, 1);
+            assertOrdered("name FUZZY 'bea'~1 ORDER BY NORMALIZED(name) NULLS FIRST, price", 2, 1);
+            assertOrdered("(k = 3 OR price BETWEEN 6 AND 8) ORDER BY dept DESC NULLS FIRST, price", 4, 6, 3);
+            assertOrdered("k > 1 AND dept = 'sport' ORDER BY dept, price DESC", 6, 2);
+            assertFacets("SELECT k FROM %s WHERE price BETWEEN 5 AND 10 ORDER BY dept, price DESC LIMIT 2 FACET BY dept",
+                         2, "{\"dept\": [{\"value\": \"sport\", \"count\": 3}, {\"value\": \"home\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+        });
     }
 
     /**
@@ -288,6 +323,39 @@ public class QueryEnhancementsCombinedTest extends SAITester
         });
     }
 
+    /**
+     * An ORDER BY on several columns isn't paged, so a query within the top-K limit returns all its rows at once.
+     */
+    @Test
+    public void testSortedPagingBySeveralColumns() throws Throwable
+    {
+        requireNetwork();
+        properties.set(SAI_ENABLE_DEEP_PAGING, true);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int)");
+        createSAIIndex("a", null);
+        for (int k = 0; k < 9; k++)
+            execute("INSERT INTO %s (k, a, b) VALUES (?, ?, ?)", k, k / 3, -k);
+
+        String select = "SELECT k FROM %s ORDER BY a, b";
+        beforeAndAfterFlush(() -> {
+            for (String limit : List.of(" LIMIT 9", " LIMIT 1000"))
+            {
+                ResultSet rows = executeNetWithPaging(select + limit, 2);
+                assertTrue(rows.isFullyFetched());
+                assertRowsNet(rows, rows(2, 1, 0, 5, 4, 3, 8, 7, 6));
+            }
+
+            String refusal = "Sorted paging doesn't support ORDER BY on several columns";
+            for (String limit : List.of("", " LIMIT 1001"))
+                assertThatThrownBy(() -> executeNetWithPaging(select + limit, 2)).hasMessageContaining(refusal);
+
+            // the state of a query that orders by the first column only
+            byte[] state = executeNetWithPaging("SELECT k FROM %s ORDER BY a", 2).getExecutionInfo().getPagingStateUnsafe();
+            Statement statement = new SimpleStatement(formatQuery(select + " LIMIT 1000")).setFetchSize(2).setPagingStateUnsafe(state);
+            assertThatThrownBy(() -> sessionNet().execute(statement)).hasMessageContaining(refusal);
+        });
+    }
+
     private List<Integer> pagedKeys(String query, int fetchSize) throws Throwable
     {
         ResultSet rows = executeNetWithPaging(query, fetchSize);
@@ -319,6 +387,8 @@ public class QueryEnhancementsCombinedTest extends SAITester
             assertSelects("attrs['color'] : '\"dark red\"'", 1, 2);
             assertSelects("tags CONTAINS LIKE 'sh%%' AND dept IS NOT NULL", 1, 3);
             assertSelects("tags CONTAINS < 'i' OR tags IS NULL", 2, 4);
+            assertOrdered("attrs['color'] : 'red' ORDER BY dept NULLS FIRST, k", 2, 1);
+            assertOrdered("tags CONTAINS LIKE 'sh%%' ORDER BY dept DESC, k", 1, 3);
             assertFacets("SELECT k FROM %s WHERE attrs['color'] : 'red' LIMIT 1 FACET BY dept",
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
             assertRows(execute("SELECT FACET(QUERIES (attrs['color'] : 'red' AS red, tags CONTAINS LIKE 'sh%%' AS sh, tags CONTAINS < 'i' AS hat, " +

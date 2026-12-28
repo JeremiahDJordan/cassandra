@@ -1490,6 +1490,19 @@ public class RowFilter
         }
 
         /**
+         * Adds an ordering by a scalar column to this builder.
+         *
+         * @param def the first ordering column
+         * @param op the direction of the ordering
+         * @param value the encoded null placement
+         * @param tieBreakers the orderings by the next columns, see {@link Expression#tieBreakers()}
+         */
+        public void addOrdering(ColumnMetadata def, Operator op, ByteBuffer value, List<Expression> tieBreakers)
+        {
+            add(new SimpleExpression(def, op, value, analyzer(def, op, value), null, tieBreakers));
+        }
+
+        /**
          * Adds the disjunction of the simple filter expressions of the given values to this builder.
          *
          * @param def the filtered column
@@ -2126,6 +2139,54 @@ public class RowFilter
                     throw incompatibleVersion(version, "The OR operator");
             }
 
+            /**
+             * An ordering by several columns is sent as an expression per column, in the order of the columns.
+             */
+            private static List<Expression> withTieBreakers(List<Expression> expressions)
+            {
+                for (int i = 0; i < expressions.size(); i++)
+                {
+                    List<Expression> tieBreakers = expressions.get(i).tieBreakers();
+                    if (tieBreakers.isEmpty())
+                        continue;
+
+                    List<Expression> all = new ArrayList<>(expressions);
+                    all.addAll(i + 1, tieBreakers);
+                    return all;
+                }
+                return expressions;
+            }
+
+            /**
+             * The inverse of {@link #withTieBreakers}.
+             */
+            private static List<Expression> groupTieBreakers(List<Expression> expressions)
+            {
+                List<Expression> orderings = null;
+                for (Expression expression : expressions)
+                {
+                    if (!expression.isOrderingExpression())
+                        continue;
+                    if (orderings == null)
+                        orderings = new ArrayList<>(1);
+                    orderings.add(expression);
+                }
+                if (orderings == null || orderings.size() == 1)
+                    return expressions;
+
+                Expression first = orderings.get(0);
+                List<Expression> tieBreakers = orderings.subList(1, orderings.size());
+                List<Expression> grouped = new ArrayList<>(expressions.size());
+                for (Expression expression : expressions)
+                {
+                    if (expression == first)
+                        grouped.add(new SimpleExpression(first.column, first.operator, first.value, first.analyzer(), first.annOptions(), tieBreakers));
+                    else if (!expression.isOrderingExpression())
+                        grouped.add(expression);
+                }
+                return grouped;
+            }
+
             public void serialize(FilterElement operation, DataOutputPlus out, int version) throws IOException
             {
                 checkSerializable(operation, version);
@@ -2136,8 +2197,9 @@ public class RowFilter
                                              "coordinator response or have been removed from the row filter.");
                 }
 
-                out.writeUnsignedVInt32(operation.expressions.size());
-                for (Expression expr : operation.expressions)
+                List<Expression> expressions = withTieBreakers(operation.expressions);
+                out.writeUnsignedVInt32(expressions.size());
+                for (Expression expr : expressions)
                     Expression.serializer.serialize(expr, out, version);
 
                 if (version < MessagingService.VERSION_DS_10)
@@ -2155,6 +2217,7 @@ public class RowFilter
                 List<Expression> expressions = new ArrayList<>(size);
                 for (int i = 0; i < size; i++)
                     expressions.add(Expression.serializer.deserialize(in, version, metadata, indexHints));
+                expressions = groupTieBreakers(expressions);
 
                 if (version < MessagingService.VERSION_DS_10)
                     return new FilterElement(false, expressions, Collections.emptyList());
@@ -2169,8 +2232,9 @@ public class RowFilter
 
             public long serializedSize(FilterElement operation, int version)
             {
-                long size = TypeSizes.sizeofUnsignedVInt(operation.expressions.size());
-                for (Expression expr : operation.expressions)
+                List<Expression> expressions = withTieBreakers(operation.expressions);
+                long size = TypeSizes.sizeofUnsignedVInt(expressions.size());
+                for (Expression expr : expressions)
                     size += Expression.serializer.serializedSize(expr, version);
 
                 if (version < MessagingService.VERSION_DS_10)
@@ -2453,7 +2517,8 @@ public class RowFilter
         /**
          * Returns a description of the given expression if only nodes whose messaging version {@link
          * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise. Other
-         * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value.
+         * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value, and only by the first
+         * of several columns.
          */
         @Nullable
         private static String dataStax23Feature(Expression expression)
@@ -2461,6 +2526,9 @@ public class RowFilter
             Operator operator = expression.operator();
             if (operator == null)
                 return null;
+
+            if (!expression.tieBreakers().isEmpty())
+                return "ORDER BY on several columns";
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -2599,6 +2667,24 @@ public class RowFilter
             return operator != null && operator.isOrderBy();
         }
 
+        /**
+         * The orderings by the other columns of an {@code ORDER BY} on several scalar columns, if this is the ordering
+         * by its first one, which is the only one that needs an index.
+         */
+        public List<Expression> tieBreakers()
+        {
+            return Collections.emptyList();
+        }
+
+        /**
+         * The element of the {@code ORDER BY} clause that this scalar ordering stands for, without its tie breakers.
+         */
+        public String orderingToCQLString()
+        {
+            return String.format(operator.isNormalized() ? "NORMALIZED(%s) %s%s" : "%s %s%s",
+                                 column.name.toCQLString(), operator.termOperator(), NullPlacement.decode(value).suffix());
+        }
+
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
         {
             if (foundValue == null)
@@ -2706,7 +2792,10 @@ public class RowFilter
             return 1;
         }
 
-        protected ByteBuffer getValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        /**
+         * @return the live value of the column in the row or partition key, or {@code null} if it has none
+         */
+        public ByteBuffer getValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             switch (column.kind)
             {
@@ -2736,13 +2825,14 @@ public class RowFilter
             return this.kind() == that.kind()
                 && this.operator == that.operator
                 && Objects.equal(this.column.name, that.column.name)
-                && Objects.equal(this.value, that.value);
+                && Objects.equal(this.value, that.value)
+                && this.tieBreakers().equals(that.tieBreakers());
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hashCode(column.name, operator, value);
+            return Objects.hashCode(column.name, operator, value, tieBreakers());
         }
 
         @Override
@@ -2960,15 +3050,34 @@ public class RowFilter
         @Nullable
         private final ANNOptions annOptions;
 
+        private final List<Expression> tieBreakers;
+
         public SimpleExpression(ColumnMetadata column,
                                 Operator operator,
                                 ByteBuffer value,
                                 @Nullable Index.Analyzer analyzer,
                                 @Nullable ANNOptions annOptions)
         {
+            this(column, operator, value, analyzer, annOptions, Collections.emptyList());
+        }
+
+        private SimpleExpression(ColumnMetadata column,
+                                 Operator operator,
+                                 ByteBuffer value,
+                                 @Nullable Index.Analyzer analyzer,
+                                 @Nullable ANNOptions annOptions,
+                                 List<Expression> tieBreakers)
+        {
             super(column, operator, value);
             this.analyzer = analyzer;
             this.annOptions = annOptions;
+            this.tieBreakers = tieBreakers;
+        }
+
+        @Override
+        public List<Expression> tieBreakers()
+        {
+            return tieBreakers;
         }
 
         @Override
@@ -3238,17 +3347,19 @@ public class RowFilter
                     break;
                 case NORMALIZED_ASC:
                 case NORMALIZED_DESC:
-                    return String.format("ORDER BY NORMALIZED(%s) %s%s", column.name.toCQLString(), operator.termOperator(), NullPlacement.decode(value).suffix());
+                case ORDER_BY_ASC:
+                case ORDER_BY_DESC:
+                    // These don't have a value, so we return here to prevent an error calling type.getString(value)
+                    StringBuilder ordering = new StringBuilder("ORDER BY ").append(orderingToCQLString());
+                    for (Expression tieBreaker : tieBreakers)
+                        ordering.append(", ").append(tieBreaker.orderingToCQLString());
+                    return ordering.toString();
                 case NORMALIZED_LT:
                 case NORMALIZED_LTE:
                 case NORMALIZED_GT:
                 case NORMALIZED_GTE:
                     return String.format("NORMALIZED(%s) %s %s", column.name.toCQLString(), operator.termOperator(),
                                          truncateValue(type.toCQLString(value, redaction)));
-                case ORDER_BY_ASC:
-                case ORDER_BY_DESC:
-                    // These don't have a value, so we return here to prevent an error calling type.getString(value)
-                    return String.format("ORDER BY %s %s%s", column.name.toCQLString(), operator, NullPlacement.decode(value).suffix());
                 case IS_NULL:
                 case IS_NOT:
                     return column.name.toCQLString() + ' ' + operator + " NULL";

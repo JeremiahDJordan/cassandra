@@ -1186,10 +1186,23 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         // these select no range of the terms, so only the filter of the rows checks them
         boolean isSlice = predicate != null && !predicate.getOp().isNullPredicate() && predicate.getOp() != Expression.Op.NOT_MATCH;
-        Expression slice = isSlice ? predicate : null;
+        Expression slice = isSlice ? toSlice(predicate) : null;
         MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, slice, mergeRange, softLimit);
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, slice, mergeRange, queryContext, softLimit, totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher, null);
+    }
+
+    /**
+     * The ordered scans of literal indexes only read a part of the terms for a range, so an equality, which only a
+     * multi-column ordering scans in order, is the range of its value.
+     */
+    private Expression toSlice(Expression predicate)
+    {
+        if (predicate.getOp() != Expression.Op.EQ)
+            return predicate;
+
+        ByteBuffer value = predicate.lower.value.raw;
+        return new Expression(orderer.context).add(Operator.GTE, value).add(Operator.LTE, value);
     }
 
     /**

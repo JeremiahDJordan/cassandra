@@ -90,6 +90,7 @@ import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.IndexViewManager;
@@ -1346,6 +1347,18 @@ public class IndexContext
         return validator.fromString(sortKeyNormalizer.normalize(validator.getString(value)));
     }
 
+    /** Whether a scalar {@code ORDER BY} can sort by a column of the given type. */
+    public static boolean supportsOrdering(AbstractType<?> type)
+    {
+        type = type.unwrap();
+        return StorageAttachedIndex.SUPPORTED_TYPES.contains(type.asCQL3Type()) // The terms of the other types don't sort in
+                                                                                // the type's order, or differ from the value
+               && !(type instanceof InetAddressType  // Possible, but need to add decoding logic based on
+                                                     // SAI's TypeUtil.encode method.
+                    || type instanceof DecimalType   // Currently truncates to 24 bytes
+                    || type instanceof IntegerType); // Currently truncates to 20 bytes
+    }
+
     public boolean supports(Operator op)
     {
         if (op == Operator.TOKEN_LIKE)
@@ -1389,12 +1402,7 @@ public class IndexContext
             return !isCollection()
                    && column.isRegular()
                    && !isAnalyzed
-                   && !(column.type instanceof InetAddressType  // Possible, but need to add decoding logic based on
-                                                                 // SAI's TypeUtil.encode method.
-                         || column.type instanceof DecimalType   // Currently truncates to 24 bytes
-                         || column.type instanceof IntegerType   // Currently truncates to 20 bytes
-                         || TypeUtil.isCompositeOrFrozen(column.type)); // Terms don't sort in the type's order,
-                                                                        // or differ from the cell value
+                   && supportsOrdering(column.type);
 
         Expression.Op operator = Expression.Op.valueOf(op);
         if (isNonFrozenCollection())
@@ -1629,7 +1637,12 @@ public class IndexContext
                 && rowFilter.indexHints.includes(config.name)
                 && rowFilter.indexHints.included.size() > 1)
             {
-                throw new InvalidRequestException(MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE);
+                Set<IndexMetadata> normalizing = Orderer.normalizingIndexes(cfs.indexManager, expression, rowFilter.indexHints);
+                for (IndexMetadata included : rowFilter.indexHints.included)
+                {
+                    if (!included.name.equals(config.name) && !normalizing.contains(included))
+                        throw new InvalidRequestException(MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE);
+                }
             }
 
             switch (operator)

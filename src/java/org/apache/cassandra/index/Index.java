@@ -1279,6 +1279,23 @@ public interface Index
         Set<Index> getIndexes();
 
         /**
+         * Whether the read uses the given index, so that index hints can include it. This can be an index that this plan
+         * doesn't select, because it is only needed to evaluate the rows, not to search them.
+         *
+         * @param index the metadata of an index
+         * @return {@code true} if the read uses the index, {@code false} otherwise
+         */
+        default boolean uses(IndexMetadata index)
+        {
+            for (Index selected : getIndexes())
+            {
+                if (selected.getIndexMetadata().equals(index))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * Returns the first index in this plan.
          *
          * @return the first index

@@ -158,9 +158,9 @@ public final class TrieReadEligibility
         // Replicas return candidate rows for a filter that isn't strict, which only the legacy path filters again.
         if (!command.isTopK())
             return command.rowFilter().isStrict();
-        // The trie top-k resolver requires a live sort cell in every result.
+        // The trie top-k resolver requires a live sort cell in every result, and sorts by a single column.
         Orderer orderer = ((StorageAttachedIndexQueryPlan) indexQueryPlan).orderer();
-        if (orderer != null && orderer.includesNulls())
+        if (orderer != null && (orderer.includesNulls() || orderer.hasTieBreakers()))
             return false;
         if (command.rowFilter().orderingCursor != null || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
             return false;

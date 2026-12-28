@@ -244,6 +244,29 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testSwitchKeepsEqualityOnFirstOrderingColumn()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, num int, str_val text, other int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, val, num, str_val, other) VALUES (?, ?, ?, ?, ?)", pk, pk % 2, pk / 10, "s" + pk / 10, pk);
+        flush();
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(2);
+
+        for (String ordering : new String[]{ "num = 8 ORDER BY num", "str_val = 's8' ORDER BY str_val" })
+        {
+            long keysFetched = perTableMetrics().totalKeysFetched.getCount();
+
+            // 5 matching keys; the ordered scan only reads the 10 rows with the value
+            assertSwitch(true, "SELECT pk FROM %s WHERE val = 0 AND " + ordering + ", other DESC LIMIT 3" + FILTER_THEN_SORT,
+                         row(88), row(86), row(84));
+            assertThat(perTableMetrics().totalKeysFetched.getCount() - keysFetched).isLessThan(20);
+        }
+    }
+
+    @Test
     public void testBm25SwitchAboveTheCap()
     {
         insertDocumentRows();

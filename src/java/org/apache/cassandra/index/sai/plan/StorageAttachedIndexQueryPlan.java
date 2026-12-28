@@ -79,6 +79,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
 import org.apache.cassandra.sensors.RequestSensors;
@@ -119,6 +120,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     private final IndexFeatureSet indexFeatureSet;
     private final Orderer orderer;
     private final boolean usesIndexFiltering;
+    // see Orderer#normalizingIndexes
+    private final Set<IndexMetadata> normalizingIndexes;
 
     private StorageAttachedIndexQueryPlan(ColumnFamilyStore cfs,
                                           TableQueryMetrics queryMetrics,
@@ -133,6 +136,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         this.indexFeatureSet = indexFeatureSet;
         this.orderer = Orderer.from(cfs.getIndexManager(), filter);
         this.usesIndexFiltering = hasIndexFilters(filter, indexes);
+        this.normalizingIndexes = normalizingIndexes(cfs, filter);
     }
 
     @Nullable
@@ -253,10 +257,26 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         return preferred.isPresent();
     }
 
+    private static Set<IndexMetadata> normalizingIndexes(ColumnFamilyStore cfs, RowFilter filter)
+    {
+        for (RowFilter.Expression expression : filter.root.expressions())
+        {
+            if (!expression.tieBreakers().isEmpty())
+                return Orderer.normalizingIndexes(cfs.getIndexManager(), expression, filter.indexHints);
+        }
+        return Collections.emptySet();
+    }
+
     @Override
     public Set<Index> getIndexes()
     {
         return indexes;
+    }
+
+    @Override
+    public boolean uses(IndexMetadata index)
+    {
+        return normalizingIndexes.contains(index) || Index.QueryPlan.super.uses(index);
     }
 
     @Override
