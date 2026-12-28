@@ -20,6 +20,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.disk.vector.GraphSearcherAccessManager;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -28,6 +30,7 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertTrue;
 
@@ -105,9 +108,84 @@ public class DropIndexWhileQueryingTest extends VectorTester.Versioned
         assertThatThrownBy(() -> executeInternal(query)).hasMessage(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "val"));
     }
 
+    /**
+     * The index is dropped after its segments were searched. The segments log an error if they are closed before the
+     * searches.
+     */
+    @Test
+    public void testDropVectorIndexAfterSearch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val vector<float, 3>)");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", i, vector(1f, 2f, (float) i));
+        flush();
+
+        injectIndexDrop("drop_index_after_search", indexName, "optimizedPlan", false);
+        withLogAppender(GraphSearcherAccessManager.class, logged -> {
+            String query = "SELECT pk FROM %s ORDER BY val ANN OF [0.5, 1.5, 2.5] LIMIT 2";
+            assertThatThrownBy(() -> executeInternal(query)).hasMessage(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+            assertThat(logged.list).isEmpty();
+        });
+    }
+
+    @Test
+    public void testDropVectorIndexBeforePlanning() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, x int, val vector<float, 3>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, x, val) VALUES (?, ?, ?)", i, i % 2, vector(1f, 2f, (float) i));
+        flush();
+
+        injectIndexDrop("drop_index_before_planning", indexName, "buildPlan", true);
+        String query = "SELECT pk FROM %s WHERE x = 1 ORDER BY val ANN OF [0.5, 1.5, 2.5] LIMIT 2";
+        assertThatThrownBy(() -> executeInternal(query)).hasMessage(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+    }
+
+    @Test
+    public void testDropOrderingIndexWithoutMatches() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, x int, y int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(y) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, x, y) VALUES (?, ?, ?)", i, 0, i);
+        flush();
+
+        injectIndexDrop("drop_index_without_matches", indexName, "optimizedPlan", false);
+        String query = "SELECT pk FROM %s WHERE x = 1 ORDER BY y LIMIT 2";
+        assertThatThrownBy(() -> executeInternal(query)).hasMessage(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+    }
+
+    /**
+     * The index is dropped after the rows were read and before the coordinator orders them.
+     */
+    @Test
+    public void testDropIndexBeforeReordering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, y int)");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(y) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, y) VALUES (?, ?)", i, i);
+        flush();
+        SSTableIndex index = getIndexContext(indexName).getView().getIndexes().iterator().next();
+
+        injectIndexDrop("drop_index_before_reordering", indexName, TopKProcessor.class, "filter", false);
+        String query = "SELECT pk FROM %s ORDER BY y LIMIT 2";
+        assertThatThrownBy(() -> executeInternal(query)).hasMessage(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+        assertTrue("The query should have released the index", index.isReleased());
+    }
+
     private static void injectIndexDrop(String injectionName, String indexName, String methodName, boolean atEntry) throws Throwable
     {
-        InvokePointBuilder invokePoint = newInvokePoint().onClass(QueryController.class).onMethod(methodName);
+        injectIndexDrop(injectionName, indexName, QueryController.class, methodName, atEntry);
+    }
+
+    private static void injectIndexDrop(String injectionName, String indexName, Class<?> clazz, String methodName, boolean atEntry) throws Throwable
+    {
+        InvokePointBuilder invokePoint = newInvokePoint().onClass(clazz).onMethod(methodName);
         Injection injection = Injections.newCustom(injectionName)
                                         .add(atEntry ? invokePoint.atEntry() : invokePoint.atExit())
                                         .add(ActionBuilder
