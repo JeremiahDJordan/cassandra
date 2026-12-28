@@ -1210,7 +1210,8 @@ public class AccordCommandStoreExecutorTest extends SimulationTestBase
                 if (task.refs.get(keys[k]) != null)
                     held |= 1 << k;
             }
-            int inherited = inheritedKeys.accumulateAndGet(taskId, declaredMask & ~activeMask & ~held & ~processed, (a, b) -> a | b);
+            // A range task inherits none, and may never find some of the keys in the range it declared.
+            int inherited = isRange ? 0 : inheritedKeys.accumulateAndGet(taskId, declaredMask & ~activeMask & ~held & ~processed, (a, b) -> a | b);
             int done = processed | inherited;
 
             // the executor's own accounting is authoritative on whether anything is left: processed already includes
