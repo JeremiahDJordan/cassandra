@@ -408,7 +408,8 @@ possible.
 
 Supported read consistency levels are `ONE`, `QUORUM`, `SERIAL`, and
 `ALL`. Supported write consistency levels are `ANY`, `ONE`, `QUORUM`,
-`SERIAL`, and `ALL`. `LOCAL`, `TWO`, and `THREE` are not supported.
+`SERIAL`, and `ALL`. `LOCAL_ONE`, which some drivers use by default,
+`LOCAL_QUORUM`, `EACH_QUORUM`, `TWO`, and `THREE` are not supported.
 `ANY` is executed as an asynchronous commit similar to Paxos.
 
 == non-SERIAL consistency
