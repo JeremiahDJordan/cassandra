@@ -39,8 +39,8 @@ import org.apache.cassandra.utils.CloseableIterator;
 
 public class BM25Utils
 {
-    private static final float K1 = 1.2f;  // BM25 term frequency saturation parameter
-    private static final float B = 0.75f;  // BM25 length normalization parameter
+    public static final float K1 = 1.2f;  // BM25 term frequency saturation parameter
+    public static final float B = 0.75f;  // BM25 length normalization parameter
 
     /**
      * Term frequencies within a single document.  All instances of a term are counted. Allows us to optimize for
@@ -191,6 +191,19 @@ public class BM25Utils
         return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source);
     }
 
+    public static double idf(long docCount, long df)
+    {
+        // we shouldn't have more hits for a term than we counted total documents
+        assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
+        return Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+    }
+
+    public static double termScore(int tf, int docLength, double avgDocLength, double idf)
+    {
+        double normalizedTf = tf / (tf + K1 * (1 - B + B * docLength / avgDocLength));
+        return normalizedTf * idf;
+    }
+
     private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)
     {
         double score = 0.0;
@@ -198,12 +211,8 @@ public class BM25Utils
         {
             int tf = doc.getTermFrequency(queryTerm);
             Long df = frequencies.get(queryTerm);
-            // we shouldn't have more hits for a term than we counted total documents
-            assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
-
-            double normalizedTf = tf / (tf + K1 * (1 - B + B * doc.termCount() / avgDocLength));
-            double idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
-            double deltaScore = normalizedTf * idf;
+            double idf = idf(docCount, df);
+            double deltaScore = termScore(tf, doc.termCount(), avgDocLength, idf);
             assert deltaScore >= 0 : String.format("BM25 score for tf=%d, df=%d, tc=%d, totalDocs=%d is %f",
                                                    tf, df, doc.termCount(), docCount, deltaScore);
             score += deltaScore;
