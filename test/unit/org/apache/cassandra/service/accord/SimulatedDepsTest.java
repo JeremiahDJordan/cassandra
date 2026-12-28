@@ -26,18 +26,22 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import accord.api.RoutingKey;
+import accord.messages.PreAccept.PreAcceptOk;
 import accord.primitives.FullKeyRoute;
 import accord.primitives.FullRangeRoute;
 import accord.primitives.FullRoute;
 import accord.primitives.Keys;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
+import accord.primitives.Routable;
 import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.utils.Gen;
+import accord.utils.async.AsyncResult;
 
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -48,6 +52,7 @@ import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.utils.Generators;
 
 import static accord.utils.Property.qt;
+import static org.apache.cassandra.service.accord.AccordService.getBlocking;
 import static org.apache.cassandra.service.accord.AccordTestUtils.createTxn;
 
 public class SimulatedDepsTest extends SimulatedAccordCommandStoreTestBase
@@ -282,5 +287,67 @@ public class SimulatedDepsTest extends SimulatedAccordCommandStoreTestBase
                 }
             }
         });
+    }
+
+    /**
+     * A range read has to witness each write that ran before it, and a write that runs after the range read has to be ordered after it
+     */
+    @Test
+    public void rangeReadsAndWritesAreOrdered()
+    {
+        var tbl = reverseTokenTbl;
+        int numKeys = 100;
+        Ranges ranges = Ranges.of(tokenRange(tbl.id, tbl.partitioner, 0, numKeys));
+        FullRangeRoute rangeRoute = ranges.toRoute(ranges.get(0).end());
+
+        qt().withExamples(300).check(rs -> {
+            AccordKeyspace.unsafeClear();
+            try (var instance = new SimulatedAccordCommandStore(tbl.id, rs))
+            {
+                List<AsyncResult<PreAcceptOk>> results = new ArrayList<>();
+                float rangeChance = rs.nextFloat() / 2;
+                int numTxns = rs.nextInt(100, 400);
+                for (int i = 0; i < numTxns; i++)
+                {
+                    if (rs.nextInt(20) == 0)
+                        instance.maybeCacheEvict(ranges);
+                    if (rs.nextInt(5) == 0)
+                        instance.processAll();
+
+                    if (rs.nextFloat() < rangeChance)
+                    {
+                        results.add(instance.enqueuePreAccept(createTxn(Txn.Kind.Read, ranges), rangeRoute).right);
+                    }
+                    else
+                    {
+                        ByteBuffer key = LongToken.keyForToken(rs.nextInt(1, numKeys + 1));
+                        Txn txn = createTxn(wrapInTxn("INSERT INTO " + tbl + "(pk, value) VALUES (?, ?)"), Arrays.asList(key, 42));
+                        Keys keys = (Keys) txn.keys();
+                        results.add(instance.enqueuePreAccept(txn, keys.toRoute(keys.get(0).toUnseekable())).right);
+                    }
+                }
+                instance.processAll();
+
+                List<PreAcceptOk> oks = new ArrayList<>(results.size());
+                for (AsyncResult<PreAcceptOk> result : results)
+                    oks.add(getBlocking(result));
+                assertOrdered(oks);
+            }
+        });
+    }
+
+    private static void assertOrdered(List<PreAcceptOk> oks)
+    {
+        for (PreAcceptOk range : oks)
+        {
+            if (!range.txnId.is(Routable.Domain.Range))
+                continue;
+
+            for (PreAcceptOk write : oks)
+            {
+                if (write.txnId.is(Routable.Domain.Key) && write.txnId.compareTo(range.txnId) < 0 && !range.deps.contains(write.txnId))
+                    Assertions.assertThat(write.witnessedAt).describedAs("%s didn't witness %s, which wasn't moved after it", range.txnId, write.txnId).isGreaterThan(range.txnId);
+            }
+        }
     }
 }
