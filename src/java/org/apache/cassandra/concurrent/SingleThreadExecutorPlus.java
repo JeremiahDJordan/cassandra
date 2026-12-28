@@ -86,7 +86,7 @@ public class SingleThreadExecutorPlus extends ThreadPoolExecutorPlus implements 
     @Override
     public void setCorePoolSize(int number)
     {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("Cannot change core pool size for single threaded executor.");
     }
     @Override
     public int getMaximumPoolSize()
@@ -96,7 +96,7 @@ public class SingleThreadExecutorPlus extends ThreadPoolExecutorPlus implements 
     @Override
     public void setMaximumPoolSize(int number)
     {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("Cannot change max threads for single threaded executor.");
     }
 
     @Override
