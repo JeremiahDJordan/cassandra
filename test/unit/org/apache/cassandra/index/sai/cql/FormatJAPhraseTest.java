@@ -122,7 +122,7 @@ public class FormatJAPhraseTest extends SAITester
                 List<Object[]> expected = new ArrayList<>();
                 for (int i = 0; i < bodies.length; i++)
                 {
-                    if (bodies[i] != null && contains(bodies[i].split(" "), terms, 0, 0, slop))
+                    if (bodies[i] != null && contains(bodies[i].split(" "), terms, slop, 0, new int[terms.length]))
                         expected.add(row(i));
                 }
                 String query = "\"" + phrase + "\"~" + slop;
@@ -132,20 +132,77 @@ public class FormatJAPhraseTest extends SAITester
         }
     }
 
-    // Enumerate ordered subsequences of the original words, charging one for each skipped word inside the match.
-    private static boolean contains(String[] words, String[] terms, int from, int term, int budget)
+    // Tries every choice of a separate word for each term, whose shifts from their places in the phrase have to be
+    // within the slop of each other.
+    private static boolean contains(String[] words, String[] terms, int slop, int term, int[] chosen)
     {
         if (term == terms.length)
             return true;
-        for (int i = from; i < words.length; i++)
+        for (int i = 0; i < words.length; i++)
         {
-            int cost = term == 0 ? 0 : i - from;
-            if (cost > budget)
-                break;
-            if (words[i].equals(terms[term]) && contains(words, terms, i + 1, term + 1, budget - cost))
+            boolean allowed = words[i].equals(terms[term]);
+            for (int j = 0; allowed && j < term; j++)
+                allowed = chosen[j] != i && Math.abs((i - term) - (chosen[j] - j)) <= slop;
+            chosen[term] = i;
+            if (allowed && contains(words, terms, slop, term + 1, chosen))
                 return true;
         }
         return false;
+    }
+
+    @Test
+    public void testSlopWithReorderedAndRepeatedTerms() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        String[] bodies = { "red shoe", "red leather shoe", "c b a", "b a c", "a b", "a b a", "a x b a", "b a a" };
+        for (int i = 0; i < bodies.length; i++)
+            execute("INSERT INTO %s (id, body) VALUES (?, ?)", i, bodies[i]);
+        execute("INSERT INTO %s (id) VALUES (8)");
+
+        beforeAndAfterFlush(() -> {
+            assertEmpty(execute(SELECT, "\"shoe red\"~1"));
+            assertRows(execute(SELECT, "\"shoe red\"~2"), row(0));
+            assertRowsIgnoringOrder(execute(SELECT, "\"shoe red\"~3"), row(0), row(1));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE NOT (body : '\"shoe red\"~2')"),
+                                    row(1), row(2), row(3), row(4), row(5), row(6), row(7), row(8));
+
+            assertRows(execute(SELECT, "\"a b c\"~2"), row(3));
+            assertRows(execute(SELECT, "\"a b c\"~3"), row(3));
+            assertRowsIgnoringOrder(execute(SELECT, "\"a b c\"~4"), row(2), row(3));
+
+            assertRows(execute(SELECT, "\"a b a\""), row(5));
+            assertRowsIgnoringOrder(execute(SELECT, "\"a b a\"~1"), row(5), row(6));
+            assertRowsIgnoringOrder(execute(SELECT, "\"a b a\"~2"), row(5), row(6), row(7));
+            assertRowsIgnoringOrder(execute(SELECT, "\"a b a\"~65535"), row(5), row(6), row(7));
+        });
+    }
+
+    @Test
+    public void testZeroIncrementAnalyzer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + "{'index_analyzer': '{\"tokenizer\":{\"name\":\"whitespace\"}," +
+                    "\"filters\":[{\"name\":\"keywordrepeat\"},{\"name\":\"porterstem\"}]}', 'positions': 'true'}");
+        execute("INSERT INTO %s (id, body) VALUES (0, 'run')");
+        execute("INSERT INTO %s (id, body) VALUES (1, 'run run')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'running running')");
+        execute("INSERT INTO %s (id, body) VALUES (3, 'red running')");
+        execute("INSERT INTO %s (id, body) VALUES (4, 'red running running')");
+        execute("INSERT INTO %s (id, body) VALUES (5, 'run red run')");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute(SELECT, "\"run\""), row(0), row(1), row(2), row(3), row(4), row(5));
+            assertRowsIgnoringOrder(execute(SELECT, "\"run run\""), row(1), row(2), row(4));
+            assertRowsIgnoringOrder(execute(SELECT, "\"run run\"~1"), row(1), row(2), row(4), row(5));
+            assertRowsIgnoringOrder(execute(SELECT, "\"run run\"~3"), row(1), row(2), row(4), row(5));
+            assertRows(execute(SELECT, "\"run red run\""), row(5));
+            assertRows(execute(SELECT, "\"run red run\"~1"), row(5));
+            assertRowsIgnoringOrder(execute(SELECT, "\"run red run\"~2"), row(4), row(5));
+            assertRowsIgnoringOrder(execute(SELECT, "\"run red run\"~3"), row(4), row(5));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE NOT (body : '\"run red run\"~2')"),
+                                    row(0), row(1), row(2), row(3));
+        });
     }
 
     @Test
@@ -195,6 +252,7 @@ public class FormatJAPhraseTest extends SAITester
             assertRows(execute(SELECT, "\"red shoe\""), row(2));
             assertRowsIgnoringOrder(execute(SELECT, "\"red the shoe\""), row(1), row(3));
             assertRowsIgnoringOrder(execute(SELECT, "\"red shoe\"~1"), row(1), row(2), row(3));
+            assertRowsIgnoringOrder(execute(SELECT, "\"red the shoe\"~1"), row(1), row(2), row(3));
             assertRows(execute(SELECT, "\"the\""));
         }
     }
