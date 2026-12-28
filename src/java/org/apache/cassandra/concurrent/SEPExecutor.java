@@ -462,7 +462,9 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
         // maybeSchedule().
         pool.maybeStartSpinningWorker();
 
-        maximumPoolSizeListener.onUpdateMaximumPoolSize(newMaximumPoolSize);
+        // a stage without a setting for its size has no listener
+        if (maximumPoolSizeListener != null)
+            maximumPoolSizeListener.onUpdateMaximumPoolSize(newMaximumPoolSize);
     }
 
     private static int taskPermits(long both)
