@@ -275,6 +275,25 @@ include::cassandra:example$CQL/query_nofail_allow_filtering.cql[]
 include::example$CQL/query_with_ann_options.cql[]
 ----
 
+[[bm25-options]]
+=== BM25 options
+
+By default, `SELECT` queries using `BM25` ordering only return the rows that contain all the distinct terms that the
+analyzer of the index makes of the query. A set of options can lower the number of terms that a row must contain:
+
+[source,cql]
+----
+include::example$CQL/query_with_bm25_options.cql[]
+----
+
+The options are:
+
+* `operator`: `AND`, the default, requires all the terms, and `OR` requires any of them.
+* `minimum_should_match`: the number of distinct terms that are required, as a positive integer or as a percentage of
+the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
+number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
+combined with `AND`.
+
 [[index-hints]]
 === Index hints
 

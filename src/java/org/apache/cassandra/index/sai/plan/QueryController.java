@@ -177,7 +177,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * The {@code WHERE} clause keys plan, before the sort node is attached. Used for post-optimization hybrid
      * sort-order override.
      * <p>
-     * In BM25 queries it will be the intersection of the CQL {@code WHERE} clause with {@code ANALYZER_MATCHES}
+     * In conjunctive BM25 queries it will be the intersection of the CQL {@code WHERE} clause with {@code ANALYZER_MATCHES}
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
@@ -570,7 +570,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
         if (orderer != null)
         {
-            whereKeysPlan = orderer.isBM25() ? intersectWhereClauseWithBM25Terms(whereKeysPlan) : whereKeysPlan;
+            if (orderer.isBM25() && orderer.minimumShouldMatch() >= orderer.getQueryTerms().size())
+                whereKeysPlan = intersectWhereClauseWithBM25Terms(whereKeysPlan);
             keysIterationPlan = planFactory.sort(whereKeysPlan, orderer);
         }
 
@@ -640,7 +641,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * BM25 ordering also acts as a filter: only the rows containing all the query terms are returned.
+     * Conjunctive BM25 ordering only returns rows containing all the query terms.
      * We intersect the given WHERE clause plan with an {@code ANALYZER_MATCHES} index scan per term in the BM25 ordering.
      * If the WHERE clause plan is already an intersection, the term scans are added to it instead of nesting intersections.
      * <p>
@@ -1526,6 +1527,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             QueryView view = getOrderingQueryView();
             if (orderer.isBM25())
             {
+                if (orderer.minimumShouldMatch() > orderer.getQueryTerms().size())
+                    return CloseableIterator.emptyIterator();
+
                 // Pre-calculate term expressions
                 List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
                 for (ByteBuffer term : orderer.getQueryTerms())
@@ -2011,18 +2015,23 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (totalRows == 0)
             return 0.0;
 
-        // BM25 returns documents that contain ALL query terms (intersection semantics).
-        // Assuming term occurrences are independent across rows,
-        // the selectivity is the product of the per-term selectivities,
-        // same as we do for filter intersections.
-        // Note that CQL will reject queries without any query terms.
+        // For OR, estimate the union by the probability of missing every term. The sum of term
+        // counts divided by the required number of matches also bounds the number of matching rows.
+        int minimum = orderer.minimumShouldMatch();
+        if (minimum > orderer.getQueryTerms().size())
+            return 0.0;
+
+        boolean union = minimum < orderer.getQueryTerms().size();
         double selectivity = 1.0;
+        double sum = 0.0;
         for (ByteBuffer term : orderer.getQueryTerms())
         {
             Expression termExpression = new Expression(orderer.context).add(Operator.ANALYZER_MATCHES, term);
             long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
-            selectivity *= (double) termMatchingRows / totalRows;
+            double fraction = (double) termMatchingRows / totalRows;
+            selectivity *= union ? 1.0 - Math.min(1.0, fraction) : fraction;
+            sum += fraction;
         }
-        return Math.min(1.0, selectivity);
+        return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
     }
 }

@@ -44,6 +44,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -297,6 +298,92 @@ public class V10Bm25WandTest
         {
             assertThatThrownBy(pl::hasBlockImpacts).isInstanceOf(CorruptIndexException.class);
         }
+    }
+
+    @Test
+    public void testDisjunctiveBlockSkippingAndRefill() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 4096;
+        String[] vocab = { "alpha", "beta", "gamma", "rare" };
+        int[] query = { 0, 1, 2, 3 };
+        int[] lengths = new int[numDocs];
+        List<Integer>[] rows = newLists(vocab.length);
+        List<Integer>[] frequencies = newLists(vocab.length);
+        Random random = new Random(8123L);
+        for (int row = 0; row < numDocs; row++)
+        {
+            lengths[row] = row < 32 ? 12 : 80 + random.nextInt(120);
+            for (int term : query)
+            {
+                if (term == 3 ? row % 601 != 0 : row >= 32 && random.nextInt(4) <= term)
+                    continue;
+                rows[term].add(row);
+                frequencies[term].add(row < 32 ? 3 : 1 + random.nextInt(2));
+            }
+        }
+        long total = Arrays.stream(lengths).asLongStream().sum();
+        withSearcher(vocab, rows, frequencies, lengths, CompressionParams.lz4(4096), (ctx, searcher) -> {
+            for (int minimum = 1; minimum <= 3; minimum++)
+            {
+                BM25Options options = BM25Options.fromMap(Map.of("minimum_should_match", Integer.toString(minimum)));
+                Orderer orderer = buildOrderer(ctx, vocab, query, rows, numDocs, total, options);
+                List<ScoredRow> expected = computeExactOracle(query, rows, frequencies, lengths, numDocs, total, minimum);
+                V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 7, stats))
+                {
+                    assertScores(iter, expected.subList(0, 7));
+                    assertThat(stats.blocksSkipped()).isPositive();
+                    assertScores(iter, expected.subList(7, expected.size()));
+                    assertThat(iter.hasNext()).isFalse();
+                }
+                assertFilteredScores(searcher, orderer, expected, numDocs);
+            }
+        });
+    }
+
+    @Test
+    public void testDisjunctiveMissingTermsAndSuperblockSkipping() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 8192;
+        String[] vocab = { "alpha", "beta", "missing", "absent" };
+        int[] lengths = new int[numDocs];
+        List<Integer>[] rows = newLists(vocab.length);
+        List<Integer>[] frequencies = newLists(vocab.length);
+        for (int row = 0; row < numDocs; row++)
+        {
+            lengths[row] = row < 64 ? 8 : 200 + row % 50;
+            for (int term = 0; term < 2; term++)
+            {
+                if (term == 1 && row >= 64 && row % 2 != 0)
+                    continue;
+                rows[term].add(row);
+                frequencies[term].add(row < 64 ? 4 : 1);
+            }
+        }
+        long total = Arrays.stream(lengths).asLongStream().sum();
+        // the segment has postings for the first two terms only
+        withSearcher(Arrays.copyOf(vocab, 2), rows, frequencies, lengths, null, (ctx, searcher) -> {
+            for (int[] query : new int[][]{ { 0, 1 }, { 0, 1, 2 }, { 2, 0, 3 }, { 2, 3 } })
+            {
+                for (int minimum = 1; minimum <= query.length; minimum++)
+                {
+                    BM25Options options = BM25Options.fromMap(Map.of("minimum_should_match", Integer.toString(minimum)));
+                    Orderer orderer = buildOrderer(ctx, vocab, query, rows, numDocs, total, options);
+                    List<ScoredRow> expected = computeExactOracle(query, rows, frequencies, lengths, numDocs, total, minimum);
+                    V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                    try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 7, stats))
+                    {
+                        assertScores(iter, expected.subList(0, Math.min(7, expected.size())));
+                        if (minimum == 1 && !expected.isEmpty())
+                            assertThat(stats.superblocksSkipped).isPositive();
+                        assertScores(iter, expected.subList(Math.min(7, expected.size()), expected.size()));
+                        assertThat(iter.hasNext()).isFalse();
+                    }
+                }
+            }
+        });
     }
 
     @Test
@@ -973,6 +1060,17 @@ public class V10Bm25WandTest
                                         int numDocs,
                                         long totalTerms)
     {
+        return buildOrderer(ctx, vocab, qTerms, termRows, numDocs, totalTerms, BM25Options.NONE);
+    }
+
+    private static Orderer buildOrderer(IndexContext ctx,
+                                        String[] vocab,
+                                        int[] qTerms,
+                                        List<Integer>[] termRows,
+                                        int numDocs,
+                                        long totalTerms,
+                                        BM25Options options)
+    {
         StringBuilder query = new StringBuilder();
         for (int i = 0; i < qTerms.length; i++)
         {
@@ -980,7 +1078,7 @@ public class V10Bm25WandTest
                 query.append(' ');
             query.append(vocab[qTerms[i]]);
         }
-        Orderer orderer = new Orderer(ctx, Operator.BM25, UTF8Type.instance.decompose(query.toString()), null);
+        Orderer orderer = new Orderer(ctx, Operator.BM25, UTF8Type.instance.decompose(query.toString()), null, options);
         List<Pair<ByteBuffer, org.apache.cassandra.index.sai.plan.Expression>> termExprs = new ArrayList<>();
         Map<ByteBuffer, Long> dfMap = new HashMap<>();
         for (int t : qTerms)
@@ -1000,6 +1098,17 @@ public class V10Bm25WandTest
                                                       int numDocs,
                                                       long totalTerms)
     {
+        return computeExactOracle(qTerms, termRows, termFreqs, docLens, numDocs, totalTerms, qTerms.length);
+    }
+
+    private static List<ScoredRow> computeExactOracle(int[] qTerms,
+                                                      List<Integer>[] termRows,
+                                                      List<Integer>[] termFreqs,
+                                                      int[] docLens,
+                                                      int numDocs,
+                                                      long totalTerms,
+                                                      int minimum)
+    {
         double avgDocLen = (double) totalTerms / numDocs;
         @SuppressWarnings("unchecked")
         Map<Integer, Integer>[] maps = new Map[qTerms.length];
@@ -1016,27 +1125,20 @@ public class V10Bm25WandTest
         }
 
         List<ScoredRow> result = new ArrayList<>();
-        for (int row : termRows[qTerms[0]])
+        for (int row = 0; row < numDocs; row++)
         {
-            boolean allPresent = true;
-            for (int i = 1; i < qTerms.length; i++)
-            {
-                if (!maps[i].containsKey(row))
-                {
-                    allPresent = false;
-                    break;
-                }
-            }
-            if (!allPresent)
-                continue;
-
             double score = 0.0;
+            int matches = 0;
             for (int i = 0; i < qTerms.length; i++)
             {
+                if (!maps[i].containsKey(row))
+                    continue;
+                matches++;
                 double tf = maps[i].get(row);
                 score += tf / (tf + 1.2f * (0.25 + 0.75 * docLens[row] / avgDocLen)) * idfs[i];
             }
-            result.add(new ScoredRow(row, (float) score));
+            if (matches >= minimum)
+                result.add(new ScoredRow(row, (float) score));
         }
 
         result.sort((a, b) -> {

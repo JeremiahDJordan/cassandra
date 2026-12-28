@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.OptimizerOptions;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -44,11 +45,12 @@ public class SelectOptions extends PropertyDefinitions
 {
     public static final SelectOptions EMPTY = new SelectOptions();
     public static final String ANN_OPTIONS = "ann_options";
+    public static final String BM25_OPTIONS = "bm25_options";
     public static final String INCLUDED_INDEXES = "included_indexes";
     public static final String EXCLUDED_INDEXES = "excluded_indexes";
     public static final String OPTIMIZER_OPTIONS = "optimizer_options";
 
-    private static final Set<String> keywords = ImmutableSet.of(ANN_OPTIONS, INCLUDED_INDEXES, EXCLUDED_INDEXES, OPTIMIZER_OPTIONS);
+    private static final Set<String> keywords = ImmutableSet.of(ANN_OPTIONS, BM25_OPTIONS, INCLUDED_INDEXES, EXCLUDED_INDEXES, OPTIMIZER_OPTIONS);
 
     /**
      * Error message thrown when {@code included_indexes} and a non-{@code auto} {@code hybrid_sort_order}
@@ -109,6 +111,12 @@ public class SelectOptions extends PropertyDefinitions
                : ANNOptions.fromMap(options);
     }
 
+    public BM25Options parseBM25Options()
+    {
+        Map<String, String> options = getMap(BM25_OPTIONS);
+        return options == null ? BM25Options.NONE : BM25Options.fromMap(options);
+    }
+
     /**
      * @return {@code true} if these options contain ANN options, {@code false} otherwise
      */
@@ -126,6 +134,7 @@ public class SelectOptions extends PropertyDefinitions
         SelectOptions options = new SelectOptions();
         options.properties.putAll(properties);
         options.properties.remove(ANN_OPTIONS);
+        options.properties.remove(BM25_OPTIONS);
         options.properties.remove(INCLUDED_INDEXES);
         return options;
     }

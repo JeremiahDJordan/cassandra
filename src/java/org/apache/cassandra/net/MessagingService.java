@@ -406,8 +406,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages and
-     * serializes everything else as {@link #VERSION_DS_21}. So data that is written for storage, and the checks that
-     * need the same serialization on both sides, use this version.
+     * optional BM25 read parameters but keeps the stored data format of {@link #VERSION_DS_21}. Data written for
+     * storage and the checks that need the same serialization on both sides use this version.
      */
     public static int serializationVersion(int version)
     {

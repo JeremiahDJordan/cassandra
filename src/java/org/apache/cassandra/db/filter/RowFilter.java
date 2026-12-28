@@ -197,6 +197,7 @@ public class RowFilter
     public final FilterElement root;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    public final BM25Options bm25Options;
     // computed on first use, as reads ask for it for each partition
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
@@ -215,17 +216,30 @@ public class RowFilter
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
     {
-        this(root, needsReconciliation, true, indexHints, optimizerOptions);
+        this(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE);
     }
 
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
-                      OptimizerOptions optimizerOptions)
+                      OptimizerOptions optimizerOptions, BM25Options bm25Options)
     {
         this.root = root;
         this.needsReconciliation = needsReconciliation;
         this.relaxable = relaxable;
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
+        this.bm25Options = bm25Options;
+    }
+
+    private RowFilter with(FilterElement root, boolean needsReconciliation, boolean relaxable)
+    {
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
+    }
+
+    public RowFilter withBM25Options(BM25Options options)
+    {
+        if (options == bm25Options || isUnsatisfiable())
+            return this;
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, options);
     }
 
     public static RowFilter none()
@@ -250,7 +264,7 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. A part that needs DS 23 (see {@link Expression#dataStax23Feature}) is also rejected while such a node doesn't
+     * gate. A part that needs DS 23 (see {@link #dataStax23Feature()}) is also rejected while such a node doesn't
      * support it. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is
      * sent to other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted,
      * as its query reads nothing.
@@ -270,18 +284,44 @@ public class RowFilter
         if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
 
+        feature = dataStax23Feature();
+        if (feature != null)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsDataStax23Features);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
+        }
+    }
+
+    /**
+     * Returns a description of a part of this filter that only nodes whose messaging version {@link
+     * MessagingService#supportsDataStax23Features} evaluate as this one, or {@code null} if it has none.
+     */
+    @Nullable
+    private String dataStax23Feature()
+    {
+        String feature = optionsFeature();
+        if (feature != null)
+            return feature;
+
         for (Expression expression : expressions())
         {
             feature = Expression.dataStax23Feature(expression);
             if (feature != null)
-            {
-                Set<InetAddressAndPort> unsupported =
-                    DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsDataStax23Features);
-                if (!unsupported.isEmpty())
-                    throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
-                return;
-            }
+                return feature;
         }
+        return null;
+    }
+
+    /**
+     * Same as {@link #dataStax23Feature()}, but only for what isn't part of the expressions. Other nodes couldn't read
+     * the rest of the message, so it's never sent to them.
+     */
+    @Nullable
+    private String optionsFeature()
+    {
+        return bm25Options.isDisjunctive() ? "A BM25 search with the operator OR or a minimum_should_match" : null;
     }
 
     /**
@@ -561,7 +601,7 @@ public class RowFilter
      */
     public RowFilter withoutReconciliation()
     {
-        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+        return needsReconciliation ? with(root, false, relaxable) : this;
     }
 
     /**
@@ -598,7 +638,7 @@ public class RowFilter
             || mayHavePeersBelowDS10(keyspace, consistency))
             return this;
 
-        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+        return with(root, needsReconciliation, false);
     }
 
     /**
@@ -616,7 +656,7 @@ public class RowFilter
             || !mayHavePeersBelowDS10(keyspace, consistency))
             return null;
 
-        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        return with(root, needsReconciliation, true);
     }
 
     /**
@@ -1036,7 +1076,7 @@ public class RowFilter
         if (root.size() == 1)
             return RowFilter.none();
 
-        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable);
     }
 
     /**
@@ -1048,7 +1088,7 @@ public class RowFilter
         if (isEmpty())
             return this;
 
-        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable);
     }
 
     public boolean hasNonKeyExpression()
@@ -1099,7 +1139,7 @@ public class RowFilter
      */
     public RowFilter withoutDisjunctions()
     {
-        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.withoutDisjunctions(), needsReconciliation, relaxable);
     }
 
     /**
@@ -1121,17 +1161,17 @@ public class RowFilter
             expressions.add(expression);
             conjunction = new FilterElement(false, expressions, root.children);
         }
-        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(conjunction, needsReconciliation, relaxable);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filter(filter), needsReconciliation, relaxable);
     }
 
     public RowFilter restrictFirstLevel(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filterFirstLevel(filter), needsReconciliation, relaxable);
     }
 
     public boolean isEmpty()
@@ -3653,6 +3693,8 @@ public class RowFilter
 
     public static class Serializer
     {
+        private static final int BM25_OPTIONS_FLAG = 0x02;
+
         public void serialize(RowFilter filter, DataOutputPlus out, int version) throws IOException
         {
             serialize(filter, out, version, false);
@@ -3679,27 +3721,39 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            out.writeBoolean(false); // Old "is for thrift" boolean
+            String feature = filter.optionsFeature();
+            if (feature != null && !MessagingService.supportsDataStax23Features(version))
+                throw serializationRefused(version, feature + " needs DS 23");
+
+            boolean hasBM25Options = filter.bm25Options.isDisjunctive();
+            // It was the "is for thrift" boolean, which is always false on versions without these flags.
+            out.writeByte(hasBM25Options ? BM25_OPTIONS_FLAG : 0);
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
+            if (hasBM25Options)
+                filter.bm25Options.serialize(out);
         }
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
         {
-            in.readBoolean(); // Unused
+            int flags = in.readByte();
+            if (!MessagingService.supportsDataStax23Features(version))
+                flags = 0;
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
-            return new RowFilter(operation, needsReconciliation, indexHints, optimizerOptions);
+            BM25Options bm25Options = (flags & BM25_OPTIONS_FLAG) != 0 ? BM25Options.deserialize(in) : BM25Options.NONE;
+            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options);
         }
 
         public long serializedSize(RowFilter filter, int version)
         {
-            return 1 // unused boolean
+            return 1 // flags
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
-                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version);
+                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
+                   + (filter.bm25Options.isDisjunctive() ? Integer.BYTES : 0);
         }
     }
 }

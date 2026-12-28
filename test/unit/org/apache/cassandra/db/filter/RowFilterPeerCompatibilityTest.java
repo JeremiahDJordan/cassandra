@@ -78,6 +78,41 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     @Test
+    public void testBM25Options() throws Exception
+    {
+        previousNonStrict = DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String query = "SELECT k FROM %s ORDER BY body BM25 OF 'red green blue' LIMIT 5";
+        RowFilter defaults = rowFilter(query);
+        RowFilter and = rowFilter(query + " WITH bm25_options = {'operator': 'AND'}");
+        String disjunction = query + " WITH bm25_options = {'minimum_should_match': '75%%'}";
+        RowFilter or = rowFilter(disjunction);
+        int ds23 = MessagingService.VERSION_DS_23;
+        for (int version : new int[]{ MessagingService.VERSION_DS_22, ds23, MessagingService.VERSION_DS_30 })
+        {
+            assertThat(serialize(and, version)).isEqualTo(serialize(defaults, version));
+            if (version != ds23)
+                assertThatThrownBy(() -> serialize(or, version)).isInstanceOf(IncompatibleMessagingVersionException.class)
+                                                               .hasMessageContaining("A BM25 search with the operator OR or a minimum_should_match needs DS 23");
+        }
+
+        assertReadRequestSize(disjunction, ds23);
+        byte[] bytes = serialize(or, ds23);
+        assertThat(RowFilter.serializer.serializedSize(or, ds23)).isEqualTo(bytes.length);
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            RowFilter copy = RowFilter.serializer.deserialize(in, ds23, currentTableMetadata(), or.needsReconciliation());
+            assertThat(in.available()).isZero();
+            assertThat(copy.bm25Options).isEqualTo(or.bm25Options);
+            assertThat(copy.bm25Options.minimumShouldMatch(3)).isEqualTo(2);
+            assertThat(copy.bm25Options.minimumShouldMatch(4)).isEqualTo(3);
+            assertThat(serialize(copy, ds23)).isEqualTo(bytes);
+        }
+    }
+
+    @Test
     public void testFilters() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, n int, t text, a text, b text, u text, " +

@@ -53,6 +53,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeLazyIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemoryIndex.PkWithFrequency;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -422,7 +423,6 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
         if (orderer.isBM25())
         {
-            // Intersect iterators to find documents containing all terms
             List<ByteBuffer> queryTerms = orderer.getQueryTerms();
             List<KeyRangeIterator> termIterators = new ArrayList<>(queryTerms.size());
             for (ByteBuffer term : queryTerms)
@@ -431,17 +431,18 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 KeyRangeIterator iterator = eagerSearch(expr, keyRange);
                 termIterators.add(iterator);
             }
-            KeyRangeIterator intersectedIterator = KeyRangeIntersectionIterator.builder(termIterators)
-                                                                               .withTimeoutChecks(queryContext)
-                                                                               .build();
+            // The cell read checks the timeout and counts distinct terms even for stale postings.
+            KeyRangeIterator candidates = orderer.minimumShouldMatch() < queryTerms.size()
+                                          ? KeyRangeUnionIterator.build(termIterators)
+                                          : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
             try
             {
                 // the scores hold the keys, not the iterator
-                return List.of(orderByBM25(queryContext, intersectedIterator, orderer));
+                return List.of(orderByBM25(queryContext, candidates, orderer));
             }
             finally
             {
-                FileUtils.closeQuietly(intersectedIterator);
+                FileUtils.closeQuietly(candidates);
             }
         }
         else
@@ -583,6 +584,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     {
         assert orderer.isBM25();
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        int minimum = orderer.minimumShouldMatch();
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<BM25Utils.DocTF> it = new AbstractIterator<>()
         {
@@ -593,7 +595,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 {
                     PrimaryKey pk = keys.next();
                     Cell<?> cell = getCellForKey(queryContext, pk);
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
                     if (doc != null)
                         return doc;
                 }

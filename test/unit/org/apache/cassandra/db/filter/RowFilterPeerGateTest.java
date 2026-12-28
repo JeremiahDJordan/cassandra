@@ -277,6 +277,43 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * BM25 options that don't require all the terms are rejected while a node that the query can contact doesn't
+     * support them.
+     */
+    @Test
+    public void testBM25Options() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String and = "SELECT k FROM %s ORDER BY body BM25 OF 'red green' LIMIT 5";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            for (String options : new String[]{ " WITH bm25_options = {'operator': 'OR'}", " WITH bm25_options = {'minimum_should_match': '50%%'}" })
+            {
+                MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                getQuery(and + options, ConsistencyLevel.LOCAL_ONE);
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    MessagingService.instance().versions.set(peer, version);
+                    assertThatThrownBy(() -> getQuery(and + options, ConsistencyLevel.LOCAL_ONE)).isInstanceOf(InvalidRequestException.class)
+                                                                                               .hasMessageContaining("A BM25 search with the operator OR or a minimum_should_match is not supported");
+                    getQuery(and + options, ConsistencyLevel.NODE_LOCAL);
+                }
+            }
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
+            getQuery(and, ConsistencyLevel.LOCAL_ONE);
+            getQuery(and + " WITH bm25_options = {'operator': 'AND'}", ConsistencyLevel.LOCAL_ONE);
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
      * In a DSE mode, a DSE node of the ring counts as below DS 10.
      */
     @Test
@@ -326,7 +363,12 @@ public class RowFilterPeerGateTest extends CQLTester
 
     private void getQuery(ConsistencyLevel consistency)
     {
-        SelectStatement select = (SelectStatement) parseStatement(OR);
+        getQuery(OR, consistency);
+    }
+
+    private void getQuery(String query, ConsistencyLevel consistency)
+    {
+        SelectStatement select = (SelectStatement) parseStatement(query);
         select.getQuery(QueryOptions.forInternalCalls(consistency, Collections.emptyList()), FBUtilities.nowInSeconds());
     }
 
