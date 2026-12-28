@@ -138,6 +138,7 @@ public class Expression
                 case BM25:
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
+                case GEO_ORDER:
                     return ORDER_BY;
 
                 case BOUNDED_ANN:
@@ -497,6 +498,7 @@ public class Expression
             case BM25:
             case ORDER_BY_ASC:
             case ORDER_BY_DESC:
+            case GEO_ORDER:
                 // If we alread have an operation on the column, we don't need to set the ORDER_BY op because
                 // it is only used to force validation on a column, and the presence of another operation will do that.
                 if (operation == null)

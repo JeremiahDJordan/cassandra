@@ -1370,8 +1370,8 @@ public class IndexContext
             return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
 
         // Points are indexed by keys that only the geo functions can use
-        if (TypeUtil.isPoint(column.type) || op == Operator.GEO)
-            return TypeUtil.isPoint(column.type) && op == Operator.GEO;
+        if (TypeUtil.isPoint(column.type) || op == Operator.GEO || op == Operator.GEO_ORDER)
+            return TypeUtil.isPoint(column.type) && (op == Operator.GEO || op == Operator.GEO_ORDER && column.isRegular());
 
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();

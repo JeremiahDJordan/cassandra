@@ -92,7 +92,8 @@ protocol v3, with an ORDER BY on several columns, with NULLS FIRST or NULLS LAST
 a node that the query may contact runs an earlier release, a query with LIMIT 1000 or less
 returns all its rows in one page as before, and one that needs paging is refused. Unpaged
 reads, byte paging, reads limited by the page_weight_fail_threshold guardrail, DISTINCT,
-PER PARTITION LIMIT, ANN OF and BM25 OF keep the top-K limit. OFFSET remains unsupported.
+PER PARTITION LIMIT, ANN OF, BM25 OF and ORDER BY GEO_DISTANCE keep the top-K limit. OFFSET
+remains unsupported.
 
 A query ordered by an SAI column that comes with a paging state is refused if it can't be
 paged, also with cassandra.sai.enable_deep_paging=false, where earlier releases ignored the
@@ -542,6 +543,10 @@ New features
       NONE. With the index, writes of a point whose longitude isn't between -180 and 180 or whose latitude isn't between
       -90 and 90 are refused. Such points written before aren't indexed, as they match nothing. The index doesn't serve
       =, IS NULL and IS NOT NULL on a point, which need ALLOW FILTERING.
+    - ORDER BY GEO_DISTANCE(col, point) LIMIT n returns the rows of a regular point column with an SAI index by their
+      distance, the nearest first, with a LIMIT of up to 1000. Like the other orderings by an index, it reads from one
+      replica of each row, and can be combined with restrictions that indexes serve. Rows whose distances differ by less
+      than 4 cm can take each other's place at the end of the LIMIT. Rows without a point aren't returned.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

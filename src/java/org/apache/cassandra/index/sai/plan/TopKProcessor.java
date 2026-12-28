@@ -60,6 +60,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher.ScoreOrderedResultRetriever;
 import org.apache.cassandra.index.sai.utils.InMemoryPartitionIterator;
 import org.apache.cassandra.index.sai.utils.InMemoryUnfilteredPartitionIterator;
@@ -101,6 +102,9 @@ public class TopKProcessor
     // Null unless the query orders by several columns
     @Nullable
     private final MultiColumnSort multiColumnSort;
+    // The distance the rows are ordered by, if they are
+    @Nullable
+    private final GeoOrder order;
     // Lazily compute this value, if needed.
     private VectorFloat<?> queryVector = null;
 
@@ -124,6 +128,7 @@ public class TopKProcessor
         this.multiColumnSort = expression.tieBreakers().isEmpty()
                                ? null
                                : new MultiColumnSort(command, expression, indexContext.columnFamilyStore().indexManager);
+        this.order = expression instanceof RowFilter.GeoExpression ? ((RowFilter.GeoExpression) expression).predicate().order() : null;
         this.scoreColumn = ColumnMetadata.syntheticScoreColumn(expression.column(), FloatType.instance);
     }
 
@@ -372,7 +377,8 @@ public class TopKProcessor
             return multiColumnSort.read(partition.partitionKey(), partition.staticRow(), row);
 
         Cell<?> cell = row.getCell(expression.column());
-        return cell == null ? null : indexContext.sortKey(cell.buffer());
+        ByteBuffer value = cell == null ? null : indexContext.sortKey(cell.buffer());
+        return order == null ? value : (Object) order.distance(value);
     }
 
     /**
@@ -387,6 +393,9 @@ public class TopKProcessor
             // For similarity, higher is better, so reversed
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
         }
+
+        if (order != null)
+            return Comparator.comparingDouble(t -> (Double) t.getRight());
 
         if (multiColumnSort != null)
             return Comparator.comparing(t -> (ByteBuffer[]) t.getRight(), multiColumnSort);

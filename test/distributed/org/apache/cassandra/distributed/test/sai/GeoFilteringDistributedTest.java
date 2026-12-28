@@ -27,6 +27,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -80,6 +81,67 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
             assertRows(select(cluster, node, "kind = 'city' AND GEO_WITHIN(loc, 'POLYGON((2 48, 3 48, 3 49, 2 49, 2 48))')"), row(2));
             assertRows(select(cluster, node, "kind = 'city' AND (GEO_WITHIN_BOX(loc, '" + PARIS + "', '" + PARIS + "') OR " + NEAR_AMSTERDAM + ") AND k = 2"), row(2));
         }
+    }
+
+    /**
+     * Rows come in the same order, and at one place the same ones make the limit, whichever replicas answer and however
+     * their data is divided into sstables. Places whose distances differ by less than the index tells apart can take each
+     * other's place at the limit.
+     */
+    @Test
+    public void testNearestFromDifferentReplicas() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(config -> config.set("storage_compatibility_mode", "NONE").with(GOSSIP).with(NETWORK))
+                                           .start(), 2))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, loc 'PointType', PRIMARY KEY (k, c)) WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX loc_idx ON %s.t(loc) USING 'StorageAttachedIndex'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+            // a grid, so that many places are equally far away, with several rows at each
+            for (int i = 0; i < 600; i++)
+            {
+                cluster.coordinator(1).execute(withKeyspace(String.format("INSERT INTO %%s.t (k, c, loc) VALUES (%d, %d, 'POINT(%d %d)')", i * 7 % 60, i / 60, i % 11 - 5, i / 11 % 11 - 5)), ConsistencyLevel.ALL);
+                if (i % 200 == 50)
+                    cluster.get(1 + i / 200).flush(KEYSPACE);
+            }
+
+            for (String place : new String[]{ "POINT(0 0)", "POINT(0.5 0.5)", "POINT(5 0)", "POINT(180 0)" })
+            {
+                for (int limit : new int[]{ 1, 7, 100, 1000 })
+                {
+                    Object[][] expected = nearest(cluster, 1, place, limit);
+                    assertThat(expected.length).isEqualTo(Math.min(limit, 600));
+                    double last = (double) expected[expected.length - 1][2];
+                    for (int node = 2; node <= 3; node++)
+                    {
+                        Object[][] rows = nearest(cluster, node, place, limit);
+                        assertThat(rows.length).isEqualTo(expected.length);
+                        for (int i = 0; i < rows.length; i++)
+                        {
+                            assertThat((double) rows[i][2]).isBetween((double) expected[i][2] - 0.04, (double) expected[i][2] + 0.04);
+                            if (limit == 1000 || (double) expected[i][2] < last - 0.04)
+                                assertThat(rows[i]).isEqualTo(expected[i]);
+                        }
+                    }
+                }
+            }
+            // there are at least four rows at each place
+            for (int longitude = -5; longitude <= 5; longitude++)
+            {
+                String place = "POINT(" + longitude + " 1)";
+                Object[][] expected = nearest(cluster, 1, place, 3);
+                assertThat((double) expected[2][2]).isZero();
+                assertRows(nearest(cluster, 2, place, 3), expected);
+                assertRows(nearest(cluster, 3, place, 3), expected);
+            }
+        }
+    }
+
+    private static Object[][] nearest(Cluster cluster, int node, String place, int limit)
+    {
+        String query = withKeyspace("SELECT k, c, geo_distance(loc, '" + place + "') FROM %s.t ORDER BY GEO_DISTANCE(loc, '" + place + "') LIMIT " + limit);
+        return cluster.coordinator(node).execute(query, ConsistencyLevel.ONE);
     }
 
     @Test

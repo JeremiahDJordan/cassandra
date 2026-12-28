@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.geo;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -42,11 +43,12 @@ public abstract class GeoPredicate
     public static final String GEO_WITHIN = "GEO_WITHIN";
     public static final String GEO_WITHIN_BOX = "GEO_WITHIN_BOX";
 
-    // Codes 5 to 7 are reserved for GEO_INTERSECTS, GEO_CONTAINS and ORDER BY GEO_DISTANCE.
+    // Codes 5 and 6 are reserved for GEO_INTERSECTS and GEO_CONTAINS.
     private static final byte DISTANCE_LT = 1;
     private static final byte DISTANCE_LTE = 2;
     private static final byte WITHIN_POLYGON = 3;
     private static final byte WITHIN_BOX = 4;
+    private static final byte NEAREST = 7;
 
     private final ByteBuffer serialized;
 
@@ -118,6 +120,20 @@ public abstract class GeoPredicate
         return deserialize(serialized);
     }
 
+    /**
+     * Matches every place, for an order by the distance to a point.
+     *
+     * @param point a {@link PointType} value
+     */
+    public static GeoPredicate nearest(ByteBuffer point)
+    {
+        ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + 2 * Double.BYTES);
+        serialized.put(NEAREST);
+        putPoint(serialized, point, GEO_DISTANCE);
+        serialized.flip();
+        return deserialize(serialized);
+    }
+
     private static void putPoint(ByteBuffer out, ByteBuffer point, String function) throws InvalidRequestException
     {
         double longitude = GeoUtils.longitude(point);
@@ -152,6 +168,11 @@ public abstract class GeoPredicate
                 Box box = new Box(serialized, in.getDouble(), in.getDouble(), in.getDouble(), in.getDouble());
                 checkArguments(GeoUtils.isValid(box.west, box.south) && GeoUtils.isValid(box.east, box.north) && box.south <= box.north);
                 return box;
+            case NEAREST:
+                checkArguments(in.remaining() == 2 * Double.BYTES);
+                Nearest nearest = new Nearest(serialized, in.getDouble(), in.getDouble());
+                checkArguments(GeoUtils.isValid(nearest.longitude, nearest.latitude));
+                return nearest;
             default:
                 throw new MarshalException("Unknown geo function: " + code);
         }
@@ -203,6 +224,15 @@ public abstract class GeoPredicate
         long x = GeoKeys.x(key);
         long y = GeoKeys.y(key);
         return relate(x, y, x + 1, y + 1) != AreaRelation.OUTSIDE;
+    }
+
+    /**
+     * @return what the rows are ordered by, if this is for an ordering
+     */
+    @Nullable
+    public GeoOrder order()
+    {
+        return null;
     }
 
     /**
@@ -402,6 +432,51 @@ public abstract class GeoPredicate
         {
             return String.format("%s(%s, %s, %s)", GEO_WITHIN_BOX, column.toCQLString(),
                                  pointToCQLString(west, south, redaction), pointToCQLString(east, north, redaction));
+        }
+    }
+
+    private static final class Nearest extends GeoPredicate
+    {
+        private final double longitude;
+        private final double latitude;
+        private final GeoOrder order;
+
+        private Nearest(ByteBuffer serialized, double longitude, double latitude)
+        {
+            super(serialized);
+            this.longitude = longitude;
+            this.latitude = latitude;
+            this.order = new GeoOrder(longitude, latitude);
+        }
+
+        @Override
+        public GeoOrder order()
+        {
+            return order;
+        }
+
+        @Override
+        public boolean matches(double longitude, double latitude)
+        {
+            return true;
+        }
+
+        @Override
+        protected AreaRelation relate(double west, double south, double east, double north)
+        {
+            return AreaRelation.INSIDE;
+        }
+
+        @Override
+        public String function()
+        {
+            return GEO_DISTANCE;
+        }
+
+        @Override
+        public String toCQLString(ColumnIdentifier column, Redaction redaction)
+        {
+            return String.format("ORDER BY %s(%s, %s)", GEO_DISTANCE, column.toCQLString(), pointToCQLString(longitude, latitude, redaction));
         }
     }
 }

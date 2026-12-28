@@ -19,6 +19,7 @@ package org.apache.cassandra.service.reads.trie;
 import java.util.List;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
@@ -169,7 +170,8 @@ public final class TrieReadEligibility
         {
             if (Orderer.isFilterExpressionOrderer(expression))
             {
-                if (!expression.column().isRegular() || ++orderings > 1)
+                // only the legacy path orders by a distance
+                if (!expression.column().isRegular() || expression.operator() == Operator.GEO_ORDER || ++orderings > 1)
                     return false;
             }
         }

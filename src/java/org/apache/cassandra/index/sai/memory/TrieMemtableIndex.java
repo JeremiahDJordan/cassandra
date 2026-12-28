@@ -61,6 +61,7 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileUtils;
@@ -485,7 +486,9 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             for (int shard = startShard; shard <= endShard; ++shard)
             {
                 assert rangeIndexes[shard] != null;
-                iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
+                iterators.add(orderer.isGeo()
+                              ? rangeIndexes[shard].nearest(orderer.geoOrder(), slice == null ? null : slice.getGeoPredicate(), queryContext)
+                              : rangeIndexes[shard].orderBy(orderer, slice));
             }
             return iterators;
         }
@@ -603,6 +606,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                     ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
                     if (sortKey == null)
                         return null;
+                    if (orderer.isGeo())
+                        return PrimaryKeyWithDistance.create(indexContext, memtable, key, orderer.geoOrder(), sortKey);
 
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what
                     // we have for now. I leave it to the reader to inspect the two methods to see the nuanced differences.

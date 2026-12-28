@@ -294,6 +294,14 @@ SELECT name, geo_distance(loc, geo_point(4.9, 52.37)) FROM places
 WHERE GEO_DISTANCE(loc, geo_point(4.9, 52.37)) < 2000;
 ----
 
+With a storage-attached index on the column, this query returns the 10 nearest ones, the nearest first:
+
+[source,cql]
+----
+SELECT name, geo_distance(loc, geo_point(4.9, 52.37)) FROM places
+ORDER BY GEO_DISTANCE(loc, geo_point(4.9, 52.37)) LIMIT 10;
+----
+
 [[data-masking-functions]]
 ==== Data masking functions
 

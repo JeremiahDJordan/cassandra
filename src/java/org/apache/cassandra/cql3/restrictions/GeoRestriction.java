@@ -43,7 +43,8 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
- * The geo functions that restrict a {@link PointType} column. A row has to match all of them.
+ * The geo functions that restrict a {@link PointType} column, and the one it is ordered by. A row has to match all of
+ * them.
  */
 public final class GeoRestriction extends SingleColumnRestriction
 {
@@ -52,7 +53,8 @@ public final class GeoRestriction extends SingleColumnRestriction
         DISTANCE_LT(GeoPredicate.GEO_DISTANCE, new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
         DISTANCE_LTE(GeoPredicate.GEO_DISTANCE, new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
         WITHIN_POLYGON(GeoPredicate.GEO_WITHIN, new String[]{ "polygon" }, PolygonType.instance),
-        WITHIN_BOX(GeoPredicate.GEO_WITHIN_BOX, new String[]{ "southwest", "northeast" }, PointType.instance, PointType.instance);
+        WITHIN_BOX(GeoPredicate.GEO_WITHIN_BOX, new String[]{ "southwest", "northeast" }, PointType.instance, PointType.instance),
+        NEAREST(GeoPredicate.GEO_DISTANCE, new String[]{ "point" }, PointType.instance);
 
         public final String function;
         private final String[] names;
@@ -81,6 +83,8 @@ public final class GeoRestriction extends SingleColumnRestriction
                     return GeoPredicate.withinPolygon(arguments.get(0));
                 case WITHIN_BOX:
                     return GeoPredicate.withinBox(arguments.get(0), arguments.get(1));
+                case NEAREST:
+                    return GeoPredicate.nearest(arguments.get(0));
                 default:
                     throw new AssertionError(this);
             }
@@ -173,6 +177,19 @@ public final class GeoRestriction extends SingleColumnRestriction
     @Override
     protected boolean isSupportedBy(Index index)
     {
-        return index.supportsExpression(columnDef, Operator.GEO);
+        return index.supportsExpression(columnDef, isIndexBasedOrdering() ? Operator.GEO_ORDER : Operator.GEO);
+    }
+
+    @Override
+    public boolean isIndexBasedOrdering()
+    {
+        if (kind == Kind.NEAREST)
+            return true;
+        for (GeoRestriction other : others)
+        {
+            if (other.isIndexBasedOrdering())
+                return true;
+        }
+        return false;
     }
 }

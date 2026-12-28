@@ -781,6 +781,7 @@ syntax_rules += r'''
 <selectionFunctionArguments> ::= "(" ( <selector> ( "," <selector> )* )? ")"
                           ;
 <orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> | "BM25" "OF" <term> )? ( "ASC" | "DESC" )?
+                  | "GEO_DISTANCE" "(" [geocol]=<cident> "," <term> ")" ( "ASC" )?
                   ;
 <groupByClause> ::= [groupcol]=<cident>
                   | <functionName><groupByFunctionArguments>
@@ -864,6 +865,13 @@ completer_for('refUserFunctionName', 'udfname')(ref_udf_name_completer)
 completer_for('userAggregateName', 'ksname')(cf_ks_name_completer)
 completer_for('userAggregateName', 'dot')(cf_ks_dot_completer)
 completer_for('userAggregateName', 'udaname')(uda_name_completer)
+
+
+@completer_for('orderByClause', 'geocol')
+def select_order_point_completer(ctxt, cass):
+    layout = get_table_meta(ctxt, cass)
+    return [maybe_escape_name(col.name) for col in layout.columns.values()
+            if col.cql_type.strip("'").split('.')[-1] == 'PointType' and not col.is_static and col not in layout.primary_key]
 
 
 @completer_for('orderByClause', 'ordercol')

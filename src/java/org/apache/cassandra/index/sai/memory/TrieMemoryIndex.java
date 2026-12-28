@@ -77,12 +77,15 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.geo.GeoCover;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoNearest;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeys;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -558,6 +561,16 @@ public class TrieMemoryIndex extends MemoryIndex
     long unusedReservedOnHeapMemory()
     {
         return data.unusedReservedOnHeapMemory();
+    }
+
+    /**
+     * The rows by their distance.
+     *
+     * @param slice what the places have to match too, or null
+     */
+    public CloseableIterator<PrimaryKeyWithSortKey> nearest(GeoOrder order, @Nullable GeoPredicate slice, QueryContext context)
+    {
+        return new NearestIterator(order, slice, context);
     }
 
     @Override
@@ -1149,7 +1162,7 @@ public class TrieMemoryIndex extends MemoryIndex
         MergingKeyRangeIterator.Builder builder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
         lastQueueSize.set(builder.size());
 
-        GeoKeyRanges ranges = GeoCover.of(predicate, places());
+        GeoKeyRanges ranges = GeoCover.of(predicate, places(null));
         for (int range = 0; range < ranges.size(); range++)
         {
             for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(ranges.first(range), ranges.last(range)).entrySet())
@@ -1162,10 +1175,17 @@ public class TrieMemoryIndex extends MemoryIndex
         return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange);
     }
 
-    private GeoCover.Keys places()
+    private GeoNearest.Keys<PrimaryKeys> places(@Nullable QueryContext context)
     {
-        return new GeoCover.Keys()
+        return new GeoNearest.Keys<>()
         {
+            @Override
+            public void read(long first, long last, GeoNearest.Visitor<PrimaryKeys> places)
+            {
+                for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(first, last).entrySet())
+                    places.visit(keyOf(entry), entry.getValue());
+            }
+
             @Override
             public boolean[] areSmall(long[] first, long[] last)
             {
@@ -1189,7 +1209,9 @@ public class TrieMemoryIndex extends MemoryIndex
             @Override
             public void checkpoint()
             {
-                // as the other searches of a memtable, which don't have the context of the query
+                // the searches and estimates of a memtable don't have the context of the query, orderings do
+                if (context != null)
+                    context.checkpoint();
             }
         };
     }
@@ -1210,7 +1232,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private long estimateNumRowsMatchingGeo(GeoPredicate predicate)
     {
         long rows = 0;
-        GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places());
+        GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places(null));
         for (int range = 0; range < ranges.size(); range++)
         {
             long first = ranges.first(range);
@@ -1554,6 +1576,40 @@ public class TrieMemoryIndex extends MemoryIndex
         return (buf != null && buf.hasArray() && buf.array().length > buf.remaining())
                ? ByteBufferUtil.clone(buf)
                : buf;
+    }
+
+    /**
+     * The rows by their distance, those at the same distance in the order of their primary keys.
+     */
+    private class NearestIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private final GeoOrder order;
+        private final GeoNearest<PrimaryKeys> places;
+        private Iterator<PrimaryKey> primaryKeys = Collections.emptyIterator();
+        private double distance;
+
+        private NearestIterator(GeoOrder order, @Nullable GeoPredicate slice, QueryContext context)
+        {
+            this.order = order;
+            this.places = new GeoNearest<>(order, slice, places(context));
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            while (!primaryKeys.hasNext())
+            {
+                if (!places.hasNext())
+                    return endOfData();
+                GeoNearest.Place<PrimaryKeys> place = places.next();
+                distance = place.distance;
+                List<Iterator<PrimaryKey>> iterators = new ArrayList<>(place.rows.size());
+                for (PrimaryKeys keys : place.rows)
+                    iterators.add(keys.keys().iterator());
+                primaryKeys = iterators.size() == 1 ? iterators.get(0) : Iterators.mergeSorted(iterators, Comparator.naturalOrder());
+            }
+            return new PrimaryKeyWithDistance(indexContext, memtable, primaryKeys.next(), order, distance);
+        }
     }
 
     /**

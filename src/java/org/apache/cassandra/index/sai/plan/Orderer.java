@@ -46,6 +46,8 @@ import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
@@ -83,6 +85,10 @@ public class Orderer
     private float[] rawVector;
     private VectorFloat<?> vector;
     private final ANNOptions annOptions;
+
+    // The distance, if the rows are ordered by one
+    @Nullable
+    private final GeoOrder geoOrder;
 
     // BM25 search parameter
     public final BM25Options bm25Options;
@@ -130,7 +136,8 @@ public class Orderer
         this.operator = operator;
         this.annOptions = annOptions;
         this.term = term;
-        this.nulls = isANN() || isBM25() ? NullPlacement.DEFAULT : NullPlacement.decode(term);
+        this.nulls = isANN() || isBM25() || isGeo() ? NullPlacement.DEFAULT : NullPlacement.decode(term);
+        this.geoOrder = operator == Operator.GEO_ORDER ? GeoPredicate.deserialize(term).order() : null;
     }
 
     public String getIndexName()
@@ -168,7 +175,7 @@ public class Orderer
     public boolean isAscending()
     {
         // Note: ANN is always descending.
-        return operator.termOperator() == Operator.ORDER_BY_ASC;
+        return operator.termOperator() == Operator.ORDER_BY_ASC || isGeo();
     }
 
     public Comparator<? super PrimaryKeyWithSortKey> getComparator()
@@ -276,6 +283,20 @@ public class Orderer
         return annOptions.usePruning != null ? annOptions.usePruning : JVECTOR_USE_PRUNING_DEFAULT;
     }
 
+    public boolean isGeo()
+    {
+        return operator == Operator.GEO_ORDER;
+    }
+
+    /**
+     * @return the distance the rows are ordered by, null if this isn't {@link #isGeo}
+     */
+    @Nullable
+    public GeoOrder geoOrder()
+    {
+        return geoOrder;
+    }
+
     public boolean isBM25()
     {
         return operator == Operator.BM25;
@@ -342,6 +363,8 @@ public class Orderer
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction + bm25Options.toCQLString();
+        if (isGeo())
+            return GeoPredicate.deserialize(term).toCQLString(context.getDefinition().name, redaction);
         StringBuilder sb = new StringBuilder();
         sb.append(operator.isNormalized() ? "NORMALIZED(" + context.getColumnName() + ')' : context.getColumnName())
           .append(' ').append(direction).append(nulls.suffix());

@@ -259,7 +259,8 @@ public class RowFilter
     public Expression scalarOrdering()
     {
         for (Expression expression : root.expressions())
-            if (expression.isOrderingExpression() && expression.operator != Operator.ANN && expression.operator != Operator.BM25)
+            if (expression.isOrderingExpression() && expression.operator != Operator.ANN && expression.operator != Operator.BM25
+                && expression.operator != Operator.GEO_ORDER)
                 return expression;
         return null;
     }
@@ -3011,9 +3012,10 @@ public class RowFilter
                         ByteBuffer searchVector = ByteBufferUtil.readWithShortLength(in);
                         return new GeoDistanceExpression(column, searchVector, boundaryOperator, distance);
                     case GEO:
-                        if (operator != Operator.GEO)
+                        GeoExpression expression = new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)));
+                        if (operator != expression.operator())
                             throw new IOException("Unexpected operator of a geo function: " + operator);
-                        return new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)));
+                        return expression;
                 }
                 throw new AssertionError();
             }
@@ -3822,7 +3824,7 @@ public class RowFilter
     }
 
     /**
-     * A function of the place in a point column, such as GEO_WITHIN.
+     * A function of the place in a point column, such as GEO_WITHIN, or the distance the rows are ordered by.
      */
     public static final class GeoExpression extends Expression
     {
@@ -3830,7 +3832,7 @@ public class RowFilter
 
         private GeoExpression(ColumnMetadata column, GeoPredicate predicate)
         {
-            super(column, Operator.GEO, predicate.serialized());
+            super(column, predicate.order() == null ? Operator.GEO : Operator.GEO_ORDER, predicate.serialized());
             this.predicate = predicate;
         }
 

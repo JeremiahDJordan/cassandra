@@ -38,8 +38,12 @@ import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoNearest;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
+import org.apache.cassandra.index.sai.utils.RowIdWithDistance;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.LoadedPages;
@@ -843,6 +847,9 @@ public final class V10DictionaryReader implements Closeable
      */
     public final class BlockPositions implements Closeable
     {
+        /** Key ranges up to this size on disk are read instead of divided. */
+        public static final int SMALL_KEY_RANGE_BYTES = 4096;
+
         // the trie has fewer pages on the way to most keys, and the others are found without loading ahead
         private static final int MAX_ROUNDS = 8;
 
@@ -946,6 +953,27 @@ public final class V10DictionaryReader implements Closeable
             return to;
         }
 
+        /**
+         * @return for each of the ranges, bounds included, whether its blocks are few enough to read it instead of
+         * dividing it
+         */
+        public boolean[] areSmall(long[] first, long[] last)
+        {
+            try
+            {
+                long[] firstBlocks = of(first);
+                long[] lastBlocks = of(last);
+                boolean[] small = new boolean[first.length];
+                for (int i = 0; i < small.length; i++)
+                    small[i] = lastBlocks[i] - firstBlocks[i] <= SMALL_KEY_RANGE_BYTES;
+                return small;
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
         private boolean ask(long chunk)
         {
             if (prefetches == null)
@@ -966,6 +994,214 @@ public final class V10DictionaryReader implements Closeable
             source.close();
             if (prefetches != null)
                 prefetches.close();
+        }
+    }
+
+    /**
+     * The rows of a segment of {@link org.apache.cassandra.index.sai.geo.GeoKeys} by their distance, those at the same
+     * distance in the order of their ids.
+     *
+     * @param slice what the places have to match too, or null
+     * @param segmentRows those that the read selects, others can be returned too
+     */
+    public CloseableIterator<RowIdWithDistance> nearest(GeoOrder order,
+                                                        @Nullable GeoPredicate slice,
+                                                        LazyMergePostingList.Rows segmentRows,
+                                                        QueryContext context)
+    {
+        return new NearestIterator(order, slice, segmentRows, context);
+    }
+
+    private final class NearestIterator extends AbstractIterator<RowIdWithDistance> implements GeoNearest.Keys<EntryRows>
+    {
+        private final GeoOrder order;
+        private final LazyMergePostingList.Rows segmentRows;
+        private final QueryContext context;
+        private final GeoNearest<EntryRows> places;
+        private final BlockPositions positions;
+        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        private final V10PageCursor cursor = new V10PageCursor(source);
+        private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        private final V10NumericLeafBlock.TermCursor terms = new V10NumericLeafBlock.TermCursor();
+        private final V10SectionB.BlockCursor entries = new V10SectionB.BlockCursor();
+        private final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+        private long loadedPos = -1;
+        private PostingList rows = PostingList.EMPTY;
+        private double distance;
+
+        private NearestIterator(GeoOrder order,
+                                @Nullable GeoPredicate slice,
+                                LazyMergePostingList.Rows segmentRows,
+                                QueryContext context)
+        {
+            this.order = order;
+            this.segmentRows = segmentRows;
+            this.context = context;
+            this.positions = new BlockPositions(context);
+            this.places = new GeoNearest<>(order, slice, this);
+        }
+
+        @Override
+        protected RowIdWithDistance computeNext()
+        {
+            try
+            {
+                while (true)
+                {
+                    int rowId = rows.nextPosting();
+                    if (rowId != PostingList.END_OF_STREAM)
+                        return new RowIdWithDistance(rowId, order, distance);
+
+                    FileUtils.closeQuietly(rows);
+                    rows = PostingList.EMPTY;
+                    if (!places.hasNext())
+                        return endOfData();
+
+                    GeoNearest.Place<EntryRows> place = places.next();
+                    distance = place.distance;
+                    rows = open(place.rows);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private PostingList open(List<EntryRows> places) throws IOException
+        {
+            if (places.size() == 1)
+                return places.get(0).open(postingsFile);
+
+            RangeCollector collector = new RangeCollector(segmentRows);
+            for (EntryRows place : places)
+                place.collectInto(collector);
+            return collector.buildPostingList(postingsFile, context, null, null);
+        }
+
+        @Override
+        public boolean[] areSmall(long[] first, long[] last)
+        {
+            return positions.areSmall(first, last);
+        }
+
+        @Override
+        public void read(long first, long last, GeoNearest.Visitor<EntryRows> places)
+        {
+            byte[] bound = new byte[Long.BYTES];
+            byte[] key = new byte[Long.BYTES];
+            try
+            {
+                long[] blocks = positions.of(new long[]{ first, last });
+                long pos = blocks[0];
+                while (true)
+                {
+                    context.checkpoint();
+                    if (pos != loadedPos)
+                    {
+                        loadedPos = -1;
+                        V10BlockCodec.readBlock(cursor, pos, meta.blocksEnd, meta.compression, view);
+                        loadedPos = pos;
+                    }
+                    int from = 0;
+                    int to = view.entryCount;
+                    if (pos == blocks[0])
+                    {
+                        ByteArrayUtil.putLong(bound, 0, first);
+                        from = V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                  meta.fixedValueLength, bound, 0, true, termsPath);
+                    }
+                    if (pos == blocks[1])
+                    {
+                        ByteArrayUtil.putLong(bound, 0, last);
+                        to = V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                meta.fixedValueLength, bound, 0, true, termsPath);
+                    }
+                    if (from < to)
+                    {
+                        terms.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                        entries.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                    }
+                    for (int i = from; i < to; i++)
+                    {
+                        terms.decodeAt(i, key);
+                        entries.readEntry(i, entry);
+                        EntryRows rows = new EntryRows();
+                        entry.collectInto(rows);
+                        places.visit(ByteArrayUtil.getLong(key, 0), rows);
+                    }
+                    if (pos == blocks[1])
+                        return;
+                    pos = view.nextBlockStart;
+                    if (pos > blocks[1])
+                        throw new CorruptIndexException("Unexpected start of a leaf block: " + pos, termsPath);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        @Override
+        public void checkpoint()
+        {
+            context.checkpoint();
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(rows, view, source, positions);
+        }
+    }
+
+    /**
+     * The rows of an entry, kept until they are needed: their ids if they are in its block, otherwise where they are.
+     */
+    private static final class EntryRows implements V10SectionB.RowCollector
+    {
+        private int[] rowIds = EMPTY;
+        private int count;
+        private long blocksStart;
+        private long footerOffset;
+        private boolean isExternal;
+        private boolean hasFrequencies;
+
+        private static final int[] EMPTY = new int[0];
+
+        @Override
+        public void addRowId(int rowId)
+        {
+            if (count == rowIds.length)
+                rowIds = Arrays.copyOf(rowIds, Math.max(1, 2 * count));
+            rowIds[count++] = rowId;
+        }
+
+        @Override
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        {
+            this.isExternal = true;
+            this.blocksStart = blocksStart;
+            this.footerOffset = footerOffset;
+            this.count = totalCount;
+            this.hasFrequencies = hasFrequencies;
+        }
+
+        private void collectInto(RangeCollector collector)
+        {
+            if (isExternal)
+                collector.addExternalList(blocksStart, footerOffset, count, hasFrequencies);
+            else
+                for (int i = 0; i < count; i++)
+                    collector.addRowId(rowIds[i]);
+        }
+
+        private PostingList open(FileHandle postingsFile) throws IOException
+        {
+            return isExternal
+                   ? V10PostingList.openExternal(postingsFile, blocksStart, footerOffset, count, hasFrequencies, false, null)
+                   : V10PostingList.ofArray(rowIds, count);
         }
     }
 

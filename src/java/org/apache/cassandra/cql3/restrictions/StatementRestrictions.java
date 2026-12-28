@@ -140,7 +140,7 @@ public class StatementRestrictions
     public static final String MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE =
     "Ordering by several columns requires the first one, %s, to be a regular column with a non-analyzed SAI index";
     public static final String SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE =
-    "ORDER BY with ANN OF or BM25 OF doesn't support other ordering columns";
+    "ORDER BY with ANN OF, BM25 OF or GEO_DISTANCE doesn't support other ordering columns";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE =
     "Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys " +
     "and, in a single fully-specified partition, clustering columns restricted by =, IN or a range that doesn't require filtering";
@@ -949,6 +949,8 @@ public class StatementRestrictions
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
                     throw new InvalidRequestException("Descending ANN ordering is not supported");
+                if (ordering.direction != Ordering.Direction.ASC && ordering.expression instanceof Ordering.GeoDistance)
+                    throw new InvalidRequestException("Descending GEO_DISTANCE ordering is not supported");
                 if (!ENABLE_SAI_GENERAL_ORDER_BY && ordering.expression instanceof Ordering.SingleColumn)
                     throw new InvalidRequestException("SAI based ORDER BY on non-vector column is not supported");
 

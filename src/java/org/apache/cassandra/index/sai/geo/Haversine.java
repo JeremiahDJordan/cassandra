@@ -43,6 +43,26 @@ final class Haversine
     }
 
     /**
+     * The angle to a place, in radians. The haversine can't tell places apart that are close to the opposite side of the
+     * earth, where this takes the angle to that side.
+     */
+    double angle(double toLongitude, double toLatitude)
+    {
+        double difference = longitudeDifference(toLongitude);
+        double haversine = to(difference, toLatitude);
+        if (haversine <= 0.5)
+            return angle(haversine);
+        double opposite = ofDegrees(latitude + toLatitude)
+                          + cosLatitude * Math.cos(Math.toRadians(toLatitude)) * ofDegrees(180 - difference);
+        return Math.PI - angle(opposite);
+    }
+
+    static double angle(double haversine)
+    {
+        return 2 * Math.asin(Math.sqrt(Math.max(0, Math.min(1, haversine))));
+    }
+
+    /**
      * An upper bound of the haversines of the places within the given distance in meters.
      */
     static double ofDistance(double distance)

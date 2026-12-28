@@ -42,6 +42,7 @@ import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithMeta;
 import org.apache.cassandra.index.sai.utils.SegmentOrdering;
@@ -152,6 +153,8 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                     ByteBuffer sortKey = indexContext.sortKey(cells.read(key.partitionKey(), key.clustering()));
                     if (sortKey == null)
                         return null;
+                    if (orderer.isGeo())
+                        return PrimaryKeyWithDistance.create(indexContext, reader.descriptor.id, key, orderer.geoOrder(), sortKey);
                     // We encode the bytes to make sure they compare correctly.
                     ByteComparable byteComparable = encode(sortKey);
                     return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);

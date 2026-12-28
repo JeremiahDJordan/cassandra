@@ -25,7 +25,8 @@ produce tokens when reanalyzed during filtering, so they are not matched)
 * Vectors: `ORDER BY ... ANN OF`, and `GEO_DISTANCE(column, [latitude, longitude]) <` or `<=` with the
 `euclidean` similarity function
 * Points (`'PointType'`, longitude first): `GEO_DISTANCE(column, point) <` or `<=` with a distance in meters,
-`GEO_WITHIN(column, polygon)` and `GEO_WITHIN_BOX(column, southwest, northeast)`. Results can't be ordered by distance
+`GEO_WITHIN(column, polygon)` and `GEO_WITHIN_BOX(column, southwest, northeast)`, and
+`ORDER BY GEO_DISTANCE(column, point)` with a `LIMIT`
 * `ORDER BY ... ASC` and `DESC` on a regular column with a non-analyzed index, except `decimal`, `varint`, `inet`,
 `'PointType'` and collections
 * `AND`, `OR` and parentheses to combine these restrictions

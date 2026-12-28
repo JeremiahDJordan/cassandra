@@ -24,13 +24,18 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
  * A single element of an ORDER BY clause.
@@ -266,6 +271,40 @@ public class Ordering
         }
     }
 
+    /**
+     * An expression used in ordering by the distance to a place.
+     * <code>ORDER BY GEO_DISTANCE(column, point)</code>
+     */
+    public static class GeoDistance implements Expression
+    {
+        final ColumnMetadata column;
+        final Term point;
+
+        public GeoDistance(ColumnMetadata column, Term point)
+        {
+            this.column = column;
+            this.point = point;
+        }
+
+        @Override
+        public boolean hasNonClusteredOrdering()
+        {
+            return true;
+        }
+
+        @Override
+        public SingleRestriction toRestriction()
+        {
+            return new GeoRestriction(column, GeoRestriction.Kind.NEAREST, List.of(point));
+        }
+
+        @Override
+        public ColumnMetadata getColumn()
+        {
+            return column;
+        }
+    }
+
     public enum Direction
     {ASC, DESC}
 
@@ -357,6 +396,32 @@ public class Ordering
                 Term value = vectorValue.prepare(table.keyspace, receiver);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Ann(column, value, direction);
+            }
+        }
+
+        public static class GeoDistance implements Expression
+        {
+            final ColumnIdentifier columnId;
+            final Term.Raw point;
+
+            GeoDistance(ColumnIdentifier column, Term.Raw point)
+            {
+                this.columnId = column;
+                this.point = point;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
+            {
+                ColumnMetadata column = table.getExistingColumn(columnId);
+                if (!(column.type.unwrap() instanceof PointType))
+                    throw invalidRequest("ORDER BY %s is only supported on 'PointType' columns, and %s has type %s",
+                                         GeoPredicate.GEO_DISTANCE, column.name, column.type.asCQL3Type());
+                if (!column.isRegular())
+                    throw invalidRequest("ORDER BY %s is only supported on regular columns, and %s is not one", GeoPredicate.GEO_DISTANCE, column.name);
+                Term value = point.prepare(table.keyspace, GeoRestriction.Kind.NEAREST.argument(column, 0));
+                value.collectMarkerSpecification(boundNames);
+                return new Ordering.GeoDistance(column, value);
             }
         }
 

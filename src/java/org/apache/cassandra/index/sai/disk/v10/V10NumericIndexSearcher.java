@@ -76,8 +76,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         }
     };
 
-    // key ranges up to this size on disk are read instead of divided, and up to this many are counted for an estimate
-    private static final int SMALL_KEY_RANGE_BYTES = 4096;
+    // so many small key ranges are counted for an estimate
     private static final int MAX_COUNTED_KEY_RANGES = 16;
 
     private final V10DictionaryReader reader;
@@ -214,19 +213,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             @Override
             public boolean[] areSmall(long[] first, long[] last)
             {
-                try
-                {
-                    long[] firstBlocks = positions.of(first);
-                    long[] lastBlocks = positions.of(last);
-                    boolean[] small = new boolean[first.length];
-                    for (int i = 0; i < small.length; i++)
-                        small[i] = lastBlocks[i] - firstBlocks[i] <= SMALL_KEY_RANGE_BYTES;
-                    return small;
-                }
-                catch (IOException e)
-                {
-                    throw new UncheckedIOException(e);
-                }
+                return positions.areSmall(first, last);
             }
 
             @Override
@@ -256,7 +243,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             for (int range = 0; range < ranges.size(); range++)
             {
                 long bytes = lastBlocks[range] - firstBlocks[range];
-                if (bytes <= SMALL_KEY_RANGE_BYTES && counted.size() < MAX_COUNTED_KEY_RANGES)
+                if (bytes <= V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES && counted.size() < MAX_COUNTED_KEY_RANGES)
                     counted.add(ranges.first(range), ranges.last(range), ranges.isInside(range));
                 else
                     rows += Math.max(1, bytes / bytesPerRow);
@@ -303,6 +290,12 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException
     {
         checkTermsWidth();
+        if (orderer.isGeo())
+        {
+            GeoPredicate predicate = slice == null ? null : slice.getGeoPredicate();
+            return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), predicate, new SegmentRows(keyRange), queryContext), queryContext);
+        }
+
         byte[] lower = null;
         boolean lowerInc = true;
         byte[] upper = null;

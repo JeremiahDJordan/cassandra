@@ -559,6 +559,24 @@ public enum Operator
         }
     },
 
+    /**
+     * An ORDER BY of the distance to a place.
+     */
+    GEO_ORDER(115)
+    {
+        @Override
+        public String toString()
+        {
+            return "GEO_DISTANCE";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+
     // Whether an element of a collection, or a key of a map, matches a LIKE pattern, in the internal form of
     // LikePatterns#ESCAPE once the restriction is bound, or is in a range
     CONTAINS_LIKE(116, CONTAINS, LIKE_MATCHES),
@@ -936,7 +954,7 @@ public enum Operator
      */
     public boolean isOrderBy()
     {
-        return this == ANN || this == BM25 || termOperator() == ORDER_BY_ASC || termOperator() == ORDER_BY_DESC;
+        return this == ANN || this == BM25 || this == GEO_ORDER || termOperator() == ORDER_BY_ASC || termOperator() == ORDER_BY_DESC;
     }
 
     @Override
