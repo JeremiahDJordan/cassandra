@@ -25,6 +25,7 @@ import java.util.stream.IntStream;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.geo.GeoUtils;
 import org.apache.lucene.util.SloppyMath;
@@ -113,6 +114,37 @@ public class GeoDistanceAccuracyTest extends VectorTester
         flush();
 
         assertThat(recallAroundVectors(vectors, 150, 200)).isGreaterThan(0.95);
+    }
+
+    @Test
+    public void testDenseAreasAfterCompaction()
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 2>, PRIMARY KEY(pk))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        setMaxBruteForceRows(0);
+
+        // Most points are in three cities, the others anywhere
+        List<float[]> vectors = IntStream.range(0, 40000).mapToObj(i -> {
+            if (i % 10 == 0)
+                return new float[]{ getRandom().nextFloatBetween(-60, 60), getRandom().nextFloatBetween(-150, 150) };
+            return new float[]{ 40 * (i % 3) + getRandom().nextFloatBetween(-1, 1) / 10, getRandom().nextFloatBetween(-1, 1) / 10 };
+        }).collect(Collectors.toList());
+        insertVectors(vectors);
+        flush();
+
+        int savedTrainingSize = CompactionGraph.PQ_TRAINING_SIZE;
+        CompactionGraph.PQ_TRAINING_SIZE = vectors.size() / 2;
+        try
+        {
+            compact();
+        }
+        finally
+        {
+            CompactionGraph.PQ_TRAINING_SIZE = savedTrainingSize;
+        }
+
+        assertThat(recallAroundVectors(vectors, 1000, 50)).isGreaterThan(0.95);
     }
 
     private void insertVectors(List<float[]> vectors)
