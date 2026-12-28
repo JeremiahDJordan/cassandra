@@ -817,15 +817,15 @@ public class AccordDebugKeyspace extends VirtualKeyspace
             super(parse(VIRTUAL_ACCORD_DEBUG, MAX_CONFLICTS,
                         "Accord per-CommandStore MaxConflicts State",
                         "CREATE TABLE %s (\n" +
-                        "  command_store_id bigint,\n" +
-                        "  token_start 'TokenUtf8Type',\n" +
+                        "  command_store_id int,\n" +
+                        "  token_start text,\n" +
                         "  table_id text,\n" +
-                        "  token_end 'TokenUtf8Type',\n" +
+                        "  token_end text,\n" +
                         "  any text,\n" +
                         "  write text,\n" +
                         "  reject text,\n" +
                         "  PRIMARY KEY (command_store_id, token_start)" +
-                        ')', Int32Type.instance), FAIL, ASC);
+                        ')', Int32Type.instance), FAIL, UNSORTED, ASC);
         }
 
         @Override
@@ -843,9 +843,9 @@ public class AccordDebugKeyspace extends VirtualKeyspace
                 collector.partition(commandStoreId).collect(rows -> {
                     maxConflicts.foldl(
                         (entry, rs) -> {
-                            rows.add(printToken(entry.start()))
+                            rows.add(printBound(entry.start()))
                                 .lazyCollect(columns -> {
-                                    columns.add("token_end", entry.end(), AccordDebugKeyspace::printToken)
+                                    columns.add("token_end", entry.end(), AccordDebugKeyspace::printBound)
                                            .add("table_id", tableIdStr)
                                            .add("any", entry.any, TO_STRING)
                                            .add("write", entry.write, TO_STRING)
@@ -2441,6 +2441,11 @@ public class AccordDebugKeyspace extends VirtualKeyspace
     {
         TokenKey key = (TokenKey) routingKey;
         return key.token().getPartitioner().getTokenFactory().toString(key.token());
+    }
+
+    private static String printBound(RoutingKey routingKey)
+    {
+        return ((TokenKey) routingKey).printableSuffix().toString();
     }
 
     private static TableMetadata parse(String keyspace, String table, String comment, String schema, AbstractType<?> partitionKeyType)

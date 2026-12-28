@@ -23,7 +23,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListSet;
@@ -279,6 +281,34 @@ public class AccordDebugKeyspaceTest extends CQLTester
     @After
     public void afterTest() throws Throwable
     {
+    }
+
+    @Test
+    public void selectFromEachTable()
+    {
+        String tableName = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'");
+        execute(String.format("INSERT INTO %s.%s (k, v) VALUES (0, 0)", KEYSPACE, tableName));
+
+        Set<String> restrictedOrWriteOnly = Set.of(AccordDebugKeyspace.COMMANDS_FOR_KEY, AccordDebugKeyspace.COMMANDS_FOR_KEY_UNMANAGED,
+                                                   AccordDebugKeyspace.TXN_BLOCKED_BY, AccordDebugKeyspace.TXN_GRAPH, AccordDebugKeyspace.TXN_GRAPH_ALL,
+                                                   AccordDebugKeyspace.TXN_OPS, AccordDebugKeyspace.NODE_OPS, AccordDebugKeyspace.COMMAND_STORE_OPS);
+        Map<String, Throwable> failures = new TreeMap<>();
+        for (VirtualTable table : AccordDebugKeyspace.instance.tables())
+        {
+            if (restrictedOrWriteOnly.contains(table.name()))
+                continue;
+
+            try
+            {
+                execute("SELECT * FROM " + table.metadata());
+            }
+            catch (Throwable t)
+            {
+                failures.put(table.name(), t);
+            }
+        }
+        Assertions.assertThat(failures).isEmpty();
+        Assertions.assertThat(execute("SELECT * FROM system_accord_debug.max_conflicts").size()).isGreaterThan(0);
     }
 
     @Test
