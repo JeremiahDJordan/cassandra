@@ -24,6 +24,6 @@ produce tokens when reanalyzed during filtering, so they are not matched)
 `map[key] = value`, `!=`, `<`, `>`, `<=`, `>=` (`ENTRIES` index)
 * Vectors: `ORDER BY ... ANN OF`, and `GEO_DISTANCE(column, [latitude, longitude]) <` or `<=` with the
 `euclidean` similarity function
-* `ORDER BY ... ASC` and `DESC` on a regular column with a non-analyzed index, except `decimal`, `varint`, `inet`
-and collections
+* `ORDER BY ... ASC` and `DESC` on a regular, partition key or clustering column with a non-analyzed index, except
+`decimal`, `varint`, `inet` and collections. A query that the clustering order can serve doesn't use the index
 * `AND`, `OR` and parentheses to combine these restrictions

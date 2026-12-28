@@ -92,7 +92,8 @@ class MultiColumnSort implements Comparator<ByteBuffer[]>
 
     /**
      * Reads the values that a row is sorted by, in the order of the columns. The value of a column is null if the row has
-     * no live value for it, or an empty one that SAI doesn't index, such as an empty int.
+     * no live value for it, or an empty one that SAI doesn't index, such as an empty int. The row is an empty static one
+     * if the partition only has static content.
      */
     ByteBuffer[] read(DecoratedKey key, Row staticRow, Row row)
     {
@@ -106,6 +107,8 @@ class MultiColumnSort implements Comparator<ByteBuffer[]>
     private ByteBuffer read(int i, DecoratedKey key, Row staticRow, Row row)
     {
         ColumnMetadata column = orderings[i].column();
+        if (column.isClusteringColumn() && row.isStatic())
+            return null;
         ByteBuffer value = orderings[i].getValue(table, key, column.isStatic() ? staticRow : row, nowInSec);
         if (!TypeUtil.indexesValue(value, types[i]))
             return null;

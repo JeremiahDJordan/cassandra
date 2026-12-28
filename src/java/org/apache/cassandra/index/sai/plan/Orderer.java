@@ -162,16 +162,25 @@ public class Orderer
         return operator.termOperator() == Operator.ORDER_BY_ASC;
     }
 
+    /**
+     * Whether the terms of the index are read in ascending order, which is descending order of the values if the index
+     * has {@link IndexContext#hasReversedTerms() reversed terms}.
+     */
+    public boolean isIndexOrderAscending()
+    {
+        return isAscending() != context.hasReversedTerms();
+    }
+
     public Comparator<? super PrimaryKeyWithSortKey> getComparator()
     {
         if (paged)
         {
             Comparator<PrimaryKeyWithSortKey> byValue = (a, b) -> compareTerms(((PrimaryKeyWithByteComparable) a).term(),
                                                                                ((PrimaryKeyWithByteComparable) b).term());
-            return (isAscending() ? byValue : byValue.reversed()).thenComparing(PrimaryKeyWithSortKey::primaryKey);
+            return (isIndexOrderAscending() ? byValue : byValue.reversed()).thenComparing(PrimaryKeyWithSortKey::primaryKey);
         }
         // ANN/BM25's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
-        return (isAscending() || isANN() || isBM25()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
+        return (isIndexOrderAscending() || isANN() || isBM25()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
     }
 
     /**
@@ -214,7 +223,7 @@ public class Orderer
         int cmp = compareToResumeTerm(((PrimaryKeyWithByteComparable) key).term());
         if (cmp == 0)
             return key.primaryKey().compareTo(resumeKey) > 0;
-        return isAscending() ? cmp > 0 : cmp < 0;
+        return isIndexOrderAscending() ? cmp > 0 : cmp < 0;
     }
 
     public boolean isLiteral()

@@ -451,9 +451,9 @@ public class TrieMemoryIndex extends MemoryIndex
         if (orderer.resumeValue != null)
         {
             ByteComparable start = asByteComparable(orderer.resumeValue);
-            subtrie = orderer.isAscending() ? subtrie.slice(start, true, null, true) : subtrie.slice(null, true, start, true);
+            subtrie = orderer.isIndexOrderAscending() ? subtrie.slice(start, true, null, true) : subtrie.slice(null, true, start, true);
         }
-        var iter = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
+        var iter = subtrie.entrySet(orderer.isIndexOrderAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
         if (filter != null && filter.getOp() == Expression.Op.AUTOMATON)
             iter = acceptedEntries(iter, filter.getAutomaton());
         return new AllTermsIterator(iter, orderer);

@@ -99,10 +99,8 @@ public class PartitionKeyQueriesTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE pk = 1 OR status = 'open'"), row(1), row(4));
             assertRows(execute("SELECT pk FROM %s WHERE pk IN (2, 3, 4) AND status = 'open'"), row(4));
         });
-        assertInvalidMessage(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "pk"),
-                             "SELECT pk FROM %s ORDER BY pk ASC LIMIT 1");
-        assertInvalidMessage(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "pk"),
-                             "SELECT pk FROM %s ORDER BY pk DESC LIMIT 1");
+        assertRows(execute("SELECT pk FROM %s ORDER BY pk ASC LIMIT 1"), row(1));
+        assertRows(execute("SELECT pk FROM %s ORDER BY pk DESC LIMIT 1"), row(4));
     }
 
     private void assertRangeRead(String where)

@@ -127,14 +127,20 @@ public class ApacheNumericIndexSearcher extends IndexSearcher
         RangeQueryVisitor query = slice != null && slice.getOp().isEqualityOrRange() ? query(slice) : null;
         if (orderer.paged)
             return toMetaSortedIterator(orderPage(orderer, query == null ? new RangeQueryVisitor(null, false, null, false) : query), context);
-        return toMetaSortedIterator(treeReader.iterate(query, orderer.isAscending(), this::asOrderingTerm), context);
+        return toMetaSortedIterator(treeReader.iterate(query, isTreeOrderAscending(orderer), this::asOrderingTerm), context);
+    }
+
+    // Apache's terms can be reversed when ours aren't, and the other way round (see ApacheTermType)
+    private boolean isTreeOrderAscending(Orderer orderer)
+    {
+        return orderer.isAscending() != termType.isReversed();
     }
 
     private CloseableIterator<RowIdWithByteComparable> orderPage(Orderer orderer, RangeQueryVisitor query) throws IOException
     {
         byte[] resumeTerm = orderer.resumeValue == null ? null : termType.asNumericTerm(orderer.resumeValue);
         int resumeRow = resumeRow(orderer);
-        if (orderer.isAscending())
+        if (isTreeOrderAscending(orderer))
             return treeReader.iterate(resumeTerm == null ? query : query.atLeast(resumeTerm), true, this::asOrderingTerm, resumeTerm, resumeRow);
 
         RangeQueryVisitor range = resumeTerm == null ? query : query.atMost(resumeTerm, false);

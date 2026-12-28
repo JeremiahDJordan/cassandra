@@ -306,9 +306,7 @@ public class Expression
     private boolean isReversedTerms()
     {
         // not the type of the column, which can be a reversed frozen collection whose elements this is about
-        return validator.isReversed()
-               && !TypeUtil.isLiteral(validator)
-               && !TypeUtil.isIndexedUnreversed(validator);
+        return TypeUtil.hasReversedTerms(validator);
     }
 
     /**

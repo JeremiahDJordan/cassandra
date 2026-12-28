@@ -1399,10 +1399,10 @@ public class IndexContext
         if (op == Operator.ANN || op == Operator.BOUNDED_ANN)
             return false;
 
-        // Only regular columns can be sorted by SAI (at least for now)
+        // Static columns can't be sorted by SAI (at least for now)
         if (op == Operator.ORDER_BY_ASC || op == Operator.ORDER_BY_DESC)
             return !isCollection()
-                   && column.isRegular()
+                   && (column.isRegular() || column.isPrimaryKeyColumn())
                    && !isAnalyzed
                    && supportsOrdering(column.type);
 
@@ -1523,6 +1523,14 @@ public class IndexContext
     public boolean isLiteral()
     {
         return TypeUtil.isLiteral(getValidator());
+    }
+
+    /**
+     * Whether the terms of this index are in the reverse order of the values, see {@link TypeUtil#hasReversedTerms}.
+     */
+    public boolean hasReversedTerms()
+    {
+        return TypeUtil.hasReversedTerms(getValidator());
     }
 
     public boolean isVector()

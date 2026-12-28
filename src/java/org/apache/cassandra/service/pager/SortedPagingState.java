@@ -123,9 +123,9 @@ public final class SortedPagingState
             return row;
         }
 
-        public PagingState state(RowFilter.Expression ordering, int remaining)
+        public PagingState state(RowFilter.Expression ordering, TableMetadata table, long nowInSec, int remaining)
         {
-            ByteBuffer value = last.getCell(ordering.column()).buffer();
+            ByteBuffer value = ordering.getValue(table, lastPartition, last, nowInSec);
             ByteBuffer key = lastPartition.getKey();
             Clustering<?> clustering = last.clustering();
             int size = 3 * Integer.BYTES + value.remaining() + key.remaining();

@@ -126,7 +126,7 @@ public class KDTreeIndexSearcher extends IndexSearcher
                     : null;
         if (orderer.paged)
             return toMetaSortedIterator(orderPage(orderer, query), queryContext);
-        var direction = orderer.isAscending() ? BKDReader.Direction.FORWARD : BKDReader.Direction.BACKWARD;
+        var direction = orderer.isIndexOrderAscending() ? BKDReader.Direction.FORWARD : BKDReader.Direction.BACKWARD;
         var iter = new RowIdIterator(bkdReader.iteratorState(direction, query));
         return toMetaSortedIterator(iter, queryContext);
     }
@@ -135,7 +135,7 @@ public class KDTreeIndexSearcher extends IndexSearcher
     {
         byte[] resumeTerm = orderer.resumeTerm;
         int resumeRow = resumeRow(orderer);
-        if (orderer.isAscending())
+        if (orderer.isIndexOrderAscending())
             return new RowIdIterator(bkdReader.forwardIterator(resumeTerm == null ? query : atLeast(query, resumeTerm), resumeTerm, resumeRow));
 
         BKDReader.IntersectVisitor range = resumeTerm == null ? query : atMost(query, resumeTerm, false);

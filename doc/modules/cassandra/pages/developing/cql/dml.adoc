@@ -211,6 +211,11 @@ The possible orderings are limited by the xref:cassandra:developing/cql/ddl.adoc
 or the reverse
 * otherwise, the order is defined by the `CLUSTERING ORDER` option and the reversed one.
 
+With a `LIMIT`, a query can also be ordered by a regular, partition key or clustering column that has a
+xref:cassandra:developing/cql/indexing/sai/sai-concepts.adoc[Storage-Attached Index] without an analyzer, whether it
+restricts the partition key or not. A query that the index orders can't have an `IN` restriction on the complete
+partition key.
+
 [[limit-clause]]
 === Limiting results
 

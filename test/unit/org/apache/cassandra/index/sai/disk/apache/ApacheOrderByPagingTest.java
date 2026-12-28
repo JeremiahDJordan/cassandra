@@ -16,9 +16,11 @@
 
 package org.apache.cassandra.index.sai.disk.apache;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Predicate;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -74,6 +76,67 @@ public class ApacheOrderByPagingTest extends Cassandra5ModeIndexTester
         }
     }
 
+    /**
+     * Apache's format has the terms of some types of a DESC clustering column in the order of the values, and of the
+     * others in the reverse order.
+     */
+    @Test
+    public void testDescendingClusteringColumns() throws Throwable
+    {
+        for (String type : new String[]{ "int", "bigint", "smallint", "text" })
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+            createTable("CREATE TABLE %s (pk int, v " + type + ", ck int, PRIMARY KEY (pk, v, ck)) WITH CLUSTERING ORDER BY (v DESC, ck ASC)");
+            disableCompaction();
+            String index = createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+            insertClusterings(type, 0, 600);
+            flush();
+            assertWrittenInApacheFormat(index);
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            try (WithProperties properties = new WithProperties().set(SAI_ENABLE_DEEP_PAGING, true))
+            {
+                assertClusteringPages(type);
+                insertClusterings(type, 600, 650);
+                assertClusteringPages(type);
+            }
+        }
+    }
+
+    private void assertClusteringPages(String type)
+    {
+        assertPages("v");
+        if (type.equals("text"))
+        {
+            assertPages("v", 100, "WHERE v >= 'a'", r -> !r.getString("v").isEmpty());
+            assertPages("v", 100, "WHERE v < 'aa'", r -> r.getString("v").length() < 2);
+            assertPages("v", 100, "WHERE v LIKE 'a%%'", r -> !r.getString("v").isEmpty());
+        }
+        else
+        {
+            AbstractType<?> valueType = type("v");
+            ByteBuffer bound = execute("SELECT v FROM %s WHERE v = -1 LIMIT 1").iterator().next().getBlob("v");
+            assertPages("v", 100, "WHERE v >= -1", r -> valueType.compare(r.getBlob("v"), bound) >= 0);
+            assertPages("v", 100, "WHERE v < -1", r -> valueType.compare(r.getBlob("v"), bound) < 0);
+        }
+    }
+
+    private AbstractType<?> type(String column)
+    {
+        return getCurrentColumnFamilyStore().metadata().getColumn(ColumnIdentifier.getInterned(column, true)).type.unwrap();
+    }
+
+    private void insertClusterings(String type, int start, int end)
+    {
+        for (int ck = start; ck < end; ck++)
+        {
+            // pages in both directions end within the rows of the lowest value, which is an empty text
+            int length = Math.max(ck % 10 - 5, 0);
+            String value = type.equals("text") ? "'" + "a".repeat(length) + "'" : Integer.toString(length - 2);
+            execute("INSERT INTO %s (pk, v, ck) VALUES (?, " + value + ", ?)", ck % 11, ck);
+        }
+    }
+
     private void insertRows(int start, int end)
     {
         for (int ck = start; ck < end; ck++)
@@ -86,28 +149,29 @@ public class ApacheOrderByPagingTest extends Cassandra5ModeIndexTester
 
     private void assertPages(String... columns)
     {
-        List<UntypedResultSet.Row> rows = new ArrayList<>();
-        execute("SELECT * FROM %s").forEach(rows::add);
         for (String column : columns)
-        {
-            AbstractType<?> type = getCurrentColumnFamilyStore().metadata().getColumn(ColumnIdentifier.getInterned(column, true)).type;
-            Comparator<UntypedResultSet.Row> byValue = (a, b) -> type.compare(a.getBlob(column), b.getBlob(column));
-            for (boolean asc : new boolean[]{ true, false })
-            {
-                List<Integer> expected = new ArrayList<>();
-                rows.stream().sorted(asc ? byValue : byValue.reversed()).forEach(r -> expected.add(r.getInt("ck")));
+            assertPages(column, 270, "", r -> true);
+    }
 
-                String query = "SELECT ck FROM %s ORDER BY " + column + (asc ? " ASC" : " DESC");
-                ResultSet result = executeNetWithPaging(query, 270);
-                assertThat(result.getAvailableWithoutFetching()).as(query).isEqualTo(270);
-                List<Integer> actual = new ArrayList<>();
-                for (Row row : result)
-                {
-                    actual.add(row.getInt("ck"));
-                    assertThat(actual.size()).as(query).isLessThanOrEqualTo(expected.size());
-                }
-                assertThat(actual).as(query).isEqualTo(expected);
+    private void assertPages(String column, int fetchSize, String where, Predicate<UntypedResultSet.Row> filter)
+    {
+        AbstractType<?> type = type(column);
+        Comparator<UntypedResultSet.Row> byValue = (a, b) -> type.compare(a.getBlob(column), b.getBlob(column));
+        for (boolean asc : new boolean[]{ true, false })
+        {
+            List<Integer> expected = new ArrayList<>();
+            execute("SELECT * FROM %s").stream().filter(filter).sorted(asc ? byValue : byValue.reversed()).forEach(r -> expected.add(r.getInt("ck")));
+
+            String query = "SELECT ck FROM %s " + where + " ORDER BY " + column + (asc ? " ASC" : " DESC");
+            ResultSet result = executeNetWithPaging(query, fetchSize);
+            assertThat(result.getAvailableWithoutFetching()).as(query).isEqualTo(fetchSize);
+            List<Integer> actual = new ArrayList<>();
+            for (Row row : result)
+            {
+                actual.add(row.getInt("ck"));
+                assertThat(actual.size()).as(query).isLessThanOrEqualTo(expected.size());
             }
+            assertThat(actual).as(query).isEqualTo(expected);
         }
     }
 }

@@ -40,8 +40,14 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     /** A null sort value belongs to the reconciled row, with no source cell. */
     public PrimaryKeyWithByteComparable(IndexContext context, PrimaryKey primaryKey)
     {
+        this(context, primaryKey, null);
+    }
+
+    /** The sort value of a primary key column, which has no source cell either. */
+    public PrimaryKeyWithByteComparable(IndexContext context, PrimaryKey primaryKey, ByteComparable byteComparable)
+    {
         super(context, primaryKey);
-        this.byteComparable = null;
+        this.byteComparable = byteComparable;
     }
 
     public PrimaryKeyWithByteComparable(IndexContext context, Memtable sourceTable, PrimaryKey primaryKey, ByteComparable byteComparable)
@@ -63,8 +69,8 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     @Override
     public PrimaryKeyWithByteComparable forStaticRow()
     {
-        return byteComparable == null ? new PrimaryKeyWithByteComparable(context, primaryKey.forStaticRow())
-                                      : new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
+        return sourceTable == null ? new PrimaryKeyWithByteComparable(context, primaryKey.forStaticRow(), byteComparable)
+                                   : new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
     }
 
     @Override

@@ -206,6 +206,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE s NOT CONTAINS 1", "The NOT CONTAINS operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR n = 2", "The OR operator");
         queries.put("SELECT * FROM %s ORDER BY n LIMIT 1", "ORDER BY on a non-clustering column");
+        queries.put("SELECT * FROM %s ORDER BY c LIMIT 1", "ORDER BY with an index on a primary key column");
         queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE");
         queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
         queries.put("SELECT * FROM %s WHERE n IS NOT NULL", "IS NOT NULL");

@@ -1016,6 +1016,17 @@ public class TypeUtil
     }
 
     /**
+     * Returns {@code true} if the terms of the type are in the reverse order of its values. That is the case for the
+     * non-literal types of a DESC clustering column, except for the ones that are {@link #isIndexedUnreversed indexed
+     * unreversed}.
+     * The terms of a literal type are the raw bytes of the values at any clustering order.
+     */
+    public static boolean hasReversedTerms(AbstractType<?> type)
+    {
+        return type.isReversed() && !isLiteral(type) && !isIndexedUnreversed(type);
+    }
+
+    /**
      * Returns <code>true</code> if given {@link AbstractType} is included in the types.
      */
     public static boolean isIn(AbstractType<?> type, Set<AbstractType<?>> types)

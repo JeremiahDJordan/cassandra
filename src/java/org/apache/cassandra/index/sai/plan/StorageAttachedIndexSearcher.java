@@ -19,9 +19,11 @@
 package org.apache.cassandra.index.sai.plan;
 
 import java.io.IOError;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -96,6 +98,8 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.TopKSelector;
 import org.apache.cassandra.utils.btree.BTree;
 
 public class StorageAttachedIndexSearcher implements Index.Searcher
@@ -743,6 +747,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // The limit, or the per-partition limit (PER PARTITION LIMIT, or 1 for SELECT DISTINCT) if lower
         private final int maxRowsPerPartition;
 
+        // The order of the rows of a partition, if each key selects its partition and other columns order the rows that tie
+        @Nullable
+        private final MultiColumnSort partitionSort;
+
         // Rows returned per partition, when a key gives one row and the per-partition limit is lower than the limit
         @Nullable
         private final Map<DecoratedKey, Integer> rowsByPartition;
@@ -786,6 +794,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.isOrderedColumnPrimaryKey = orderedColumn.isPrimaryKeyColumn();
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
+            this.partitionSort = keySelectsPartition && controller.getOrderer().hasTieBreakers()
+                                 ? new MultiColumnSort(command, command.rowFilter().scalarOrdering(), context.columnFamilyStore().indexManager)
+                                 : null;
             this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
         }
 
@@ -991,15 +1002,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (keySelectsPartition)
                 {
                     boolean enforceStrictLiveness = partition.metadata().enforceStrictLiveness();
-                    List<Unfiltered> rows = new ArrayList<>();
-                    // No more than maxRowsPerPartition rows of a single partition can be in the results. Deleted rows
-                    // don't count, so we skip them.
-                    while (rows.size() < maxRowsPerPartition && clusters.hasNext())
-                    {
-                        Unfiltered unfiltered = clusters.next();
-                        if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, enforceStrictLiveness))
-                            rows.add(unfiltered);
-                    }
+                    List<Unfiltered> rows = firstLiveRows(partition.partitionKey(), staticRow, clusters, enforceStrictLiveness);
                     // If no row is live, only the static row can be returned, if it is live and satisfies the filter on
                     // its own. A deleted row can satisfy a clustering restriction, but the partition doesn't match then.
                     if (rows.isEmpty() && (!staticRow.hasLiveData(nowInSec, enforceStrictLiveness)
@@ -1038,6 +1041,40 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 return null;
             }
+        }
+
+        /**
+         * Reads the first live rows of a partition, in the order of the query. No more than maxRowsPerPartition rows of a
+         * single partition can be in the results. Deleted rows don't count, so we skip them.
+         */
+        private List<Unfiltered> firstLiveRows(DecoratedKey key, Row staticRow, UnfilteredRowIterator clusters, boolean enforceStrictLiveness)
+        {
+            List<Unfiltered> rows = new ArrayList<>();
+            if (partitionSort == null)
+            {
+                while (rows.size() < maxRowsPerPartition && clusters.hasNext())
+                {
+                    Unfiltered unfiltered = clusters.next();
+                    if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, enforceStrictLiveness))
+                        rows.add(unfiltered);
+                }
+                return rows;
+            }
+
+            Comparator<Pair<ByteBuffer[], Row>> comparator = Comparator.comparing(row -> row.left, partitionSort);
+            TopKSelector<Pair<ByteBuffer[], Row>> selector = new TopKSelector<>(comparator.thenComparing(row -> row.right, metadata().comparator),
+                                                                                maxRowsPerPartition);
+            int read = 0;
+            while (clusters.hasNext())
+            {
+                queryContext.checkpointPeriodically(++read);
+                Unfiltered unfiltered = clusters.next();
+                if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, enforceStrictLiveness))
+                    selector.add(Pair.create(partitionSort.read(key, staticRow, (Row) unfiltered), (Row) unfiltered));
+            }
+            for (Pair<ByteBuffer[], Row> row : selector.getShared())
+                rows.add(row.right);
+            return rows;
         }
 
         /**

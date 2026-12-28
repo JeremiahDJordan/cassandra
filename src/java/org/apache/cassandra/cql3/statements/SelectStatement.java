@@ -145,6 +145,7 @@ import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.plan.FacetIndexCount;
+import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
@@ -1407,7 +1408,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             if (remaining != NO_LIMIT)
                 remaining -= rset.size();
             if (remaining > 0)
-                rset.metadata.setHasMorePages(last.state(query.rowFilter().scalarOrdering(), remaining));
+                rset.metadata.setHasMorePages(last.state(query.rowFilter().scalarOrdering(), table, nowInSec, remaining));
         }
         return new ResultMessage.Rows(rset);
     }
@@ -1849,6 +1850,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // The rows without a value have no term to resume from.
         if (Ordering.NullPlacement.decode(ordering.getIndexValue()) != Ordering.NullPlacement.DEFAULT)
             return "Sorted paging doesn't support NULLS FIRST and NULLS LAST";
+
+        // A partition with only static content has no row to resume from.
+        if (ordering.column().isPartitionKey() && QueryController.mayIndexStaticRows(table))
+            return "Sorted paging by a partition key column doesn't support tables with clustering columns that have or had static columns";
 
         if (!options.getProtocolVersion().isGreaterThan(ProtocolVersion.V3))
             return "Sorted paging requires native protocol v4 or later";
@@ -2412,7 +2417,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 assert !forView;
                 verifyOrderingIsAllowed(table, restrictions, orderingColumns);
                 orderingComparator = getOrderingComparator(selection, restrictions, orderingColumns);
-                isReversed = isReversed(table, orderingColumns);
+                isReversed = isReversed(table, restrictions, orderingColumns);
                 if (isReversed && orderingComparator != null)
                     orderingComparator = orderingComparator.reverse();
             }
@@ -2534,7 +2539,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         private Set<ColumnMetadata> getResultSetOrdering(StatementRestrictions restrictions, Map<ColumnMetadata, Ordering> orderingColumns)
         {
-            if (restrictions.keyIsInRelation() || orderingColumns.values().stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
+            if (restrictions.keyIsInRelation() || restrictions.hasIndexBasedOrdering())
                 return orderingColumns.keySet();
             return Collections.emptySet();
         }
@@ -2664,7 +2669,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         private static void verifyOrderingIsAllowed(TableMetadata table, StatementRestrictions restrictions, Map<ColumnMetadata, Ordering> orderingColumns) throws InvalidRequestException
         {
-            if (orderingColumns.values().stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
+            if (restrictions.hasIndexBasedOrdering())
                 return;
 
             // Index restrictions nested in conjunctions and disjunctions are checked when the read is built, from its
@@ -2818,11 +2823,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                          Map<ColumnMetadata, Ordering> orderingColumns)
                                                                    throws InvalidRequestException
         {
-            for (Map.Entry<ColumnMetadata, Ordering> e : orderingColumns.entrySet())
-            {
-                if (e.getValue().expression.hasNonClusteredOrdering())
-                    return new IndexColumnComparator();
-            }
+            if (restrictions.hasIndexBasedOrdering())
+                return new IndexColumnComparator();
 
             if (!restrictions.keyIsInRelation())
                 return null;
@@ -2840,10 +2842,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                     : new CompositeComparator(sorters, idToSort);
         }
 
-        private boolean isReversed(TableMetadata table, Map<ColumnMetadata, Ordering> orderingColumns) throws InvalidRequestException
+        private boolean isReversed(TableMetadata table, StatementRestrictions restrictions, Map<ColumnMetadata, Ordering> orderingColumns) throws InvalidRequestException
         {
-            // Nonclustered ordering handles descending logic through ScoreOrderedResultRetriever and TKP
-            if (orderingColumns.values().stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
+            // Ordering by an index handles descending logic through ScoreOrderedResultRetriever and TKP
+            if (restrictions.hasIndexBasedOrdering())
                 return false;
 
             Boolean[] clusteredMap = new Boolean[table.clusteringColumns().size()];

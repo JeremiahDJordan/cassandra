@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -86,6 +87,41 @@ public class OrderByDeepPagingDistributedTest extends TestBaseImpl
                     assertEquals(rows[i][2], actual.next()[0]);
                 }
                 assertFalse(actual.hasNext());
+            }
+            testPrimaryKeyColumns(cluster);
+        }
+    }
+
+    private void testPrimaryKeyColumns(Cluster cluster) throws Throwable
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t2 (pk int, ck int, price int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck DESC)"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t2(pk) USING 'sai'"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t2(ck) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+        for (int i = 0; i < 200; i++)
+        {
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t2 (pk, ck, price) VALUES (?, ?, ?)"), ConsistencyLevel.ALL, i % 13, i / 10, i * 7 % 10);
+            if (i == 150)
+                cluster.forEach(node -> node.flush(KEYSPACE));
+        }
+
+        Object[][] rows = cluster.coordinator(1).execute(withKeyspace("SELECT token(pk), pk, ck, price FROM %s.t2"), ConsistencyLevel.ONE);
+        for (boolean asc : new boolean[]{ true, false })
+        {
+            for (int column : new int[]{ 1, 2 })
+            {
+                Comparator<Object[]> value = Comparator.comparingInt(r -> (int) r[column]);
+                value = asc ? value : value.reversed();
+                String orderBy = (column == 1 ? "pk" : "ck") + (asc ? " ASC" : " DESC");
+
+                Comparator<Object[]> clusteringOrder = Comparator.comparingInt(r -> -(int) r[2]);
+                Arrays.sort(rows, value.thenComparingLong(r -> (long) r[0]).thenComparing(clusteringOrder));
+                assertRows(cluster.coordinator(2).executeWithPaging(withKeyspace("SELECT token(pk), pk, ck, price FROM %s.t2 ORDER BY " + orderBy),
+                                                                    ConsistencyLevel.ONE, 7), rows);
+
+                Arrays.sort(rows, value.thenComparingInt(r -> -(int) r[3]).thenComparingLong(r -> (long) r[0]).thenComparing(clusteringOrder));
+                assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT token(pk), pk, ck, price FROM %s.t2 ORDER BY " + orderBy + ", price DESC LIMIT 50"),
+                                                          ConsistencyLevel.ONE), Arrays.copyOf(rows, 50));
             }
         }
     }

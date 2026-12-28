@@ -43,6 +43,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.Runnables;
 
 import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
@@ -79,8 +80,10 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredSource;
@@ -93,6 +96,7 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
@@ -122,6 +126,7 @@ import org.apache.cassandra.utils.InsertionOrderedNavigableSet;
 import org.apache.cassandra.utils.MergeIterator;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.SortingIterator;
 import org.apache.cassandra.utils.Throwables;
 
 import static java.lang.Math.max;
@@ -693,14 +698,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        // A vector in the partition key of a table with clustering columns that has static columns, or had them when an
-        // sstable was written, is indexed under the key of the partition's static row, the keys of its rows, or both (an
+        // A partition key column of a table with clustering columns that has static columns, or had them when an sstable
+        // was written, is indexed under the key of the partition's static row, the keys of its rows, or both (an
         // index flushed by an earlier release has one or the other), so sorting the keys of the predicate can miss the
         // partition. The ordered scan finds any of its keys, and each gives the partition, but a selective predicate can
         // make it read many more partitions.
-        boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey()
-                                      && cfs.metadata().hasClustering()
-                                      && (cfs.metadata().hasStaticColumns() || hasDroppedStaticColumns());
+        boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey() && mayIndexStaticRows(cfs.metadata());
         OptimizerOptions.HybridSortOrder hybridSortOrder = forceSortThenFilter
                                                            ? OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER
                                                            : optimizerOptions.hybridSortOrder();
@@ -716,7 +719,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 Plan.KeysSort keysSort = keySorts.get(0);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.removeRestriction(keysSort.id);
                 Tracing.logAndTrace(logger, forceSortThenFilter
-                                            ? "ordering by a vector in the partition key of a table with current or dropped static columns: forcing sort-then-filter, replacing filter-then-sort plan"
+                                            ? "ordering by a partition key column of a table with current or dropped static columns: forcing sort-then-filter, replacing filter-then-sort plan"
                                             : "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
                 return overridden;
             }
@@ -745,9 +748,17 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
     }
 
-    private boolean hasDroppedStaticColumns()
+    /**
+     * Whether an index on a partition key column can have keys of static rows, because the table has clustering columns,
+     * and has or had static columns.
+     */
+    public static boolean mayIndexStaticRows(TableMetadata table)
     {
-        for (DroppedColumn dropped : cfs.metadata().droppedColumns.values())
+        if (!table.hasClustering())
+            return false;
+        if (table.hasStaticColumns())
+            return true;
+        for (DroppedColumn dropped : table.droppedColumns.values())
         {
             if (dropped.column.isStatic())
                 return true;
@@ -1350,7 +1361,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // index on a static column or a partition key component gives them. (An index on a static column orders static
         // rows, so their keys are the ones it needs.)
         if (table.clusteringColumns().isEmpty()
-            || !table.hasStaticColumns()
+            || !mayIndexStaticRows(table)
             || orderedColumn.isStatic()
             || !command.rowFilter().hasPartitionLevelExpression())
             return keys;
@@ -1464,6 +1475,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
+        if (!orderer.isANN() && orderer.context.getDefinition().isPrimaryKeyColumn())
+            return sortByPrimaryKeyColumn(sourceKeys);
+
         List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
                                                                                   keys,
@@ -1475,6 +1489,30 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                                      softLimit,
                                                                                      totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher, keys);
+    }
+
+    /**
+     * Sorts the keys by the values of the ordered column that they hold, without reading the memtables or the sstables.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> sortByPrimaryKeyColumn(List<PrimaryKey> keys)
+    {
+        getOrderingQueryView(); // fails if the index was dropped
+        IndexContext context = orderer.context;
+        return SortingIterator.createCloseable(
+            orderer.getComparator(),
+            keys,
+            key ->
+            {
+                queryContext.checkpoint();
+                Row row = key.hasClustering() ? BTreeRow.emptyRow(key.clustering()) : Rows.EMPTY_STATIC_ROW;
+                ByteBuffer value = context.getValueOf(key.partitionKey(), row, command.nowInSec());
+                if (!TypeUtil.indexesValue(value, context.getValidator()))
+                    return null;
+                PrimaryKeyWithSortKey sortKey = new PrimaryKeyWithByteComparable(context, key, IndexSearcher.encode(context, value));
+                return orderer.isAfterCursor(sortKey) ? sortKey : null;
+            },
+            Runnables.doNothing()
+        );
     }
 
     private QueryView getOrderingQueryView()
@@ -1748,10 +1786,22 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(key.partitionKey());
 
         if (!key.hasClustering())
-            return clusteringIndexFilter;
+            return isPartitionOfCursor(key.partitionKey())
+                   ? clusteringIndexFilter.forPaging(cfs.metadata().comparator, orderer.resumeKey.clustering(), false)
+                   : clusteringIndexFilter;
         else
             return new ClusteringIndexNamesFilter(FBUtilities.singleton(key.clustering(), cfs.metadata().comparator),
                                                   clusteringIndexFilter.isReversed());
+    }
+
+    /**
+     * Whether the last row of the previous page of a sorted read is a row of the partition, so that a key that selects
+     * the whole partition only selects the rows after it.
+     */
+    private boolean isPartitionOfCursor(DecoratedKey partitionKey)
+    {
+        return orderer != null && orderer.resumeKey != null && orderer.resumeKey.hasClustering()
+               && orderer.resumeKey.partitionKey().equals(partitionKey);
     }
 
     ClusteringIndexFilter clusteringIndexFilter(List<PrimaryKey> keys)

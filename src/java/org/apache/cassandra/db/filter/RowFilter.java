@@ -777,7 +777,7 @@ public class RowFilter
         if (!root.isDisjunction())
         {
             for (Expression e : root.expressions())
-                if (e.column().isPartitionKey())
+                if (e.column().isPartitionKey() && !e.isOrderingExpression())
                     expressions.add(e);
         }
         return expressions;
@@ -1060,7 +1060,7 @@ public class RowFilter
     {
         for (Expression e : root.requiredExpressions())
         {
-            if (!e.column.isPartitionKey())
+            if (!e.column.isPartitionKey() || e.isOrderingExpression())
                 continue;
 
             ByteBuffer value = keyValidator instanceof CompositeType
@@ -1082,7 +1082,7 @@ public class RowFilter
     {
         for (Expression e : root.requiredExpressions())
         {
-            if (!e.column.isClusteringColumn())
+            if (!e.column.isClusteringColumn() || e.isOrderingExpression())
                 continue;
 
             ByteBuffer value = clustering.bufferAt(e.column.position());
@@ -2518,7 +2518,7 @@ public class RowFilter
          * Returns a description of the given expression if only nodes whose messaging version {@link
          * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise. Other
          * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value, and only by the first
-         * of several columns.
+         * of several columns, and they have no index ordering by a primary key column.
          */
         @Nullable
         private static String dataStax23Feature(Expression expression)
@@ -2563,7 +2563,9 @@ public class RowFilter
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     NullPlacement nulls = NullPlacement.decode(expression.value);
-                    return nulls == NullPlacement.DEFAULT ? null : "ORDER BY with NULLS " + nulls;
+                    if (nulls != NullPlacement.DEFAULT)
+                        return "ORDER BY with NULLS " + nulls;
+                    return expression.column().isPrimaryKeyColumn() ? "ORDER BY with an index on a primary key column" : null;
                 default:
                     return null;
             }

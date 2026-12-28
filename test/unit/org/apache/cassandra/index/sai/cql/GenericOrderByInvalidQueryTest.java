@@ -37,7 +37,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
-import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE;
+import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.MULTI_COLUMN_ORDERING_REQUIRES_INDEX_MESSAGE;
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -99,8 +99,9 @@ public class GenericOrderByInvalidQueryTest extends SAITester
             { "k = 0 AND (x = 1 OR (a = 1 AND (b = 2 OR b = 9)))", new int[]{ 0, 1 } },
             { "k = 0 AND c >= 0 AND (x = 1 OR (a = 1 AND b = 2))", new int[]{ 0, 1 } },
             { "k = 0 AND c IN (0, 1, 2) AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))", new int[]{ 1 } },
+            { "k = 0 AND c = 1 AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))", new int[]{ 1 } },
         };
-        beforeAndAfterFlush(() -> {
+        CheckedFunction check = () -> {
             for (Object[] query : queries)
             {
                 int[] clusterings = (int[]) query[1];
@@ -114,7 +115,12 @@ public class GenericOrderByInvalidQueryTest extends SAITester
                 assertRows(execute("SELECT c FROM %s WHERE " + query[0] + " ORDER BY c ASC ALLOW FILTERING"), ascending);
                 assertRows(execute("SELECT c FROM %s WHERE " + query[0] + " ORDER BY c DESC ALLOW FILTERING"), descending);
             }
-        });
+        };
+        beforeAndAfterFlush(check);
+
+        // an index on c could order the rows, but these queries have no LIMIT
+        createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+        check.apply();
     }
 
     @Test
@@ -196,7 +202,7 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         createTable("CREATE TABLE %s (pk int, ck int, val text, PRIMARY KEY(pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
 
-        assertInvalidMessage(String.format(MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, "ck"),
+        assertInvalidMessage(String.format(MULTI_COLUMN_ORDERING_REQUIRES_INDEX_MESSAGE, "ck"),
                              "SELECT * FROM %s WHERE pk = 1 ORDER BY ck ASC, val LIMIT 2");
     }
 

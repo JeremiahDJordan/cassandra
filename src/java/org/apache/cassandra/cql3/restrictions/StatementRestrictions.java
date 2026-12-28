@@ -137,8 +137,8 @@ public class StatementRestrictions
     public static final String NORMALIZED_ORDERING_REQUIRES_INDEX_MESSAGE =
     "ORDER BY NORMALIZED requires a non-tokenizing normalized index on regular column %s";
     public static final String UNSUPPORTED_ORDERING_TYPE_MESSAGE = "SAI based ordering on column %s of type %s is not supported";
-    public static final String MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE =
-    "Ordering by several columns requires the first one, %s, to be a regular column with a non-analyzed SAI index";
+    public static final String MULTI_COLUMN_ORDERING_REQUIRES_INDEX_MESSAGE =
+    "Ordering by several columns requires the first one, %s, to be a regular or primary key column with a non-analyzed SAI index that can order by it";
     public static final String SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE =
     "ORDER BY with ANN OF or BM25 OF doesn't support other ordering columns";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE =
@@ -430,7 +430,100 @@ public class StatementRestrictions
                 indexRegistry = IndexRegistry.obtain(table);
 
             WhereClause.AndElement root = whereClause.root().conjunctiveForm();
-            return doBuild(root, indexRegistry, 0);
+            boolean hasNonClusteredOrdering = false;
+            for (Ordering ordering : orderings)
+                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
+
+            StatementRestrictions restrictions = doBuild(root, indexRegistry, 0, hasNonClusteredOrdering);
+            if (hasNonClusteredOrdering || orderings.isEmpty())
+                return restrictions;
+
+            if (!hasIndexForClusteringOrdering(indexRegistry))
+                return restrictions;
+
+            // The clustering order serves an ORDER BY on clustering columns if it can, and an index otherwise. A read that
+            // uses SAI for restrictions under OR can't follow the clustering order, except for one of full primary keys,
+            // which can skip the indexes (see SinglePartitionReadCommand#findIndexQueryPlan).
+            boolean followsClusteringOrder = followsClusteringOrder(restrictions);
+            if (followsClusteringOrder
+                && (restrictions.keyIsInRelation() || !restrictions.isColumnRange() || !servesNestedRestrictions(indexRegistry, restrictions)))
+                return restrictions;
+
+            StatementRestrictions indexOrdered = doBuild(root, indexRegistry, 0, true);
+            return followsClusteringOrder && indexOrdered.needFiltering(table) ? restrictions : indexOrdered;
+        }
+
+        /**
+         * Whether the partitions that the given restrictions select can be read in the order of the clustering columns of
+         * the {@code ORDER BY}, or in its reverse. These have to be the first clustering columns, except for those
+         * restricted by =, in the declared order.
+         */
+        private boolean followsClusteringOrder(StatementRestrictions restrictions)
+        {
+            if (restrictions.isKeyRange || restrictions.usesSecondaryIndexing)
+                return false;
+
+            int position = 0;
+            Boolean isReversed = null;
+            for (Ordering ordering : orderings)
+            {
+                ColumnMetadata column = ordering.expression.getColumn();
+                if (column.position() < position)
+                    return false;
+                while (position < column.position())
+                {
+                    if (!restrictions.isColumnRestrictedByEq(table.clusteringColumns().get(position++)))
+                        return false;
+                }
+                position++;
+
+                boolean isColumnReversed = (ordering.direction == Ordering.Direction.DESC) != column.isReversedType();
+                if (isReversed != null && isReversed != isColumnReversed)
+                    return false;
+                isReversed = isColumnReversed;
+            }
+            return true;
+        }
+
+        /**
+         * Whether there are restrictions nested in disjunctions, and SAI serves all of them.
+         */
+        private boolean servesNestedRestrictions(IndexRegistry indexRegistry, StatementRestrictions restrictions)
+        {
+            if (restrictions.children.isEmpty())
+                return false;
+
+            for (Index.Group group : indexRegistry.listIndexGroups())
+                if (group instanceof StorageAttachedIndexGroup && servesNestedRestrictions(group, restrictions))
+                    return true;
+
+            return false;
+        }
+
+        private boolean servesNestedRestrictions(Index.Group group, StatementRestrictions restrictions)
+        {
+            for (StatementRestrictions child : restrictions.children)
+            {
+                for (SingleRestriction restriction : child.nonPrimaryKeyRestrictions.restrictions())
+                    if (restriction.needsFiltering(group, indexHints))
+                        return false;
+
+                if (!servesNestedRestrictions(group, child))
+                    return false;
+            }
+            return true;
+        }
+
+        private boolean hasIndexForClusteringOrdering(IndexRegistry indexRegistry)
+        {
+            if (!ENABLE_SAI_GENERAL_ORDER_BY || indexRegistry == null)
+                return false;
+
+            for (Ordering ordering : orderings)
+                if (!IndexContext.supportsOrdering(ordering.expression.getColumn().type))
+                    return false;
+
+            return orderings.get(0).expression.toRestriction().hasSupportingIndex(indexRegistry, indexHints);
         }
 
         /**
@@ -441,10 +534,12 @@ public class StatementRestrictions
          * @param indexRegistry the index registry for the queried table
          * @param nestingLevel recursion depth needed to reject the restrictions that
          *                     are not allowed to be nested (e.g. token restrictions)
+         * @param isOrderedByIndex whether an index orders the rows
          */
         StatementRestrictions doBuild(WhereClause.ExpressionElement element,
                                       IndexRegistry indexRegistry,
-                                      int nestingLevel)
+                                      int nestingLevel,
+                                      boolean isOrderedByIndex)
         {
             assert element instanceof WhereClause.AndElement || nestingLevel > 0:
                     "Root of the WHERE clause expression tree must be a conjunction";
@@ -461,7 +556,7 @@ public class StatementRestrictions
             // and by adding first, we ensure that merging restrictions works as expected.
             // The long term solution will break ordering out into its own abstraction.
             if (nestingLevel == 0)
-                addOrderingRestrictions(orderings, indexRegistry, nonPrimaryKeyRestrictionSet);
+                addOrderingRestrictions(orderings, isOrderedByIndex, indexRegistry, nonPrimaryKeyRestrictionSet);
 
             /*
              * WHERE clause. For a given entity, rules are:
@@ -757,13 +852,10 @@ public class StatementRestrictions
             // Because an ANN queries limit the result set based within the SAI, clustering column restrictions
             // must be added to the filter restrictions, unless the clustering index filter of the query applies them:
             // see clusteringRestrictionsAppliedBySlices (CASSANDRA-19544).
-            boolean hasNonClusteredOrdering = false;
-            for (Ordering ordering : orderings)
-                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
-            if (hasNonClusteredOrdering)
+            if (isOrderedByIndex)
                 usesSecondaryIndexing = true;
 
-            boolean clusteringRestrictionsAppliedBySlices = hasNonClusteredOrdering
+            boolean clusteringRestrictionsAppliedBySlices = isOrderedByIndex
                                                             && clusteringRestrictionsAppliedBySlices(partitionKeyRestrictions,
                                                                                                      clusteringColumnsRestrictions,
                                                                                                      isKeyRange,
@@ -825,7 +917,7 @@ public class StatementRestrictions
             // (see SelectStatement#checkPartitionKeyINIndex).
             if (usesSecondaryIndexing && !isKeyRange && partitionKeyRestrictions.hasIN())
             {
-                checkFalse(hasNonClusteredOrdering
+                checkFalse(isOrderedByIndex
                            || element.containsCustomExpressions()
                            || isServedOnlyByOtherIndexes(clusteringColumnsRestrictions.needFiltering()
                                                          ? allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions)
@@ -837,7 +929,7 @@ public class StatementRestrictions
             ImmutableList.Builder<StatementRestrictions> children = ImmutableList.builder();
 
             for (WhereClause.ContainerElement container : element.operations())
-                children.add(doBuild(container, indexRegistry, nestingLevel + 1));
+                children.add(doBuild(container, indexRegistry, nestingLevel + 1, isOrderedByIndex));
 
             return new StatementRestrictions(table,
                                              indexHints,
@@ -926,16 +1018,13 @@ public class StatementRestrictions
          * so they end up in the row filter.
          *
          * @param orderings orderings from the select statement
+         * @param isOrderedByIndex whether an index orders the rows
          * @param indexRegistry used to check if the ordering is supported by an index
          * @param receiver target restriction builder to receive the additional restrictions
          */
-        private void addOrderingRestrictions(List<Ordering> orderings, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
+        private void addOrderingRestrictions(List<Ordering> orderings, boolean isOrderedByIndex, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
         {
-            boolean hasNonClusteredOrdering = false;
-            for (Ordering ordering : orderings)
-                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
-
-            if (hasNonClusteredOrdering)
+            if (isOrderedByIndex)
             {
                 Ordering ordering = orderings.get(0);
                 List<Ordering> tieBreakers = orderings.subList(1, orderings.size());
@@ -944,7 +1033,9 @@ public class StatementRestrictions
                     for (Ordering o : orderings)
                         checkTrue(o.expression instanceof Ordering.SingleColumn, SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE);
                     ColumnMetadata first = ordering.expression.getColumn();
-                    checkTrue(first.isRegular(), MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, first);
+                    checkTrue(first.isRegular()
+                              || (first.isPrimaryKeyColumn() && ordering.expression.toRestriction().hasSupportingIndex(indexRegistry, indexHints)),
+                              MULTI_COLUMN_ORDERING_REQUIRES_INDEX_MESSAGE, first);
                 }
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
@@ -1195,7 +1286,7 @@ public class StatementRestrictions
         if (notNullColumns().contains(column))
             return true;
 
-        if (getRestrictions(column.kind).getColumnDefs().contains(column) || isTieBreaker(column))
+        if (getRestrictions(column.kind).getColumnDefs().contains(column) || isIndexOrderingColumn(column))
             return true;
 
         for (StatementRestrictions child : children)
@@ -1212,15 +1303,18 @@ public class StatementRestrictions
     }
 
     /**
-     * Whether the column is one of those after the first one of a multi-column ordering by an index, which the
-     * restriction of the first one holds.
+     * Whether the column is one of a scalar ordering by an index. The restriction of the first column, which is in the
+     * non primary key restrictions whatever its kind, holds the others.
      */
-    private boolean isTieBreaker(ColumnMetadata column)
+    private boolean isIndexOrderingColumn(ColumnMetadata column)
     {
         for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
         {
             if (!(restriction instanceof SingleColumnRestriction.OrderRestriction))
                 continue;
+
+            if (restriction.getFirstColumn().equals(column))
+                return true;
 
             for (SingleColumnRestriction.OrderRestriction tieBreaker : ((SingleColumnRestriction.OrderRestriction) restriction).getTieBreakers())
                 if (tieBreaker.getFirstColumn().equals(column))

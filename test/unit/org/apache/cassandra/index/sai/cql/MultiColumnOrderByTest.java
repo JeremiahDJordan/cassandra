@@ -427,8 +427,8 @@ public class MultiColumnOrderByTest extends SAITester.Versioned
         // the first column needs an index
         assertInvalidOrder(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "b"), "b, a");
         assertInvalidOrder(String.format(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "body"), "body, a");
-        for (String column : List.of("k", "c", "s"))
-            assertInvalidOrder(String.format(StatementRestrictions.MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, column), column + ", a");
+        for (String column : List.of("k", "s"))
+            assertInvalidOrder(String.format(StatementRestrictions.MULTI_COLUMN_ORDERING_REQUIRES_INDEX_MESSAGE, column), column + ", a");
 
         for (String column : List.of("x", "body", "c"))
             assertInvalidOrder(String.format(StatementRestrictions.NORMALIZED_ORDERING_REQUIRES_INDEX_MESSAGE, column), "a, NORMALIZED(" + column + ')');

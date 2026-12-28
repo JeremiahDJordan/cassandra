@@ -200,6 +200,12 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
         // escaped, booleans are a single byte), except that a reversed type stores them in reverse.
         boolean ascendingTerms = orderer.isAscending() != termType.isReversed();
         int resumeRow = resumeRow(orderer);
+        if (termType.isReversed())
+        {
+            TermsIterator terms = reversedTerms(orderer, filter, ascendingTerms, context);
+            return toMetaSortedIterator(new InvertedIndexSearcher.RowIdWithTermsIterator(terms, orderer, resumeRow), context);
+        }
+
         TermsIterator scan;
         if (orderer.resumeValue != null)
             scan = reader.resumeTerms(lower, upper, true, null, termType.asComparableBytes(orderer.resumeValue), ascendingTerms);
@@ -210,6 +216,41 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
             return CloseableIterator.emptyIterator();
         TermsIterator terms = new DecodedTerms(scan, termType, filter);
         return toMetaSortedIterator(new InvertedIndexSearcher.RowIdWithTermsIterator(terms, orderer, resumeRow), context);
+    }
+
+    /**
+     * The terms of a reversed type in the order of the values. The term of an empty value isn't reversed, so it is the
+     * first one in the terms dictionary, as if it were the greatest value. It is read apart from the others.
+     */
+    private TermsIterator reversedTerms(Orderer orderer, @Nullable Predicate<ByteBuffer> filter, boolean ascendingTerms, QueryContext context)
+    {
+        ByteBuffer resumeValue = orderer.resumeValue;
+        boolean resumesFromEmpty = resumeValue != null && !resumeValue.hasRemaining();
+        TermsIterator scan = null;
+        if (resumeValue == null || (resumesFromEmpty && orderer.isAscending()))
+            scan = reader.allTerms(ascendingTerms);
+        else if (!resumesFromEmpty)
+            scan = reader.resumeTerms(null, null, true, null, termType.asComparableBytes(resumeValue), ascendingTerms);
+        TermsIterator terms = scan == null
+                              ? null
+                              : new DecodedTerms(scan, termType, value -> value.hasRemaining() && (filter == null || filter.test(value)));
+
+        PostingList emptyValueRows = null;
+        if ((resumeValue == null || resumesFromEmpty || !orderer.isAscending())
+            && (filter == null || filter.test(ByteBufferUtil.EMPTY_BYTE_BUFFER)))
+        {
+            QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
+            try
+            {
+                emptyValueRows = reader.exactMatch(termType.asComparableBytes(ByteBufferUtil.EMPTY_BYTE_BUFFER), listener, context);
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(terms);
+                throw t;
+            }
+        }
+        return new TermsWithEmptyValue(terms, emptyValueRows, orderer.isAscending());
     }
 
     @Override
@@ -230,6 +271,70 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
     public void close()
     {
         FileUtils.closeQuietly(reader);
+    }
+
+    /**
+     * Adds the empty value before or after the given non-empty ones, if any.
+     */
+    private static class TermsWithEmptyValue implements TermsIterator
+    {
+        @Nullable
+        private final TermsIterator terms;
+        private final boolean emptyValueFirst;
+        // null if no row has the empty value, or once they are returned
+        @Nullable
+        private PostingList emptyValueRows;
+        private boolean isEmptyValue;
+
+        TermsWithEmptyValue(@Nullable TermsIterator terms, @Nullable PostingList emptyValueRows, boolean emptyValueFirst)
+        {
+            this.terms = terms;
+            this.emptyValueRows = emptyValueRows;
+            this.emptyValueFirst = emptyValueFirst;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            return emptyValueRows != null || (terms != null && terms.hasNext());
+        }
+
+        @Override
+        public ByteComparable next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            isEmptyValue = emptyValueRows != null && (emptyValueFirst || terms == null || !terms.hasNext());
+            return isEmptyValue ? v -> ByteSource.EMPTY : terms.next();
+        }
+
+        @Override
+        public PostingList postings() throws IOException
+        {
+            if (!isEmptyValue)
+                return terms.postings();
+            PostingList rows = emptyValueRows;
+            emptyValueRows = null;
+            return rows;
+        }
+
+        @Override
+        public ByteBuffer getMinTerm()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public ByteBuffer getMaxTerm()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(terms, emptyValueRows);
+        }
     }
 
     /**

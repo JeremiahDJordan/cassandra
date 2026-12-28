@@ -88,6 +88,8 @@ public class TopKProcessor
     public static final String INDEX_MAY_HAVE_BEEN_DROPPED = "An index may have been dropped. Ordering on non-clustering " +
                                                              "column requires the column to be indexed";
     protected static final Logger logger = LoggerFactory.getLogger(TopKProcessor.class);
+    // Stands for the rows of a partition that only has static content
+    private static final Row STATIC_ONLY = BTreeRow.emptyRow(Clustering.STATIC_CLUSTERING);
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     private final ReadCommand command;
@@ -149,11 +151,15 @@ public class TopKProcessor
                     }
                     else
                     {
+                        PartitionInfo partitionInfo = PartitionInfo.create(partitionRowIterator);
                         List<Triple<PartitionInfo, Row, ?>> rows = new ArrayList<>();
+                        // as in processScoredPartition, but only the partition key orders a partition without rows
+                        if (!partitionRowIterator.hasNext() && expression.column().isPartitionKey())
+                            rows.add(Triple.of(partitionInfo, STATIC_ONLY, sortValue(partitionRowIterator, STATIC_ONLY)));
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
-                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, sortValue(partitionRowIterator, row)));
+                            rows.add(Triple.of(partitionInfo, row, sortValue(partitionRowIterator, row)));
                         }
                         addPartitionRows(topK, rows, comparator);
                     }
@@ -210,7 +216,7 @@ public class TopKProcessor
             if (multiColumnSort != null)
             {
                 for (Triple<PartitionInfo, Row, ?> row : selectMultiColumn(partitions))
-                    addUnfiltered(unfilteredByPartition, row.getLeft(), row.getMiddle());
+                    addUnfiltered(unfilteredByPartition, row.getLeft(), row.getMiddle().isStatic() ? null : row.getMiddle());
                 return new InMemoryUnfilteredPartitionIterator(command, unfilteredByPartition);
             }
 
@@ -231,10 +237,11 @@ public class TopKProcessor
     }
 
     /**
-     * Selects the first {@link #limit} rows of an {@code ORDER BY} on several columns. The partitions have one row each
-     * and only come in the order of the first column, so this also reads all the rows that tie on it with the last one
-     * that is needed. It keeps less than twice as many rows as it selects, but {@code partitions} remembers the primary
-     * key of every row that it returns, so the memory for the keys grows with the number of rows that tie.
+     * Selects the first {@link #limit} rows of an {@code ORDER BY} on several columns. The partitions only come
+     * in the order of the first column, so this also reads all the rows that tie on it with the last one that is needed.
+     * They have one row each, or the first rows of the partition if the first column is in the partition key. It keeps
+     * less than twice as many rows as it selects, but {@code partitions} remembers the primary key of every row that it
+     * returns, so the memory for the keys grows with the number of rows that tie.
      */
     private List<Triple<PartitionInfo, Row, ?>> selectMultiColumn(ScoreOrderedResultRetriever partitions)
     {
@@ -250,45 +257,54 @@ public class TopKProcessor
         int selected = 0;
         // The value of the first column in the last of the selected rows
         ByteBuffer last = null;
-        while (partitions.hasNext())
+        boolean isComplete = false;
+        while (!isComplete && partitions.hasNext())
         {
             try (BaseRowIterator<?> partition = partitions.next())
             {
                 DecoratedKey key = partition.partitionKey();
-                Row row = (Row) partition.next();
-                ByteBuffer[] values = multiColumnSort.read(key, partition.staticRow(), row);
-
-                ByteBuffer first = values[0];
-
-                if (selected >= limit && multiColumnSort.compareFirst(first, last) > 0)
-                    break;
-
-                boolean isPartitionFull = limitsPartitions && lastByPartition.containsKey(key);
-                if (isPartitionFull && multiColumnSort.compareFirst(first, lastByPartition.get(key)) > 0)
+                PartitionInfo partitionInfo = PartitionInfo.create(partition);
+                do
                 {
-                    partitions.skipPartition(key);
-                    continue;
-                }
+                    Row row = partition.hasNext() ? (Row) partition.next() : STATIC_ONLY;
+                    ByteBuffer[] values = multiColumnSort.read(key, partition.staticRow(), row);
 
-                rows.add(Triple.of(PartitionInfo.create(partition), row, values));
+                    ByteBuffer first = values[0];
 
-                if (selected < limit && !isPartitionFull)
-                {
-                    if (limitsPartitions && rowsByPartition.merge(key, 1, Integer::sum) == perPartitionLimit)
+                    if (selected >= limit && multiColumnSort.compareFirst(first, last) > 0)
                     {
-                        rowsByPartition.remove(key);
-                        lastByPartition.put(key, first);
+                        isComplete = true;
+                        break;
                     }
 
-                    // The first rows can come in any order, see ScoreOrderedResultRetriever#fillPendingRows
-                    if (selected == 0 || multiColumnSort.compareFirst(first, last) > 0)
-                        last = first;
-                    if (++selected == limit)
-                        rowsByPartition.clear();
-                }
+                    boolean isPartitionFull = limitsPartitions && lastByPartition.containsKey(key);
+                    if (isPartitionFull && multiColumnSort.compareFirst(first, lastByPartition.get(key)) > 0)
+                    {
+                        partitions.skipPartition(key);
+                        break;
+                    }
 
-                if (rows.size() - limit >= limit)
-                    keepFirstRows(rows, comparator);
+                    rows.add(Triple.of(partitionInfo, row, values));
+
+                    if (selected < limit && !isPartitionFull)
+                    {
+                        if (limitsPartitions && rowsByPartition.merge(key, 1, Integer::sum) == perPartitionLimit)
+                        {
+                            rowsByPartition.remove(key);
+                            lastByPartition.put(key, first);
+                        }
+
+                        // The first rows can come in any order, see ScoreOrderedResultRetriever#fillPendingRows
+                        if (selected == 0 || multiColumnSort.compareFirst(first, last) > 0)
+                            last = first;
+                        if (++selected == limit)
+                            rowsByPartition.clear();
+                    }
+
+                    if (rows.size() - limit >= limit)
+                        keepFirstRows(rows, comparator);
+                }
+                while (partition.hasNext());
             }
         }
         keepFirstRows(rows, comparator);
@@ -329,8 +345,8 @@ public class TopKProcessor
         if (multiColumnSort != null)
             return multiColumnSort.read(partition.partitionKey(), partition.staticRow(), row);
 
-        Cell<?> cell = row.getCell(expression.column());
-        return cell == null ? null : indexContext.sortKey(cell.buffer());
+        ByteBuffer value = expression.getValue(command.metadata(), partition.partitionKey(), row, command.nowInSec());
+        return value == null ? null : indexContext.sortKey(value);
     }
 
     /**
@@ -349,7 +365,7 @@ public class TopKProcessor
         if (multiColumnSort != null)
             return Comparator.comparing(t -> (ByteBuffer[]) t.getRight(), multiColumnSort);
 
-        return Comparator.comparing(t -> (ByteBuffer) t.getRight(), MultiColumnSort.comparator(expression, indexContext.getValidator()));
+        return Comparator.comparing(t -> (ByteBuffer) t.getRight(), MultiColumnSort.comparator(expression, indexContext.getValidator().unwrap()));
     }
 
     /**
@@ -367,7 +383,7 @@ public class TopKProcessor
         // A partition with only static content takes part in the top-k selection through an empty static row, which
         // InMemoryPartitionIterator removes, so the partition is returned with its static content and no rows.
         if (!partitionRowIterator.hasNext())
-            rows.add(Triple.of(partitionInfo, BTreeRow.emptyRow(Clustering.STATIC_CLUSTERING), keyAndStaticScore));
+            rows.add(Triple.of(partitionInfo, STATIC_ONLY, keyAndStaticScore));
 
         // The coordinator's partitions are filtered, so they hold rows only
         while (partitionRowIterator.hasNext())

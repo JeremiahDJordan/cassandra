@@ -452,6 +452,23 @@ public class SelectMaskedPermissionTest extends CQLTester
         }
     }
 
+    @Test
+    public void testPrimaryKeyOrdering() throws Throwable
+    {
+        for (String column : new String[]{ "k", "c" })
+        {
+            createIndex("CREATE INDEX ON %s (" + column + ") USING 'sai'");
+            alterTable("ALTER TABLE %s ALTER " + column + " MASKED WITH DEFAULT");
+            String query = "SELECT v FROM %s ORDER BY " + column + " LIMIT 5";
+            assertWithUser(() -> assertUnauthorizedQuery(query, '[' + column + ']'));
+
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertAuthorizedQuery(query, row(7)));
+            executeNet(format("REVOKE SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+            alterTable("ALTER TABLE %s ALTER " + column + " DROP MASKED");
+        }
+    }
+
     private static Object[] maskedRow(String column, int c)
     {
         return row(column.equals("k") ? 0 : 7, column.equals("c") ? 0 : c, column.equals("s") ? 0 : 7);

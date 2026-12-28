@@ -145,7 +145,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                     if (sortKey == null)
                         return null;
                     // We encode the bytes to make sure they compare correctly.
-                    ByteComparable byteComparable = encode(sortKey);
+                    ByteComparable byteComparable = encode(indexContext, sortKey);
                     return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
                 },
                 Runnables.doNothing()
@@ -153,7 +153,10 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
         }
     }
 
-    private ByteComparable encode(ByteBuffer input)
+    /**
+     * Encodes the sort key of a row, so that it compares to the terms of the index as they do to each other.
+     */
+    public static ByteComparable encode(IndexContext indexContext, ByteBuffer input)
     {
         return indexContext.isLiteral() ? v -> ByteSource.preencoded(input)
                                         : v -> TypeUtil.asComparableBytes(input, indexContext.getValidator(), v);
