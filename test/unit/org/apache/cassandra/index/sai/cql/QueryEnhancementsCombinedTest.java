@@ -431,6 +431,36 @@ public class QueryEnhancementsCombinedTest extends SAITester
                              "SELECT FACET(QUERIES (attrs['color'] : 'red')) FROM %s WITH excluded_indexes = {*}");
     }
 
+    /**
+     * The memtable only has a column deletion, of a row that is in an SSTable.
+     */
+    @Test
+    public void testNegationsWithColumnDeletion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, dept text, price int, attr map<text, text>) WITH memtable = 'trie'");
+        disableCompaction();
+        createSAIIndex("title", "{'index_analyzer': 'standard'}");
+        for (String column : List.of("dept", "price", "ENTRIES(attr)"))
+            createSAIIndex(column, null);
+        execute("INSERT INTO %s (k, title, dept, price, attr) VALUES (1, 'red shoe', 'x', 1, {'a': '1'})");
+        execute("INSERT INTO %s (k, title, dept, price, attr) VALUES (2, 'blue shoe', 'y', 2, {'a': '1'})");
+        execute("INSERT INTO %s (k, title, price, attr) VALUES (3, 'red hat', 3, {'a': '1'})");
+        execute("INSERT INTO %s (k, dept, price, attr) VALUES (4, 'x', 4, {'a': '1'})");
+        flush();
+
+        execute("DELETE attr FROM %s WHERE k = 1");
+        beforeAndAfterFlush(() -> {
+            assertSelects("dept IS NOT NULL", 1, 2, 4);
+            assertSelects("dept != 'x' OR dept IS NULL", 2, 3);
+            assertSelects("attr IS NULL", 1);
+            assertSelects("NOT (title : 'red')", 2, 4);
+            assertSelects("dept NOT LIKE 'x%%'", 2, 3);
+            assertSelects("NOT (title TOKEN_LIKE 'sh%%')", 3, 4);
+            assertOrdered("NOT (title : 'red') ORDER BY dept, price", 4, 2);
+            assertOrdered("price > 0 ORDER BY dept NULLS FIRST, price DESC", 3, 4, 1, 2);
+        });
+    }
+
     @Test
     public void testPartitionKeys() throws Throwable
     {

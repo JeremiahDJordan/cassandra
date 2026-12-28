@@ -74,9 +74,7 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
                                     AbstractBounds<PartitionPosition> keyRange,
                                     boolean staticKeys)
     {
-        super(minKey(memtable, pkFactory),
-              maxKey(memtable, pkFactory),
-              memtable.operationCount());
+        super(new MemtableStatistics(memtable, pkFactory));
 
         TableMetadata metadata = memtable.metadata();
         this.memtable = memtable;
@@ -109,6 +107,35 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     {
         DecoratedKey pk = memtable.maxPartitionKey();
         return pk != null ? factory.createPartitionKeyOnly(pk) : null;
+    }
+
+    private static class MemtableStatistics extends Builder.Statistics
+    {
+        MemtableStatistics(Memtable memtable, PrimaryKey.Factory factory)
+        {
+            super(Builder.IteratorType.UNION);
+
+            // The first write of an empty memtable can land between the two reads. Partitions are never removed from a
+            // memtable, so once there is a maximum there is a minimum too, and a memtable that still looks empty had
+            // no partitions when the read started.
+            min = minKey(memtable, factory);
+            max = maxKey(memtable, factory);
+            if (min == null && max != null)
+                min = minKey(memtable, factory);
+
+            if (min == null || max == null)
+            {
+                min = null;
+                max = null;
+                tokenCount = 0;
+                return;
+            }
+
+            // Rows with only deletions of whole multi-cell columns, such as collections, aren't in the operation count of
+            // a trie memtable, which can be 0 for a memtable with data, but KeyRangeIterator takes a count of 0 for an
+            // empty range.
+            tokenCount = Math.max(1L, Math.max(memtable.operationCount(), memtable.partitionCount()));
+        }
     }
 
     @Override

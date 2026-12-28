@@ -1125,7 +1125,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 KeyRangeIterator iterator = buildIterator(searchedExpression, Plan.DataScope.UNREPAIRED, false);
                 keyIterators.put(keyIteratorsKey(searchedExpression, Plan.DataScope.UNREPAIRED), iterator);
 
-                // The key count is only an upper bound, so we look for an actual match. The iterator keeps the key it
+                // The key count is only an estimate, so we look for an actual match. The iterator keeps the key it
                 // finds, so it can still be used to execute the plan.
                 if (iterator.hasNext())
                 {

@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Map;
 
 import com.google.common.collect.Iterators;
 
@@ -47,6 +48,7 @@ import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.assertj.core.api.Assertions;
 import org.assertj.core.api.ListAssert;
 
@@ -428,6 +430,38 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
                 assertRows(cluster.coordinator(1).execute("SELECT k, c FROM " + table + " WHERE k = 0 AND " + restriction + " LIMIT 1 ALLOW FILTERING", ALL),
                            row(0, 0));
             }
+        }
+    }
+
+    /**
+     * The only row has s = {5} and m = {5: 1} on node 1, and the trie memtable of node 2 has nothing but the deletion of
+     * both collections. The row reconciles to no collections, which each negation selects, and only node 2 returns it.
+     */
+    @Test
+    public void testNegationsWithOnlyColumnDeletionsInTrieMemtableOfOneReplica() throws IOException
+    {
+        // trie memtables use TriePartitionUpdate from storage messaging version DS 21 on (modes UPGRADING and NONE)
+        try (Cluster cluster = init(Cluster.build(REPLICAS)
+                                           .withSubnet(1)
+                                           .withConfig(config -> config.with(Feature.NETWORK, Feature.GOSSIP)
+                                                                       .set("memtable", Map.of("configurations", Map.of("trie", Map.of("class_name", "TrieMemtable"))))
+                                                                       .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name())
+                                                                       .set("hinted_handoff_enabled", false))
+                                           .start()))
+        {
+            String table = KEYSPACE + ".negations_with_only_column_deletions";
+            cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, s set<int>, m map<int, int>, PRIMARY KEY (k, c)) " +
+                                 "WITH memtable = 'trie' AND read_repair = 'NONE'");
+            cluster.schemaChange("CREATE INDEX ON " + table + " (s) USING 'sai'");
+            cluster.schemaChange("CREATE INDEX ON " + table + " (keys(m)) USING 'sai'");
+            cluster.schemaChange("CREATE INDEX ON " + table + " (entries(m)) USING 'sai'");
+            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, 1);
+
+            cluster.get(1).executeInternal("INSERT INTO " + table + " (k, c, s, m) VALUES (0, 0, {5}, {5: 1}) USING TIMESTAMP 1");
+            cluster.get(2).executeInternal("DELETE s, m FROM " + table + " USING TIMESTAMP 2 WHERE k = 0 AND c = 0");
+
+            for (String restriction : new String[]{ "s NOT CONTAINS 5", "m NOT CONTAINS KEY 5", "m[5] != 1" })
+                assertRows(cluster.coordinator(1).execute("SELECT k, c FROM " + table + " WHERE " + restriction, ALL), row(0, 0));
         }
     }
 
