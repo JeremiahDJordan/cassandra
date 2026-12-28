@@ -179,6 +179,8 @@ public abstract class AccordCommandFailureTestBase
         ON_APPLIED,
         /** while a CommandsForKey update notifies the transactions that were waiting on the updated one */
         CFK_NOTIFY,
+        /** once the task has saved its changes, while the progress log forgets what is behind the new bounds */
+        PROGRESS_LOG_CLEAR,
         /** after the message has been applied, in the same task */
         TASK_BODY,
         NONE
@@ -408,7 +410,12 @@ public abstract class AccordCommandFailureTestBase
             updated.remove(txnId);
         }
 
-        @Override public void clearBefore(SafeCommandStore safeStore, TxnId clearWaitingBefore, TxnId clearAnyBefore) {}
+        @Override
+        public void clearBefore(SafeCommandStore safeStore, TxnId clearWaitingBefore, TxnId clearAnyBefore)
+        {
+            harness.maybeFail(Point.PROGRESS_LOG_CLEAR, null, null);
+        }
+
         @Override public void start() {}
         @Override public void stop() {}
         @Override public void clear() {}
