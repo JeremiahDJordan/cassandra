@@ -1598,9 +1598,15 @@ public abstract class InMemoryBaseTrie<T> extends InMemoryReadTrie<T>
     /// bytes of an array of byte-comparable bytes.
     public <R> void putRecursive(byte[] key, int keyLength, R value, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
     {
+        putRecursive(key, 0, keyLength, value, transformer);
+    }
+
+    /// The byte-comparable key is in the range [start, end).
+    public <R> void putRecursive(byte[] key, int start, int end, R value, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
+    {
         try
         {
-            int newRoot = putRecursive(root, key, 0, keyLength, value, transformer);
+            int newRoot = putRecursive(root, key, start, end, value, transformer);
             if (newRoot != root)
                 root = newRoot;
             completeMutation();

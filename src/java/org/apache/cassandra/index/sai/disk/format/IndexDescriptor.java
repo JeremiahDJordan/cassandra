@@ -209,14 +209,14 @@ public class IndexDescriptor
         return build;
     }
 
-    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable IndexContext context)
+    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable ComponentsContext context)
     {
         return context == null
                ? version.onDiskFormat().perSSTableComponentTypes(hasClustering)
-               : version.onDiskFormat().perIndexComponentTypes(context);
+               : context.perIndexComponentTypes(version);
     }
 
-    private IndexComponentsImpl initializeGroup(@Nullable IndexContext context, @Nullable ComponentsBuildId buildId)
+    private IndexComponentsImpl initializeGroup(@Nullable ComponentsContext context, @Nullable ComponentsBuildId buildId)
     {
         IndexComponentsImpl components;
         if (buildId == null)
@@ -257,7 +257,7 @@ public class IndexDescriptor
         return components;
     }
 
-    private IndexComponentsImpl createEmptyGroup(@Nullable IndexContext context)
+    private IndexComponentsImpl createEmptyGroup(@Nullable ComponentsContext context)
     {
         return new IndexComponentsImpl(context, emptyGroupMarker);
     }
@@ -401,7 +401,15 @@ public class IndexDescriptor
         return newComponentsForWrite(context, perIndexes.get(context));
     }
 
-    private IndexComponents.ForWrite newComponentsForWrite(@Nullable IndexContext context, IndexComponentsImpl currentComponents)
+    /**
+     * @param buildId that no build of the index on this SSTable has had
+     */
+    public IndexComponents.ForWrite newPerIndexComponentsForWrite(ComponentsContext context, ComponentsBuildId buildId)
+    {
+        return new IndexComponentsImpl(context, buildId);
+    }
+
+    private IndexComponents.ForWrite newComponentsForWrite(@Nullable ComponentsContext context, IndexComponentsImpl currentComponents)
     {
         Version version = versionForNewComponents();
         var currentBuildId = currentComponents == null ? null : currentComponents.buildId;
@@ -473,7 +481,7 @@ public class IndexDescriptor
 
     private class IndexComponentsImpl implements IndexComponents.ForWrite
     {
-        private final @Nullable IndexContext context;
+        private final @Nullable ComponentsContext context;
         private final ComponentsBuildId buildId;
 
         private final Map<IndexComponentType, IndexComponentImpl> components = new EnumMap<>(IndexComponentType.class);
@@ -485,7 +493,7 @@ public class IndexDescriptor
         // Whether the completion marker of this per-index group was written for the definition of its index, once read
         private volatile Boolean builtForDefinition;
 
-        private IndexComponentsImpl(@Nullable IndexContext context, ComponentsBuildId buildId)
+        private IndexComponentsImpl(@Nullable ComponentsContext context, ComponentsBuildId buildId)
         {
             this.context = context;
             this.buildId = buildId;
@@ -511,6 +519,13 @@ public class IndexDescriptor
         @Nullable
         @Override
         public IndexContext context()
+        {
+            return context instanceof IndexContext ? (IndexContext) context : null;
+        }
+
+        @Nullable
+        @Override
+        public ComponentsContext componentsContext()
         {
             return context;
         }
@@ -621,10 +636,10 @@ public class IndexDescriptor
 
         private void updateParentLink(IndexComponentsImpl update)
         {
-            if (isPerIndexGroup())
-                perIndexes.put(context, update);
-            else
+            if (context == null)
                 perSSTable = update;
+            else if (context instanceof IndexContext)
+                perIndexes.put((IndexContext) context, update);
         }
 
         @Override
@@ -710,7 +725,7 @@ public class IndexDescriptor
         @Override
         public File tmpFileFor(String componentName)
         {
-            String name = context != null ? String.format("%s_%s_%s", buildId, context.getColumnName(), componentName)
+            String name = context != null ? String.format("%s_%s_%s", buildId, context.temporaryFileName(), componentName)
                                           :  String.format("%s_%s", buildId, componentName);
             return descriptor.tmpFileFor(new Component(SSTableFormat.Components.Types.CUSTOM, name));
         }
@@ -806,7 +821,8 @@ public class IndexDescriptor
             @Override
             public ByteOrder byteOrder()
             {
-                return buildId.version().onDiskFormat().byteOrderFor(component, context);
+                return context == null ? buildId.version().onDiskFormat().byteOrderFor(component, null)
+                                       : context.byteOrderFor(component, buildId.version());
             }
 
             @Override
