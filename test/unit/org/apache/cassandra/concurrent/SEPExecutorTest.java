@@ -284,6 +284,21 @@ public class SEPExecutorTest
     }
 
     @Test
+    public void testResizeStageWithoutListener()
+    {
+        int size = Stage.REQUEST_RESPONSE.getMaximumPoolSize();
+        try
+        {
+            Stage.REQUEST_RESPONSE.setMaximumPoolSize(size + 1);
+            Assert.assertEquals(size + 1, Stage.REQUEST_RESPONSE.getMaximumPoolSize());
+        }
+        finally
+        {
+            Stage.REQUEST_RESPONSE.setMaximumPoolSize(size);
+        }
+    }
+
+    @Test
     public void testLocalStatePropagation() throws InterruptedException, TimeoutException
     {
         SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
