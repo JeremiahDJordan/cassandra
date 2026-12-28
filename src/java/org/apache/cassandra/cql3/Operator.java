@@ -24,9 +24,11 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.List;
 
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.serializers.ListSerializer;
 
 import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 public enum Operator
@@ -537,7 +539,20 @@ public enum Operator
     NORMALIZED_GT(110, GT),
     NORMALIZED_GTE(111, GTE),
     NORMALIZED_ASC(112, ORDER_BY_ASC),
-    NORMALIZED_DESC(113, ORDER_BY_DESC);
+    NORMALIZED_DESC(113, ORDER_BY_DESC),
+
+    // Whether an element of a collection, or a key of a map, matches a LIKE pattern, in the internal form of
+    // LikePatterns#ESCAPE once the restriction is bound, or is in a range
+    CONTAINS_LIKE(116, CONTAINS, LIKE_MATCHES),
+    CONTAINS_KEY_LIKE(117, CONTAINS_KEY, LIKE_MATCHES),
+    CONTAINS_LT(118, CONTAINS, LT),
+    CONTAINS_LTE(119, CONTAINS, LTE),
+    CONTAINS_GT(120, CONTAINS, GT),
+    CONTAINS_GTE(121, CONTAINS, GTE),
+    CONTAINS_KEY_LT(122, CONTAINS_KEY, LT),
+    CONTAINS_KEY_LTE(123, CONTAINS_KEY, LTE),
+    CONTAINS_KEY_GT(124, CONTAINS_KEY, GT),
+    CONTAINS_KEY_GTE(125, CONTAINS_KEY, GTE);
 
     /**
      * The binary representation of this <code>Enum</code> value.
@@ -545,19 +560,35 @@ public enum Operator
     private final int b;
     private final Operator termOperator;
 
+    // CONTAINS or CONTAINS_KEY, and the operator applied to each element or key, null for the other operators
+    private final Operator containsOperator;
+    private final Operator elementOperator;
+
     /**
      * Creates a new <code>Operator</code> with the specified binary representation.
      * @param b the binary representation of this <code>Enum</code> value
      */
     Operator(int b)
     {
-        this(b, null);
+        this(b, null, null, null);
     }
 
     Operator(int b, Operator termOperator)
     {
+        this(b, termOperator, null, null);
+    }
+
+    Operator(int b, Operator containsOperator, Operator elementOperator)
+    {
+        this(b, null, containsOperator, elementOperator);
+    }
+
+    Operator(int b, Operator termOperator, Operator containsOperator, Operator elementOperator)
+    {
         this.b = b;
         this.termOperator = termOperator;
+        this.containsOperator = containsOperator;
+        this.elementOperator = elementOperator;
     }
 
     /** The operator applied to index terms after normalization. */
@@ -637,7 +668,22 @@ public enum Operator
      */
     public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
     {
-        throw new UnsupportedOperationException(this + " requires an index with an analyzer");
+        if (!isContainsElement())
+            throw new UnsupportedOperationException(this + " requires an index with an analyzer");
+
+        CollectionType<?> collectionType = (CollectionType<?>) type.unwrap();
+        AbstractType<?> elementType = isContainsKeyElement() || collectionType.kind == CollectionType.Kind.SET
+                                      ? collectionType.nameComparator()
+                                      : collectionType.valueComparator();
+        Iterator<ByteBuffer> elements = TypeUtil.frozenCollectionIterator(collectionType, leftOperand,
+                                                                          isContainsKeyElement() ? IndexTarget.Type.KEYS
+                                                                                                 : IndexTarget.Type.VALUES);
+        while (elements.hasNext())
+        {
+            if (elementOperator.isSatisfiedBy(elementType, elements.next(), rightOperand))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -693,6 +739,48 @@ public enum Operator
     }
 
     /**
+     * Checks if this operator applies {@link #elementOperator()} to the elements of a collection, or the keys of a map:
+     * {@code CONTAINS [KEY] LIKE} and {@code CONTAINS [KEY]} with {@code <}, {@code <=}, {@code >} or {@code >=}. Such
+     * a condition holds if one of them satisfies it, so two conditions on a collection can hold for different ones.
+     */
+    public boolean isContainsElement()
+    {
+        return elementOperator != null;
+    }
+
+    /**
+     * Checks if this operator is a {@link #isContainsElement()} on the keys of a map.
+     */
+    public boolean isContainsKeyElement()
+    {
+        return containsOperator == CONTAINS_KEY;
+    }
+
+    /**
+     * @return the operator that a {@link #isContainsElement()} applies to each element or key, {@code null} for others
+     */
+    public Operator elementOperator()
+    {
+        return elementOperator;
+    }
+
+    /**
+     * Returns the {@code CONTAINS [KEY]} operator that applies the given one, {@link #LIKE} or a slice, to each element.
+     */
+    public static Operator containsElement(boolean isKey, Operator operator)
+    {
+        switch (operator)
+        {
+            case LIKE: return isKey ? CONTAINS_KEY_LIKE : CONTAINS_LIKE;
+            case LT: return isKey ? CONTAINS_KEY_LT : CONTAINS_LT;
+            case LTE: return isKey ? CONTAINS_KEY_LTE : CONTAINS_LTE;
+            case GT: return isKey ? CONTAINS_KEY_GT : CONTAINS_GT;
+            case GTE: return isKey ? CONTAINS_KEY_GTE : CONTAINS_GTE;
+            default: throw new IllegalArgumentException("Not an operator on the elements of a collection: " + operator);
+        }
+    }
+
+    /**
      * Checks if this operator is any of the variations of ORDER BY, such as ANN, BM25 and generic ORDER BY.
      *
      * @return {@code true} if this operator is any kind of ORDER BY, {@code false} otherwise.
@@ -705,7 +793,10 @@ public enum Operator
     @Override
     public String toString()
     {
-         return this.name();
+        if (isContainsElement())
+            return containsOperator + " " + (elementOperator.isLike() ? "LIKE" : elementOperator);
+
+        return this.name();
     }
 
     /**

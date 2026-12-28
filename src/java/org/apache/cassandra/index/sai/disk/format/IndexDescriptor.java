@@ -577,7 +577,7 @@ public class IndexDescriptor
                 {
                     IndexMetadata index = context.getIndexMetadata();
                     byte[] content = index == null ? null : components.get(completionMarkerComponent()).readContent();
-                    built = index == null || (content != null && IndexDefinitionDigest.matches(content, index));
+                    built = index == null || (content != null && IndexDefinitionDigest.matches(content, index, context.isAnalyzedMapEntries()));
                     if (content != null && !built)
                         logger.info(logMessage("Per-index SAI components of SSTable {} were built for another " +
                                                "definition of the index and won't be used"),
@@ -769,7 +769,7 @@ public class IndexDescriptor
             }
             else
             {
-                marker.create(IndexDefinitionDigest.markerContent(index));
+                marker.create(IndexDefinitionDigest.markerContent(index, context.isAnalyzedMapEntries()));
                 builtForDefinition = true;
             }
             sealed = true;

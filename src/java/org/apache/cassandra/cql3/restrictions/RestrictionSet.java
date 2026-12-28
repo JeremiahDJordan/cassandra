@@ -203,7 +203,8 @@ public abstract class RestrictionSet implements Restrictions
                     {
                         bitmap |= maskHasContains;
                         ContainsRestriction contains = (ContainsRestriction) singleRestriction;
-                        numberOfContains += (contains.numberOfValues() + contains.numberOfKeys() + contains.numberOfEntries());
+                        numberOfContains += (contains.numberOfValues() + contains.numberOfKeys() + contains.numberOfEntries()
+                                             + contains.numberOfElementConditions());
                     }
 
                     if (hasMultiColumnRestrictions)

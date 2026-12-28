@@ -39,6 +39,7 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -450,7 +451,11 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     @Test
     public void testDataStax23Features() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text, attrs map<text, text>, s set<int>, m map<text, text>)");
+        createIndex("CREATE INDEX ON %s(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
         createIndex("CREATE CUSTOM INDEX ON %s(name) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -464,6 +469,15 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE b TOKEN_LIKE 'x%%'", "The TOKEN_LIKE operator");
         queries.put("SELECT * FROM %s WHERE NORMALIZED(name) >= 'a'", "A range restriction on NORMALIZED");
         queries.put("SELECT * FROM %s ORDER BY NORMALIZED(name) LIMIT 1", "ORDER BY NORMALIZED");
+        queries.put("SELECT * FROM %s WHERE attrs['color'] : 'Dark Red'", "The : operator on a map entry");
+        queries.put("SELECT * FROM %s WHERE attrs['color'] != 'Dark Red' ALLOW FILTERING", "The != operator on a map entry");
+        queries.put("SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator");
+        queries.put("SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator");
+        for (String operator : new String[]{ "<", "<=", ">", ">=" })
+        {
+            queries.put("SELECT * FROM %s WHERE s CONTAINS " + operator + " 1", "The CONTAINS " + operator + " operator");
+            queries.put("SELECT * FROM %s WHERE m CONTAINS KEY " + operator + " 'a'", "The CONTAINS KEY " + operator + " operator");
+        }
 
         Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         try
@@ -479,6 +493,19 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                                                                               currentTableMetadata(), filter.needsReconciliation());
                     assertThat(deserialized.expressions()).as(query).isEqualTo(filter.expressions());
                     assertThat(deserialized.toString()).as(query).isEqualTo(filter.toString());
+                    assertThat(deserialized.requiresIndex()).as(query).isEqualTo(filter.requiresIndex());
+                }
+
+                try (FakePeer peer = new FakePeer("127.0.0.2"))
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                    StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer.address);
+                    peer.messagingVersion(MessagingService.VERSION_DS_22);
+                    assertThatThrownBy(() -> rowFilter(query))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessage(String.format(RowFilter.DATASTAX_23_FEATURE_ERROR, entry.getValue(), Collections.singleton(peer.address)));
+                    peer.messagingVersion(MessagingService.VERSION_DS_23);
+                    rowFilter(query);
                 }
 
                 for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20,
@@ -496,6 +523,10 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                     serialize(filter, version);
                 }
             }
+
+            // a != on a map without an analyzed index compares the values as the nodes on DS 22 do
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+            serialize(rowFilter("SELECT * FROM %s WHERE m['a'] != 'b' ALLOW FILTERING"), MessagingService.VERSION_DS_22);
         }
         finally
         {

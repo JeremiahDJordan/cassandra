@@ -174,6 +174,15 @@ public abstract class Relation
     }
 
     /**
+     * Checks if the operator of this relation is a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    public final boolean isContainsElement()
+    {
+        return relationType.isContainsElement();
+    }
+
+    /**
      * Converts this <code>Relation</code> into a <code>Restriction</code>.
      *
      * @param table the Column Family meta data
@@ -206,6 +215,17 @@ public abstract class Relation
             case CONTAINS_KEY: return newContainsRestriction(table, boundNames, true);
             case NOT_CONTAINS: return newNotContainsRestriction(table, boundNames, false);
             case NOT_CONTAINS_KEY: return newNotContainsRestriction(table, boundNames, true);
+            case CONTAINS_LIKE:
+            case CONTAINS_KEY_LIKE:
+            case CONTAINS_LT:
+            case CONTAINS_LTE:
+            case CONTAINS_GT:
+            case CONTAINS_GTE:
+            case CONTAINS_KEY_LT:
+            case CONTAINS_KEY_LTE:
+            case CONTAINS_KEY_GT:
+            case CONTAINS_KEY_GTE:
+                return newContainsElementRestriction(table, boundNames);
             case IS_NULL:
             case IS_NOT: return newIsNotRestriction(table, boundNames);
             case LIKE_PREFIX:
@@ -313,6 +333,12 @@ public abstract class Relation
      * @throws InvalidRequestException if the <code>Relation</code> is not valid
      */
     protected abstract Restriction newNotContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey);
+
+    /**
+     * Creates a new restriction instance for a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    protected abstract Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames);
 
     protected abstract Restriction newIsNotRestriction(TableMetadata table, VariableSpecifications boundNames);
 

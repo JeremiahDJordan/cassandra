@@ -442,6 +442,47 @@ New features
       query is now rejected with the usual "use ALLOW FILTERING" message, including a LIKE on a clustering column
       within a partition. LIKE is still refused on a column whose SAI index has an analyzer (index_analyzer,
       case_sensitive: false, normalize: true or ascii: true), with or without ALLOW FILTERING. (CASSANDRA-17198)
+    - Storage-attached indexes (SAI) on the entries of a map with text, varchar or ascii values can analyze the values,
+      with the options of the indexes on text columns: index_analyzer, query_analyzer, case_sensitive, normalize, ascii
+      and equals_behaviour_when_analyzed. For example, with
+      CREATE INDEX ON products(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'},
+      WHERE attrs['color'] : 'dark red' finds the rows whose value for the key 'color' has the terms dark and red. The
+      keys are compared as they are. As on an analyzed text column, attrs['color'] = 'dark red' does the same as : and
+      returns a warning, unless equals_behaviour_when_analyzed is unsupported. If the map also has an ENTRIES index
+      without an analyzer, such an = is refused as ambiguous, and included_indexes selects one of them. The index
+      doesn't serve !=, <, <=, > and >= on map entries, and BM25 ordering, phrases, TOKEN_LIKE and NOT (column : term)
+      are not available on them. Where = is a match, attrs['color'] != 'dark red' ALLOW FILTERING is its negation, and
+      also returns the rows without that key.
+      A term is indexed with its key, so the key counts for each term towards cassandra.sai.max_analyzed_size_kb.
+      Earlier versions ignored index_analyzer and query_analyzer on ENTRIES indexes, with a warning in the log. An
+      existing index on text values with these options is analyzed from now on, and each node builds it again when it
+      starts with this version. A node doesn't use the index until it has built it. The components that Apache
+      Cassandra wrote, or that were written in storage_compatibility_mode CASSANDRA_5 or a DSE 6 mode, don't tell how
+      they were built, so they aren't built again on their own. In those cases drop the index, or run nodetool
+      rebuild_index once the node has been upgraded.
+      During a rolling upgrade with such an index, = and != ... ALLOW FILTERING on map entries can fail, or return
+      rows that depend on the replicas that answer, until all nodes are upgraded. To keep comparing whole values, drop
+      the index before the upgrade and create it without the options. If the analyzer of an existing ENTRIES index is
+      not valid, a node logs an error and the index keeps holding whole values. Drop or replace such an index. On
+      values of other types, creating an ENTRIES index with index_analyzer is now refused. Existing ones keep ignoring
+      it.
+    - CONTAINS and CONTAINS KEY accept a LIKE pattern, or <, <=, > or >=, for the elements of sets and lists and the
+      values and keys of maps: tags CONTAINS LIKE 'shoe%', attrs CONTAINS KEY LIKE '%!_id' ESCAPE '!',
+      scores CONTAINS >= 10. A row matches if at least one element does. As with CONTAINS, each condition can hold for
+      a different element, so scores CONTAINS >= 10 AND scores CONTAINS <= 20 matches the list [5, 25], which has no
+      element between 10 and 20. LIKE patterns have the same semantics as on text columns, and need text, varchar or
+      ascii elements. SAI indexes without an analyzer on the elements, VALUES or KEYS serve LIKE on strings, and
+      ranges on the types they serve ranges of on a column. Other queries, such as those on frozen collections, need
+      ALLOW FILTERING, which gives the same results, except for empty elements of types such as int (blobAsInt(0x)).
+      As described under Upgrading, indexes on these types don't hold them, so CONTAINS < 5 finds them only when no
+      index serves it. Several conditions on a map that include one of these, or a match on a map entry, need ALLOW
+      FILTERING unless an index serves each of them. CONTAINS LIKE is refused if the only index on the elements has an
+      analyzer. These conditions can't be used in materialized views, UPDATE or DELETE.
+      LIKE followed by a parenthesis or a dot after CONTAINS is still part of the name of a function.
+    - Analyzed ENTRIES indexes, matches (:) on map entries, != on the map entries of an analyzed index and the new
+      CONTAINS conditions need every node on this version. They are refused while a node that the query or the schema
+      change can reach is on a messaging version below DS 23 or on DS 30 (DataStax 6.0), unless
+      new_feature_peer_version_check is none. Drop analyzed ENTRIES indexes before a downgrade.
     - Storage-attached indexes (SAI) support blob columns, and the elements, keys, values and entries of non-frozen
       collections of blobs. They serve equality (=, IN, CONTAINS, CONTAINS KEY, map entry equality) and ORDER BY;
       other operators on blobs are filtered. A new guardrail, sai_blob_term_size_warn_threshold and

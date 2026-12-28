@@ -134,6 +134,19 @@ public final class SingleColumnRelation extends Relation
         return new SingleColumnRelation(entity, null, Operator.TOKEN_LIKE, pattern, null, escape);
     }
 
+    /**
+     * Creates a {@code CONTAINS [KEY] LIKE} relation.
+     *
+     * @param entity the restricted collection column
+     * @param isKey whether the pattern applies to the keys of a map
+     * @param pattern the LIKE pattern
+     * @param escape the escape character of the pattern, {@code null} if there is no {@code ESCAPE} clause
+     */
+    public static SingleColumnRelation createContainsLikeRelation(ColumnIdentifier entity, boolean isKey, Term.Raw pattern, Term.Raw escape)
+    {
+        return new SingleColumnRelation(entity, null, Operator.containsElement(isKey, Operator.LIKE), pattern, null, escape);
+    }
+
     public static SingleColumnRelation createNotInRelation(ColumnIdentifier entity, List<Term.Raw> inValues)
     {
         return new SingleColumnRelation(entity, null, Operator.NOT_IN, null, inValues);
@@ -238,6 +251,9 @@ public final class SingleColumnRelation extends Relation
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
         Term entryKey = toTerm(Collections.singletonList(receivers.get(0)), mapKey, table.keyspace, boundNames);
         Term entryValue = toTerm(Collections.singletonList(receivers.get(1)), value, table.keyspace, boundNames);
+        // the index is configured to transform EQ into MATCH, as for the columns that aren't collections
+        if (eqBehavior(indexRegistry, columnDef, indexHints) == IndexRegistry.EqBehavior.MATCH)
+            return SingleColumnRestriction.ContainsRestriction.entryMatch(columnDef, entryKey, entryValue);
         return new SingleColumnRestriction.ContainsRestriction(columnDef, entryKey, entryValue, false);
     }
 
@@ -391,6 +407,18 @@ public final class SingleColumnRelation extends Relation
     }
 
     @Override
+    protected Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        ColumnMetadata columnDef = table.getExistingColumn(entity);
+        List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
+        checkFalse(!relationType.elementOperator().isLike() && receivers.get(0).type.referencesDuration(),
+                   "Slice restrictions are not supported on collections containing durations");
+
+        Term term = toTerm(receivers, value, table.keyspace, boundNames);
+        return SingleColumnRestriction.ContainsRestriction.element(columnDef, relationType, term, toEscapeTerm(columnDef, table, boundNames));
+    }
+
+    @Override
     protected Restriction newIsNotRestriction(TableMetadata table,
                                               VariableSpecifications boundNames) throws InvalidRequestException
     {
@@ -408,12 +436,15 @@ public final class SingleColumnRelation extends Relation
 
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
-        Term escapeTerm = escape == null
-                          ? null
-                          : toTerm(Collections.singletonList(SingleColumnRestriction.LikeRestriction.escapeReceiver(columnDef)),
-                                   escape, table.keyspace, boundNames);
+        return new SingleColumnRestriction.LikeRestriction(columnDef, operator, term, toEscapeTerm(columnDef, table, boundNames));
+    }
 
-        return new SingleColumnRestriction.LikeRestriction(columnDef, operator, term, escapeTerm);
+    private Term toEscapeTerm(ColumnMetadata columnDef, TableMetadata table, VariableSpecifications boundNames)
+    {
+        return escape == null
+               ? null
+               : toTerm(Collections.singletonList(SingleColumnRestriction.LikeRestriction.escapeReceiver(columnDef)),
+                        escape, table.keyspace, boundNames);
     }
 
     @Override
@@ -437,12 +468,16 @@ public final class SingleColumnRelation extends Relation
     @Override
     protected Restriction newAnalyzerMatchesRestriction(TableMetadata table, VariableSpecifications boundNames)
     {
-        if (mapKey != null)
-            throw invalidRequest("%s can't be used with collections.", operator());
-
         ColumnMetadata columnDef = table.getExistingColumn(entity);
-        Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
+        List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
+        if (mapKey != null)
+        {
+            Term entryKey = toTerm(Collections.singletonList(receivers.get(0)), mapKey, table.keyspace, boundNames);
+            Term entryValue = toTerm(Collections.singletonList(receivers.get(1)), value, table.keyspace, boundNames);
+            return SingleColumnRestriction.ContainsRestriction.entryMatch(columnDef, entryKey, entryValue);
+        }
 
+        Term term = toTerm(receivers, value, table.keyspace, boundNames);
         return new SingleColumnRestriction.AnalyzerMatchesRestriction(columnDef, term, operator());
     }
 
@@ -460,13 +495,19 @@ public final class SingleColumnRelation extends Relation
         checkFalse(isContains() && !(receiver.type.unwrap().isCollection()), "Cannot use CONTAINS on non-collection column %s", receiver.name);
         checkFalse(isNotContainsKey() && !(receiver.type.unwrap() instanceof MapType), "Cannot use NOT CONTAINS KEY on non-map column %s", receiver.name);
         checkFalse(isNotContains() && !(receiver.type.unwrap().isCollection()), "Cannot use NOT CONTAINS on non-collection column %s", receiver.name);
+        if (isContainsElement())
+        {
+            boolean isKey = relationType.isContainsKeyElement();
+            checkFalse(isKey && !(receiver.type.unwrap() instanceof MapType), "Cannot use %s on non-map column %s", relationType, receiver.name);
+            checkFalse(!receiver.type.unwrap().isCollection(), "Cannot use %s on non-collection column %s", relationType, receiver.name);
+        }
 
         if (mapKey != null)
         {
             checkFalse(receiver.type instanceof ListType, "Indexes on list entries (%s[index] = value) are not currently supported.", receiver.name);
             checkTrue(receiver.type instanceof MapType, "Column %s cannot be used as a map", receiver.name);
             checkTrue(receiver.type.isMultiCell(), "Map-entry equality predicates on frozen map column %s are not supported", receiver.name);
-            checkTrue(isEQ() || isNEQ() || isSlice(), "Only EQ, NEQ, and SLICE relations are supported on map entries");
+            checkTrue(isMapEntryComparison(), "Only EQ, NEQ, SLICE and analyzer match (:) relations are supported on map entries");
         }
 
         // Non-frozen UDTs don't support any operator
@@ -487,6 +528,10 @@ public final class SingleColumnRelation extends Relation
             if (isContainsKey() || isContains() || isNotContains() || isNotContainsKey())
             {
                 receiver = makeCollectionReceiver(receiver, isContainsKey() || isNotContainsKey());
+            }
+            else if (isContainsElement())
+            {
+                receiver = makeCollectionReceiver(receiver, relationType.isContainsKeyElement());
             }
             else if (receiver.type.isMultiCell() && isMapEntryComparison())
             {
@@ -514,12 +559,12 @@ public final class SingleColumnRelation extends Relation
 
     private boolean isLegalRelationForNonFrozenCollection()
     {
-        return isContainsKey() || isContains() || isNotContains() || isNotContainsKey() || isMapEntryComparison();
+        return isContainsKey() || isContains() || isNotContains() || isNotContainsKey() || isContainsElement() || isMapEntryComparison();
     }
 
     private boolean isMapEntryComparison()
     {
-        return mapKey != null && (isEQ() || isNEQ() || isSlice());
+        return mapKey != null && (isEQ() || isNEQ() || isSlice() || relationType == Operator.ANALYZER_MATCHES);
     }
 
     private boolean canHaveOnlyOneValue()

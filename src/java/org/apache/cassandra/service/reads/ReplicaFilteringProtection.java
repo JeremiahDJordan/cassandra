@@ -131,7 +131,11 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private static final Set<Operator> EXACT_OPERATORS = EnumSet.of(Operator.EQ, Operator.NEQ, Operator.LT, Operator.LTE,
                                                                     Operator.GT, Operator.GTE, Operator.IN, Operator.NOT_IN,
                                                                     Operator.CONTAINS, Operator.CONTAINS_KEY,
-                                                                    Operator.NOT_CONTAINS, Operator.NOT_CONTAINS_KEY);
+                                                                    Operator.NOT_CONTAINS, Operator.NOT_CONTAINS_KEY,
+                                                                    Operator.CONTAINS_LT, Operator.CONTAINS_LTE,
+                                                                    Operator.CONTAINS_GT, Operator.CONTAINS_GTE,
+                                                                    Operator.CONTAINS_KEY_LT, Operator.CONTAINS_KEY_LTE,
+                                                                    Operator.CONTAINS_KEY_GT, Operator.CONTAINS_KEY_GTE);
 
     private final Keyspace keyspace;
     private final ReadCommand command;

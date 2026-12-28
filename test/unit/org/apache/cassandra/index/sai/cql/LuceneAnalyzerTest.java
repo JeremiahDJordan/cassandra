@@ -1075,13 +1075,13 @@ public class LuceneAnalyzerTest extends SAITester
             assertRowsNet(executeNet("SELECT id FROM %s WHERE genres CONTAINS 'horror'"), row("1"));
             assertRowsNet(executeNet("SELECT id FROM %s WHERE genres NOT CONTAINS 'horror'"));
 
-            // map comparisson with analyzer matches operator is not supported with or without filtering
+            // map comparison with analyzer matches operator needs an analyzed index on the entries, with or without filtering
             Assertions.assertThatThrownBy(() -> execute("SELECT id FROM %s WHERE genres[1] : 'horror'"))
                     .isInstanceOf(InvalidRequestException.class)
-                    .hasMessageContaining("can't be used with collections");
+                    .hasMessageContaining("does not support ':' restrictions");
             Assertions.assertThatThrownBy(() -> execute("SELECT id FROM %s WHERE genres[1] : 'horror' ALLOW FILTERING"))
                     .isInstanceOf(InvalidRequestException.class)
-                    .hasMessageContaining("can't be used with collections");
+                    .hasMessageContaining("does not support ':' restrictions");
 
             // map comparison with eq operator is not supported by the index, and it's not analyzing when filtering
             Assertions.assertThatThrownBy(() -> execute("SELECT id FROM %s WHERE genres[1] = 'horror'"))
@@ -1129,13 +1129,13 @@ public class LuceneAnalyzerTest extends SAITester
             assertRowsNet(executeNet("SELECT c FROM %s WHERE v NOT CONTAINS 'astra5'"), row(2), row(3), row(4), row(6));
             assertRowsNet(executeNet("SELECT c FROM %s WHERE v NOT CONTAINS 'astra9'"), row(1), row(2), row(3), row(4), row(5), row(6));
 
-            // map comparisson with analyzer matches operator is not supported with or without filtering
+            // map comparison with analyzer matches operator needs an analyzed index on the entries, with or without filtering
             Assertions.assertThatThrownBy(() -> execute("SELECT c FROM %s WHERE v[0] : 'ast'"))
                     .isInstanceOf(InvalidRequestException.class)
-                    .hasMessageContaining("can't be used with collections");
+                    .hasMessageContaining("does not support ':' restrictions");
             Assertions.assertThatThrownBy(() -> execute("SELECT c FROM %s WHERE v[0] : 'ast' ALLOW FILTERING"))
                     .isInstanceOf(InvalidRequestException.class)
-                    .hasMessageContaining("can't be used with collections");
+                    .hasMessageContaining("does not support ':' restrictions");
 
             // map comparison with eq operator is not supported by the index, and it's not analyzing when filtering
             Assertions.assertThatThrownBy(() -> execute("SELECT c FROM %s WHERE v[0] = 'ast'"))

@@ -39,6 +39,7 @@ import org.slf4j.Logger;
 
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -150,14 +151,52 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
             return maxTermsSize(valueSize);
         }
 
+        /**
+         * @return the factory of the analyzers of the values of map entries, if this one makes analyzers of map
+         * entries (see {@link MapEntryAnalyzer}), or this factory
+         */
+        default AnalyzerFactory forValues()
+        {
+            return this;
+        }
+
         @Override
         default void close()
         {
         }
     }
 
+    /**
+     * Whether the given type of an index is that of the entries of a map with values that can be analyzed.
+     */
+    public static boolean isAnalyzableMapEntry(AbstractType<?> type)
+    {
+        return type instanceof CompositeType && TypeUtil.isIn(type.subTypes().get(1), ANALYZABLE_TYPES);
+    }
+
+    /**
+     * Builds the analyzers of an index with the given options to check that they are valid.
+     *
+     * @return whether the index has an ngram analyzer that also analyzes the queried values
+     * @throws InvalidRequestException if they aren't valid
+     */
+    public static boolean validateOptions(String target, AbstractType<?> type, Map<String, String> options)
+    {
+        try (AnalyzerFactory analyzerFactory = fromOptions(target, type, options))
+        {
+            if (!hasQueryAnalyzer(options))
+                return analyzerFactory.isNGram();
+
+            fromOptionsQueryAnalyzer(type, options).close();
+            return false;
+        }
+    }
+
     public static AnalyzerFactory fromOptionsQueryAnalyzer(final AbstractType<?> type, final Map<String, String> options)
     {
+        if (isAnalyzableMapEntry(type))
+            return new MapEntryAnalyzer.Factory(fromOptionsQueryAnalyzer(type.subTypes().get(1), options));
+
         final String json = options.get(LuceneAnalyzer.QUERY_ANALYZER);
         return toAnalyzerFactory(json, type, options);
     }
@@ -252,6 +291,9 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
 
         if ((containsIndexAnalyzer || containsNonTokenizingOptions) && type.isCollection() && !type.isMultiCell())
             throw new InvalidRequestException("Cannot use an analyzer on " + target + " because it's a frozen collection.");
+
+        if ((containsIndexAnalyzer || containsNonTokenizingOptions) && isAnalyzableMapEntry(type))
+            return new MapEntryAnalyzer.Factory(fromOptions(target, type.subTypes().get(1), options));
 
         if (containsIndexAnalyzer)
         {

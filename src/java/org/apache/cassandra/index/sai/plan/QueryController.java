@@ -351,6 +351,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         AbstractType<?> type  = expression.column().type;
         IndexTarget.Type indexTargetType = IndexTarget.Type.SIMPLE;
+        if (expression.operator().isContainsElement())
+            return expression.operator().isContainsKeyElement() ? IndexTarget.Type.KEYS : IndexTarget.Type.VALUES;
+
         if (TypeUtil.isFrozenCollection(type))
         {
             // evaluated on the keys or values of the frozen value, as on those of a non-frozen collection
@@ -380,6 +383,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     case LTE:
                     case GT:
                     case GTE:
+                    case ANALYZER_MATCHES:
                         indexTargetType = IndexTarget.Type.KEYS_AND_VALUES;
                         break;
                     case IS_NULL:

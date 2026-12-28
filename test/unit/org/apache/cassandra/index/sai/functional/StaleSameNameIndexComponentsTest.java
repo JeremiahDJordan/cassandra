@@ -417,6 +417,48 @@ public class StaleSameNameIndexComponentsTest extends SAITester
         assertCompletionMarkersCarryDefinitions();
     }
 
+    /**
+     * The components that a version that ignored the analyzer of an index on map entries built for it, which hold the
+     * whole values, are built again at startup, with a completion marker of that version or an empty one.
+     */
+    @Test
+    public void testStartupOverMapEntriesThatWereNotAnalyzed() throws Throwable
+    {
+        for (boolean emptyMarker : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<text, text>, o int)");
+            disableCompaction();
+            createIndex("CREATE INDEX " + INDEX + " ON %s(ENTRIES(m)) USING 'sai'");
+            createIndex("CREATE INDEX other_idx ON %s(o) USING 'sai'");
+            for (int pk = 0; pk < 10; pk++)
+                execute("INSERT INTO %s (pk, m, o) VALUES (?, {'color': 'dark red'}, ?)", pk, pk);
+            flush();
+            SSTableReader sstable = sstable();
+            Path saved = saveSSTableFiles();
+            Set<Component> whole = indexComponents(sstable, saved);
+            dropIndex("DROP INDEX %s." + INDEX);
+            awaitDeleted(sstable, whole);
+            createIndex("CREATE INDEX " + INDEX + " ON %s(ENTRIES(m)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            waitForTableIndexesQueryable();
+            restoreFiles(sstable, saved, whole);
+            byte[] marker = emptyMarker ? new byte[0] : IndexDefinitionDigest.markerContent(getIndexContext(INDEX).getIndexMetadata(), false);
+            Files.write(completionMarker(sstable, INDEX).toPath(), marker);
+
+            StorageService.instance.setStartingModeUnsafe();
+            try
+            {
+                simulateNodeRestart();
+            }
+            finally
+            {
+                StorageService.instance.setNormalModeUnsafe();
+            }
+            assertThat(execute("SELECT pk FROM %s WHERE m['color'] : 'red'")).hasSize(10);
+            dropIndex("DROP INDEX %s." + INDEX);
+            dropIndex("DROP INDEX %s.other_idx");
+        }
+    }
+
     /** The completion marker of the per-index components of each index on each live SSTable has its definition. */
     private void assertCompletionMarkersCarryDefinitions() throws IOException
     {
@@ -426,7 +468,7 @@ public class StaleSameNameIndexComponentsTest extends SAITester
             for (IndexMetadata index : cfs.metadata().indexes)
                 assertThat(Files.readAllBytes(completionMarker(sstable, index.name).toPath()))
                 .as("completion marker of %s on %s", index.name, sstable.descriptor)
-                .isEqualTo(IndexDefinitionDigest.markerContent(index));
+                .isEqualTo(IndexDefinitionDigest.markerContent(index, false));
         }
     }
 

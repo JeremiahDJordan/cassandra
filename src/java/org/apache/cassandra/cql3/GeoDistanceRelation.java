@@ -112,6 +112,12 @@ public class GeoDistanceRelation extends Relation
     }
 
     @Override
+    protected Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
+    }
+
+    @Override
     protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
