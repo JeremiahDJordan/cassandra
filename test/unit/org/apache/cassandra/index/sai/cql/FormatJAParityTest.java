@@ -469,6 +469,27 @@ public class FormatJAParityTest extends SAITester
         }
     }
 
+    /**
+     * The values of these types are shorter than their terms. The queries run in the thread of the test, because the
+     * searches of a thread share a buffer.
+     */
+    @Test
+    public void testEqualityOnPaddedTypesAfterWiderType()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, u uuid, s smallint, t tinyint, d date, tm time)");
+        for (String column : new String[]{ "u", "s", "t", "d", "tm" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, u, s, t, d, tm) VALUES (1, a4a70900-24e1-41df-8924-001ff3591711, -300, 7, '2026-01-01', '08:12:54')");
+        flush();
+
+        for (String restriction : new String[]{ "s = -300", "t = 7", "d = '2026-01-01'", "tm = '08:12:54'" })
+        {
+            assertRows(executeInternal("SELECT pk FROM %s WHERE u = a4a70900-24e1-41df-8924-001ff3591711"), row(1));
+            assertRows(executeInternal("SELECT pk FROM %s WHERE " + restriction), row(1));
+        }
+    }
+
     private String createAndPopulateEdgeNumericTable(Version version) throws Throwable
     {
         SAIUtil.setCurrentVersion(version);

@@ -219,6 +219,8 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             buf = new byte[fixedValueLength];
             EQ_BOUND_SCRATCH.set(buf);
         }
+        // the terms of the types with values shorter than the terms are padded with zeros
+        Arrays.fill(buf, 0, fixedValueLength, (byte) 0);
         return buf;
     }
 
