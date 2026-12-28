@@ -32,6 +32,7 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -149,6 +150,10 @@ public class CompactionGraph implements Closeable, Accountable
     // not final; will be updated to different objects after fine-tuning
     private ProductQuantization compressor;
     private MutablePQVectors compressedVectors;
+    // The full vectors, if the graph is built from them. GEO_DISTANCE searches need this, because compressed
+    // two-dimensional vectors are too coarse to tell the points of a dense area apart.
+    @Nullable
+    private final ConcurrentVectorValues fullVectors;
     // tracks compressedVectors.ramBytesUsed() without calling it for every inserted vector
     private CompressedPQVectorsBytesTracker compressedVectorsBytes;
     private GraphIndexBuilder builder;
@@ -208,9 +213,11 @@ public class CompactionGraph implements Closeable, Accountable
         vectorsByOrdinalTmpFile = perIndexComponents.tmpFileFor("vectors_by_ordinal");
         onDiskVectorValuesWriter = new OnDiskVectorValuesWriter(vectorsByOrdinalTmpFile, dimension);
 
+        fullVectors = dimension == 2 && similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? new ConcurrentVectorValues(dimension) : null;
         compressedVectors = new MutablePQVectors(this.compressor);
         compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
-        BuildScoreProvider bsp = BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors);
+        BuildScoreProvider bsp = fullVectors == null ? BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors)
+                                                     : BuildScoreProvider.randomAccessScoreProvider(fullVectors, similarityFunction);
         int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
             logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
@@ -395,8 +402,9 @@ public class CompactionGraph implements Closeable, Accountable
                         compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
                         bytesUsed += (compressedVectorsBytes.bytesUsed() - originalBytesUsed);
 
-                        // Keep the existing edges but recompute their scores
-                        builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors));
+                        // Keep the existing edges but recompute their scores, unless they are those of the full vectors
+                        if (fullVectors == null)
+                            builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors));
                     }
                     finally
                     {
@@ -412,6 +420,8 @@ public class CompactionGraph implements Closeable, Accountable
                 // Store the vector on disk in a mapping from ordinal -> vector for fast retrieval later. This mapping
                 // is only needed during index build. It is a temp file.
                 onDiskVectorValuesWriter.write(ordinal, vector);
+                if (fullVectors != null)
+                    bytesUsed += fullVectors.add(ordinal, vector);
 
                 // Fill in any holes in the pqVectors (setZero has the side effect of increasing the count)
                 while (compressedVectors.count() < ordinal)
@@ -632,7 +642,7 @@ public class CompactionGraph implements Closeable, Accountable
 
     public long ramBytesUsed()
     {
-        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed();
+        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed() + (fullVectors == null ? 0 : fullVectors.ramBytesUsed());
     }
 
     public boolean requiresFlush()
