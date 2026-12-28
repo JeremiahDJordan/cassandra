@@ -273,6 +273,11 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         };
     }
 
+    public interface FragmentFactory
+    {
+        Fragment create(PartitionKey key, int index, PartitionUpdate update);
+    }
+
     /**
      * Partition update that can later be supplemented with data from the read phase
      */
@@ -313,6 +318,28 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         public static PartitionUpdate normaliseBaseUpdateTimes(PartitionUpdate update)
         {
             return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
+        }
+
+        /**
+         * The fragment for an update by a plain write that adds elements to lists. The elements are ordered by the time in their
+         * paths, so these operations are executed with the transaction. The rest of the update stays as it is.
+         *
+         * @param ttl the ttl of the statement or the table
+         */
+        public static Fragment withListOperations(PartitionKey key, int index, PartitionUpdate update, List<TxnReferenceOperation> regulars, List<TxnReferenceOperation> statics, int ttl)
+        {
+            Set<ColumnMetadata> lists = new HashSet<>();
+            for (TxnReferenceOperation operation : regulars)
+                lists.add(operation.receiver());
+            for (TxnReferenceOperation operation : statics)
+                lists.add(operation.receiver());
+
+            List<Clustering<?>> clusterings = new ArrayList<>(update.rowCount());
+            for (Row row : update)
+                clusterings.add(row.clustering());
+
+            PartitionUpdate baseUpdate = new PartitionUpdate.Builder(update, 0).withoutColumns(lists).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
+            return new Fragment(key, index, baseUpdate, new TxnReferenceOperations(update.metadata(), clusterings, regulars, statics), NO_TIMESTAMP, ttl);
         }
 
         private static long encode(long timestamp, int ttl)
