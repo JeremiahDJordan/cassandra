@@ -454,14 +454,18 @@ acknowledged write, it is lost. Keep the data directories and `accord.journal_di
 
 === Remove the state of Accord
 
-. After the last restart, check on each node that no write is only in the Accord journal. This command prints the writes that aren't
-finished on the node. If it prints nothing, not even an error, there are none.
+. After the last restart, check on each node that no write is only in the Accord journal. These commands print the writes that
+aren't finished on the node. If the second one prints nothing, not even an error, there are none.
 +
 [source,bash]
 ----
-cqlsh <address> -e "SELECT txn_id, save_status FROM system_accord_debug.txn" | grep '(KW)' |
+nodetool settimeout read 600000
+cqlsh --request-timeout 600 <address> -e "PAGING OFF; SELECT txn_id, save_status FROM system_accord_debug.txn" | grep '(KW)' |
     grep -vE ' (Applied|Truncated[A-Za-z]*|Vestigial|Erased|Invalidated)$'
 ----
++
+The query reads the whole journal of Accord, which can take longer than the default timeouts. It fails with paging. The timeout of the
+node is back at its old value after the next start.
 +
 The journal can have the only copy of such a write. Wait and run the command again. If a write stays, restart this node as above, because
 a write that has failed is only applied again at a start. Don't go on as long as one is left, except if its range has lost its quorum. It
@@ -477,9 +481,25 @@ these is logged, start all nodes again, and repeat the restarts one at a time as
 . Start all nodes.
 . Run `nodetool cms reconfigure <replication factor>` to give the CMS several members again.
 
-If all nodes have logged the line, start the clients. If nodes went on without it, keep the clients stopped. Take a snapshot of the
-Accord tables on each node with `nodetool snapshot`, because a row may have only one copy left. Then replace the lost nodes one at a
-time with empty directories, run a full repair of the Accord tables, and only then start the clients.
+If all nodes have logged the line, start the clients, and replace the lost nodes with new ones. With Accord, a new node can't have the
+address of the node that it replaces.
+
+If nodes went on without the line, keep the clients stopped. Take a snapshot of the Accord tables on each node with `nodetool snapshot`,
+because a row may have only one copy left. Then replace the lost nodes one at a time with empty directories and other addresses, run a
+full repair of the Accord tables, and only then start the clients.
+
+If a range has lost its quorum, the first replacement can't finish with the default settings. Prepare it like this:
+
+. A replacement needs a live replica of each range as the source. `system_traces` has a replication factor of 2 by default, so both
+replicas of a range can be lost, and the new node stops with `Unable to find sufficient sources for streaming range`. Set the replication
+factor of `system_traces` to 1 with `ALTER KEYSPACE` before the replacement, because this is refused while it is running.
+. The new node waits for a quorum of the replicas of each range in several steps, for an hour by default. Set
+`progress_barrier_default_consistency_level` and `progress_barrier_min_consistency_level` to `ONE` in its `cassandra.yaml`.
+. If `paxos_variant` is `v2`, it also repairs Paxos first, which needs a quorum too. Set `skip_paxos_repair_on_topology_change` to `true`
+in its `cassandra.yaml`.
+
+Once all ranges have a quorum again, the other nodes can be replaced without these settings. Remove them from the first new node, set the
+replication factor of `system_traces` back, and repair it.
 
 A node that was down during the procedure must not be started before the state of Accord is removed on it too. If it's started with the
 state while the other nodes are up, it logs `If it was removed on all other nodes, it has to be removed on this one too`. Run a full repair
