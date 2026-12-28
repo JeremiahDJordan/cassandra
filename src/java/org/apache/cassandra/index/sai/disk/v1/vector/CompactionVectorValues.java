@@ -98,6 +98,7 @@ public class CompactionVectorValues implements RamAwareVectorValues
 
     private long oneVectorBytesUsed()
     {
-        return RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+        // the value, and the float[] that OnHeapGraph keeps as the key of its postings
+        return RamUsageEstimator.NUM_BYTES_OBJECT_REF + 2L * dimension * Float.BYTES;
     }
 }
