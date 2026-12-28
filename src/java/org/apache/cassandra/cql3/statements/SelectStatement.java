@@ -134,6 +134,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
@@ -336,6 +337,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     @Override
     public short[] getPartitionKeyBindVariableIndexes()
     {
+        // Markers in a disjunction do not identify a routing key.
+        if (restrictions.hasRestrictionUnderOr(ColumnMetadata.Kind.PARTITION_KEY))
+            return null;
         return bindVariables.getPartitionKeyBindVariableIndexes(table);
     }
 
@@ -967,6 +971,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             Guardrails.nonPartitionRestrictedIndexQueryEnabled.ensureEnabled(state);
 
         checkOrderingWithoutIndex(query);
+        checkPartitionKeyINIndex(query);
 
         // Handle additional validation for topK queries
         if (restrictions.hasIndexBasedOrdering())
@@ -1057,6 +1062,28 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         checkFalse(!parameters.orderings.isEmpty() && !query.rowFilter().hasOrdering() && hasIndexQueryPlan(query),
                    ORDER_BY_WITH_INDEX_MESSAGE);
+    }
+
+    /**
+     * Rejects a read of the partitions of an IN on the partition key that uses another index than SAI. That depends on
+     * the index hints and on sai_options.prioritize_over_legacy_index when several indexes can serve the read.
+     */
+    private void checkPartitionKeyINIndex(ReadQuery query)
+    {
+        if (restrictions.isKeyRange() || !restrictions.keyIsInRelation())
+            return;
+
+        checkFalse(usesOtherIndexThanSAI(query), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+        if (query instanceof SinglePartitionReadQuery.Group)
+        {
+            for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
+                checkFalse(usesOtherIndexThanSAI(partitionQuery), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+        }
+    }
+
+    private static boolean usesOtherIndexThanSAI(ReadQuery query)
+    {
+        return query.indexQueryPlan() != null && !(query.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan);
     }
 
     /**
@@ -1599,18 +1626,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ReadQuery sliceQuery = getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec);
         if (isSinglePartitionRead(sliceQuery) && (restrictions.usesSecondaryIndexing() || hasIndexQueryPlan(sliceQuery)))
         {
-            // The range has a single partition, so its per-partition limit is a row limit. It reads the clusterings
-            // of the slice read, so that the clustering restrictions aren't evaluated, and their guardrails checked,
-            // a second time.
-            ClusteringIndexFilter clusteringIndexFilter = ((SinglePartitionReadQuery.Group<?>) sliceQuery).queries.get(0).clusteringIndexFilter();
-            ReadQuery query = getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter);
-            if (query instanceof PartitionRangeReadCommand && ((PartitionRangeReadCommand) query).isLimitedToOnePartition())
-            {
-                DataLimits rowLimit = perPartitionLimitAsRowLimit(limit);
-                if (rowLimit != limit)
-                    query = ((PartitionRangeReadCommand) query).withUpdatedLimit(rowLimit);
-            }
-            return query;
+            // The range has a single partition, so its per-partition limit is a row limit. It reads the partition and
+            // the clusterings of the slice read, so that the key and clustering restrictions aren't evaluated, and
+            // their guardrails checked, a second time.
+            SinglePartitionReadQuery partitionQuery = ((SinglePartitionReadQuery.Group<?>) sliceQuery).queries.get(0);
+            DecoratedKey key = partitionQuery.partitionKey();
+            DataRange dataRange = new DataRange(new Bounds<>(key, key), partitionQuery.clusteringIndexFilter());
+            return PartitionRangeReadQuery.create(table, nowInSec, columnFilter, rowFilter, perPartitionLimitAsRowLimit(limit), dataRange);
         }
 
         return sliceQuery;
@@ -1733,12 +1755,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (clusteringIndexFilter == null)
             return ReadQuery.empty(table, limit);
 
-        return getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter);
-    }
-
-    private ReadQuery getRangeCommand(QueryOptions options, ColumnFilter columnFilter, RowFilter rowFilter, DataLimits limit,
-                                      long nowInSec, ClusteringIndexFilter clusteringIndexFilter)
-    {
         // The LIMIT provided by the user is the number of CQL row he wants returned.
         // We want to have getRangeSlice to count the number of columns, not the number of keys.
         AbstractBounds<PartitionPosition> keyBounds = restrictions.getPartitionKeyBounds(options);
@@ -2676,7 +2692,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                       throws InvalidRequestException
         {
             checkFalse(restrictions.hasClusteringColumnsRestrictions() ||
-                       (restrictions.hasNonPrimaryKeyRestrictions() && !restrictions.nonPKRestrictedColumns(true).stream().allMatch(ColumnMetadata::isStatic)),
+                       restrictions.hasRestrictionUnderOr(ColumnMetadata.Kind.CLUSTERING) ||
+                       !Iterables.all(restrictions.nonPKRestrictedColumns(true), ColumnMetadata::isStatic),
                        "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns.");
 
             Collection<ColumnMetadata> requestedColumns = selection.getColumns();
@@ -3074,7 +3091,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     private String loggableTokens(QueryOptions options, ClientState state)
     {
-        if (restrictions.isKeyRange() || restrictions.usesSecondaryIndexing())
+        if (restrictions.isKeyRange() || (restrictions.usesSecondaryIndexing() && !restrictions.keyIsInRelation()))
         {
             AbstractBounds<PartitionPosition> bounds = restrictions.getPartitionKeyBounds(options);
             return "token range: " + (bounds.inclusiveLeft() ? '[' : '(') +
@@ -3115,7 +3132,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         sb.append("SELECT ").append(queriedColumns().toCQLString(Redaction.REDACT));
         sb.append(" FROM ").append(table.keyspace).append('.').append(table.name);
-        if (restrictions.isKeyRange() || restrictions.usesSecondaryIndexing())
+        if (restrictions.isKeyRange() || (restrictions.usesSecondaryIndexing() && !restrictions.keyIsInRelation()))
         {
             // partition range
             ClusteringIndexFilter clusteringIndexFilter = makeClusteringIndexFilter(options, state, columnFilter);

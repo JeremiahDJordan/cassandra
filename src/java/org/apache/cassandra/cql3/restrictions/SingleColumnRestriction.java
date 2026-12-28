@@ -323,9 +323,25 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         @Override
-        public final boolean isSupportedBy(Index index)
+        public boolean isSupportedBy(Index index)
         {
             return index.supportsExpression(columnDef, Operator.IN);
+        }
+
+        /**
+         * Returns this IN on a partition key column for a disjunction, where it compares whole values, so an index with
+         * an analyzer doesn't serve it.
+         */
+        INRestriction comparingWholeKeys()
+        {
+            return new INRestriction(columnDef, terms)
+            {
+                @Override
+                public boolean isSupportedBy(Index index)
+                {
+                    return !index.isAnalyzed() && super.isSupportedBy(index);
+                }
+            };
         }
 
         @Override

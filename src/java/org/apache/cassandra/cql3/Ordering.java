@@ -314,7 +314,9 @@ public class Ordering
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
-                Term value = vectorValue.prepare(table.keyspace, column);
+                // The marker isn't the value of the column, so it must not be reported as a partition key bind index.
+                ColumnSpecification receiver = new ColumnSpecification(column.ksName, column.cfName, column.name, column.type);
+                Term value = vectorValue.prepare(table.keyspace, receiver);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Ann(column, value, direction);
             }

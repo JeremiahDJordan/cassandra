@@ -143,7 +143,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     {
         // collect the indexes that can be used with the provided row filter
         Set<StorageAttachedIndex> selectedIndexes = new HashSet<>();
-        if (!selectedIndexes(rowFilter.root, allIndexes, selectedIndexes, rowFilter.indexHints))
+        if (!selectedIndexes(rowFilter.root, allIndexes, selectedIndexes, rowFilter.indexHints, false))
             return null;
 
         // collect the features of the selected indexes, which include the version of the table
@@ -177,24 +177,26 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
      * @param allIndexes all the indexes in the index group
      * @param selectedIndexes the set of indexes where we'll add those indexes can be used with the specified expression
      * @param hints the user-provided index hints for the query, used to exclude indexes
+     * @param isUnderOr whether the element is nested in an OR operation
      * @return {@code true} if this has collected any indexes, {@code false} otherwise
      */
     private static boolean selectedIndexes(RowFilter.FilterElement element,
                                            Set<StorageAttachedIndex> allIndexes,
                                            Set<StorageAttachedIndex> selectedIndexes,
-                                           IndexHints hints)
+                                           IndexHints hints,
+                                           boolean isUnderOr)
     {
         if (element.isDisjunction()) // OR, all restrictions should have an index
         {
             Set<StorageAttachedIndex> orIndexes = new HashSet<>();
             for (RowFilter.Expression expression : element.expressions())
             {
-                if (!selectedIndexes(expression, allIndexes, orIndexes, hints))
+                if (!selectedIndexes(Operation.Node.comparingWholeKeys(expression, true), allIndexes, orIndexes, hints))
                     return false;
             }
             for (RowFilter.FilterElement child : element.children())
             {
-                if (!selectedIndexes(child, allIndexes, orIndexes, hints))
+                if (!selectedIndexes(child, allIndexes, orIndexes, hints, true))
                     return false;
             }
             selectedIndexes.addAll(orIndexes);
@@ -205,11 +207,11 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             boolean hasIndex = false;
             for (RowFilter.Expression expression : element.expressions())
             {
-                hasIndex |= selectedIndexes(expression, allIndexes, selectedIndexes, hints);
+                hasIndex |= selectedIndexes(Operation.Node.comparingWholeKeys(expression, isUnderOr), allIndexes, selectedIndexes, hints);
             }
             for (RowFilter.FilterElement child : element.children())
             {
-                hasIndex |= selectedIndexes(child, allIndexes, selectedIndexes, hints);
+                hasIndex |= selectedIndexes(child, allIndexes, selectedIndexes, hints, isUnderOr);
             }
             return hasIndex;
         }
@@ -664,7 +666,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
      */
     private void validatePatterns(RowFilter.FilterElement element, IndexHints hints)
     {
-        if (element.isDisjunction() && !searchesIndexes(element, hints))
+        if (element.isDisjunction() && !searchesIndexes(element, hints, true))
             return;
 
         for (RowFilter.Expression expression : element.expressions())
@@ -690,26 +692,26 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
      * an index all serve and whose nested operations all search the indexes. Unlike {@link #selectedIndexes}, an IN is
      * judged as the equalities to its elements, which is how the replicas search it.
      */
-    private boolean searchesIndexes(RowFilter.FilterElement element, IndexHints hints)
+    private boolean searchesIndexes(RowFilter.FilterElement element, IndexHints hints, boolean isUnderOr)
     {
         if (element.isDisjunction())
         {
             if (element.expressions().isEmpty() && element.children().isEmpty())
                 return false;
             for (RowFilter.Expression expression : element.expressions())
-                if (!searchesIndex(expression, hints))
+                if (!searchesIndex(Operation.Node.comparingWholeKeys(expression, true), hints))
                     return false;
             for (RowFilter.FilterElement child : element.children())
-                if (!searchesIndexes(child, hints))
+                if (!searchesIndexes(child, hints, true))
                     return false;
             return true;
         }
 
         for (RowFilter.Expression expression : element.expressions())
-            if (searchesIndex(expression, hints))
+            if (searchesIndex(Operation.Node.comparingWholeKeys(expression, isUnderOr), hints))
                 return true;
         for (RowFilter.FilterElement child : element.children())
-            if (searchesIndexes(child, hints))
+            if (searchesIndexes(child, hints, isUnderOr))
                 return true;
         return false;
     }

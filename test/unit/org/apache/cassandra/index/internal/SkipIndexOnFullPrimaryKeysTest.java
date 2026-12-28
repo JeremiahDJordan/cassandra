@@ -29,7 +29,7 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
     public void testSkipsIndexSkinny()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, n int)");
-        createIndex("CREATE INDEX n_idx ON %s(n)");
+        createIndex("CREATE INDEX n_idx ON %s(n) USING 'legacy_local_table'");
         execute("INSERT INTO %s(k, n) VALUES (0, 0)");
         execute("INSERT INTO %s(k, n) VALUES (1, 1)");
         execute("INSERT INTO %s(k, n) VALUES (2, 0)");
@@ -55,7 +55,7 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k FROM %s WHERE k = 0 AND n = 1 WITH included_indexes = {n_idx}");
         assertHasQueryPlan("SELECT k FROM %s WHERE k = 0 AND n = 2 WITH included_indexes = {n_idx}");
 
-        // multi-partition queries, which are not supported, but leaving it here in case that changes (CNDB-14044)
+        // Legacy indexes do not support partition key IN.
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 0");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 1");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 2");
@@ -65,7 +65,7 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
     public void testSkipsIndexWide()
     {
         createTable("CREATE TABLE %s (k int, c int, n int, PRIMARY KEY(k, c))");
-        createIndex("CREATE INDEX n_idx ON %s(n)");
+        createIndex("CREATE INDEX n_idx ON %s(n) USING 'legacy_local_table'");
         execute("INSERT INTO %s(k, c, n) VALUES (0, 0, 0)");
         execute("INSERT INTO %s(k, c, n) VALUES (0, 1, 1)");
         execute("INSERT INTO %s(k, c, n) VALUES (0, 2, 0)");
@@ -90,7 +90,7 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND n = 1", row(0, 1), row(0, 3));
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND n = 2");
 
-        // multi-partition queries, which are not supported, but leaving it here in case that changes (CNDB-14044)
+        // Legacy indexes do not support partition key IN.
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 0");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 1");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 2");

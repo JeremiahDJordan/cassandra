@@ -121,6 +121,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.plan.Operation;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -1778,6 +1779,15 @@ public class StorageAttachedIndex implements Index
     public boolean supportsExpression(ColumnMetadata column, Operator operator)
     {
         return dependsOn(column) && indexContext.supports(operator);
+    }
+
+    @Override
+    public boolean supportsExpression(RowFilter.Expression expression)
+    {
+        if (expression instanceof Operation.WholeKeyExpression && isAnalyzed())
+            return false;
+
+        return supportsExpression(expression.column(), expression.operator());
     }
 
     @Override

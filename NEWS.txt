@@ -356,6 +356,33 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - SAI can index the only partition key column, including on tables with clustering columns.
+      CREATE INDEX ON t (pk) USING 'sai' enables range and != queries, LIKE on plain strings,
+      : on text with an index analyzer and ORDER BY pk ANN OF on a vector. Equality and IN on a
+      complete key outside OR still read the named partitions directly, and an index on the key
+      alone isn't used to filter them. Scalar SAI ORDER BY and BM25 ordering still require a
+      regular column. Legacy secondary indexes and SASI still reject an index on the only partition
+      key column.
+    - A SELECT can restrict partition key columns under OR, as in WHERE pk = 1 OR status = 'open'.
+      SAI can combine the indexed branches. An unindexed branch requires ALLOW FILTERING. On a
+      key with an index analyzer, = under OR matches the analyzed terms, as : does, while = outside
+      OR on a complete key, and IN with several values, compare the whole value. The analyzed index
+      does not serve such an IN under OR, which requires ALLOW FILTERING. A token() restriction must
+      still be outside OR, and so must a partition key restriction in the definition of a
+      materialized view. Prepared SELECT statements with a partition key under OR do not report a
+      routing key to drivers. These queries are rejected with an InvalidRequestException while they
+      can contact a node on a messaging version below DS 23 or a DataStax 6.0 node, which may miss
+      rows, counted as for the DataStax-only SELECT features (see Upgrading).
+      new_feature_peer_version_check: none turns this check off too.
+    - A SELECT can combine IN on a complete partition key with SAI filters. For example,
+      WHERE pk IN (1, 2) AND status = 'open' filters each of the two partitions. For a composite
+      partition key, WHERE (a, b) IN ((1, 2), (3, 4)) selects those pairs in a top-level restriction
+      naming all the components in declaration order. If the statement has several tuples, it does
+      not report a routing key to drivers. Legacy secondary index queries and index ordering still
+      do not support IN on the complete partition key: a query is rejected if a legacy index is
+      chosen for it, because of included_indexes or of sai_options.prioritize_over_legacy_index:
+      false, even if SAI could serve it. Clustering ORDER BY remains unavailable with a secondary
+      index.
     - The new cassandra.yaml setting adaptive_sstable_chunk_length_enabled (false by default) chooses the compression
       chunk length of every SSTable from the data that a flush or a compaction writes to it, instead of using the
       chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that
@@ -710,6 +737,8 @@ Upgrading
     - User-defined functions need the `EXECUTE` permission in all restrictions. It wasn't checked for a `token()`
       restriction together with other restrictions of the partition key in `SELECT`, `UPDATE` and `DELETE`, for `!=` and
       `NOT IN` in `SELECT` and `DELETE`, and for the `expr()` of a custom index in `SELECT`.
+    - SELECT DISTINCT rejects restrictions under OR on columns other than partition key and static columns, as it does
+      outside OR. It accepted them before.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

@@ -1143,8 +1143,8 @@ public class BM25Test extends SAITester
     public void testOrderByPartitionKey()
     {
         createTable("CREATE TABLE %s (k text PRIMARY KEY)");
-        assertInvalidMessage("Cannot create secondary index on the only partition key column k",
-                             "CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertRejectsBM25OnNonRegularColumn("SELECT * FROM %s ORDER BY k BM25 OF 'orange' LIMIT 10", "partition key", "k");
     }
 
     @Test

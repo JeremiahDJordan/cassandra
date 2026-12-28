@@ -204,12 +204,13 @@ public class NativeIndexDDLTest extends SAITester
     }
 
     @Test
-    public void shouldFailCreationOnPartitionKey()
+    public void shouldIndexExistingPartitionKeys() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");
-        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(id) USING 'StorageAttachedIndex'"))
-                .isInstanceOf(InvalidQueryException.class)
-                .hasMessageContaining("Cannot create secondary index on the only partition key column id");
+        execute("INSERT INTO %s (id, val) VALUES ('abc', 'value')");
+        flush();
+        createIndex("CREATE CUSTOM INDEX ON %s(id) USING 'StorageAttachedIndex'");
+        assertRowsNet(executeNet("SELECT val FROM %s WHERE id > 'a'"), row("value"));
     }
 
     @Test

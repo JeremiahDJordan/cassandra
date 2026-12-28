@@ -36,6 +36,7 @@ import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.MultiColumnRelation;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.QualifiedName;
@@ -72,6 +73,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -120,6 +122,9 @@ public class StatementRestrictions
 
     public static final String PARTITION_KEY_RESTRICTION_MUST_BE_TOP_LEVEL =
     "Restriction on partition key column %s must not be nested under OR operator";
+
+    public static final String TOKEN_RESTRICTION_MUST_BE_TOP_LEVEL =
+    "Restriction on token(%s) must not be nested under OR operator";
 
     public static final String GEO_DISTANCE_REQUIRES_INDEX_MESSAGE = "GEO_DISTANCE requires the vector column to be indexed";
     public static final String BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE = "BM25 ordering on column %s requires an analyzed index";
@@ -426,7 +431,7 @@ public class StatementRestrictions
          * @param element root of the tree
          * @param indexRegistry the index registry for the queried table
          * @param nestingLevel recursion depth needed to reject the restrictions that
-         *                     are not allowed to be nested (e.g. partition key restrictions)
+         *                     are not allowed to be nested (e.g. token restrictions)
          */
         StatementRestrictions doBuild(WhereClause.ExpressionElement element,
                                       IndexRegistry indexRegistry,
@@ -474,7 +479,11 @@ public class StatementRestrictions
                 }
                 else
                 {
-                    Restriction restriction = relation.toRestriction(table, boundNames, restrictionIndexes, indexHints);
+                    Restriction restriction;
+                    if (type == StatementType.SELECT && !forView && nestingLevel == 0 && relation.isIN() && relation instanceof MultiColumnRelation)
+                        restriction = ((MultiColumnRelation) relation).newSelectINRestriction(table, boundNames);
+                    else
+                        restriction = relation.toRestriction(table, boundNames, restrictionIndexes, indexHints);
 
                     if (relation.operator().isNullPredicate()
                         && (forView || !type.isSelect() || restriction.getFirstColumn().isPrimaryKeyColumn()))
@@ -537,32 +546,31 @@ public class StatementRestrictions
                     }
     
                     ColumnMetadata def = restriction.getFirstColumn();
-                    if (def.isPartitionKey())
+                    // Only top-level key restrictions can select partitions or clustering slices. Under OR
+                    // they are row filter expressions, except for token bounds which require a key range.
+                    // Views can't have them, as their filters must work on nodes that don't support them.
+                    if (def.isPartitionKey() && nestingLevel == 0)
                     {
-                        // All partition key restrictions must be a part of the top-level AND operation.
-                        // The read path filtering logic is currently unable to filter rows based on
-                        // partition key restriction that is a part of a complex expression involving disjunctions.
-                        // ALLOW FILTERING does not cut it, as RowFilter can't handle ORed partition
-                        // key restrictions properly.
-                        if (nestingLevel > 0)
-                            throw invalidRequest(StatementRestrictions.PARTITION_KEY_RESTRICTION_MUST_BE_TOP_LEVEL, def);
-
                         partitionKeyRestrictionSet.addRestriction(restriction);
                     }
-                    // If a clustering column restriction is nested (under OR operator),
-                    // we can't treat it as a real clustering column,
-                    // but instead we treat it as a regular column and use
-                    // index (if we have one) or use row filtering on it; hence we require nestingLevel == 0 check here
+                    else if (restriction.isOnToken())
+                    {
+                        throw invalidRequest(TOKEN_RESTRICTION_MUST_BE_TOP_LEVEL,
+                                             Joiner.on(", ").join(ColumnMetadata.toIdentifiers(restriction.getColumnDefs())));
+                    }
+                    else if (def.isPartitionKey() && forView)
+                    {
+                        throw invalidRequest(PARTITION_KEY_RESTRICTION_MUST_BE_TOP_LEVEL, def);
+                    }
                     else if (def.isClusteringColumn() && nestingLevel == 0)
                     {
-                        // If a clustering column restriction is nested (under OR operator),
-                        // we can't treat it as a real clustering column,
-                        // but instead we treat it as a regular column and use
-                        // index (if we have one) or use row filtering on it; hence we require nestingLevel == 0 check here
                         clusteringColumnsRestrictionSet.addRestriction(restriction);
                     }
                     else
                     {
+                        if (def.isPartitionKey() && restriction instanceof SingleColumnRestriction.INRestriction)
+                            restriction = ((SingleColumnRestriction.INRestriction) restriction).comparingWholeKeys();
+
                         nonPrimaryKeyRestrictionSet.addRestriction((SingleRestriction) restriction, element.isDisjunction());
                     }
                 }
@@ -594,7 +602,8 @@ public class StatementRestrictions
                 hasQueryableClusteringColumnIndex = clusteringColumnsRestrictions.hasSupportingIndex(indexRegistry, indexHints);
                 hasQueryableIndex = element.containsCustomExpressions()
                                     || hasQueryableClusteringColumnIndex
-                                    || partitionKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints)
+                                    // = and IN on every component are read directly, without an index on them
+                                    || (partitionKeyRestrictions.needFiltering(table) && partitionKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints))
                                     || nonPrimaryKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints);
             }
 
@@ -786,11 +795,19 @@ public class StatementRestrictions
                 filterRestrictionsBuilder.add(nonPrimaryKeyRestrictions);
             }
 
-            // An index query can't read a set of partitions given by an IN on the partition key. That doesn't apply
-            // when the partition key restrictions are only part of the row filter of a key range query (a partially
-            // restricted partition key, or a disjunction), e.g. an SAI index serving "pk_component IN (...)".
-            if (usesSecondaryIndexing && !isKeyRange)
-                checkFalse(partitionKeyRestrictions.hasIN(), INDEX_WITH_IN_ON_PK_MESSAGE);
+            // SAI filters each single-partition read in the group. Index ordering would require a
+            // single top-K across the partitions. The index that the reads use is checked when they are built
+            // (see SelectStatement#checkPartitionKeyINIndex).
+            if (usesSecondaryIndexing && !isKeyRange && partitionKeyRestrictions.hasIN())
+            {
+                checkFalse(hasNonClusteredOrdering
+                           || element.containsCustomExpressions()
+                           || isServedOnlyByOtherIndexes(clusteringColumnsRestrictions.needFiltering()
+                                                         ? allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions)
+                                                         : nonPrimaryKeyRestrictions.restrictions(),
+                                                         indexRegistry),
+                           INDEX_WITH_IN_ON_PK_MESSAGE);
+            }
 
             ImmutableList.Builder<StatementRestrictions> children = ImmutableList.builder();
 
@@ -810,6 +827,28 @@ public class StatementRestrictions
                                              filterRestrictionsBuilder.build(),
                                              clusteringRestrictionsAppliedBySlices,
                                              children.build());
+        }
+
+        /**
+         * Whether an index serves some of the given restrictions of the row filter, but SAI serves none.
+         */
+        private boolean isServedOnlyByOtherIndexes(Iterable<? extends Restriction> restrictions, IndexRegistry indexRegistry)
+        {
+            boolean isServed = false;
+            for (Index.Group group : indexRegistry.listIndexGroups())
+            {
+                for (Restriction restriction : restrictions)
+                {
+                    if (restriction.needsFiltering(group, indexHints))
+                        continue;
+
+                    if (group instanceof StorageAttachedIndexGroup)
+                        return false;
+
+                    isServed = true;
+                }
+            }
+            return isServed;
         }
 
         /**
@@ -1111,8 +1150,14 @@ public class StatementRestrictions
             return true;
 
         for (StatementRestrictions child : children)
+        {
+            // a partition key column nested under OR is in the non primary key restrictions
+            if (column.isPartitionKey() && child.nonPrimaryKeyRestrictions.getColumnDefs().contains(column))
+                return true;
+
             if (child.isRestricted(column))
                 return true;
+        }
 
         return false;
     }
@@ -1229,6 +1274,18 @@ public class StatementRestrictions
 
         for (StatementRestrictions child: children)
             if (child.usesSecondaryIndexing)
+                return true;
+
+        return false;
+    }
+
+    /**
+     * Checks if a column of the given kind is restricted under OR. An index ordering on such a column isn't counted.
+     */
+    public boolean hasRestrictionUnderOr(ColumnMetadata.Kind kind)
+    {
+        for (StatementRestrictions child : children)
+            if (child.nonPrimaryKeyRestrictions.hasRestrictionFor(kind) || child.hasRestrictionUnderOr(kind))
                 return true;
 
         return false;
@@ -1674,7 +1731,7 @@ public class StatementRestrictions
                 return false;
 
             for (ColumnMetadata column : nonPrimaryKeyRestrictions.getColumnDefs())
-                if (column.isStatic())
+                if (column.isStatic() || column.isPartitionKey())
                     return false;
 
             for (StatementRestrictions child : children)

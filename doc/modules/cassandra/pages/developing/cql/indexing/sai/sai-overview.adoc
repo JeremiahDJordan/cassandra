@@ -4,7 +4,7 @@
 
 Storage-Attached Indexing (SAI) lets you create one or multiple secondary indexes on the same database table, with each SAI index based on any single column.
 
-*Exception:* There is no need to define an SAI index based on a single-column partition key.
+An SAI index on a single-column partition key is only needed for queries that restrict the key with something other than `=` or `IN`, such as a range, or that restrict it under `OR`.
 
 xref:cassandra:developing/cql/indexing/sai/sai-concepts.adoc[SAI concepts]::
 Use Storage-Attached Indexing (SAI) to create multiple secondary indexes on the same table.

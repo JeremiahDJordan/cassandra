@@ -326,6 +326,9 @@ public class RowFilter
         if (feature != null)
             return feature;
 
+        if (root.hasPartitionKeyUnderDisjunction())
+            return "A partition key restriction under OR";
+
         for (Expression expression : expressions())
         {
             feature = Expression.dataStax23Feature(expression);
@@ -1049,12 +1052,13 @@ public class RowFilter
     }
 
     /**
-     * Returns true if all the expressions within this filter that apply to the partition key are satisfied by
-     * the given key, false otherwise.
+     * Returns true if all the expressions that every matching row must satisfy and that apply to the partition key are
+     * satisfied by the given key, false otherwise. Expressions under a disjunction are not required, so they are
+     * ignored.
      */
     public boolean partitionKeyRestrictionsAreSatisfiedBy(DecoratedKey key, AbstractType<?> keyValidator)
     {
-        for (Expression e : expressions())
+        for (Expression e : root.requiredExpressions())
         {
             if (!e.column.isPartitionKey())
                 continue;
@@ -1387,10 +1391,23 @@ public class RowFilter
         private static FilterElement flattenOrBuild(FilterElement.Builder element)
         {
             // A disjunction/conjunction with no expressions and exactly one child is redundant, so flatten it.
-            if (element.expressions.isEmpty() && element.children.size() == 1)
+            if (element.expressions.isEmpty() && element.children.size() == 1
+                && !(element.isDisjunction && requiresPartitionKeyIN(element.children.get(0))))
                 return element.children.get(0);
 
             return element.build();
+        }
+
+        /**
+         * Whether an IN on a partition key column would no longer be under OR without the disjunction that holds the
+         * given element. SAI compares whole values only for those under OR (see Operation.WholeKeyExpression).
+         */
+        private static boolean requiresPartitionKeyIN(FilterElement element)
+        {
+            for (Expression expression : element.requiredExpressions())
+                if (expression.operator() == Operator.IN && expression.column().isPartitionKey())
+                    return true;
+            return false;
         }
 
         /**
@@ -1659,6 +1676,23 @@ public class RowFilter
 
             for (FilterElement child : children)
                 if (child.containsDisjunctions())
+                    return true;
+
+            return false;
+        }
+
+        private boolean hasPartitionKeyUnderDisjunction()
+        {
+            if (isDisjunction)
+            {
+                for (Expression expression : traversedExpressions())
+                    if (expression.column.isPartitionKey())
+                        return true;
+                return false;
+            }
+
+            for (FilterElement child : children)
+                if (child.hasPartitionKeyUnderDisjunction())
                     return true;
 
             return false;
@@ -2732,8 +2766,8 @@ public class RowFilter
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
              * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics, and the parts that need DS 23 (see
-             * {@link #dataStax23Feature}) for the nodes that don't support them. The coordinator normally rejects such
+             * for nodes below DS 22, which may evaluate it with other semantics. The parts that need DS 23 are checked for
+             * the whole filter (see RowFilter.Serializer#checkSerializable). The coordinator normally rejects such
              * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
              * The read then fails for that replica, right away.
              * <p>
@@ -2758,13 +2792,6 @@ public class RowFilter
                     // DataStaxFeatureSupport#nodesNotSupporting), but it may not know the node's version yet, or
                     // the read may reach another datacenter
                     throw serializationRefused(version, "the LIKE operator needs DS 22");
-                }
-                else if (!MessagingService.supportsDataStax23Features(version)
-                         && dataStax23Feature(expression) != null
-                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
-                            != Config.NewFeaturePeerVersionCheck.none)
-                {
-                    throw serializationRefused(version, dataStax23Feature(expression) + " needs DS 23");
                 }
             }
 
@@ -3847,9 +3874,7 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            String feature = filter.optionsFeature();
-            if (feature != null && !MessagingService.supportsDataStax23Features(version))
-                throw serializationRefused(version, feature + " needs DS 23");
+            checkSerializable(filter, version);
 
             boolean hasCursor = filter.orderingCursor != null;
             boolean hasBM25Options = filter.bm25Options.isDisjunctive();
@@ -3862,6 +3887,22 @@ public class RowFilter
                 ByteBufferUtil.writeWithVIntLength(filter.orderingCursor, out);
             if (hasBM25Options)
                 filter.bm25Options.serialize(out);
+        }
+
+        /**
+         * Refuses to serialize the parts of a filter that need DS 23 (see {@link #dataStax23Feature()}) for the nodes that
+         * don't support them. Nodes below DS 10 have checks of their own, for all the DataStax-only parts.
+         */
+        private static void checkSerializable(RowFilter filter, int version)
+        {
+            if (MessagingService.supportsDataStax23Features(version))
+                return;
+
+            boolean isUnchecked = version < MessagingService.VERSION_DS_10
+                                  || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none;
+            String feature = isUnchecked ? filter.optionsFeature() : filter.dataStax23Feature();
+            if (feature != null)
+                throw serializationRefused(version, feature + " needs DS 23");
         }
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException

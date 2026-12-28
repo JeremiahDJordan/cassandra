@@ -32,6 +32,7 @@ import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SchemaCQLHelper;
@@ -667,6 +668,18 @@ public class ViewSchemaTest extends ViewAbstractTest
                              "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s "
                              + "WHERE b IS NOT NULL AND c IS NOT NULL AND a IS NOT NULL "
                              + "AND d = 1 PRIMARY KEY (c, b, a)");
+    }
+
+    @Test
+    public void testCreateMVWithPartitionKeyUnderOr() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+
+        String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND c IS NOT NULL AND ";
+        String error = String.format(StatementRestrictions.PARTITION_KEY_RESTRICTION_MUST_BE_TOP_LEVEL, "k");
+        assertInvalidMessage(error, createView + "(k = 1 OR k = 2) PRIMARY KEY (c, k)");
+        assertInvalidMessage(error, createView + "(c = 1 OR (k = 1 AND c = 2)) PRIMARY KEY (c, k)");
     }
 
     @Test
