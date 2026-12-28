@@ -27,11 +27,13 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.BeforeClass;
 import org.junit.Before;
@@ -45,6 +47,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import static org.apache.cassandra.Util.token;
@@ -68,6 +71,53 @@ public class TokenMetadataTest
         tmd = new TokenMetadata();
         tmd.updateNormalToken(token(ONE), InetAddressAndPort.getByName("127.0.0.1"));
         tmd.updateNormalToken(token(SIX), InetAddressAndPort.getByName("127.0.0.6"));
+    }
+
+    /**
+     * The ring changes after it was copied and before the copy is cached.
+     */
+    @Test
+    public void testCachedOnlyTokenMapWithConcurrentChange() throws Exception
+    {
+        InetAddressAndPort added = InetAddressAndPort.getByName("127.0.0.7");
+        AtomicReference<Thread> change = new AtomicReference<>();
+        TokenMetadata metadata = new TokenMetadata()
+        {
+            @Override
+            public TokenMetadata cloneOnlyTokenMap()
+            {
+                TokenMetadata copy = super.cloneOnlyTokenMap();
+                Thread thread = new Thread(() -> updateNormalToken(token("7"), added));
+                if (change.compareAndSet(null, thread))
+                {
+                    thread.start();
+                    // the change can also have to wait until the copy is cached
+                    Uninterruptibles.joinUninterruptibly(thread, 1, TimeUnit.SECONDS);
+                }
+                return copy;
+            }
+        };
+        metadata.updateNormalToken(token(SIX), InetAddressAndPort.getByName("127.0.0.6"));
+
+        metadata.cachedOnlyTokenMap();
+        change.get().join();
+
+        assertEquals(added, metadata.cachedOnlyTokenMap().getEndpoint(token("7")));
+        assertEquals(metadata.getRingVersion(), metadata.cachedOnlyTokenMap().getRingVersion());
+    }
+
+    @Test
+    public void testRemoveEndpointAfterItsTokensWereTakenOver() throws Exception
+    {
+        InetAddressAndPort original = InetAddressAndPort.getByName("127.0.0.6");
+        InetAddressAndPort replacement = InetAddressAndPort.getByName("127.0.0.7");
+
+        tmd.updateNormalToken(token(SIX), replacement);
+        assertNotNull(tmd.cachedOnlyTokenMap().getTopology().getLocation(original));
+
+        tmd.removeEndpoint(original);
+        assertNull(tmd.cachedOnlyTokenMap().getTopology().getLocation(original));
+        assertNotNull(tmd.cachedOnlyTokenMap().getTopology().getLocation(replacement));
     }
 
     private static void testRingIterator(ArrayList<Token> ring, String start, boolean includeMin, String... expected)
@@ -411,6 +461,7 @@ public class TokenMetadataTest
 
         assertEquals(tmd.getTokens(second).size(), 1);
         assertEquals(tmd.getTokens(second).iterator().next(), token(SIX));
+        assertEquals(first, tmd.cachedOnlyTokenMap().getEndpoint(token(ONE)));
 
         InetAddressAndPort updatedNode = InetAddressAndPort.getByName("127.0.0.10");
         assertThatThrownBy(() -> tmd.updateAddressForNormalTokens(Collections.singleton(token(SIX)), first, updatedNode))
@@ -419,6 +470,7 @@ public class TokenMetadataTest
 
         assertEquals(tmd.getTokens(updatedNode).size(), 1);
         assertEquals(tmd.getTokens(updatedNode).iterator().next(), token(ONE));
+        assertEquals(updatedNode, tmd.cachedOnlyTokenMap().getEndpoint(token(ONE)));
 
         assertEquals(tmd.getTokens(second).size(), 1);
         assertEquals(tmd.getTokens(second).iterator().next(), token(SIX));
