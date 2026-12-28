@@ -20,7 +20,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -31,6 +33,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.assertj.core.api.Assertions;
 
@@ -50,6 +53,36 @@ public class OperatorTest
                 Assertions.assertThat(Operator.readFrom(in)).isEqualTo(operator);
             }
             code++;
+        }
+    }
+
+    @Test
+    public void testNegatedPatternOperators() throws IOException
+    {
+        Map<Operator, Integer> codes = new EnumMap<>(Operator.class);
+        codes.put(Operator.NOT_LIKE_PREFIX, 19);
+        codes.put(Operator.NOT_LIKE_SUFFIX, 20);
+        codes.put(Operator.NOT_LIKE_CONTAINS, 21);
+        codes.put(Operator.NOT_LIKE_MATCHES, 22);
+        codes.put(Operator.NOT_LIKE, 23);
+        codes.put(Operator.NOT_TOKEN_LIKE, 128);
+        codes.put(Operator.NOT_REGEX, 129);
+        codes.put(Operator.NOT_FUZZY, 130);
+        for (Map.Entry<Operator, Integer> entry : codes.entrySet())
+        {
+            Operator operator = entry.getKey();
+            int code = entry.getValue();
+            byte[] wireBytes = { (byte) (code >>> 24), (byte) (code >>> 16), (byte) (code >>> 8), (byte) code };
+            Assertions.assertThat(operator.getValue()).isEqualTo(code);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                operator.writeTo(out);
+                Assertions.assertThat(out.toByteArray()).containsExactly(wireBytes);
+            }
+            try (DataInputBuffer in = new DataInputBuffer(wireBytes))
+            {
+                Assertions.assertThat(Operator.readFrom(in)).isEqualTo(operator);
+            }
         }
     }
 
@@ -152,7 +185,8 @@ public class OperatorTest
         for (Operator operator : Operator.values())
         {
             if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES
-                || operator == Operator.TOKEN_LIKE || operator == Operator.FUZZY || (operator.isNormalized() && !operator.isOrderBy()))
+                || operator.withoutNegation() == Operator.TOKEN_LIKE || operator.withoutNegation() == Operator.FUZZY
+                || (operator.isNormalized() && !operator.isOrderBy()))
                 continue;
 
             try

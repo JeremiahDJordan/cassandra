@@ -513,13 +513,14 @@ public class StatementRestrictions
                     // index with an analyzer, which requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks
                     // that the replicas support it.
                     // Views have no index registry and never support LIKE.
-                    if (relation.isLIKE()
+                    if ((relation.isLIKE() || relation.isNotLIKE())
                         && (!type.allowUseOfSecondaryIndices()
                             || forView
                             || (!restriction.hasSupportingIndex(indexRegistry, indexHints)
                                 && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn(), indexRegistry))))
                     {
-                        if (relation.operator() == Operator.REGEX || relation.operator() == Operator.FUZZY)
+                        Operator pattern = relation.operator().withoutNegation();
+                        if (pattern == Operator.REGEX || pattern == Operator.FUZZY)
                             throw invalidRequest("%s is not supported on column %s", relation.operator(), restriction.getFirstColumn());
 
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
@@ -541,12 +542,13 @@ public class StatementRestrictions
                             && !SingleColumnRestriction.LikeRestriction.supportsElementFiltering(restriction.getFirstColumn(), relation.operator(), indexRegistry))
                             throw invalidRequest(INDEX_DOES_NOT_SUPPORT_CONTAINS_LIKE_MESSAGE, relation.operator(), restriction.getFirstColumn());
                     }
-                    if ((relation.operator() == Operator.TOKEN_LIKE || relation.operator().isNormalized())
+                    boolean isTokenLike = relation.operator().withoutNegation() == Operator.TOKEN_LIKE;
+                    if ((isTokenLike || relation.operator().isNormalized())
                         && (!type.allowUseOfSecondaryIndices() || forView || indexRegistry == null
                             || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
                     {
-                        if (relation.operator() == Operator.TOKEN_LIKE)
-                            throw invalidRequest("TOKEN_LIKE requires an analyzed text index on %s", restriction.getFirstColumn());
+                        if (isTokenLike)
+                            throw invalidRequest("%s requires an analyzed text index on %s", relation.operator(), restriction.getFirstColumn());
                         throw invalidRequest("NORMALIZED requires a non-tokenizing normalized index on %s", restriction.getFirstColumn());
                     }
                     if (relation.operator().isAnalyzerMatch())

@@ -57,8 +57,8 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 /**
- * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates, negated matches and an ORDER BY
- * on several columns.
+ * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates, negated matches and patterns, and
+ * an ORDER BY on several columns.
  */
 @RunWith(Parameterized.class)
 public class QueryEnhancementsCombinedTest extends SAITester
@@ -186,6 +186,9 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertSelects("category = 'b' AND dept IS NULL AND body : '\"red shoe\"'", 8);
         assertSelects("body TOKEN_LIKE 'sh%%' AND NOT (body : 'red')", 4);
         assertSelects("body : '\"red shoe\"' AND body TOKEN_LIKE 'sal_'", 6);
+        assertSelects("body : '\"red shoe\"' AND NOT (body TOKEN_LIKE 'sal_')", 1, 8);
+        assertSelects("category = 'b' AND NOT (body TOKEN_LIKE 'sh%%')", 7);
+        assertSelects("dept NOT LIKE 'sp%%' AND category IS NOT NULL", 2, 3, 4, 8);
         assertSelects("name IS NOT NULL AND NORMALIZED(name) >= 'C'", 3, 4, 6, 8);
         assertSelects("name IS NULL OR NORMALIZED(name) < 'b'", 2, 5, 7);
     }
@@ -200,6 +203,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
         // the ordered index also has the restriction
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name)", 5, 2, 3, 4, 6, 8);
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
+        assertOrdered("NOT (name FUZZY 'BEE'~1) ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name) NULLS LAST", 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name)");
 
@@ -231,8 +235,18 @@ public class QueryEnhancementsCombinedTest extends SAITester
             assertOrdered("name FUZZY 'bea'~1 ORDER BY NORMALIZED(name) NULLS FIRST, price", 2, 1);
             assertOrdered("(k = 3 OR price BETWEEN 6 AND 8) ORDER BY dept DESC NULLS FIRST, price", 4, 6, 3);
             assertOrdered("k > 1 AND dept = 'sport' ORDER BY dept, price DESC", 6, 2);
+
+            assertOrdered("label NOT LIKE 'abc%%' ORDER BY dept NULLS FIRST, price NULLS FIRST", 5, 3, 2, 6);
+            assertOrdered("NOT (label REGEX 'ab.') ORDER BY dept DESC NULLS FIRST, price", 4, 6, 3);
+            assertOrdered("NOT (name FUZZY 'BEE'~1) ORDER BY dept, price DESC NULLS FIRST", 5, 3, 6);
+            assertOrdered("NOT (body TOKEN_LIKE 'sh%%') ORDER BY dept, NORMALIZED(name)", 5, 3);
+            // the restriction is on the first column, and on another one
+            assertOrdered("dept NOT LIKE 'sp%%' ORDER BY dept NULLS LAST, price", 3, 5, 4);
+            assertOrdered("NOT (name FUZZY 'cat'~1) ORDER BY dept, NORMALIZED(name) DESC, k", 5, 1, 2, 6);
             assertFacets("SELECT k FROM %s WHERE price BETWEEN 5 AND 10 ORDER BY dept, price DESC LIMIT 2 FACET BY dept",
                          2, "{\"dept\": [{\"value\": \"sport\", \"count\": 3}, {\"value\": \"home\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+            assertFacets("SELECT k FROM %s WHERE NOT (label REGEX 'ab.') ORDER BY dept NULLS LAST, price LIMIT 1 FACET BY dept",
+                         1, "{\"dept\": [{\"value\": \"home\", \"count\": 1}, {\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
         });
     }
 
@@ -279,6 +293,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body : 'hat')" + order + or), rows(1, 3));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE dept IS NULL" + order + or), rows(2));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_LIKE 'h%%'" + order + or), rows(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_LIKE 'h%%')" + order + or), rows(1, 3));
             assertFacets("SELECT k FROM %s" + order + " FACET BY dept WITH bm25_options = {'operator': 'AND'}",
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}]}");
         });
@@ -311,6 +326,8 @@ public class QueryEnhancementsCombinedTest extends SAITester
                     assertEquals(expected, pagedKeys("SELECT k FROM %s" + order + " FACET BY dept", fetchSize));
                     assertEquals(expected.stream().filter(k -> names[k].toLowerCase().compareTo("b") > 0).collect(Collectors.toList()),
                                  pagedKeys("SELECT k FROM %s WHERE NORMALIZED(name) > 'B'" + order, fetchSize));
+                    assertEquals(expected.stream().filter(k -> !names[k].equalsIgnoreCase("bee")).collect(Collectors.toList()),
+                                 pagedKeys("SELECT k FROM %s WHERE NOT (name FUZZY 'BEA'~1)" + order, fetchSize));
                 }
             }
 

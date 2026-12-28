@@ -746,9 +746,14 @@ syntax_rules += r'''
                           ( "WITH" <options> )?
                     ;
 <selectRelation> ::= <relation>
-                   | [rel_lhs]=<cident> ( "REGEX" | "RLIKE" ) <term>
-                   | [rel_lhs]=<cident> "FUZZY" <term> ( "~" <integer> )?
+                   | [rel_lhs]=<cident> <patternCondition>
+                   | [rel_lhs]=<cident> "NOT" "LIKE" <term> ( "ESCAPE" <stringLiteral> )?
+                   | "NOT" "(" [negated_lhs]=<cident> <patternCondition> ")"
                    ;
+<patternCondition> ::= ( "LIKE" | "TOKEN_LIKE" ) <term> ( "ESCAPE" <stringLiteral> )?
+                     | ( "REGEX" | "RLIKE" ) <term>
+                     | "FUZZY" <term> ( "~" <integer> )?
+                     ;
 <whereClause> ::= <relation> ( "AND" <relation> )*
                 ;
 <relation> ::= [rel_lhs]=<cident> ( "[" <term> "]" )? ( "=" | "<" | ">" | "<=" | ">=" | "CONTAINS" ( "KEY" )? ) <term>
@@ -918,6 +923,17 @@ def select_relation_lhs_completer(ctxt, cass):
 
 completer_for('relation', 'rel_lhs')(select_relation_lhs_completer)
 completer_for('selectRelation', 'rel_lhs')(select_relation_lhs_completer)
+
+
+@completer_for('selectRelation', 'negated_lhs')
+def select_negated_lhs_completer(ctxt, cass):
+    if ctxt.get_binding('cfname') is None:
+        return ()
+    layout = get_table_meta(ctxt, cass)
+    return [maybe_escape_name(name) for name in regular_column_names(layout)
+            if layout.columns[name].cql_type in ('text', 'varchar', 'ascii')]
+
+
 explain_completion('selector', 'colname')
 
 syntax_rules += r'''
