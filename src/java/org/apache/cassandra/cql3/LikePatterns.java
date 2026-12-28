@@ -19,6 +19,7 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -28,7 +29,6 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
@@ -261,7 +261,7 @@ public final class LikePatterns
         return accepts(automaton, ByteBufferUtil.getArray(value));
     }
 
-    private static boolean accepts(CompiledAutomaton automaton, byte[] valueBytes, int offset, int length)
+    public static boolean accepts(CompiledAutomaton automaton, byte[] valueBytes, int offset, int length)
     {
         switch (automaton.type)
         {
@@ -270,7 +270,8 @@ public final class LikePatterns
             case ALL:
                 return true;
             case SINGLE:
-                return automaton.term.bytesEquals(new BytesRef(valueBytes, offset, length));
+                return Arrays.equals(automaton.term.bytes, automaton.term.offset, automaton.term.offset + automaton.term.length,
+                                     valueBytes, offset, offset + length);
             case NORMAL:
                 return automaton.runAutomaton.run(valueBytes, offset, length);
             default:
