@@ -107,7 +107,7 @@ public class IndexDescriptor
 
     // The per-sstable components for this descriptor. This is never `null` in practice, but 1) it's a bit easier to
     // initialize it outsides of the ctor, and 2) it can actually change upon calls to `reload`.
-    private IndexComponentsImpl perSSTable;
+    private volatile IndexComponentsImpl perSSTable;
     private final Map<IndexContext, IndexComponentsImpl> perIndexes = new ConcurrentHashMap<>();
 
     private IndexDescriptor(Descriptor descriptor, ClusteringComparator comparator, Version emptyGroupVersion, Supplier<Version> versionForNewBuild)
@@ -507,6 +507,10 @@ public class IndexDescriptor
         // Whether the completion marker of this per-index group was written for the definition of its index, once read
         private volatile Boolean builtForDefinition;
 
+        // The sum of the lengths of the files, or -1 as long as it isn't known. Reading a length is a request to the
+        // file system, and the files don't change once the group is complete.
+        private volatile long sizeOnDisk = -1;
+
         private IndexComponentsImpl(@Nullable IndexContext context, ComponentsBuildId buildId)
         {
             this.context = context;
@@ -698,7 +702,24 @@ public class IndexDescriptor
         @Override
         public long liveSizeOnDiskInBytes()
         {
-            return components.values().stream().map(IndexComponentImpl::file).mapToLong(File::length).sum();
+            // A build writes the completion marker last, and deletes the files of a group before it writes over them.
+            boolean isKnown = isComplete();
+            long size = sizeOnDisk;
+            if (isKnown && size >= 0)
+                return size;
+
+            size = 0;
+            for (IndexComponentImpl component : components.values())
+            {
+                long length = component.file().length();
+                // The length of a file that can't be read is 0, and only a completion marker can be empty.
+                if (length == 0 && !(component.isCompletionMarker() && component.file().exists()))
+                    isKnown = false;
+                size += length;
+            }
+            if (isKnown)
+                sizeOnDisk = size;
+            return size;
         }
 
         public void addIfExists(IndexComponentType component)
