@@ -253,7 +253,7 @@ public class CassandraDiskAnn
         SearchScoreProvider ssp = null;
         try
         {
-            ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless);
+            ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless, threshold > 0);
             long start = nanoTime();
             var result = searcher.search(ssp, limit, rerankK, threshold, context.getAnnRerankFloor(), ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
@@ -291,12 +291,17 @@ public class CassandraDiskAnn
 
     /**
      * The score provider for a search of {@code queryVector} on {@code view}: fused PQ, exact (no compression), or
-     * PQ with an exact reranker unless the search is rerankless.
+     * PQ with an exact reranker unless the search is rerankless. A threshold search is exact, because it compares the
+     * scores with the threshold before it reranks, and those of compressed vectors can be on the other side of it.
      */
-    private SearchScoreProvider scoreProviderFor(ImmutableGraphIndex.ScoringView view, VectorFloat<?> queryVector, boolean isRerankless)
+    private SearchScoreProvider scoreProviderFor(ImmutableGraphIndex.ScoringView view, VectorFloat<?> queryVector, boolean isRerankless, boolean isThresholdSearch)
     {
         SearchScoreProvider ssp;
-        if (features.contains(FeatureId.FUSED_PQ))
+        if (isThresholdSearch)
+        {
+            ssp = new DefaultSearchScoreProvider(view.rerankerFor(queryVector, similarityFunction));
+        }
+        else if (features.contains(FeatureId.FUSED_PQ))
         {
             var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
             var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
