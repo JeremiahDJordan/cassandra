@@ -541,6 +541,23 @@ public enum Operator
     NORMALIZED_GTE(111, GTE),
     NORMALIZED_ASC(112, ORDER_BY_ASC),
     NORMALIZED_DESC(113, ORDER_BY_DESC),
+    /**
+     * A function of a place, such as GEO_WITHIN.
+     */
+    GEO(114)
+    {
+        @Override
+        public String toString()
+        {
+            return "GEO";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
 
     // Whether an element of a collection, or a key of a map, matches a LIKE pattern, in the internal form of
     // LikePatterns#ESCAPE once the restriction is bound, or is in a range

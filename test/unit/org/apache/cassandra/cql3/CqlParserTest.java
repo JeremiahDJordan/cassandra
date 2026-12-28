@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.cql3;
 
+import java.util.List;
+import java.util.Locale;
+
 import org.junit.Test;
 
 import org.antlr.runtime.ANTLRStringStream;
@@ -83,6 +86,22 @@ public class CqlParserTest
         parseAndCountErrors("properties = { 'foo' : 'value1', 'foo': 'value2' };", 1, (p) -> p.properties(new PropertyDefinitions()));
         parseAndCountErrors("foo = 'value1' AND bar = 'value2' };", 0, (p) -> p.properties(new PropertyDefinitions()));
         parseAndCountErrors("foo = 'value1' AND foo = 'value2' };", 1, (p) -> p.properties(new PropertyDefinitions()));
+    }
+
+    @Test
+    public void testKeywordsAsNamesInTurkishLocale()
+    {
+        Locale saved = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr"));
+        try
+        {
+            for (String name : List.of("GEO_WITHIN", "GEO_WITHIN_BOX", "FIRST"))
+                assertEquals(name.toLowerCase(Locale.US), CQLFragmentParser.parseAny(CqlParser::ident, name, "name").toString());
+        }
+        finally
+        {
+            Locale.setDefault(saved);
+        }
     }
 
     private void parseAndCountErrors(String cql, int expectedErrors, ParserOperation operation) throws RecognitionException

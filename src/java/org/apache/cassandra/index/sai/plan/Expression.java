@@ -77,7 +77,7 @@ public class Expression
         EQ, MATCH, NOT_MATCH, IS_NULL, IS_NOT_NULL, PREFIX, NOT_EQ, RANGE,
         CONTAINS_KEY, CONTAINS_VALUE,
         NOT_CONTAINS_VALUE, NOT_CONTAINS_KEY,
-        IN, ORDER_BY, BOUNDED_ANN, AUTOMATON;
+        IN, ORDER_BY, BOUNDED_ANN, AUTOMATON, GEO;
 
         public static Op valueOf(Operator operator)
         {
@@ -141,6 +141,9 @@ public class Expression
 
                 case BOUNDED_ANN:
                     return BOUNDED_ANN;
+
+                case GEO:
+                    return GEO;
 
                 default:
                     return null;
