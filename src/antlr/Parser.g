@@ -1915,9 +1915,13 @@ relation[WhereClause.Builder clauses]
     | K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
         { $clauses.add(new GeoDistanceRelation(name, point, type, distance)); }
     | K_GEO_WITHIN '(' name=cident ',' polygon=term ')'
-        { $clauses.add(GeoWithinRelation.polygon(name, polygon)); }
+        { $clauses.add(new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon))); }
     | K_GEO_WITHIN_BOX '(' name=cident ',' southwest=term ',' northeast=term ')'
-        { $clauses.add(GeoWithinRelation.box(name, southwest, northeast)); }
+        { $clauses.add(new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast))); }
+    | K_GEO_INTERSECTS '(' name=cident ',' polygon=term ')'
+        { $clauses.add(new GeoConditionRelation(name, GeoRestriction.Kind.INTERSECTS, List.of(polygon))); }
+    | K_GEO_CONTAINS '(' name=cident ',' point=term ')'
+        { $clauses.add(new GeoConditionRelation(name, GeoRestriction.Kind.CONTAINS, List.of(point))); }
     | name=cident K_IN marker=inMarker
         { $clauses.add(new SingleColumnRelation(name, Operator.IN, marker)); }
     | name=cident K_NOT K_IN marker=inMarker
@@ -2241,5 +2245,7 @@ name_keyword returns [String str]
         | K_FUZZY
         | K_GEO_WITHIN
         | K_GEO_WITHIN_BOX
+        | K_GEO_INTERSECTS
+        | K_GEO_CONTAINS
         ) { $str = $k.text.toLowerCase(Locale.US); }
     ;

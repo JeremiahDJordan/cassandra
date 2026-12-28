@@ -164,7 +164,7 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
             {
                 int coordinator = node;
                 assertThatThrownBy(() -> select(cluster, coordinator, NEAR_AMSTERDAM))
-                .hasMessageContaining("GEO_DISTANCE on a point column is not supported while the query can contact nodes on a messaging version without it");
+                .hasMessageContaining("GEO_DISTANCE on a geometric column is not supported while the query can contact nodes on a messaging version without it");
             }
             assertThatThrownBy(() -> cluster.coordinator(2).execute(withKeyspace("CREATE CUSTOM INDEX ON %s.t(loc) USING 'StorageAttachedIndex'"), ConsistencyLevel.ALL))
             .hasMessageContaining("Cannot create a storage-attached index on the point column loc while there are nodes on a messaging version without it");

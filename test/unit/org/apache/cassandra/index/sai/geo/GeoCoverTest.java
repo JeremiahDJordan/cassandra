@@ -208,7 +208,7 @@ public class GeoCoverTest
 
     private static void assertFound(GeoPredicate predicate, double longitude, double latitude)
     {
-        if (!predicate.matches(GeoUtils.toPoint(longitude, latitude)))
+        if (!predicate.matches(longitude, latitude))
             return;
 
         long key = GeoKeys.key(longitude, latitude);

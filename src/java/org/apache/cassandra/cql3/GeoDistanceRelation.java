@@ -27,6 +27,7 @@ import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.statements.Bound;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -69,7 +70,7 @@ public class GeoDistanceRelation extends GeoRelation
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         if (bound == Bound.START)
             throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-        if (isOnPoint(table))
+        if (columnDef.type.unwrap() instanceof PointType)
             return newGeoRestriction(table, boundNames,
                                      inclusive ? GeoRestriction.Kind.DISTANCE_LTE : GeoRestriction.Kind.DISTANCE_LT,
                                      List.of(point, distance));

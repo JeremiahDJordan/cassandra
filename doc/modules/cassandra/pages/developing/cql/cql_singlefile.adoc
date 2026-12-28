@@ -3876,7 +3876,9 @@ or not.
 |`FUNCTION` |no
 |`FUNCTIONS` |no
 |`FUZZY` |no
+|`GEO_CONTAINS` |no
 |`GEO_DISTANCE` |yes
+|`GEO_INTERSECTS` |no
 |`GEO_WITHIN` |no
 |`GEO_WITHIN_BOX` |no
 |`GRANT` |yes

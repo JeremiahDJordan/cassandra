@@ -184,7 +184,7 @@ public class GeoFunctionsTest extends SAITester
         assertInvalid("Unable to make PolygonType", "GEO_WITHIN(loc, 'POINT(0 0)')");
         assertInvalid("loc cannot be restricted by both GEO_DISTANCE and another operator", "GEO_DISTANCE(loc, 'POINT(0 0)') < 1 AND loc = 'POINT(0 0)'");
         assertInvalid("loc cannot be restricted by more than one relation if it includes an Equal", "loc = 'POINT(0 0)' AND GEO_WITHIN_BOX(loc, 'POINT(0 0)', 'POINT(1 0)')");
-        assertInvalid("GEO_WITHIN is only supported on 'PointType' columns, and kind has type text", "GEO_WITHIN(kind, 'POLYGON((0 0, 1 0, 1 1, 0 0))')");
+        assertInvalid("GEO_WITHIN is only supported on 'PointType', 'LineStringType' and 'PolygonType' columns, and kind has type text", "GEO_WITHIN(kind, 'POLYGON((0 0, 1 0, 1 1, 0 0))')");
         assertInvalid("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns", "GEO_DISTANCE(kind, 'POINT(0 0)') < 1");
 
         createTable("CREATE TABLE %s (k int, c 'PointType', PRIMARY KEY (k, c))");
@@ -196,7 +196,7 @@ public class GeoFunctionsTest extends SAITester
     {
         createTable("CREATE TABLE %s (k int, c 'PointType', loc 'PointType', v int, PRIMARY KEY (k, c))");
         for (String condition : new String[]{ "c = geo_point(1.0, 2.0)", "c IS NOT NULL AND GEO_WITHIN_BOX(loc, 'POINT(1 2)', 'POINT(3 4)')" })
-            assertInvalidMessage("cannot contain geo functions of points",
+            assertInvalidMessage("cannot contain geo functions of geometric types",
                                  "CREATE MATERIALIZED VIEW " + KEYSPACE + ".geo_view AS SELECT * FROM %s WHERE k IS NOT NULL AND " + condition + " PRIMARY KEY (c, k)");
     }
 

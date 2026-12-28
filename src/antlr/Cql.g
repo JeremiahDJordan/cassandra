@@ -46,6 +46,7 @@ import Parser,Lexer;
     import org.apache.cassandra.cql3.functions.*;
     import org.apache.cassandra.cql3.functions.masking.*;
     import org.apache.cassandra.cql3.restrictions.CustomIndexExpression;
+    import org.apache.cassandra.cql3.restrictions.GeoRestriction;
     import org.apache.cassandra.cql3.selection.*;
     import org.apache.cassandra.cql3.statements.*;
     import org.apache.cassandra.cql3.statements.schema.*;

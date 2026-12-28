@@ -276,7 +276,8 @@ A number of functions are provided to operate on collection columns.
 
 ==== Geo functions
 
-These functions use the type `'PointType'`, with the longitude first. Coordinates are in degrees.
+These functions use the types `'PointType'`, `'LineStringType'` and `'PolygonType'`, with the longitude first. Coordinates
+are in degrees.
 
 [cols=",",options="header",]
 |===

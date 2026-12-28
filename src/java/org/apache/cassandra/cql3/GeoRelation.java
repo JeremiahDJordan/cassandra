@@ -24,7 +24,7 @@ import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.cql3.statements.Bound;
 import org.apache.cassandra.db.filter.IndexHints;
-import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.AbstractGeometricType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -49,23 +49,20 @@ public abstract class GeoRelation extends Relation
      */
     public abstract String function();
 
-    public boolean isOnPoint(TableMetadata table)
+    public boolean isOnGeometry(TableMetadata table)
     {
-        return table.getExistingColumn(entity).type.unwrap() instanceof PointType;
+        return table.getExistingColumn(entity).type.unwrap() instanceof AbstractGeometricType;
     }
 
-    /**
-     * Makes the restriction of a {@link PointType} column.
-     */
     protected Restriction newGeoRestriction(TableMetadata table,
                                             VariableSpecifications boundNames,
                                             GeoRestriction.Kind kind,
                                             List<Term.Raw> arguments)
     {
         ColumnMetadata column = table.getExistingColumn(entity);
-        if (!isOnPoint(table))
-            throw invalidRequest("%s is only supported on 'PointType' columns, and %s has type %s",
-                                 function(), column.name, column.type.asCQL3Type());
+        if (!kind.isSupportedOn(column.type.unwrap()))
+            throw invalidRequest("%s is only supported on %s columns, and %s has type %s",
+                                 function(), kind.columnTypes(), column.name, column.type.asCQL3Type());
         if (column.isPrimaryKeyColumn())
             throw invalidRequest("%s is not supported on the PRIMARY KEY column %s", function(), column.name);
 
