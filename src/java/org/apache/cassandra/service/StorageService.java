@@ -1816,9 +1816,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setConcurrency(String threadPoolName, int newCorePoolSize, int newMaximumPoolSize)
     {
         Stage stage = Stage.fromPoolName(threadPoolName);
-        if (newCorePoolSize >= 0)
-            stage.setCorePoolSize(newCorePoolSize);
+        if (newCorePoolSize < 0)
+        {
+            stage.setMaximumPoolSize(newMaximumPoolSize);
+            return;
+        }
+
+        if (newMaximumPoolSize < 1 || newMaximumPoolSize < newCorePoolSize)
+            throw new IllegalArgumentException("Maximum pool size must be positive and not less than the core pool size");
+
+        // The core size can't exceed the maximum in between. A stage with a fixed core size refuses the first call, also
+        // if that doesn't change the size.
+        boolean raiseMaximumFirst = newCorePoolSize > stage.getMaximumPoolSize();
+        stage.setCorePoolSize(raiseMaximumFirst ? stage.getCorePoolSize() : newCorePoolSize);
         stage.setMaximumPoolSize(newMaximumPoolSize);
+        if (raiseMaximumFirst)
+            stage.setCorePoolSize(newCorePoolSize);
     }
 
     public boolean isBootstrapMode()
