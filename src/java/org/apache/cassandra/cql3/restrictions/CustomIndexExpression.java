@@ -17,9 +17,11 @@
  */
 package org.apache.cassandra.cql3.restrictions;
 
+import java.util.List;
 import java.util.Objects;
 
 import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.Index;
@@ -54,6 +56,12 @@ public class CustomIndexExpression implements ExternalRestriction
                                              .get(targetIndex.getName())
                                              .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table)),
                                         value.bindAndGet(options));
+    }
+
+    @Override
+    public void addFunctionsTo(List<Function> functions)
+    {
+        value.addFunctionsTo(functions);
     }
 
     /**

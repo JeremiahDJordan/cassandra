@@ -408,6 +408,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             for (String facet : new String[]{ "v", "v RANGES (> 1)", "QUERIES (v = 7)" })
                 assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot count masked column v in a facet",
                                                USER, KEYSPACE, currentTable()), "SELECT FACET(" + facet + ") FROM %s");
+            // the selected columns aren't masked
+            assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot count masked column v in a facet",
+                                           USER, KEYSPACE, currentTable()), "SELECT k, c FROM %s FACET BY v");
         });
 
         executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));

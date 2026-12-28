@@ -532,11 +532,32 @@ New features
       count 0. `LIMIT` limits the rows of the result, and the page size doesn't apply to it. `ORDER BY`, `GROUP BY`,
       `PER PARTITION LIMIT` and `OFFSET` are refused. The guardrail `query_filters` counts the conditions of facets together
       with the filters of the `WHERE` clause.
+    - `FACET BY facet, ...` after the `LIMIT` of a `SELECT`, and before `ALLOW FILTERING`, returns the rows of the query and
+      counts its facets, for example
+      `SELECT * FROM products WHERE category = 'shoes' ORDER BY price LIMIT 20 FACET BY brand TOP 10, price RANGES (< 50, >= 50)`.
+      The facets count all the rows that match the `WHERE` clause, before any `LIMIT`. An `ORDER BY` doesn't change them,
+      so rows without a value for the ordered column are counted, except that with `BM25 OF` only the rows with all of the
+      searched terms are. The facets are in the custom payload of the response, under the key `facets`, as a JSON object in
+      UTF-8 with an array of buckets for each facet, such as
+      `{"brand": [{"value": "acme", "count": 12}, {"value": null, "count": 3}], "price": [{"value": "< 50", "count": 15}]}`.
+      The names, values and their order are those of `SELECT FACET(...)`, and values are JSON as in `SELECT JSON`, so that
+      numbers aren't quoted. `NaN` and infinite numbers are strings. Only the first page of a result has the payload. The
+      counts are read after the rows, so that rows that are written in between can be in only one of the two. The native
+      protocol has to be v4 or later, and `SELECT DISTINCT` and `GROUP BY` are refused. Functions that aren't deterministic,
+      such as `currentTimestamp()`, and user-defined functions that aren't declared so, are refused in the `WHERE` clause and
+      in `BM25 OF`, as the two reads could get different values from them. They can still be used in the facets.
+    - An `IN` and matches with `:` on the same column with an analyzed SAI index can be combined with `AND`.
     - Facets are exact at the consistency level of the request. The coordinator reads the columns of the facets of all the
       rows that match, so the cost of a request is that of an aggregate such as `count(*)` with the same `WHERE` clause, and
       it has the same timeout (`aggregation_request_timeout`). No node needs to be upgraded but the coordinator. Facets of
       `counter` and `vector` columns, of non-frozen user-defined types, and ranges of collections and durations are refused.
-      Users need the `UNMASK` permission to count a masked column.
+      Users need the `UNMASK` permission to count a masked column. Unlike other aggregates, facets don't raise the client
+      warning about queries without a partition key.
+    - The Java driver 3.x (3.12.1 and earlier) reads the custom payload of a response before its warnings, while the native
+      protocol has them in the opposite order, so it closes the connection on a response with both. Clients that use it
+      should avoid `FACET BY` in queries that raise client warnings, such as `ORDER BY ... ANN OF` or `BM25 OF` at a
+      consistency level above `ONE` or `LOCAL_ONE`, or `=` and `IN` on a column with an analyzed index, and get the counts
+      with `SELECT FACET(...)` instead, which has no payload.
     - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
       the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
       for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.
@@ -546,6 +567,9 @@ Upgrading
     - `facet`, `ranges`, `queries` and `top` are keywords of CQL, which can still be used as names. In a `SELECT` that starts
       with a call of a user-defined function named `facet`, quote the name or add its keyspace, as `SELECT facet(...)` counts
       facets.
+    - User-defined functions need the `EXECUTE` permission in all restrictions. It wasn't checked for a `token()`
+      restriction together with other restrictions of the partition key in `SELECT`, `UPDATE` and `DELETE`, for `!=` and
+      `NOT IN` in `SELECT` and `DELETE`, and for the `expr()` of a custom index in `SELECT`.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

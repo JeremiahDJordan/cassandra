@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.index.sai.cql;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 
@@ -25,9 +26,15 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.SimpleClient;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
@@ -122,6 +129,80 @@ public class FacetTest extends SAITester
             assertEquals(values, execute("SELECT FACET(sku) FROM %s WHERE category = 'a'").size());
             assertRows(execute("SELECT FACET(sku TOP 2) FROM %s WHERE category = 'a'"), row("sku", "sku01234", 2L), row("sku", "sku00000", 1L));
         });
+    }
+
+    /**
+     * An ordering doesn't change the facets, except BM25, which selects the rows with all of its terms.
+     */
+    @Test
+    public void testFacetsOfOrderedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, brand text, price int, v vector<float, 2>)");
+        createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        createSAIIndex("price", null);
+        createSAIIndex("v", null);
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (k, body, brand, price, v) VALUES (?, ?, ?, ?, ?)",
+                    i, i % 4 == 0 ? "red shoes" : i % 4 == 1 ? "blue shoes" : "red hat", i % 2 == 0 ? "acme" : "beta", i, vector(1f, (float) i));
+
+        beforeAndAfterFlush(() -> {
+            assertFacets("SELECT k FROM %s ORDER BY body BM25 OF 'red shoes' LIMIT 2 FACET BY brand",
+                         2, "{\"brand\": [{\"value\": \"acme\", \"count\": 5}]}");
+            assertFacets("SELECT k FROM %s WHERE price >= 10 ORDER BY body BM25 OF 'red' LIMIT 2 FACET BY brand",
+                         2, "{\"brand\": [{\"value\": \"acme\", \"count\": 5}, {\"value\": \"beta\", \"count\": 3}]}");
+            assertFacets("SELECT k FROM %s WHERE price >= 10 ORDER BY v ANN OF [1, 0] LIMIT 3 FACET BY brand WITH ann_options = {'rerank_k': 10}",
+                         3, "{\"brand\": [{\"value\": \"acme\", \"count\": 5}, {\"value\": \"beta\", \"count\": 5}]}");
+            // the terms that BM25 searches and the IN both select rows
+            assertFacets("SELECT k FROM %s WHERE body IN ('red shoes', 'red hat') ORDER BY body BM25 OF 'shoes' LIMIT 2 FACET BY brand",
+                         2, "{\"brand\": [{\"value\": \"acme\", \"count\": 5}]}");
+            assertFacets("SELECT k FROM %s WHERE body IN ? ORDER BY body BM25 OF ? LIMIT 2 FACET BY brand",
+                         2, "{\"brand\": [{\"value\": \"acme\", \"count\": 5}, {\"value\": \"beta\", \"count\": 5}]}",
+                         ListType.getInstance(UTF8Type.instance, false).decompose(Arrays.asList("red shoes", "blue shoes")),
+                         UTF8Type.instance.decompose("shoes"));
+            assertRowCount(execute("SELECT k FROM %s WHERE body IN ('red shoes', 'red hat') AND body : 'shoes'"), 5);
+            assertRowCount(execute("SELECT k FROM %s WHERE body : 'shoes' AND body IN ('red shoes', 'red hat') AND body : 'red'"), 5);
+
+            assertFacets("SELECT k FROM %s ORDER BY price DESC LIMIT 3 FACET BY price RANGES (>= 15)",
+                         3, "{\"price\": [{\"value\": \">= 15\", \"count\": 5}]}");
+        });
+    }
+
+    /**
+     * An included index can choose what the restrictions mean, so the facets have to use the same as the rows.
+     */
+    @Test
+    public void testIncludedIndexes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, brand text, v vector<float, 2>)");
+        String terms = createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        String values = createSAIIndex("body", null);
+        String vectors = createSAIIndex("v", null);
+        execute("INSERT INTO %s (k, body, brand, v) VALUES (1, 'red', 'acme', [1, 1])");
+        execute("INSERT INTO %s (k, body, brand, v) VALUES (2, 'red shoes', 'acme', [1, 2])");
+        execute("INSERT INTO %s (k, body, brand, v) VALUES (3, 'blue shoes', 'beta', [1, 3])");
+
+        beforeAndAfterFlush(() -> {
+            assertFacets("SELECT k FROM %s WHERE body = 'red' LIMIT 10 FACET BY brand WITH included_indexes = {" + terms + '}',
+                         2, "{\"brand\": [{\"value\": \"acme\", \"count\": 2}]}");
+            assertFacets("SELECT k FROM %s WHERE body = 'red' LIMIT 10 FACET BY brand WITH included_indexes = {" + values + '}',
+                         1, "{\"brand\": [{\"value\": \"acme\", \"count\": 1}]}");
+            assertFacets("SELECT k FROM %s WHERE body : 'shoes' ORDER BY v ANN OF [1, 0] LIMIT 1 FACET BY brand WITH included_indexes = {" + vectors + '}',
+                         1, "{\"brand\": [{\"value\": \"acme\", \"count\": 1}, {\"value\": \"beta\", \"count\": 1}]}");
+        });
+    }
+
+    /**
+     * Uses the client of the server, as the driver can't read a response with both warnings and a custom payload.
+     */
+    private void assertFacets(String query, int rows, String expected, ByteBuffer... values) throws Throwable
+    {
+        requireNetwork();
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
+        {
+            ResultMessage<?> response = client.execute(formatQuery(query), Arrays.asList(values), ConsistencyLevel.ONE);
+            assertEquals(rows, ((ResultMessage.Rows) response).result.size());
+            assertEquals(expected, UTF8Type.instance.compose(response.getCustomPayload().get("facets")));
+        }
     }
 
     @Test

@@ -16,27 +16,47 @@
 package org.apache.cassandra.cql3.validation.operations;
 
 import java.math.BigDecimal;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
+import com.datastax.driver.core.ExecutionInfo;
+import com.datastax.driver.core.ResultSet;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 
 /**
- * Tests the counts of {@code SELECT FACET(...)}.
+ * Tests the counts of {@code SELECT FACET(...)} and {@code FACET BY}.
  */
 public class SelectFacetTest extends CQLTester
 {
@@ -309,6 +329,147 @@ public class SelectFacetTest extends CQLTester
     }
 
     @Test
+    public void testFacetsOfRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, brand text, price int, d double, PRIMARY KEY (k, c))");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (k, c, brand, price) VALUES (?, ?, ?, ?)", i / 5, i, i < 6 ? "ac\"me" : "beta", i);
+        execute("INSERT INTO %s (k, c, d) VALUES (0, 10, ?)", Double.NaN);
+
+        beforeAndAfterFlush(() -> {
+            // the facets count the rows before LIMIT, in whatever order they are returned
+            String brands = "\"brand\": [{\"value\": \"ac\\\"me\", \"count\": 5}, {\"value\": null, \"count\": 1}]";
+            ResultSet result = executeNet("SELECT c FROM %s WHERE k = 0 ORDER BY c DESC LIMIT 2 FACET BY brand, d");
+            assertRowsNet(result, row(10), row(4));
+            assertFacets('{' + brands + ", \"d\": [{\"value\": \"NaN\", \"count\": 1}, {\"value\": null, \"count\": 5}]}", result);
+
+            result = executeNet("SELECT count(*) FROM %s WHERE k = 1 FACET BY price TOP 1 AS p, price RANGES (< 7 AS low, >= 7), QUERIES (brand = 'beta') AS q");
+            assertRowsNet(result, row(5L));
+            assertFacets("{\"p\": [{\"value\": 5, \"count\": 1}], " +
+                         "\"price\": [{\"value\": \">= 7\", \"count\": 3}, {\"value\": \"low\", \"count\": 2}], " +
+                         "\"q\": [{\"value\": \"brand = 'beta'\", \"count\": 4}]}", result);
+
+            result = executeNet("SELECT * FROM %s WHERE price < 5 PER PARTITION LIMIT 1 FACET BY k ALLOW FILTERING");
+            assertRowCountNet(result, 1);
+            assertFacets("{\"k\": [{\"value\": 0, \"count\": 5}]}", result);
+
+            result = executeNet("SELECT * FROM %s WHERE k = 100 FACET BY brand");
+            assertRowCountNet(result, 0);
+            assertFacets("{\"brand\": []}", result);
+        });
+
+        // the statement that the facets are part of may have markers in any of its clauses
+        ResultSet result = sessionNet().execute(sessionNet().prepare(formatQuery("SELECT c FROM %s WHERE k = ? AND c > ? LIMIT ? FACET BY brand TOP ?, QUERIES (price = ? AS q)"))
+                                                            .bind(0, 0, 1, 1, 3));
+        assertRowsNet(result, row(1));
+        assertFacets("{\"brand\": [{\"value\": \"ac\\\"me\", \"count\": 4}, {\"value\": null, \"count\": 1}], \"queries\": [{\"value\": \"q\", \"count\": 1}]}", result);
+    }
+
+    @Test
+    public void testFacetsOfPagedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (k, c, v) VALUES (0, ?, ?)", i, i % 2);
+
+        ResultSet result = executeNetWithPaging("SELECT c FROM %s FACET BY v", 4);
+        assertEquals(10, result.all().size());
+        List<ExecutionInfo> pages = result.getAllExecutionInfo();
+        assertEquals(3, pages.size());
+        assertEquals("{\"v\": [{\"value\": 0, \"count\": 5}, {\"value\": 1, \"count\": 5}]}", facets(pages.get(0)));
+        // the counts would be the same for every page, so only the first one has them
+        assertNull(facets(pages.get(1)));
+        assertNull(facets(pages.get(2)));
+    }
+
+    @Test
+    public void testFacetsOfRowsInProtocolV3() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 2)");
+        assertRowsNet(ProtocolVersion.V3, executeNet(ProtocolVersion.V3, "SELECT FACET(v) FROM %s"), row("v", "2", 1L));
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.V3),
+                                  "FACET BY needs native protocol v4 or later",
+                                  null,
+                                  "SELECT * FROM %s FACET BY v");
+    }
+
+    /**
+     * A later page and a read at NODE_LOCAL are refused like any other in v3.
+     */
+    @Test
+    public void testProtocolVersionOfEveryRead() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (k, v) VALUES (?, 1)", i);
+
+        SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(formatQuery("SELECT k FROM %s FACET BY v"), ClientState.forInternalCalls());
+        QueryState state = new QueryState(ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9999)));
+        PagingState firstPage = statement.execute(state, options(ProtocolVersion.V4, null), Dispatcher.RequestTime.forImmediateExecution())
+                                         .result.metadata.getPagingState();
+        assertNotNull(firstPage);
+        for (PagingState pagingState : new PagingState[]{ null, firstPage })
+        {
+            QueryOptions options = options(ProtocolVersion.V3, pagingState);
+            assertThatThrownBy(() -> statement.execute(state, options, Dispatcher.RequestTime.forImmediateExecution()))
+                .isInstanceOf(InvalidRequestException.class).hasMessage(SelectStatement.FACET_BY_PROTOCOL_VERSION_ERROR);
+            assertThatThrownBy(() -> statement.executeLocally(state, options))
+                .isInstanceOf(InvalidRequestException.class).hasMessage(SelectStatement.FACET_BY_PROTOCOL_VERSION_ERROR);
+        }
+    }
+
+    private static QueryOptions options(ProtocolVersion version, PagingState pagingState)
+    {
+        return QueryOptions.create(ConsistencyLevel.ONE, Collections.emptyList(), false, PageSize.inRows(2), pagingState, null, version, KEYSPACE);
+    }
+
+    /**
+     * The rows and the facets are two reads, which have to select the same rows.
+     */
+    @Test
+    public void testNondeterministicFunctions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t timestamp)");
+        execute("INSERT INTO %s (k, t) VALUES (1, currentTimestamp())");
+
+        for (String restriction : new String[]{ "t > currentTimestamp() - 1h", "t != currentTimestamp()", "t NOT IN (currentTimestamp())" })
+        {
+            assertInvalidMessage("FACET BY is not supported with the function system.currenttimestamp in the WHERE clause",
+                                 "SELECT * FROM %s WHERE " + restriction + " FACET BY k ALLOW FILTERING");
+            assertRows(execute("SELECT FACET(k) FROM %s WHERE " + restriction + " ALLOW FILTERING"), row("k", "1", 1L));
+        }
+        assertFacets("{\"t\": [{\"value\": \"recent\", \"count\": 1}]}",
+                     executeNet("SELECT k FROM %s WHERE t > toTimestamp(minTimeuuid('2020-01-01')) FACET BY t RANGES (> currentTimestamp() - 1h AS recent) ALLOW FILTERING"));
+    }
+
+    @Test
+    public void testNondeterministicFunctionsInTokensAndCustomExpressions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k uuid PRIMARY KEY, v text)");
+        assertInvalidMessage("FACET BY is not supported with the function system.uuid in the WHERE clause",
+                             "SELECT * FROM %s WHERE k = ? AND token(k) > token(uuid()) FACET BY v", UUID.randomUUID());
+        assertInvalidMessage("FACET BY is not supported with the function system.uuid in the WHERE clause",
+                             "SELECT * FROM %s WHERE token(k) > token(uuid()) FACET BY v");
+
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING '" + StubIndex.class.getName() + "'");
+        String function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (t text) CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return t;'");
+        assertInvalidMessage("FACET BY is not supported with the function " + function + " in the WHERE clause",
+                             "SELECT * FROM %s WHERE expr(" + index + ", " + function + "('a')) FACET BY v");
+    }
+
+    private static void assertFacets(String expected, ResultSet result)
+    {
+        assertEquals(expected, facets(result.getExecutionInfo()));
+    }
+
+    private static String facets(ExecutionInfo info)
+    {
+        Map<String, ByteBuffer> payload = info.getIncomingPayload();
+        return payload == null || !payload.containsKey("facets") ? null : UTF8Type.instance.compose(payload.get("facets"));
+    }
+
+    @Test
     public void testKeywordsAsNames() throws Throwable
     {
         createTable("CREATE TABLE %s (facet int PRIMARY KEY, ranges int, queries int, top int)");
@@ -361,6 +522,9 @@ public class SelectFacetTest extends CQLTester
         assertInvalidMessage("OFFSET is not supported with SELECT FACET", "SELECT FACET(v) FROM %s LIMIT 1 OFFSET 1");
         assertInvalidThrow(SyntaxException.class, "SELECT FACET() FROM %s");
         assertInvalidThrow(SyntaxException.class, "SELECT FACET(v), v FROM %s");
+        assertInvalidThrow(SyntaxException.class, "SELECT FACET(v) FROM %s FACET BY c");
+        assertInvalidMessage("FACET BY is not supported with GROUP BY", "SELECT k, count(*) FROM %s GROUP BY k FACET BY v");
+        assertInvalidMessage("FACET BY is not supported with SELECT DISTINCT", "SELECT DISTINCT k FROM %s FACET BY v");
 
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v counter)");
         assertInvalidMessage("Facets are not supported on counter column v", "SELECT FACET(v) FROM %s");

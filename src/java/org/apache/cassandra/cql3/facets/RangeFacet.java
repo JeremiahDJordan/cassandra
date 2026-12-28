@@ -159,9 +159,9 @@ public final class RangeFacet extends ColumnFacet
             sorted.sort((a, b) -> Long.compare(b.rows, a.rows));
             List<Bucket> buckets = new ArrayList<>(sorted.size() + 1);
             for (BoundRange range : sorted)
-                buckets.add(new Bucket(range.text, range.rows));
+                buckets.add(Bucket.ofText(range.text, range.rows));
             if (nullRows > 0)
-                buckets.add(new Bucket(null, nullRows));
+                buckets.add(Bucket.ofNull(nullRows));
             return buckets;
         }
     }

@@ -261,6 +261,7 @@ selectStatement returns [SelectStatement.RawStatement expr]
         List<Ordering.Raw> orderings = new ArrayList<>();
         List<Selectable.Raw> groups = new ArrayList<>();
         List<Facet.Raw> facets = new ArrayList<>();
+        List<Facet.Raw> rowFacets = new ArrayList<>();
         boolean allowFiltering = false;
         boolean isJson = false;
         SelectOptions options = new SelectOptions();
@@ -277,16 +278,19 @@ selectStatement returns [SelectStatement.RawStatement expr]
       ( K_ORDER K_BY orderByClause[orderings] ( ',' orderByClause[orderings] )* )?
       ( K_PER K_PARTITION K_LIMIT rows=intValue { perPartitionLimit = rows; } )?
       ( K_LIMIT rows=intValue { limit = rows; } ( K_OFFSET rows=intValue { offset = rows; } )? )?
+      ( K_FACET K_BY facet[rowFacets] ( ',' facet[rowFacets] )* )?
       ( K_ALLOW K_FILTERING  { allowFiltering = true; } )?
       ( K_WITH properties[options] )?
       {
+          if (!facets.isEmpty() && !rowFacets.isEmpty())
+              addRecognitionError("FACET BY is not supported with SELECT FACET");
           SelectStatement.Parameters params = new SelectStatement.Parameters(orderings,
                                                                              groups,
                                                                              $sclause.isDistinct,
                                                                              allowFiltering,
                                                                              isJson);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
-          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options, facets);
+          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options, facets.isEmpty() ? rowFacets : facets);
       }
     ;
 

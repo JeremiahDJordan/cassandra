@@ -34,6 +34,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.JsonUtils;
 
 /**
  * A facet of a SELECT, which counts the rows that match the WHERE clause in buckets: one per value of a column, one per
@@ -90,26 +91,50 @@ public abstract class Facet
         /** The value, range or condition of the bucket, {@code null} for the rows without a value. */
         @Nullable
         final String text;
+        /** The value as JSON, {@code null} if it is the text as a JSON string. */
+        @Nullable
+        private final String json;
         final long count;
 
-        Bucket(@Nullable String text, long count)
+        private Bucket(@Nullable String text, @Nullable String json, long count)
         {
             this.text = text;
+            this.json = json;
             this.count = count;
         }
 
-        static String text(AbstractType<?> type, ByteBuffer value)
+        static Bucket ofNull(long count)
+        {
+            return new Bucket(null, "null", count);
+        }
+
+        static Bucket ofText(String text, long count)
+        {
+            return new Bucket(text, null, count);
+        }
+
+        static Bucket ofValue(AbstractType<?> type, ByteBuffer value, long count)
         {
             if (type instanceof StringType)
-                return type.getString(value);
+                return ofText(type.getString(value), count);
 
             String json = type.toJSONString(value, ProtocolVersion.CURRENT);
             // JSON has no NaN and infinite numbers
             if (json.equals("null"))
-                return type.getString(value);
+                return ofText(type.getString(value), count);
 
-            return json.startsWith("\"") ? json.substring(1, json.length() - 1) : json;
+            return new Bucket(json.startsWith("\"") ? json.substring(1, json.length() - 1) : json, json, count);
         }
+
+        String json()
+        {
+            return json == null ? quote(text) : json;
+        }
+    }
+
+    static String quote(String text)
+    {
+        return '"' + JsonUtils.quoteAsJsonString(text) + '"';
     }
 
     public static abstract class Raw

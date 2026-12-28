@@ -23,15 +23,21 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
+import static org.junit.Assert.assertNotNull;
 
 /**
  * Tests the guardrail for the number of column value filters per SELECT query, {@link Guardrails#queryFilters}.
@@ -227,6 +233,36 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
         QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
         ReadQuery readQuery = statement.getQuery(options, FBUtilities.nowInSeconds());
         statement.executeWithReadQuery(new QueryState(userClientState), options, readQuery, Dispatcher.RequestTime.forImmediateExecution());
+    }
+
+    /**
+     * The rows and their facets are two reads with the same filters, but there is a single warning.
+     */
+    @Test
+    public void testQueryFiltersWithFacetsOfRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, x text, z text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (k, x) VALUES (?, '1 2 3')", i);
+
+        String query = "SELECT k FROM %s WHERE x : '1 2 3'";
+        assertWarns(() -> execute(userClientState, query + " FACET BY z", ConsistencyLevel.ONE), 3);
+        assertWarns(() -> execute(userClientState, query + " FACET BY QUERIES (z = '1')", ConsistencyLevel.ONE), 4);
+        assertFails(() -> execute(userClientState, query + " FACET BY QUERIES (z = '1', z = '2')", ConsistencyLevel.ONE), 5);
+
+        // later pages don't have facets, so only the filters of their rows count
+        ResultMessage.Rows page = (ResultMessage.Rows) execute(userClientState, "SELECT k FROM %s WHERE x : '1'", pageOptions(null));
+        PagingState nextPage = page.result.metadata.getPagingState();
+        assertNotNull(nextPage);
+        assertWarns(() -> execute(userClientState, query + " FACET BY QUERIES (z = '1', z = '2')", pageOptions(nextPage)), 3);
+        assertValid(() -> execute(userClientState, "SELECT k FROM %s WHERE x : '1' FACET BY QUERIES (z = '1', z = '2')", pageOptions(nextPage)));
+        assertFails(() -> execute(userClientState, "SELECT k FROM %s WHERE x : '1 2 3 4 5' FACET BY QUERIES (z = '1', z = '2')", pageOptions(nextPage)), 5);
+    }
+
+    private static QueryOptions pageOptions(PagingState pagingState)
+    {
+        return QueryOptions.create(ConsistencyLevel.ONE, Collections.emptyList(), false, PageSize.inRows(1), pagingState, null, ProtocolVersion.CURRENT, KEYSPACE);
     }
 
     @Test

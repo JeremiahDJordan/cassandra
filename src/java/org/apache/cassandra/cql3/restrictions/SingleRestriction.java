@@ -143,7 +143,7 @@ public interface SingleRestriction extends Restriction
      * This is NOT for preventing illegal combinations of restrictions, e.g.
      * a=1 AND a=2; that is handled by mergeWith.  Instead, this is for the case
      * where we want two completely different semantics against the same column.
-     * Currently the only such case is BM25 with MATCH.
+     * Currently the only such cases are BM25 with MATCH and MATCH with an IN of matches.
      */
     default boolean shouldMerge(SingleRestriction other)
     {

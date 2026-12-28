@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -54,27 +55,36 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 
 /**
  * The facets of a SELECT. Their result has a row per bucket, with the name of the facet, the value of the bucket as
- * text and its number of rows.
+ * text and its number of rows, or is a JSON object with an array of the buckets of each facet.
  */
 public final class Facets
 {
+    /** The key of the facets in the custom payload of a response. */
+    public static final String PAYLOAD_KEY = "facets";
+
     private final TableMetadata table;
     private final List<Facet> facets;
     private final Set<ColumnMetadata> columns = new LinkedHashSet<>();
+    private final boolean isJson;
     private final ResultSet.ResultMetadata metadata;
 
-    private Facets(TableMetadata table, List<Facet> facets)
+    private Facets(TableMetadata table, List<Facet> facets, boolean isJson)
     {
         this.table = table;
         this.facets = facets;
+        this.isJson = isJson;
         for (Facet facet : facets)
             facet.addColumnsTo(columns);
-        this.metadata = new ResultSet.ResultMetadata(ImmutableList.of(resultColumn("facet", UTF8Type.instance),
-                                                                      resultColumn("value", UTF8Type.instance),
-                                                                      resultColumn("count", LongType.instance)));
+        this.metadata = new ResultSet.ResultMetadata(isJson ? ImmutableList.of(resultColumn(PAYLOAD_KEY, UTF8Type.instance))
+                                                            : ImmutableList.of(resultColumn("facet", UTF8Type.instance),
+                                                                               resultColumn("value", UTF8Type.instance),
+                                                                               resultColumn("count", LongType.instance)));
     }
 
-    public static Facets prepare(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints, List<Facet.Raw> facets)
+    /**
+     * @param isJson whether the result is a single text, the JSON object for the custom payload of a response
+     */
+    public static Facets prepare(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints, List<Facet.Raw> facets, boolean isJson)
     throws InvalidRequestException
     {
         List<Facet> prepared = new ArrayList<>(facets.size());
@@ -87,7 +97,7 @@ public final class Facets
             checkTrue(names.add(facet.name), "Several facets are named %s, name them with AS", facet.name);
             prepared.add(facet);
         }
-        return new Facets(table, prepared);
+        return new Facets(table, prepared, isJson);
     }
 
     private ColumnSpecification resultColumn(String name, AbstractType<?> type)
@@ -188,6 +198,12 @@ public final class Facets
         {
             size.checkAndTriggerWarning();
             ResultSet result = new ResultSet(metadata.copy());
+            if (isJson)
+            {
+                result.addRow(Collections.singletonList(ByteBufferUtil.bytes(toJson())));
+                return result;
+            }
+
             for (int i = 0; i < counters.length; i++)
             {
                 ByteBuffer name = ByteBufferUtil.bytes(facets.get(i).name);
@@ -201,6 +217,23 @@ public final class Facets
                 }
             }
             return result;
+        }
+
+        private String toJson()
+        {
+            StringBuilder json = new StringBuilder("{");
+            for (int i = 0; i < counters.length; i++)
+            {
+                json.append(i == 0 ? "" : ", ").append(Facet.quote(facets.get(i).name)).append(": [");
+                String separator = "";
+                for (Facet.Bucket bucket : counters[i].buckets())
+                {
+                    json.append(separator).append("{\"value\": ").append(bucket.json()).append(", \"count\": ").append(bucket.count).append('}');
+                    separator = ", ";
+                }
+                json.append(']');
+            }
+            return json.append('}').toString();
         }
     }
 }

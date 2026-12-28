@@ -19,14 +19,22 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.SimpleClient;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.assertEquals;
 
 /**
  * Tests that facets count each row once, with its newest values, whatever replicas have it.
@@ -40,7 +48,8 @@ public class FacetDistributedTest extends TestBaseImpl
     @BeforeClass
     public static void setUpCluster() throws Throwable
     {
-        cluster = Cluster.build(3).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start();
+        DatabaseDescriptor.clientInitialization();
+        cluster = Cluster.build(3).withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)).start();
     }
 
     @AfterClass
@@ -54,8 +63,8 @@ public class FacetDistributedTest extends TestBaseImpl
     {
         String keyspace = "facets_rf" + replicationFactor;
         cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + replicationFactor + '}');
-        cluster.schemaChange("CREATE TABLE " + keyspace + ".t (k int PRIMARY KEY, category text, brand text, price int, tags list<text>) WITH read_repair = 'NONE'");
-        for (String column : new String[]{ "category", "brand", "price" })
+        cluster.schemaChange("CREATE TABLE " + keyspace + ".t (k int PRIMARY KEY, category text, brand text, price int, tags list<text>, v vector<float, 2>) WITH read_repair = 'NONE'");
+        for (String column : new String[]{ "category", "brand", "price", "v" })
             cluster.schemaChange("CREATE CUSTOM INDEX ON " + keyspace + ".t(" + column + ") USING 'StorageAttachedIndex'");
         SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
         return keyspace;
@@ -64,7 +73,7 @@ public class FacetDistributedTest extends TestBaseImpl
     private static void insertRows(String keyspace)
     {
         for (int i = 0; i < 100; i++)
-            cluster.coordinator(1 + i % 3).execute("INSERT INTO " + keyspace + ".t (k, category, brand, price, tags) VALUES (?, ?, 'acme', ?, ['x', 'x'])",
+            cluster.coordinator(1 + i % 3).execute("INSERT INTO " + keyspace + ".t (k, category, brand, price, tags, v) VALUES (?, ?, 'acme', ?, ['x', 'x'], [1, 2])",
                                                    ConsistencyLevel.ALL, i, i < 90 ? "a" : "b", i);
     }
 
@@ -86,7 +95,7 @@ public class FacetDistributedTest extends TestBaseImpl
     }
 
     @Test
-    public void testReplicasWithDifferentRows()
+    public void testReplicasWithDifferentRows() throws Throwable
     {
         String keyspace = createTable(3);
         insertRows(keyspace);
@@ -105,5 +114,24 @@ public class FacetDistributedTest extends TestBaseImpl
                      row("tags", "x", 89L), row("tags", "y", 5L),
                      row("price", "< 50", 48L), row("price", ">= 50", 41L),
                      row("queries", "brand = 'beta'", 5L));
+
+        // the rows of an ANN ordering are read from one replica, with a warning, but their facets from all replicas
+        String facets = "{\"brand\": [{\"value\": \"acme\", \"count\": 83}, {\"value\": \"beta\", \"count\": 5}, {\"value\": null, \"count\": 1}]}";
+        for (int node = 1; node <= 3; node++)
+        {
+            try (SimpleClient client = SimpleClient.builder("127.0.0." + node, 9042).protocolVersion(ProtocolVersion.V5).build())
+            {
+                client.connect(false);
+                String query = "SELECT k FROM " + keyspace + ".t WHERE category = 'a'%s LIMIT 7 FACET BY brand";
+                ResultMessage<?> response = client.execute(String.format(query, ""), org.apache.cassandra.db.ConsistencyLevel.ALL);
+                assertEquals(7, ((ResultMessage.Rows) response).result.size());
+                assertEquals(facets, ByteBufferUtil.string(response.getCustomPayload().get("facets")));
+
+                response = client.execute(String.format(query, " ORDER BY v ANN OF [1, 0]"), org.apache.cassandra.db.ConsistencyLevel.ALL);
+                assertEquals(7, ((ResultMessage.Rows) response).result.size());
+                assertThat(response.getWarnings()).anyMatch(w -> w.contains("Downgrading the consistency level to ONE"));
+                assertEquals(facets, ByteBufferUtil.string(response.getCustomPayload().get("facets")));
+            }
+        }
     }
 }

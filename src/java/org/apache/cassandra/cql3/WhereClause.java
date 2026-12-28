@@ -59,6 +59,14 @@ public final class WhereClause
     }
 
     /**
+     * @return a new WhereClause that selects the rows of this one that also satisfy the relation
+     */
+    public WhereClause and(Relation relation)
+    {
+        return new WhereClause(new AndElement(Lists.newArrayList(rootElement, new RelationElement(relation))));
+    }
+
+    /**
      * Renames identifiers in all relations
      *
      * @param from the old identifier
