@@ -64,6 +64,41 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
+PAGING SAI ORDER BY QUERIES
+===========================
+
+After all nodes run this release and use messaging version DS 23 in the 5.0 family, set
+-Dcassandra.sai.enable_deep_paging=true on all coordinators to page an SAI ORDER BY column
+or NORMALIZED(column) ASC or DESC past 1,000 rows. The default is false. Use native
+protocol v4 or later and a fetch size in rows. LIMIT is optional and applies to the whole
+result. Each page returns at most the fetch size or the configured top-K limit, whichever
+is smaller, and the page size guardrail applies to it. A query is paged if it has no
+LIMIT, or one above that size.
+
+Paged reads return equal values in token, partition key and clustering order in both
+directions; other reads return them in any order. Each page reads current data after the
+last value and primary key. Changing a row's sort value between pages can make it appear
+twice or move it behind the cursor and omit it. A query that filters on other columns can
+collect and sort all the matching keys for every page, up to
+cassandra.sai.max_filter_then_sort_keys when it reads the whole ring, as an unpaged one does.
+Paged reads leave out rows whose numeric sort value is empty, which the index doesn't hold.
+The index orders float and double NaN values other than the canonical one, and boolean values
+stored as a byte other than 0 or 1, by their bytes, as before. The coordinator treats all NaN
+values, and all nonzero booleans, as equal, so paging a column with such values can repeat or
+omit rows.
+
+Paging with a masked sort column or primary key requires UNMASK. Without it, with native
+protocol v3, with NULLS FIRST or NULLS LAST, or while a node that the query may contact
+runs an earlier release, a query with LIMIT 1000 or less returns all its rows in one page
+as before, and one that needs paging is refused. Unpaged reads, byte paging, reads limited
+by the page_weight_fail_threshold guardrail, DISTINCT, PER PARTITION LIMIT, ANN OF and
+BM25 OF keep the top-K limit. OFFSET remains unsupported.
+
+A query ordered by an SAI column that comes with a paging state is refused if it can't be
+paged, also with cassandra.sai.enable_deep_paging=false, where earlier releases ignored the
+paging state and returned the first rows again. Clients in the middle of a paged result when
+the property is turned off get this error for their next page and must run the query again.
+
 SCHEMA TABLES IN STORAGE COMPATIBILITY MODE CASSANDRA_4
 =======================================================
 

@@ -56,6 +56,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -1449,6 +1450,15 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException
         {
             return StorageProxy.read(this, consistency, state, requestTime);
+        }
+
+        @Override
+        public PartitionIterator executeInternal(ReadExecutionController controller)
+        {
+            if (rowFilter().orderingCursor == null)
+                return super.executeInternal(controller);
+
+            return postReconciliationProcessing(UnfilteredPartitionIterators.filter(executeLocally(controller), nowInSec()));
         }
 
         public PartitionIterator postReconciliationProcessing(PartitionIterator result)

@@ -162,7 +162,7 @@ public final class TrieReadEligibility
         Orderer orderer = ((StorageAttachedIndexQueryPlan) indexQueryPlan).orderer();
         if (orderer != null && orderer.includesNulls())
             return false;
-        if (command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
+        if (command.rowFilter().orderingCursor != null || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
             return false;
         int orderings = 0;
         for (RowFilter.Expression expression : command.rowFilter().expressions())

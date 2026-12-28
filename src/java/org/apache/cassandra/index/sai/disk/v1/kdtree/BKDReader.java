@@ -104,6 +104,12 @@ public class BKDReader extends TraversingBKDReader implements Closeable
         return new IteratorState(rowID -> rowID, direction, query);
     }
 
+    /** Iterates the points accepted by the query, in increasing order, from the given term and row if there is a term. */
+    public IteratorState forwardIterator(@Nullable IntersectVisitor query, @Nullable byte[] term, int row) throws IOException
+    {
+        return new IteratorState(rowID -> rowID, Direction.FORWARD, query, term, row);
+    }
+
     @VisibleForTesting
     public IteratorState iteratorState() throws IOException
     {
@@ -130,6 +136,11 @@ public class BKDReader extends TraversingBKDReader implements Closeable
 
         public IteratorState(DocMapper docMapper, Direction direction, BKDReader.IntersectVisitor query) throws IOException
         {
+            this(docMapper, direction, query, null, 0);
+        }
+
+        private IteratorState(DocMapper docMapper, Direction direction, IntersectVisitor query, byte[] term, int row) throws IOException
+        {
             this.docMapper = docMapper;
             this.direction = direction;
             this.query = query;
@@ -139,10 +150,26 @@ public class BKDReader extends TraversingBKDReader implements Closeable
             final long firstLeafFilePointer = getMinLeafBlockFP();
             bkdInput = IndexFileUtils.instance().openInput(kdtreeFile);
             bkdPostingsInput = IndexFileUtils.instance().openInput(postingsFile);
-            bkdInput.seek(firstLeafFilePointer);
+            try
+            {
+                bkdInput.seek(firstLeafFilePointer);
+                leafCursor = new LeafCursor(direction, query, this, term, row);
+                leafPointCount = readLeaf(leafCursor.getFilePointer(), leafCursor.getNodeId(), bkdInput, packedValues, bkdPostingsInput, postings, tempPostings);
+                while (term != null && leafPointIndex + 1 < leafPointCount && isBefore(leafPointIndex + 1, term, row))
+                    leafPointIndex++;
+            }
+            catch (Throwable t)
+            {
+                close();
+                throw t;
+            }
+        }
 
-            leafCursor = new LeafCursor(direction, query);
-            leafPointCount = readLeaf(leafCursor.getFilePointer(), leafCursor.getNodeId(), bkdInput, packedValues, bkdPostingsInput, postings, tempPostings);
+        private boolean isBefore(int pointer, byte[] term, int row)
+        {
+            int offset = pointer * packedBytesLength;
+            int cmp = Arrays.compareUnsigned(packedValues, offset, offset + packedBytesLength, term, 0, packedBytesLength);
+            return cmp < 0 || cmp == 0 && postings[pointer] < row;
         }
 
         @Override
@@ -825,7 +852,8 @@ public class BKDReader extends TraversingBKDReader implements Closeable
          * @param query restricts the leaves to the ones that might contain the data that match the query,
          *              null query means the range is not restricted
          */
-        LeafCursor(Direction direction, @Nullable IntersectVisitor query)
+        LeafCursor(Direction direction, @Nullable IntersectVisitor query, IteratorState reader,
+                   @Nullable byte[] term, int row) throws IOException
         {
             this.query = query;
             this.direction = direction;
@@ -833,10 +861,39 @@ public class BKDReader extends TraversingBKDReader implements Closeable
             completedLevels = new BitSet(64); // physically impossible to have a tree bigger than 2^64 nodes
             tree = new PackedIndexTree();  // this positions the tree at node id 1 and level 1 (not 0)
 
-            if (direction == Direction.FORWARD)
+            if (term != null && row > 0)
+                seek(reader, term, row);
+            else if (direction == Direction.FORWARD)
                 pushToMinLeaf(query);
             else
                 pushToMaxLeaf(query);
+        }
+
+        // The split is the first value of the right subtree. Only a split on the cursor value
+        // needs a leaf read to tell which side contains the cursor row.
+        private void seek(IteratorState reader, byte[] term, int row) throws IOException
+        {
+            assert direction == Direction.FORWARD;
+            while (!tree.isLeafNode())
+            {
+                int cmp = Arrays.compareUnsigned(term, tree.getSplitDimValue().bytes);
+                if (cmp == 0)
+                {
+                    int level = tree.level;
+                    tree.pushRight();
+                    while (!tree.isLeafNode())
+                        tree.pushLeft();
+                    readLeaf(tree.getLeafBlockFP(), tree.nodeID, reader.bkdInput, reader.packedValues,
+                             reader.bkdPostingsInput, reader.postings, reader.tempPostings);
+                    cmp = Integer.compare(row, reader.postings[0]);
+                    while (tree.level > level)
+                        tree.pop();
+                }
+                if (cmp >= 0)
+                    pushRight();
+                else
+                    pushLeft();
+            }
         }
 
         /**

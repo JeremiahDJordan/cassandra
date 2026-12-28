@@ -84,6 +84,11 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         }
     }
 
+    public ByteComparable term()
+    {
+        return byteComparable;
+    }
+
     @Override
     public int compareTo(PrimaryKey o)
     {

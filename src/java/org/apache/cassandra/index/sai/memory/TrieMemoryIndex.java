@@ -448,10 +448,15 @@ public class TrieMemoryIndex extends MemoryIndex
             return CloseableIterator.emptyIterator();
 
         Trie<PrimaryKeys> subtrie = getSubtrie(filter);
+        if (orderer.resumeValue != null)
+        {
+            ByteComparable start = asByteComparable(orderer.resumeValue);
+            subtrie = orderer.isAscending() ? subtrie.slice(start, true, null, true) : subtrie.slice(null, true, start, true);
+        }
         var iter = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
         if (filter != null && filter.getOp() == Expression.Op.AUTOMATON)
             iter = acceptedEntries(iter, filter.getAutomaton());
-        return new AllTermsIterator(iter);
+        return new AllTermsIterator(iter, orderer);
     }
 
     /**
@@ -1328,12 +1333,14 @@ public class TrieMemoryIndex extends MemoryIndex
     private class AllTermsIterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator;
+        private final Orderer orderer;
         private Iterator<PrimaryKey> primaryKeysIterator = CloseableIterator.emptyIterator();
         private ByteComparable.Preencoded byteComparableTerm = null;
 
-        public AllTermsIterator(Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator)
+        public AllTermsIterator(Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator, Orderer orderer)
         {
             this.iterator = iterator;
+            this.orderer = orderer;
         }
 
         @Override
@@ -1346,7 +1353,10 @@ public class TrieMemoryIndex extends MemoryIndex
             while (iterator.hasNext())
             {
                 var entry = iterator.next();
-                primaryKeysIterator = entry.getValue().keys().iterator();
+                NavigableSet<PrimaryKey> keys = entry.getValue().keys();
+                if (orderer.isResumeTerm(entry.getKey()))
+                    keys = keys.tailSet(orderer.resumeKey, false);
+                primaryKeysIterator = keys.iterator();
                 if (!primaryKeysIterator.hasNext())
                     continue;
                 byteComparableTerm = entry.getKey();
