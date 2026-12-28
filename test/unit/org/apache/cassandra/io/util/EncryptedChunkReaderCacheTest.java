@@ -242,6 +242,22 @@ public class EncryptedChunkReaderCacheTest
         return (CorruptBlockException) e.getCause();
     }
 
+    @Test
+    public void testPrefetchedChunks() throws IOException
+    {
+        try (FileHandle fh = handleBuilder(ChunkCache.instance).complete();
+             RandomAccessReader reader = fh.createReader();
+             Prefetches prefetches = new Prefetches(new PrefetchPool(Runnable::run, 1, Long.MAX_VALUE), 1, Long.MAX_VALUE))
+        {
+            prefetches.ask(fh, 0, Long.MAX_VALUE);
+            prefetches.start();
+            for (int chunk = 0; chunk < CHUNKS_TO_WRITE; chunk++)
+                assertTrue(fh.rebuffererFactory().isLoaded((long) chunk * CHUNK_SIZE));
+            for (int i = 0; i < writtenValues.length; i++)
+                assertEquals(writtenValues[i], reader.readByte());
+        }
+    }
+
     /**
      * Encrypted data read with the wrong key passes the checksum (which covers the ciphertext) but fails decryption:
      * the decryption IOException must surface as a CorruptSSTableException caused by a CorruptBlockException, and the

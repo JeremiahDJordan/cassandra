@@ -44,6 +44,11 @@ import com.sun.jna.Pointer;
 @Shared
 public class NativeLibraryLinux implements NativeLibraryWrapper
 {
+    private static final int RUSAGE_THREAD = 1;
+    /** The longs of the struct rusage on 64-bit systems, and which of them has the voluntary context switches. */
+    private static final int RUSAGE_LONGS = 18;
+    private static final int RUSAGE_VOLUNTARY_SWITCHES = 16;
+
     private static boolean available;
 
     private static final Logger logger = LoggerFactory.getLogger(NativeLibraryLinux.class);
@@ -79,6 +84,7 @@ public class NativeLibraryLinux implements NativeLibraryWrapper
     private static native int close(int fd);
     private static native Pointer strerror(int errnum);
     private static native long getpid();
+    private static native int getrusage(int who, long[] usage);
 
     private void throwNativeError() throws NativeError
     {
@@ -159,6 +165,17 @@ public class NativeLibraryLinux implements NativeLibraryWrapper
         if (r < 0)
             throwNativeError();
         return r;
+    }
+
+    @Override
+    public long callGetVoluntarySwitches() throws NativeError
+    {
+        if (Native.LONG_SIZE != Long.BYTES)
+            throw new UnsatisfiedLinkError();
+        long[] usage = new long[RUSAGE_LONGS];
+        if (0 != getrusage(RUSAGE_THREAD, usage))
+            throwNativeError();
+        return usage[RUSAGE_VOLUNTARY_SWITCHES];
     }
 
     @Override

@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.io.util;
 
+import javax.annotation.Nullable;
+
 /**
  * Interface for the classes that can be used to instantiate rebufferers over a given file.
  *
@@ -37,4 +39,56 @@ public interface RebuffererFactory extends ReaderFileProxy
     int chunkSize();
 
     void invalidateIfCached(long position);
+
+    /**
+     * @return whether the chunk at the position can be read without waiting for its load, as far as this factory knows.
+     * It doesn't count as a use of the chunk.
+     */
+    default boolean isLoaded(long position)
+    {
+        return true;
+    }
+
+    /**
+     * @return the position of the first chunk of a part of the file that is neither in memory nor being loaded, or the
+     * end of the part if there is none. A factory without chunks in memory has none.
+     */
+    default long firstMissingChunk(long from, long to)
+    {
+        return to;
+    }
+
+    /**
+     * Loads chunks into memory that a reader will need soon, with one read, except for those that are there. What lies
+     * between them is read, but not kept.
+     *
+     * @param positions of the chunks in order, all between two multiples of {@link #prefetchSize}
+     */
+    default void prefetch(long[] positions)
+    {
+    }
+
+    /**
+     * Lets the system read a part of a mapped file that a reader will need soon.
+     */
+    default void willNeed(long from, long to)
+    {
+    }
+
+    /**
+     * @return what compares the pages of the file, null if nothing does
+     */
+    @Nullable
+    default PageCheck pageCheck()
+    {
+        return null;
+    }
+
+    /**
+     * @return how much can be loaded with one read, the size of a chunk or a larger power of 2
+     */
+    default int prefetchSize()
+    {
+        return chunkSize();
+    }
 }
