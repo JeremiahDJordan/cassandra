@@ -102,6 +102,7 @@ Behaviour that differs from HCD 1.2:
 
 New features
 ------------
+    - SELECT accepts bind markers for rerank_k (int) and use_pruning (boolean) in WITH ann_options.
     - Storage-attached indexes (SAI) on string columns support LIKE restrictions with the '%' and '_' wildcards
       and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. Indexes with an analyzer ('index_analyzer',
       'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions. No index

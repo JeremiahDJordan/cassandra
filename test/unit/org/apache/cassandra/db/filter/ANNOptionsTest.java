@@ -16,6 +16,7 @@
 package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -24,13 +25,18 @@ import javax.annotation.Nullable;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.driver.core.BoundStatement;
+import com.datastax.driver.core.DataType;
+import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
@@ -49,6 +55,8 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.assertj.core.api.Assertions;
 import org.quicktheories.QuickTheory;
@@ -179,6 +187,88 @@ public class ANNOptionsTest extends CQLTester
                                   "SELECT * FROM %s WHERE n = 0 ALLOW FILTERING WITH ann_options = {'rerank_k': 10}");
     }
 
+    @Test
+    public void testBindMarkers()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v) USING '%s'", ANNIndex.class.getName()));
+
+        String query = formatQuery("SELECT * FROM %s ORDER BY v ANN OF [1, 1] LIMIT ? WITH ann_options = {'rerank_k': ?, 'use_pruning': ?}");
+        PreparedStatement prepared = sessionNet().prepare(query);
+        Assertions.assertThat(prepared.getVariables().getName(1)).isEqualTo("[rerank_k]");
+        Assertions.assertThat(prepared.getVariables().getType(1)).isEqualTo(DataType.cint());
+        Assertions.assertThat(prepared.getVariables().getName(2)).isEqualTo("[use_pruning]");
+        Assertions.assertThat(prepared.getVariables().getType(2)).isEqualTo(DataType.cboolean());
+
+        executeNet(prepared.bind(10, 20, true));
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(20, true));
+        executeNet(prepared.bind(5, 5, false));
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(5, false));
+
+        Assertions.assertThatThrownBy(() -> executeNet(prepared.bind(10, 5, true)))
+                  .isInstanceOf(InvalidQueryException.class)
+                  .hasMessageContaining("Invalid rerank_k value 5 greater than 0 and less than limit 10");
+        Assertions.assertThatThrownBy(() -> executeNet(prepared.bind(10, 5000, false)))
+                  .isInstanceOf(InvalidQueryException.class)
+                  .hasMessageContaining("ANN options specifies rerank_k=5000, this exceeds the failure threshold of 4000.");
+        Assertions.assertThatThrownBy(() -> executeNet(prepared.bind(10, null, true)))
+                  .isInstanceOf(InvalidQueryException.class).hasMessageContaining("Invalid null value of rerank_k");
+        Assertions.assertThatThrownBy(() -> executeNet(prepared.bind(10, 20, null)))
+                  .isInstanceOf(InvalidQueryException.class).hasMessageContaining("Invalid null value of use_pruning");
+
+        BoundStatement bound = prepared.bind(10, 5, false);
+        bound.unset("[rerank_k]");
+        executeNet(bound);
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(null, false));
+        bound.unset("[use_pruning]");
+        executeNet(bound);
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isSameAs(ANNOptions.NONE);
+    }
+
+    @Test
+    public void testMixedANNOptions()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v) USING '%s'", ANNIndex.class.getName()));
+
+        String query = "SELECT * FROM %s ORDER BY v ANN OF ? LIMIT ? WITH ann_options = ";
+        execute(query + "{'use_pruning': 'true', 'rerank_k': ?}", vectorOf(1, 1), 10, 15);
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(15, true));
+
+        String named = formatQuery("SELECT * FROM %s ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = ");
+        PreparedStatement prepared = sessionNet().prepare(named + "{'use_pruning': :prune, 'rerank_k': :k}");
+        executeNet(prepared.bind().setInt("k", 30).setBool("prune", false));
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(30, false));
+
+        prepared = sessionNet().prepare(named + "{'rerank_k': '20', 'use_pruning': :prune}");
+        executeNet(prepared.bind().setBool("prune", true));
+        Assertions.assertThat(ANNIndex.lastQueryAnnOptions).isEqualTo(ANNOptions.create(20, true));
+    }
+
+    @Test
+    public void testInvalidBindMarkers()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        createIndex(String.format("CREATE CUSTOM INDEX ON %%s(v) USING '%s'", ANNIndex.class.getName()));
+
+        String query = "SELECT * FROM %s ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ";
+        assertInvalidThrowMessage("Expected 4 or 0 byte int", InvalidRequestException.class,
+                                  query + "ann_options = {'rerank_k': ?}", true);
+        assertInvalidThrowMessage("Expected 1 or 0 byte value", InvalidRequestException.class,
+                                  query + "ann_options = {'use_pruning': ?}", 10);
+        assertInvalidThrowMessage("Unknown ANN option: unknown", InvalidRequestException.class,
+                                  query + "ann_options = {'unknown': ?}", 10);
+        assertInvalidThrowMessage("Multiple definition for property rerank_k", SyntaxException.class,
+                                  query + "ann_options = {'rerank_k': ?, 'rerank_k': 20}", 10);
+        assertInvalidThrowMessage("Invalid property value", SyntaxException.class,
+                                  query + "ann_options = {'rerank_k': ?} AND optimizer_options = {'hybrid_sort_order': ?}", 10, "auto");
+
+        for (String ddl : new String[]{ "CREATE TABLE " + KEYSPACE + ".t (k int PRIMARY KEY) WITH compaction = {'class': ?}",
+                                        "CREATE CUSTOM INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'similarity_function': ?}",
+                                        "CREATE ROLE r WITH OPTIONS = {'a': ?}" })
+            assertInvalidThrowMessage("bind variables are not supported in DDL queries", SyntaxException.class, ddl);
+    }
+
     /**
      * Test that ANN options are considered when generating the CQL string representation of a {@link ReadCommand}.
      */
@@ -207,6 +297,11 @@ public class ANNOptionsTest extends CQLTester
         formattedQuery = formatQuery("SELECT * FROM %%s ORDER BY v ANN OF [1, 1] LIMIT 1 WITH ann_options = {'rerank_k': 2, 'use_pruning': false}");
         command = parseReadCommand(formattedQuery);
         Assertions.assertThat(command.toCQLString(Redaction.NONE)).contains("WITH ann_options = {'rerank_k': 2, 'use_pruning': false}");
+
+        SelectStatement select = (SelectStatement) parseStatement("SELECT * FROM %s ORDER BY v ANN OF [1, 1] LIMIT ? WITH ann_options = {'rerank_k': ?}");
+        QueryOptions options = QueryOptions.forInternalCalls(List.of(ByteBufferUtil.bytes(10), ByteBufferUtil.bytes(20)));
+        command = (ReadCommand) select.getQuery(options, FBUtilities.nowInSeconds());
+        Assertions.assertThat(command.toCQLString(Redaction.REDACT)).contains("LIMIT 10", "WITH ann_options = {'rerank_k': 20}");
     }
 
     /**
