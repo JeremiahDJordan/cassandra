@@ -139,6 +139,15 @@ public class Operation
                 continue;
             }
 
+            if (e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX)
+            {
+                // The row filter has already normalized the fuzzy term. Never tokenize the pattern or its edit limit.
+                ByteBuffer pattern = e.analyzer() == null ? e.getIndexValue() : e.analyzer().queriedTokens().get(0);
+                perColumn.add(new Expression(indexContext).add(e.operator(), pattern));
+                columnIsMultiExpression.put(e.column(), Boolean.TRUE);
+                continue;
+            }
+
             AbstractAnalyzer.AnalyzerFactory analyzerFactory = indexContext.getQueryAnalyzerFactory();
             AbstractAnalyzer analyzer = analyzerFactory.create();
             try
@@ -370,6 +379,8 @@ public class Operation
             case CONTAINS_KEY_LTE:
             case CONTAINS_KEY_GT:
             case CONTAINS_KEY_GTE:
+            case REGEX:
+            case FUZZY:
                 return 5;
 
             case GTE:

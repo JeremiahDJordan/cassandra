@@ -42,6 +42,7 @@ import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Relation;
+import org.apache.cassandra.cql3.SingleColumnRelation;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
@@ -489,6 +490,17 @@ public class StatementRestrictions
                         && (forView || !type.isSelect() || restriction.getFirstColumn().isPrimaryKeyColumn()))
                         throw invalidRequest("Unsupported restriction: %s", relation);
 
+                    if (relation instanceof SingleColumnRelation && ((SingleColumnRelation) relation).isBetweenStart()
+                        && !restriction.getFirstColumn().isPrimaryKeyColumn()
+                        && indexRegistry != null && !restriction.hasSupportingIndex(indexRegistry, indexHints))
+                    {
+                        for (Index index : indexRegistry.listIndexes())
+                        {
+                            if (index.isAnalyzed() && index.dependsOn(restriction.getFirstColumn()))
+                                throw invalidRequest("BETWEEN is not supported on analyzed column %s", restriction.getFirstColumn());
+                        }
+                    }
+
                     // A LIKE restriction that no index supports is filtered on string columns of a SELECT without an
                     // index with an analyzer, which requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks
                     // that the replicas support it.
@@ -499,6 +511,9 @@ public class StatementRestrictions
                             || (!restriction.hasSupportingIndex(indexRegistry, indexHints)
                                 && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn(), indexRegistry))))
                     {
+                        if (relation.operator() == Operator.REGEX || relation.operator() == Operator.FUZZY)
+                            throw invalidRequest("%s is not supported on column %s", relation.operator(), restriction.getFirstColumn());
+
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
                             throw invalidRequest(RESTRICTION_REQUIRES_INDEX_MESSAGE, relation.operator(), relation.toString());

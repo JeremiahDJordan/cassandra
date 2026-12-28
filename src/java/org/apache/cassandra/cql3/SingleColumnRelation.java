@@ -25,6 +25,9 @@ import java.util.Objects;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -56,22 +59,29 @@ public final class SingleColumnRelation extends Relation
     private final Term.Raw mapKey;
     private final Term.Raw value;
     private final List<Term.Raw> inValues;
-    /** The escape character of a LIKE pattern ({@code LIKE <value> ESCAPE <escape>}), {@code null} if none. */
-    private final Term.Raw escape;
+    /** Optional LIKE escape character or FUZZY edit limit. */
+    private final Term.Raw modifier;
+    /**
+     * Whether this is the lower bound of a BETWEEN. Not part of the equality, as the text of a view's WHERE clause
+     * has the two bounds as {@code >=} and {@code <=}.
+     */
+    private final boolean betweenStart;
 
     private SingleColumnRelation(ColumnIdentifier entity, Term.Raw mapKey, Operator type, Term.Raw value, List<Term.Raw> inValues)
     {
-        this(entity, mapKey, type, value, inValues, null);
+        this(entity, mapKey, type, value, inValues, null, false);
     }
 
-    private SingleColumnRelation(ColumnIdentifier entity, Term.Raw mapKey, Operator type, Term.Raw value, List<Term.Raw> inValues, Term.Raw escape)
+    private SingleColumnRelation(ColumnIdentifier entity, Term.Raw mapKey, Operator type, Term.Raw value,
+                                 List<Term.Raw> inValues, Term.Raw modifier, boolean betweenStart)
     {
         this.entity = entity;
         this.mapKey = mapKey;
         this.relationType = type;
         this.value = value;
         this.inValues = inValues;
-        this.escape = escape;
+        this.modifier = modifier;
+        this.betweenStart = betweenStart;
 
         if (type.isNullPredicate())
             assert value == Constants.NULL_LITERAL;
@@ -126,12 +136,27 @@ public final class SingleColumnRelation extends Relation
      */
     public static SingleColumnRelation createLikeRelation(ColumnIdentifier entity, Term.Raw pattern, Term.Raw escape)
     {
-        return new SingleColumnRelation(entity, null, Operator.LIKE, pattern, null, escape);
+        return new SingleColumnRelation(entity, null, Operator.LIKE, pattern, null, escape, false);
+    }
+
+    public static SingleColumnRelation createFuzzyRelation(ColumnIdentifier entity, Term.Raw term, Term.Raw edits)
+    {
+        return new SingleColumnRelation(entity, null, Operator.FUZZY, term, null, edits, false);
+    }
+
+    public static SingleColumnRelation createBetweenStart(ColumnIdentifier entity, Term.Raw low)
+    {
+        return new SingleColumnRelation(entity, null, Operator.GTE, low, null, null, true);
+    }
+
+    public boolean isBetweenStart()
+    {
+        return betweenStart;
     }
 
     public static SingleColumnRelation createTokenLikeRelation(ColumnIdentifier entity, Term.Raw pattern, Term.Raw escape)
     {
-        return new SingleColumnRelation(entity, null, Operator.TOKEN_LIKE, pattern, null, escape);
+        return new SingleColumnRelation(entity, null, Operator.TOKEN_LIKE, pattern, null, escape, false);
     }
 
     /**
@@ -144,7 +169,7 @@ public final class SingleColumnRelation extends Relation
      */
     public static SingleColumnRelation createContainsLikeRelation(ColumnIdentifier entity, boolean isKey, Term.Raw pattern, Term.Raw escape)
     {
-        return new SingleColumnRelation(entity, null, Operator.containsElement(isKey, Operator.LIKE), pattern, null, escape);
+        return new SingleColumnRelation(entity, null, Operator.containsElement(isKey, Operator.LIKE), pattern, null, escape, false);
     }
 
     public static SingleColumnRelation createNotInRelation(ColumnIdentifier entity, List<Term.Raw> inValues)
@@ -189,7 +214,7 @@ public final class SingleColumnRelation extends Relation
     public Relation renameIdentifier(ColumnIdentifier from, ColumnIdentifier to)
     {
         return entity.equals(from)
-               ? new SingleColumnRelation(to, mapKey, operator(), value, inValues, escape)
+               ? new SingleColumnRelation(to, mapKey, operator(), value, inValues, modifier, betweenStart)
                : this;
     }
 
@@ -209,8 +234,9 @@ public final class SingleColumnRelation extends Relation
         if (relationType == Operator.NOT_ANALYZER_MATCHES)
             return String.format("NOT (%s : %s)", entityAsString, value);
 
-        if (escape != null)
-            return String.format("%s %s %s ESCAPE %s", entityAsString, relationType, value, escape);
+        if (modifier != null)
+            return String.format(relationType == Operator.FUZZY ? "%s %s %s~%s" : "%s %s %s ESCAPE %s",
+                                 entityAsString, relationType, value, modifier);
 
         return String.format("%s %s %s", entityAsString, relationType, value);
     }
@@ -218,7 +244,7 @@ public final class SingleColumnRelation extends Relation
     @Override
     public int hashCode()
     {
-        return Objects.hash(relationType, entity, mapKey, value, inValues, escape);
+        return Objects.hash(relationType, entity, mapKey, value, inValues, modifier);
     }
 
     @Override
@@ -236,7 +262,7 @@ public final class SingleColumnRelation extends Relation
             && Objects.equals(mapKey, scr.mapKey)
             && Objects.equals(value, scr.value)
             && Objects.equals(inValues, scr.inValues)
-            && Objects.equals(escape, scr.escape);
+            && Objects.equals(modifier, scr.modifier);
     }
 
     @Override
@@ -367,6 +393,10 @@ public final class SingleColumnRelation extends Relation
     {
         ColumnMetadata columnDef = table.getExistingColumn(entity);
 
+        if (betweenStart)
+            checkFalse(columnDef.type.unwrap() instanceof BytesType || columnDef.type.unwrap().isCollection(),
+                       "BETWEEN is not supported on %s columns", columnDef.type.asCQL3Type());
+
         if (columnDef.type.referencesDuration())
         {
             checkFalse(columnDef.type.isCollection(), "Slice restrictions are not supported on collections containing durations");
@@ -415,7 +445,7 @@ public final class SingleColumnRelation extends Relation
                    "Slice restrictions are not supported on collections containing durations");
 
         Term term = toTerm(receivers, value, table.keyspace, boundNames);
-        return SingleColumnRestriction.ContainsRestriction.element(columnDef, relationType, term, toEscapeTerm(columnDef, table, boundNames));
+        return SingleColumnRestriction.ContainsRestriction.element(columnDef, relationType, term, toModifierTerm(columnDef, table, boundNames));
     }
 
     @Override
@@ -435,16 +465,24 @@ public final class SingleColumnRelation extends Relation
             throw invalidRequest("%s can't be used with collections.", operator());
 
         ColumnMetadata columnDef = table.getExistingColumn(entity);
+        if (operator == Operator.REGEX || operator == Operator.FUZZY)
+            checkTrue(columnDef.type.unwrap() instanceof StringType, "%s requires a text or ascii column", operator);
+
         Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
-        return new SingleColumnRestriction.LikeRestriction(columnDef, operator, term, toEscapeTerm(columnDef, table, boundNames));
+        return new SingleColumnRestriction.LikeRestriction(columnDef, operator, term, toModifierTerm(columnDef, table, boundNames));
     }
 
-    private Term toEscapeTerm(ColumnMetadata columnDef, TableMetadata table, VariableSpecifications boundNames)
+    private Term toModifierTerm(ColumnMetadata columnDef, TableMetadata table, VariableSpecifications boundNames)
     {
-        return escape == null
-               ? null
-               : toTerm(Collections.singletonList(SingleColumnRestriction.LikeRestriction.escapeReceiver(columnDef)),
-                        escape, table.keyspace, boundNames);
+        if (modifier == null)
+            return null;
+
+        ColumnSpecification receiver = relationType == Operator.FUZZY
+                                       ? new ColumnSpecification(columnDef.ksName, columnDef.cfName,
+                                                                 new ColumnIdentifier("max_edits(" + columnDef.name + ')', true),
+                                                                 Int32Type.instance)
+                                       : SingleColumnRestriction.LikeRestriction.escapeReceiver(columnDef);
+        return toTerm(Collections.singletonList(receiver), modifier, table.keyspace, boundNames);
     }
 
     @Override

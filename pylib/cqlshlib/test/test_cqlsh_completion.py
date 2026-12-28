@@ -379,7 +379,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonel",
                             immediate='ykey ')
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey ",
-                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '['])
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 ",
                             choices=['AND', 'IF', ';'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 AND ",
@@ -462,7 +462,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             choices=['a', 'b', 'TOKEN('])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE a ',
-                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>'])
+                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>', 'BETWEEN'])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE TOKEN(',
                             immediate='a ')
@@ -1079,6 +1079,12 @@ class TestCqlshCompletion(CqlshCompletionCase):
     def test_complete_in_tracing(self):
         self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON', 'FULL', 'COMPACT'])
 
+    def test_complete_in_select_patterns(self):
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey ',
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN', 'REGEX', 'RLIKE', 'FUZZY'])
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey BETWEEN 1 ', immediate='AND ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol FUZZY 'abc'~1 LI", immediate='MIT ')
+
     def test_complete_in_select_limit_clause(self):
         self.trycompletions('SELECT * FROM system.peers LI', immediate='MIT ')
         self.trycompletions('SELECT * FROM system.peers LIMIT ', choices=['<wholenumber>'])
@@ -1125,11 +1131,11 @@ class TestCqlshUserNameCompletion(BaseTestCase):
         # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
         # aren't plain identifiers or are keywords complete as string literals
         cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true', 'normalized',
-                                    'last'])
+                                    'last', 'fuzzy'])
         for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
             self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
                                   keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
-                                              "'true'", "'normalized'", "'last'"])
+                                              "'true'", "'normalized'", "'last'", "'fuzzy'"])
             # a single completion comes with what follows it, a space or the closing ;
             for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
                 completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)

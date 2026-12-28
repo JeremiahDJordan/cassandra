@@ -1832,6 +1832,9 @@ public class StorageAttachedIndex implements Index
         if (operator.isNormalized())
             return analyzerOf(analyze(indexContext.getAnalyzerFactory(), queriedValue));
 
+        if (operator == Operator.FUZZY)
+            return analyzerOf(Collections.singletonList(normalizeFuzzyTerm(queriedValue)));
+
         if (operator.isAnalyzerMatch() && PhraseQuery.isPhrase(indexContext, queriedValue))
             return Optional.of(new PhraseQuery(indexContext, queriedValue));
 
@@ -1857,6 +1860,25 @@ public class StorageAttachedIndex implements Index
                 return queriedTokens;
             }
         });
+    }
+
+    private ByteBuffer normalizeFuzzyTerm(ByteBuffer value)
+    {
+        AbstractAnalyzer analyzer = indexContext.getQueryAnalyzerFactory().create();
+        ByteBuffer term = null;
+        try
+        {
+            analyzer.reset(LikePatterns.fuzzyTerm(value));
+            if (analyzer.hasNext())
+                term = analyzer.nextNormalized();
+            if (term == null || analyzer.hasNext())
+                throw new InvalidRequestException("FUZZY requires a single analyzed term");
+        }
+        finally
+        {
+            analyzer.end();
+        }
+        return LikePatterns.fuzzyValue(term, LikePatterns.maxEdits(value), indexContext.getColumnName());
     }
 
     private static List<ByteBuffer> analyze(AbstractAnalyzer.AnalyzerFactory factory, ByteBuffer value)

@@ -2470,7 +2470,7 @@ public class RowFilter
                        : null;
             }
 
-            if (operator == Operator.TOKEN_LIKE || operator.isContainsElement())
+            if (operator == Operator.TOKEN_LIKE || operator == Operator.REGEX || operator == Operator.FUZZY || operator.isContainsElement())
                 return String.format("The %s operator", operator);
 
             switch (operator)
@@ -2610,7 +2610,7 @@ public class RowFilter
             }
             catch (InvalidPatternException e)
             {
-                // a LIKE pattern that can't be compiled; the operator evaluating it doesn't know the column
+                // a pattern that can't be compiled; the operator evaluating it doesn't know the column
                 throw e.withColumn(column.name);
             }
         }
@@ -3038,6 +3038,8 @@ public class RowFilter
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
+                case REGEX:
+                case FUZZY:
                 case ANALYZER_MATCHES:
                 case NOT_ANALYZER_MATCHES:
                 case ANN:
@@ -3254,6 +3256,12 @@ public class RowFilter
                     return String.format("NOT (%s : %s)", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
+                case FUZZY:
+                    if (redaction.shouldRedact())
+                        return String.format("%s FUZZY ?", column.name.toCQLString());
+                    return String.format("%s FUZZY %s~%d", column.name.toCQLString(),
+                                         truncateValue(type.toCQLString(LikePatterns.fuzzyTerm(value), redaction)),
+                                         LikePatterns.maxEdits(value));
                 case LIKE_PREFIX:
                     return likeToCQLString("'%s%%'", type, redaction, true);
                 case LIKE_SUFFIX:

@@ -24,21 +24,25 @@ import java.util.List;
 import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.primitives.Ints;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
+import org.apache.lucene.util.automaton.LevenshteinAutomata;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.apache.lucene.util.automaton.UTF32ToUTF8;
 
 /**
- * The CQL {@code LIKE} pattern engine: compiles the patterns of the {@code LIKE} operators into Lucene
- * {@link CompiledAutomaton}s and runs them over values.
+ * The CQL pattern engine: compiles the patterns of the {@code LIKE}, {@code REGEX} and {@code FUZZY} operators into
+ * Lucene {@link CompiledAutomaton}s and runs them over values.
  * <p>
  * CQL LIKE semantics (see {@code SingleColumnRestriction.LikeRestriction#makeSpecific}): {@code %} matches any
  * (possibly empty) character sequence and {@code _} any single character, wherever they appear in the pattern. The
@@ -73,19 +77,22 @@ public final class LikePatterns
      */
     // Weight-bounded rather than entry-bounded: a near-determinize-limit pattern
     // can retain several MB of RunAutomaton transition tables, so 128 arbitrary entries could otherwise pin
-    // hundreds of MB of untracked static heap. The weigher approximates retained bytes from the automaton
-    // state count; typical patterns weigh a few KB, so the budget still caches thousands of them.
-    private static final long COMPILE_CACHE_MAX_WEIGHT_BYTES = 32 << 20;
+    // hundreds of MB of untracked static heap. Typical patterns weigh a few KB, so the budget still caches
+    // thousands of them, and it has room for two of the largest FUZZY terms, of about 30 MB each.
+    private static final long COMPILE_CACHE_MAX_WEIGHT_BYTES = 64 << 20;
 
     private static final Cache<CacheKey, CompiledAutomaton> COMPILE_CACHE =
         Caffeine.newBuilder()
                 .maximumWeight(COMPILE_CACHE_MAX_WEIGHT_BYTES)
                 .<CacheKey, CompiledAutomaton>weigher((key, automaton) -> {
-                    // ~ >=160 bytes per state across the automaton + run-automaton transition tables, floored
-                    // so ALL/NONE/SINGLE simplifications (no automaton) still weigh something, plus the key's
-                    // copy of the pattern
-                    int states = automaton.automaton == null ? 0 : automaton.automaton.getNumStates();
-                    return Math.max(256, states * 160) + key.value.remaining();
+                    // the run automaton holds the automaton too; ALL, NONE and SINGLE have neither, and SINGLE has
+                    // the bytes of its term instead. 256 bytes stand for the objects around them.
+                    long weight = 256 + key.value.remaining();
+                    if (automaton.runAutomaton != null)
+                        weight += automaton.runAutomaton.ramBytesUsed();
+                    if (automaton.term != null)
+                        weight += automaton.term.bytes.length;
+                    return Ints.saturatedCast(weight);
                 })
                 .build();
 
@@ -94,6 +101,12 @@ public final class LikePatterns
      * {@code _} or itself, it stands for that character literally. It is never followed by anything else.
      */
     public static final char ESCAPE = '\\';
+
+    public static final int MAX_EDITS = LevenshteinAutomata.MAXIMUM_SUPPORTED_DISTANCE;
+    static final int MAX_STATES = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
+    private static final int MAX_FUZZY_TERM_LENGTH = 255;
+    // a term of 255 characters with 2 edits can take almost 100,000 states, if its characters have four bytes
+    private static final int MAX_FUZZY_STATES = 120_000;
 
     private LikePatterns()
     {
@@ -361,7 +374,10 @@ public final class LikePatterns
      *   <li>{@link Operator#LIKE_MATCHES}: the value is a pattern in internal form (see {@link #ESCAPE}), either
      *       wildcard-free (exact match) or the whole pattern of a LIKE with an inner wildcard (including any
      *       leading/trailing ones), see {@link #patternAutomaton};</li>
-     *   <li>{@link Operator#TOKEN_LIKE}: the same as {@link Operator#LIKE_MATCHES}, whose cache entries it shares.</li>
+     *   <li>{@link Operator#TOKEN_LIKE}: the same as {@link Operator#LIKE_MATCHES}, whose cache entries it shares;</li>
+     *   <li>{@link Operator#REGEX}: the value is a regular expression matching whole values, see
+     *       {@link RegexAutomaton};</li>
+     *   <li>{@link Operator#FUZZY}: the value is an edit limit and a term, see {@link #fuzzyValue}.</li>
      * </ul>
      *
      * @param operator the pattern operator
@@ -403,6 +419,18 @@ public final class LikePatterns
     {
         switch (operator)
         {
+            case REGEX:
+                // Lucene would compute the finiteness by a recursive walk that gives up past 1000 states. It is only
+                // used to optimize the automata of infinite languages.
+                return boundedCompile(RegexAutomaton.build(utf8(value)), false, MAX_STATES);
+            case FUZZY:
+                int edits = maxEdits(value);
+                String term = utf8(fuzzyTerm(value));
+                // The Levenshtein construction visits every distinct character for every state, before determinization.
+                int limit = edits == 0 ? MAX_STATES - 1 : MAX_FUZZY_TERM_LENGTH;
+                if (term.codePointCount(0, term.length()) > limit)
+                    throw new IllegalArgumentException("FUZZY term exceeds " + limit + " characters");
+                return boundedCompile(new LevenshteinAutomata(term, true).toAutomaton(edits), true, MAX_FUZZY_STATES);
             case LIKE_SUFFIX:
                 return suffixAutomaton(utf8(value));
             case LIKE_CONTAINS:
@@ -412,6 +440,40 @@ public final class LikePatterns
             default:
                 throw new AssertionError("Not a pattern operator: " + operator);
         }
+    }
+
+    /** FUZZY stores the edit limit in the first byte of the row filter value, followed by the UTF-8 term. */
+    public static ByteBuffer fuzzyValue(ByteBuffer term, int edits, Object column)
+    {
+        if (edits < 0 || edits > MAX_EDITS)
+            throw new InvalidPatternException(Operator.FUZZY, column, "The edit limit must be between 0 and " + MAX_EDITS);
+        // read commands serialize the value with an unsigned short length
+        if (term.remaining() >= FBUtilities.MAX_UNSIGNED_SHORT)
+            throw new InvalidPatternException(Operator.FUZZY, column, "The term exceeds " + (FBUtilities.MAX_UNSIGNED_SHORT - 1) + " bytes");
+        return ByteBuffer.allocate(1 + term.remaining()).put((byte) edits).put(term.duplicate()).flip();
+    }
+
+    public static int maxEdits(ByteBuffer value)
+    {
+        if (!value.hasRemaining() || Byte.toUnsignedInt(value.get(value.position())) > MAX_EDITS)
+            throw new IllegalArgumentException("Invalid FUZZY edit limit");
+        return value.get(value.position());
+    }
+
+    public static ByteBuffer fuzzyTerm(ByteBuffer value)
+    {
+        if (!value.hasRemaining())
+            throw new IllegalArgumentException("Invalid FUZZY term");
+        return value.duplicate().position(value.position() + 1);
+    }
+
+    private static CompiledAutomaton boundedCompile(Automaton automaton, boolean finite, int maxStates)
+    {
+        // CompiledAutomaton would do this conversion too, but build the transition table before the size is known
+        Automaton utf8 = Operations.determinize(new UTF32ToUTF8().convert(automaton), maxStates);
+        if (utf8.getNumStates() > maxStates)
+            throw new IllegalArgumentException("UTF-8 pattern exceeds " + maxStates + " states");
+        return new CompiledAutomaton(utf8, finite, true, maxStates, true);
     }
 
     private static String utf8(ByteBuffer value)

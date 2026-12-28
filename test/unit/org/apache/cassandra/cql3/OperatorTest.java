@@ -152,7 +152,7 @@ public class OperatorTest
         for (Operator operator : Operator.values())
         {
             if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES
-                || operator == Operator.TOKEN_LIKE || (operator.isNormalized() && !operator.isOrderBy()))
+                || operator == Operator.TOKEN_LIKE || operator == Operator.FUZZY || (operator.isNormalized() && !operator.isOrderBy()))
                 continue;
 
             try

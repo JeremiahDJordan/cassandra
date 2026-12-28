@@ -73,6 +73,14 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
     }
 
     /**
+     * As {@link #next()}, but without the changes of token filters that don't only normalize characters, such as stemming.
+     */
+    public ByteBuffer nextNormalized()
+    {
+        return next();
+    }
+
+    /**
      * Call when tokenization is finished.  Used by the LuceneAnalyzer.
      */
     public void end()

@@ -49,6 +49,7 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
@@ -1229,14 +1230,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final Operator operator;
         private final Term value;
         @Nullable
-        private final Term escape;
+        private final Term modifier;
 
-        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term escape)
+        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term modifier)
         {
             super(columnDef);
             this.operator = operator;
             this.value = value;
-            this.escape = escape;
+            this.modifier = modifier;
         }
 
         /**
@@ -1254,8 +1255,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public void addFunctionsTo(List<Function> functions)
         {
             value.addFunctionsTo(functions);
-            if (escape != null)
-                escape.addFunctionsTo(functions);
+            if (modifier != null)
+                modifier.addFunctionsTo(functions);
         }
 
         @Override
@@ -1285,7 +1286,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             if (operator == Operator.TOKEN_LIKE)
             {
-                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, bindPattern(columnDef, operator, value, escape, options));
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, bindPattern(columnDef, operator, value, modifier, options));
                 checkTrue(expression.analyzer() != null, "TOKEN_LIKE requires an analyzed index on %s", columnDef.name);
                 ByteBuffer normalized = expression.analyzer().queriedTokens().get(0);
                 checkNotAnyString(operator, normalized);
@@ -1293,8 +1294,24 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 return;
             }
 
+            if (operator == Operator.REGEX || operator == Operator.FUZZY)
+            {
+                if (!indexRegistry.getBestIndexFor(columnDef, operator, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
+                    throw invalidRequest("%s is not supported on column %s", operator, columnDef);
+
+                ByteBuffer pattern = bindValue(columnDef, operator, value, options);
+                if (operator == Operator.FUZZY)
+                    pattern = LikePatterns.fuzzyValue(pattern, bindMaxEdits(options), columnDef.name);
+
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
+                if (expression.analyzer() != null)
+                    pattern = expression.analyzer().queriedTokens().get(0);
+                LikePatterns.forPatternOperator(operator, pattern, columnDef.name);
+                return;
+            }
+
             Pair<Operator, ByteBuffer> operation = makeSpecific(bindValue(columnDef, operator, value, options),
-                                                                bindEscape(columnDef, operator, escape, options));
+                                                                bindEscape(columnDef, operator, modifier, options));
 
             RowFilter.SimpleExpression expression = filter.add(columnDef, operation.left, operation.right);
 
@@ -1398,6 +1415,17 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return specific.left == Operator.LIKE_PREFIX ? specific : Pair.create(Operator.LIKE_MATCHES, pattern);
         }
 
+        private int bindMaxEdits(QueryOptions options)
+        {
+            if (modifier == null)
+                return LikePatterns.MAX_EDITS;
+
+            ByteBuffer bound = modifier.bindAndGet(options);
+            if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER || !bound.hasRemaining())
+                throw invalidRequest("Invalid null, empty or unset edit limit for FUZZY on column %s", columnDef.name);
+            return Int32Type.instance.compose(bound);
+        }
+
         /**
          * Returns the UTF-8 bytes of the bound escape character, {@code null} if there is no {@code ESCAPE} clause.
          */
@@ -1444,16 +1472,25 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return index.supportsExpression(columnDef, operator);
         }
 
-        private static boolean isTokenLike(SingleRestriction restriction)
+        /**
+         * Whether the restriction is a pattern that a single term of an analyzed value can match, so that several of them,
+         * and matches of the column, can hold for different terms.
+         */
+        private static boolean isTermPattern(SingleRestriction restriction)
         {
-            return restriction instanceof LikeRestriction && ((LikeRestriction) restriction).operator == Operator.TOKEN_LIKE;
+            return restriction instanceof LikeRestriction && ((LikeRestriction) restriction).isTermPattern();
+        }
+
+        private boolean isTermPattern()
+        {
+            return operator == Operator.TOKEN_LIKE || operator == Operator.FUZZY;
         }
 
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
             // Each pattern may match a different token of the same value.
-            return operator != Operator.TOKEN_LIKE || !(isTokenLike(other) || other.isAnalyzerMatches());
+            return !isTermPattern() || !(isTermPattern(other) || other.isAnalyzerMatches());
         }
 
         @VisibleForTesting
@@ -1904,12 +1941,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE and FUZZY, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //
             // (Note that because ORDER BY is processed before WHERE, we only need this check in the BM25 class)
-            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTokenLike(other);
+            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTermPattern(other);
         }
     }
 
@@ -2030,7 +2067,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public boolean shouldMerge(SingleRestriction other)
         {
             // an IN is a disjunction of matches, so it stays a restriction of its own
-            return !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTokenLike(other);
+            return !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTermPattern(other);
         }
 
         boolean isNegated()

@@ -29,6 +29,7 @@ or not.
 |`AUTHORIZE` |yes
 |`BATCH` |yes
 |`BEGIN` |yes
+|`BETWEEN` |no
 |`BIGINT` |no
 |`BLOB` |no
 |`BOOLEAN` |no
@@ -62,6 +63,7 @@ or not.
 |`FULL` |yes
 |`FUNCTION` |no
 |`FUNCTIONS` |no
+|`FUZZY` |no
 |`GRANT` |yes
 |`IF` |yes
 |`IN` |yes
@@ -100,10 +102,12 @@ or not.
 |`PERMISSION` |no
 |`PERMISSIONS` |no
 |`PRIMARY` |yes
+|`REGEX` |no
 |`RENAME` |yes
 |`REPLACE` |yes
 |`RETURNS` |no
 |`REVOKE` |yes
+|`RLIKE` |no
 |`ROLE` |no
 |`ROLES` |no
 |`SCHEMA` |yes
