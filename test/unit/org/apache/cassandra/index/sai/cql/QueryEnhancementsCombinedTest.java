@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import com.codahale.metrics.Counter;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -32,8 +33,10 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.SimpleClient;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -178,6 +181,31 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name) NULLS LAST", 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name)");
+    }
+
+    /**
+     * With a restriction that no row without a value satisfies, those rows aren't read to place them.
+     */
+    @Test
+    public void testNullPlacementWithRestrictionOfOrderedColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, name text)");
+        createSAIIndex("name", "{'case_sensitive': 'false'}");
+        execute("INSERT INTO %s (k, name) VALUES (0, 'Bee')");
+        for (int k = 1; k <= 20; k++)
+            execute("INSERT INTO %s (k) VALUES (?)", k);
+
+        Counter rowsFetched = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics()
+                                                       .perTableMetrics.get(TableQueryMetrics.QueryKind.ALL).totalRowsFetched;
+        beforeAndAfterFlush(() -> {
+            for (String restriction : List.of("NORMALIZED(name) >= 'a'", "name : 'BEE'", "name TOKEN_LIKE 'b%%'", "name IS NOT NULL"))
+            {
+                long fetched = rowsFetched.getCount();
+                assertOrdered(restriction + " ORDER BY NORMALIZED(name) NULLS FIRST", 0);
+                // the row for each of the two queries
+                assertEquals(restriction, fetched + 2, rowsFetched.getCount());
+            }
+        });
     }
 
     private void assertSelects(String where, Integer... keys) throws Throwable

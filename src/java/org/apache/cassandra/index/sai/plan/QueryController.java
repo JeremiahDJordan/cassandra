@@ -1588,7 +1588,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             Operator operator = expression.operator();
             if (orderer.context.getDefinition().equals(expression.column())
-                && (operator == Operator.IS_NOT || operator == Operator.EQ || operator == Operator.IN || operator.isSlice()))
+                && !operator.isOrderBy() && !operator.selectsNulls())
                 return true;
         }
         return false;

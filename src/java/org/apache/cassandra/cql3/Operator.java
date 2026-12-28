@@ -743,11 +743,27 @@ public enum Operator
      */
     public boolean requiresIndex()
     {
-        return isOrderBy() || this == ANALYZER_MATCHES || this == NOT_ANALYZER_MATCHES || this == TOKEN_LIKE || isNormalized();
+        return isOrderBy() || isAnalyzerMatch() || this == TOKEN_LIKE || isNormalized();
     }
 
     public boolean isNullPredicate()
     {
         return this == IS_NOT || this == IS_NULL;
+    }
+
+    /**
+     * Whether a restriction with this operator selects rows without a value for its column.
+     */
+    public boolean selectsNulls()
+    {
+        return this == IS_NULL || this == NOT_ANALYZER_MATCHES;
+    }
+
+    /**
+     * Whether this operator is a match of the terms of an analyzed column, or the negation of one.
+     */
+    public boolean isAnalyzerMatch()
+    {
+        return this == ANALYZER_MATCHES || this == NOT_ANALYZER_MATCHES;
     }
 }

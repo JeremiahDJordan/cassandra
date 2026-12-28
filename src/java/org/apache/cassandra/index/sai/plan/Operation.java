@@ -109,8 +109,7 @@ public class Operation
                 continue;
             }
 
-            if ((e.operator() == Operator.ANALYZER_MATCHES || e.operator() == Operator.NOT_ANALYZER_MATCHES)
-                && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
+            if (e.operator().isAnalyzerMatch() && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
             {
                 PhraseQuery phrase = e.analyzer() instanceof PhraseQuery
                                      ? (PhraseQuery) e.analyzer() : new PhraseQuery(indexContext, e.getIndexValue());
