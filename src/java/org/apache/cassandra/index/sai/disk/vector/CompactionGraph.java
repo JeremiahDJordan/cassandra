@@ -33,6 +33,7 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
@@ -152,6 +153,10 @@ public class CompactionGraph implements Closeable, Accountable
     // not final; will be updated to different objects after fine-tuning
     private VectorCompressor<?> compressor;
     private MutableCompressedVectors compressedVectors;
+    // The full vectors, if the graph is built from them. GEO_DISTANCE searches need this, because compressed
+    // two-dimensional vectors are too coarse to tell the points of a dense area apart.
+    @Nullable
+    private final ConcurrentVectorValues fullVectors;
     private GraphIndexBuilder builder;
 
     private final VectorFloat<?> globalMean;
@@ -205,11 +210,13 @@ public class CompactionGraph implements Closeable, Accountable
         vectorsByOrdinalTmpFile = perIndexComponents.tmpFileFor("vectors_by_ordinal");
         onDiskVectorValuesWriter = new OnDiskVectorValuesWriter(vectorsByOrdinalTmpFile, dimension);
 
+        fullVectors = dimension == 2 && similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? new ConcurrentVectorValues(dimension) : null;
         BuildScoreProvider bsp;
         if (compressor instanceof ProductQuantization)
         {
             compressedVectors = new MutablePQVectors((ProductQuantization) compressor);
-            bsp = BuildScoreProvider.pqBuildScoreProvider(similarityFunction, (PQVectors) compressedVectors);
+            bsp = fullVectors == null ? BuildScoreProvider.pqBuildScoreProvider(similarityFunction, (PQVectors) compressedVectors)
+                                      : BuildScoreProvider.randomAccessScoreProvider(fullVectors, similarityFunction);
         }
         else
         {
@@ -373,9 +380,12 @@ public class CompactionGraph implements Closeable, Accountable
                         // in case it does, we track it here.
                         bytesUsed += (compressedVectors.ramBytesUsed() - originalBytesUsed);
 
-                        // Keep the existing edges but recompute their scores
-                        builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, (PQVectors) compressedVectors));
-                        markCopiedNodesComplete((OnHeapGraphIndex) builder.getGraph());
+                        // Keep the existing edges but recompute their scores, unless they are those of the full vectors
+                        if (fullVectors == null)
+                        {
+                            builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, (PQVectors) compressedVectors));
+                            markCopiedNodesComplete((OnHeapGraphIndex) builder.getGraph());
+                        }
                     }
                     finally
                     {
@@ -391,6 +401,8 @@ public class CompactionGraph implements Closeable, Accountable
                 // Store the vector on disk in a mapping from ordinal -> vector for fast retrieval later. This mapping
                 // is only needed during index build. It is a temp file.
                 onDiskVectorValuesWriter.write(ordinal, vector);
+                if (fullVectors != null)
+                    bytesUsed += fullVectors.add(ordinal, vector);
 
                 // Track the bytes used as a result of this operation
                 long compressedVectorsBytesUsed = compressedVectors.ramBytesUsed();
@@ -625,7 +637,7 @@ public class CompactionGraph implements Closeable, Accountable
 
     public long ramBytesUsed()
     {
-        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed();
+        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed() + (fullVectors == null ? 0 : fullVectors.ramBytesUsed());
     }
 
     public boolean requiresFlush()
