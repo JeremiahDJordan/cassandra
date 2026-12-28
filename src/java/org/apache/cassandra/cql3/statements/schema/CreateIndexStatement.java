@@ -38,6 +38,7 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.guardrails.Threshold;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.schema.*;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -205,6 +206,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate();
+        if (className.equals(StorageAttachedIndex.class.getName()))
+            StorageAttachedIndex.validateAnalyzerOfNewIndex(index, newTable);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }
