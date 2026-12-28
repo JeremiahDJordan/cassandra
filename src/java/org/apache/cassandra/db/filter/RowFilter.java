@@ -192,6 +192,8 @@ public class RowFilter
     public final FilterElement root;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    // Null on ordinary reads, empty on the first page of a sorted read.
+    public final ByteBuffer orderingCursor;
     // computed on first use, as reads ask for it for each partition
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
@@ -216,11 +218,31 @@ public class RowFilter
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
                       OptimizerOptions optimizerOptions)
     {
+        this(root, needsReconciliation, relaxable, indexHints, optimizerOptions, null);
+    }
+
+    private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
+                      OptimizerOptions optimizerOptions, ByteBuffer orderingCursor)
+    {
+        this.orderingCursor = orderingCursor;
         this.root = root;
         this.needsReconciliation = needsReconciliation;
         this.relaxable = relaxable;
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
+    }
+
+    public RowFilter withOrderingCursor(ByteBuffer cursor)
+    {
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, cursor);
+    }
+
+    public Expression scalarOrdering()
+    {
+        for (Expression expression : root.expressions())
+            if (expression.operator == Operator.ORDER_BY_ASC || expression.operator == Operator.ORDER_BY_DESC)
+                return expression;
+        return null;
     }
 
     public static RowFilter none()
@@ -542,7 +564,7 @@ public class RowFilter
      */
     public RowFilter withoutReconciliation()
     {
-        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions, orderingCursor) : this;
     }
 
     /**
@@ -579,7 +601,7 @@ public class RowFilter
             || mayHavePeersBelowDS10(keyspace, consistency))
             return this;
 
-        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions, orderingCursor);
     }
 
     /**
@@ -597,7 +619,7 @@ public class RowFilter
             || !mayHavePeersBelowDS10(keyspace, consistency))
             return null;
 
-        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, orderingCursor);
     }
 
     /**
@@ -1017,7 +1039,7 @@ public class RowFilter
         if (root.size() == 1)
             return RowFilter.none();
 
-        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     /**
@@ -1029,7 +1051,7 @@ public class RowFilter
         if (isEmpty())
             return this;
 
-        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     public boolean hasNonKeyExpression()
@@ -1080,7 +1102,7 @@ public class RowFilter
      */
     public RowFilter withoutDisjunctions()
     {
-        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     /**
@@ -1102,17 +1124,17 @@ public class RowFilter
             expressions.add(expression);
             conjunction = new FilterElement(false, expressions, root.children);
         }
-        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     public RowFilter restrictFirstLevel(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor);
     }
 
     public boolean isEmpty()
@@ -3569,7 +3591,13 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            out.writeBoolean(false); // Old "is for thrift" boolean
+            if (filter.orderingCursor != null && !MessagingService.supportsSaiDeepPaging(version))
+                throw serializationRefused(version, "sorted paging needs DS 23");
+
+            // The former Thrift flag is always false on versions without sorted paging.
+            out.writeBoolean(filter.orderingCursor != null);
+            if (filter.orderingCursor != null)
+                ByteBufferUtil.writeWithVIntLength(filter.orderingCursor, out);
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
@@ -3577,16 +3605,17 @@ public class RowFilter
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
         {
-            in.readBoolean(); // Unused
+            boolean hasCursor = in.readBoolean() && MessagingService.supportsSaiDeepPaging(version);
+            ByteBuffer cursor = hasCursor ? ByteBufferUtil.readWithVIntLength(in) : null;
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
-            return new RowFilter(operation, needsReconciliation, indexHints, optimizerOptions);
+            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, cursor);
         }
 
         public long serializedSize(RowFilter filter, int version)
         {
-            return 1 // unused boolean
+            return 1 + (filter.orderingCursor == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(filter.orderingCursor))
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
                    + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version);

@@ -441,6 +441,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the given messaging version sends the cursor of a sorted read in its row filter, which paging an SAI
+     * {@code ORDER BY} query needs. DataStax 6.0 nodes don't.
+     */
+    public static boolean supportsSaiDeepPaging(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
      * Whether the given messaging version supports the SAI {@code compression} index option
      * ({@link #VERSION_DS_23} in the 5.0 family, excluding {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}).
      */

@@ -56,6 +56,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -124,6 +125,7 @@ import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -153,6 +155,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.pager.SortedPagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.trie.TrieNativeReadExecutor;
 import org.apache.cassandra.service.reads.trie.TrieReadPlan;
@@ -171,6 +174,7 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.checkNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 import static org.apache.cassandra.db.filter.DataLimits.NO_LIMIT;
+import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K;
 import static org.apache.cassandra.utils.ByteBufferUtil.UNSET_BYTE_BUFFER;
 
 /**
@@ -736,6 +740,37 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
+        if (restrictions.hasIndexBasedOrdering() && rowFilter.scalarOrdering() != null)
+        {
+            PagingState paging = options.getPagingState();
+            PageSize size = options.getPageSize();
+            boolean enabled = CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.getBoolean()
+                              && size.isDefined() && size.rows() > 0 && size.getUnit() == PageSize.PageUnit.ROWS
+                              && perPartitionLimit == NO_LIMIT && !parameters.isDistinct
+                              && userOffset == NO_OFFSET && aggregationSpec == null && dataLimits.bytes() == NO_LIMIT;
+            checkFalse(paging != null && !enabled, "Sorted paging requires row paging and cassandra.sai.enable_deep_paging");
+            boolean paged = enabled && (paging != null || userLimit > Math.min(size.getSize(), MAX_TOP_K));
+            String refusal = paged ? sortedPagingRefusal(options, state, rowFilter.scalarOrdering().column()) : null;
+            if (refusal != null)
+            {
+                // Without paging, a query within the top-K limit returns all its rows at once.
+                checkTrue(paging == null && userLimit <= MAX_TOP_K, refusal);
+                paged = false;
+            }
+            if (paged)
+            {
+                checkFalse(paging != null && (paging.partitionKey == null || !paging.partitionKey.hasRemaining()
+                                               || paging.rowMark != null || paging.remaining <= 0
+                                               || paging.remaining > userLimit || paging.remainingInPartition != 0),
+                           "Invalid sorted paging state");
+                size.guard(table(), state);
+                int remaining = paging == null ? userLimit : paging.remaining;
+                int pageLimit = Math.min(MAX_TOP_K, size.minRowsCount(remaining));
+                dataLimits = dataLimits.forPaging(PageSize.inRows(pageLimit));
+                rowFilter = rowFilter.withOrderingCursor(paging == null ? ByteBufferUtil.EMPTY_BYTE_BUFFER : paging.partitionKey);
+            }
+        }
+
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
         // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
         RowFilter queryFilter = rowFilter.hasOrdering()
@@ -897,7 +932,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ResultMessage.Rows msg;
         try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
         {
-            msg = processResults(data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
+            msg = processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
@@ -1060,7 +1095,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                           ? pager.fetchPage(pageSize, requestTime)
                                           : pager.readAll(pageSize, requestTime))
         {
-            msg = processResults(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
+            msg = processResults(query, partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
@@ -1081,7 +1116,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ClientWarn.instance.warn(msg, msg);
     }
 
-    private ResultMessage.Rows processResults(PartitionIterator partitions,
+    private ResultMessage.Rows processResults(ReadQuery query,
+                                              PartitionIterator partitions,
                                               QueryOptions options,
                                               Selectors selectors,
                                               long nowInSec,
@@ -1091,7 +1127,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                               boolean unmask,
                                               ClientState state) throws RequestValidationException
     {
+        SortedPagingState.LastRow last = null;
+        if (query.isTopK() && query.rowFilter().orderingCursor != null)
+        {
+            last = new SortedPagingState.LastRow();
+            partitions = Transformation.apply(partitions, last);
+        }
         ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
+        if (last != null && rset.size() == query.limits().count())
+        {
+            int remaining = options.getPagingState() == null ? userLimit : options.getPagingState().remaining;
+            if (remaining != NO_LIMIT)
+                remaining -= rset.size();
+            if (remaining > 0)
+                rset.metadata.setHasMorePages(last.state(query.rowFilter().scalarOrdering(), remaining));
+        }
         return new ResultMessage.Rows(rset);
     }
 
@@ -1155,7 +1205,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             {
                 try (PartitionIterator data = query.executeInternal(executionController))
                 {
-                    return processResults(data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
+                    return processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
                 }
             }
 
@@ -1508,6 +1558,31 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
 
         return builder.build();
+    }
+
+    /**
+     * Returns why a query ordered by the given column can't be paged, or {@code null} if it can.
+     */
+    private String sortedPagingRefusal(QueryOptions options, ClientState state, ColumnMetadata column)
+    {
+        if (!options.getProtocolVersion().isGreaterThan(ProtocolVersion.V3))
+            return "Sorted paging requires native protocol v4 or later";
+
+        if (!MessagingService.supportsSaiDeepPaging(MessagingService.featureVersion())
+            || !DataStaxFeatureSupport.nodesNotSupportingInAnyMode(table.keyspace, options.getConsistency(),
+                                                                   MessagingService::supportsSaiDeepPaging).isEmpty())
+            return "Sorted paging requires all participating nodes to support DS 23 in the 5.0 family";
+
+        // The paging state holds the values of the sort column and the primary key.
+        if (table.hasMaskedColumns() && !state.hasTablePermission(table, Permission.UNMASK))
+        {
+            if (column.isMasked())
+                return "Sorted paging on a masked column requires UNMASK";
+            for (ColumnMetadata key : table.primaryKeyColumns())
+                if (key.isMasked())
+                    return "Sorted paging with a masked primary key requires UNMASK";
+        }
+        return null;
     }
 
     private DataLimits getDataLimits(ClientState clientState,

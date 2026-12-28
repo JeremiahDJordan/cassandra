@@ -548,7 +548,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 key ->
                 {
                     Cell<?> cell = getCellForKey(queryContext, key);
-                    if (cell == null)
+                    // The index has no term for a deleted or empty numeric value, so a page can't be ordered by it.
+                    if (cell == null || orderer.paged && !TypeUtil.indexesValue(cell.buffer(), validator))
                         return null;
 
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what

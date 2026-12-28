@@ -42,8 +42,14 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.service.pager.SortedPagingState;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 import static org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat.JVECTOR_USE_PRUNING_DEFAULT;
 
@@ -63,6 +69,11 @@ public class Orderer
     public final IndexContext context;
     public final Operator operator;
     public final ByteBuffer term;
+    // Whether this orders a page of a sorted read, and the last row of the previous page: null on the first page
+    public final boolean paged;
+    public final ByteBuffer resumeValue;
+    public final byte[] resumeTerm;
+    public final PrimaryKey resumeKey;
 
     // Vector search parameters
     private float[] rawVector;
@@ -84,6 +95,24 @@ public class Orderer
      */
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
+        this(context, operator, term, annOptions, false, null);
+    }
+
+    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions,
+                    boolean paged, SortedPagingState cursor)
+    {
+        this.paged = paged;
+        this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
+        this.resumeValue = cursor == null ? null : cursor.value;
+        if (cursor == null)
+            resumeTerm = null;
+        else if (context.isLiteral())
+            resumeTerm = ByteBufferUtil.getArray(cursor.value);
+        else
+        {
+            resumeTerm = new byte[TypeUtil.fixedSizeOf(context.getValidator())];
+            TypeUtil.toComparableBytes(cursor.value, context.getValidator(), resumeTerm);
+        }
         this.context = context;
         assert ORDER_BY_OPERATORS.contains(operator) : "Invalid operator for order by clause " + operator;
         this.operator = operator;
@@ -104,8 +133,57 @@ public class Orderer
 
     public Comparator<? super PrimaryKeyWithSortKey> getComparator()
     {
+        if (paged)
+        {
+            Comparator<PrimaryKeyWithSortKey> byValue = (a, b) -> compareTerms(((PrimaryKeyWithByteComparable) a).term(),
+                                                                               ((PrimaryKeyWithByteComparable) b).term());
+            return (isAscending() ? byValue : byValue.reversed()).thenComparing(PrimaryKeyWithSortKey::primaryKey);
+        }
         // ANN/BM25's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
         return (isAscending() || isANN() || isBM25()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
+    }
+
+    /**
+     * Compares two terms of the ordered column. The numeric terms of an sstable index are padded with zeros to the
+     * width of its tree, those of a memtable or a cell aren't, so numeric terms compare without their padding.
+     */
+    public int compareTerms(ByteComparable left, ByteComparable right)
+    {
+        ByteSource a = TypeUtil.termBytes(left);
+        ByteSource b = TypeUtil.termBytes(right);
+        if (isLiteral())
+            return ByteSource.compare(a, b);
+
+        while (true)
+        {
+            int x = a.next();
+            int y = b.next();
+            if (x == ByteSource.END_OF_STREAM && y == ByteSource.END_OF_STREAM)
+                return 0;
+            int cmp = Integer.compare(Math.max(x, 0), Math.max(y, 0));
+            if (cmp != 0)
+                return cmp;
+        }
+    }
+
+    public boolean isResumeTerm(ByteComparable term)
+    {
+        return resumeTerm != null && compareToResumeTerm(term) == 0;
+    }
+
+    private int compareToResumeTerm(ByteComparable term)
+    {
+        return compareTerms(term, ByteComparable.preencoded(TypeUtil.BYTE_COMPARABLE_VERSION, resumeTerm));
+    }
+
+    public boolean isAfterCursor(PrimaryKeyWithSortKey key)
+    {
+        if (resumeKey == null)
+            return true;
+        int cmp = compareToResumeTerm(((PrimaryKeyWithByteComparable) key).term());
+        if (cmp == 0)
+            return key.primaryKey().compareTo(resumeKey) > 0;
+        return isAscending() ? cmp > 0 : cmp < 0;
     }
 
     public boolean isLiteral()
@@ -173,7 +251,12 @@ public class Orderer
         var index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
                                 .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
-        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions());
+        IndexContext context = index.getIndexContext();
+        ByteBuffer cursor = filter.orderingCursor;
+        SortedPagingState state = cursor == null || !cursor.hasRemaining()
+                                  ? null
+                                  : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
+        return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), cursor != null, state);
     }
 
     public static boolean isFilterExpressionOrderer(RowFilter.Expression expression)

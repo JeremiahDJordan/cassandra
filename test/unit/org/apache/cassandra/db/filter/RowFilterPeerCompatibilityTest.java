@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.filter;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -64,6 +65,31 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     public void restoreNonStrictFiltering()
     {
         DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(previousNonStrict);
+    }
+
+    @Test
+    public void testSortedPaging() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        RowFilter base = rowFilter("SELECT k FROM %s ORDER BY v DESC LIMIT 7");
+        for (byte[] cursor : new byte[][]{ new byte[0], new byte[]{ 1, 2, 3, 4 }, new byte[65536] })
+        {
+            RowFilter filter = base.withOrderingCursor(ByteBuffer.wrap(cursor));
+            int version = MessagingService.VERSION_DS_23;
+            byte[] bytes = serialize(filter, version);
+            assertThat(RowFilter.serializer.serializedSize(filter, version)).isEqualTo(bytes.length);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter copy = RowFilter.serializer.deserialize(in, version, currentTableMetadata(), false);
+                assertThat(copy.orderingCursor).isEqualTo(filter.orderingCursor);
+                assertThat(copy.expressions()).isEqualTo(base.expressions());
+                assertThat(in.available()).isZero();
+            }
+
+            for (int old : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                assertThatThrownBy(() -> serialize(filter, old)).isInstanceOf(IncompatibleMessagingVersionException.class);
+        }
     }
 
     @Test
