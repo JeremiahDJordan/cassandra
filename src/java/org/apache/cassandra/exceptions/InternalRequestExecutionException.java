@@ -32,4 +32,10 @@ package org.apache.cassandra.exceptions;
 public interface InternalRequestExecutionException
 {
     RequestFailureReason getReason();
+
+    /** Called when the replica replies with this failure. Return true if no further logging is needed. */
+    default boolean report()
+    {
+        return false;
+    }
 }

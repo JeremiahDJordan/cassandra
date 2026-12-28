@@ -71,6 +71,7 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
@@ -357,11 +358,39 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                              .filter(restrictions::isRestricted)
                                                              .collect(Collectors.toList());
 
-            if (!queriedMaskedColumns.isEmpty())
-                throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
-                                                       "cannot query masked columns %s",
-                                                       state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+            checkNoMaskedColumns(state, queriedMaskedColumns);
         }
+    }
+
+    private void checkNoMaskedColumns(ClientState state, List<ColumnMetadata> queriedMaskedColumns)
+    {
+        if (!queriedMaskedColumns.isEmpty())
+            throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
+                                                   "cannot query masked columns %s",
+                                                   state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+    }
+
+    /**
+     * Only the value of a custom expression, which can be a bind variable, tells whether it restricts columns that its index doesn't depend on.
+     */
+    private void authorizeCustomExpressions(RowFilter filter, ClientState state)
+    {
+        if (filter.customExpression == null || !table.hasMaskedColumns()
+            || state.hasTablePermission(table, Permission.UNMASK) || state.hasTablePermission(table, Permission.SELECT_MASKED))
+            return;
+
+        List<ColumnMetadata> maskedColumns = new ArrayList<>();
+        for (ColumnMetadata column : table.columns())
+        {
+            if (!column.isMasked())
+                continue;
+            boolean isRestricted = false;
+            for (RowFilter.Expression expression : filter.expressions())
+                isRestricted |= expression.isCustom() && ((RowFilter.CustomExpression) expression).restricts(column);
+            if (isRestricted)
+                maskedColumns.add(column);
+        }
+        checkNoMaskedColumns(state, maskedColumns);
     }
 
     @Override
@@ -660,6 +689,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         SelectOptions boundOptions = selectOptions.bind(options);
         RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions);
+        authorizeCustomExpressions(rowFilter, state);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
@@ -679,6 +709,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             Guardrails.nonPartitionRestrictedIndexQueryEnabled.ensureEnabled(state);
 
         checkOrderingWithoutIndex(query);
+        checkIndexOfOrderedExpression(rowFilter, query);
 
         // Handle additional validation for topK queries
         if (restrictions.hasIndexBasedOrdering())
@@ -775,6 +806,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         checkFalse(!parameters.orderings.isEmpty() && !query.rowFilter().hasOrdering() && hasIndexQueryPlan(query),
                    ORDER_BY_WITH_INDEX_MESSAGE);
+    }
+
+    /**
+     * Without its index, which can be dropped at any time, the rows would come in the order of their tokens.
+     */
+    private void checkIndexOfOrderedExpression(RowFilter rowFilter, ReadQuery query)
+    {
+        RowFilter.CustomExpression expression = rowFilter.customExpression;
+        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && expression.isOrdered())
+            throw IndexRestrictions.indexNotFound(expression.getTargetIndex().name, table);
     }
 
     /**
@@ -1889,6 +1930,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             StatementRestrictions restrictions = prepareRestrictions(
                     state, table, bindVariables, orderings, indexHints, containsOnlyStaticColumns, forView);
 
+            Parameters parameters = this.parameters;
+            if (restrictions.isOrderedByCustomExpression())
+            {
+                // the index returns the rows in this order, so there is nothing to sort by
+                orderings = Collections.emptyList();
+                parameters = parameters.withoutOrderings();
+            }
+
             // If we order post-query, the sorted column needs to be in the ResultSet for sorting,
             // even if we don't ultimately ship them to the client (CASSANDRA-4911).
             Map<ColumnMetadata, Ordering> orderingColumns = getOrderingColumns(orderings);
@@ -2405,6 +2454,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             this.isDistinct = isDistinct;
             this.allowFiltering = allowFiltering;
             this.isJson = isJson;
+        }
+
+        private Parameters withoutOrderings()
+        {
+            return new Parameters(Collections.emptyList(), groups, isDistinct, allowFiltering, isJson);
         }
     }
 

@@ -51,10 +51,12 @@ import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionPurger;
@@ -97,6 +99,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
@@ -195,6 +198,9 @@ public class RowFilter
     "A CONTAINS or CONTAINS KEY on a frozen collection that SAI filters";
 
     public final FilterElement root;
+    /** The first one, whose index is used for the query. Only a disjunction can have others. */
+    @Nullable
+    public final CustomExpression customExpression;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
     // computed on first use, as reads ask for it for each partition
@@ -221,6 +227,13 @@ public class RowFilter
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
                       OptimizerOptions optimizerOptions)
     {
+        this(root, needsReconciliation, relaxable, indexHints, optimizerOptions, root.customExpression());
+    }
+
+    private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
+                      OptimizerOptions optimizerOptions, @Nullable CustomExpression customExpression)
+    {
+        this.customExpression = customExpression;
         this.root = root;
         this.needsReconciliation = needsReconciliation;
         this.relaxable = relaxable;
@@ -250,9 +263,10 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing. Nothing is checked with {@code new_feature_peer_version_check: none}.
+     * gate, and so do JSON indexes, which need {@link MessagingService#supportsJsonIndex}. At NODE_LOCAL only this
+     * node's own version counts; otherwise this doesn't know whether the query is sent to other nodes, so queries that
+     * only run locally are rejected too. A filter that matches no row is accepted, as its query reads nothing. Nothing
+     * is checked with {@code new_feature_peer_version_check: none}.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -263,6 +277,15 @@ public class RowFilter
             || root.isUnsatisfiable()
             || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
+
+        if (customExpression != null)
+        {
+            for (Expression expression : expressions())
+            {
+                if (expression.isCustom())
+                    ((CustomExpression) expression).validateForPeers(keyspace, consistency);
+            }
+        }
 
         // checking the peers is usually cheaper than going through the filter
         if (!mayHavePeersBelowDS10(keyspace, consistency))
@@ -534,7 +557,7 @@ public class RowFilter
     {
         for (Expression expression : root.expressions()) // ANN expressions are always on the first tree level
         {
-            if (expression.operator == Operator.ANN)
+            if (expression.operator == Operator.ANN || expression.isCustom() && expression.annOptions() != ANNOptions.NONE)
                 return expression.annOptions();
         }
         return ANNOptions.NONE;
@@ -563,7 +586,7 @@ public class RowFilter
      */
     public RowFilter withoutReconciliation()
     {
-        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions, customExpression) : this;
     }
 
     /**
@@ -600,7 +623,7 @@ public class RowFilter
             || mayHavePeersBelowDS10(keyspace, consistency))
             return this;
 
-        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions, customExpression);
     }
 
     /**
@@ -618,7 +641,7 @@ public class RowFilter
             || !mayHavePeersBelowDS10(keyspace, consistency))
             return null;
 
-        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, customExpression);
     }
 
     /**
@@ -1170,6 +1193,7 @@ public class RowFilter
 
     public static class Builder
     {
+        private boolean hasCustomExpression;
         private FilterElement.Builder current = new FilterElement.Builder(false);
         boolean needsReconciliation = false;
         private final IndexRegistry indexRegistry;
@@ -1194,7 +1218,12 @@ public class RowFilter
 
         public RowFilter build()
         {
-            return new RowFilter(current.build(), needsReconciliation, indexHints, optimizerOptions);
+            return build(current.build());
+        }
+
+        private RowFilter build(FilterElement root)
+        {
+            return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, hasCustomExpression ? root.customExpression() : null);
         }
 
         public RowFilter buildFromRestrictions(StatementRestrictions restrictions,
@@ -1211,7 +1240,7 @@ public class RowFilter
             if (Guardrails.queryFilters.enabled(state))
                 Guardrails.queryFilters.guard(root.numFilteredValues(), "Select query", false, state);
 
-            return new RowFilter(root, needsReconciliation, indexHints, optimizerOptions);
+            return build(root);
         }
 
         private FilterElement doBuild(StatementRestrictions restrictions,
@@ -1226,7 +1255,7 @@ public class RowFilter
                 restrictionSet.addToRowFilter(this, indexRegistry, options, annOptions, indexHints);
 
             for (ExternalRestriction expression : restrictions.filterRestrictions().getExternalExpressions())
-                addAllAsConjunction(b -> expression.addToRowFilter(b, table, options));
+                addAllAsConjunction(b -> expression.addToRowFilter(b, table, options, annOptions));
 
             // Add children, optimizing out any conjunctions/disjunctions with always-true or always-false restrictions.
             // Optimizing is not needed for correctness.
@@ -1330,6 +1359,7 @@ public class RowFilter
                 // We create a new conjunction sub-builder instead and add all expressions there.
                 var builder = new Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
                 addToRowFilterDelegate.accept(builder);
+                hasCustomExpression |= builder.hasCustomExpression;
 
                 if (builder.current.expressions.size() == 1 && builder.current.children.isEmpty())
                 {
@@ -1494,9 +1524,25 @@ public class RowFilter
             add(CustomExpression.build(metadata, targetIndex, value));
         }
 
+        /**
+         * Adds a custom index expression that also gives the order of the query, by the similarity to a vector.
+         */
+        public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value, ColumnMetadata column, ByteBuffer vector, ANNOptions annOptions)
+        {
+            Index index = indexRegistry.getIndex(targetIndex);
+            if (index == null)
+                throw IndexRestrictions.indexNotFound(targetIndex.name, metadata);
+            checkNotNull(value, "Unsupported null value for index %s", targetIndex.name);
+            checkBindValueSet(value, "Unsupported unset value for index %s", targetIndex.name);
+            checkNotNull(vector, "Unsupported null value for column %s", column.name);
+            checkBindValueSet(vector, "Unsupported unset value for column %s", column.name);
+            add(index.customExpressionFor(metadata, value, column, vector, annOptions));
+        }
+
         public Builder add(Expression expression)
         {
             expression.validate();
+            hasCustomExpression |= expression instanceof CustomExpression;
             current.expressions.add(expression);
             return this;
         }
@@ -1630,6 +1676,24 @@ public class RowFilter
                     return true;
             }
             return false;
+        }
+
+        @Nullable
+        private CustomExpression customExpression()
+        {
+            for (int i = 0; i < expressions.size(); i++)
+            {
+                Expression expression = expressions.get(i);
+                if (expression instanceof CustomExpression)
+                    return (CustomExpression) expression;
+            }
+            for (int i = 0; i < children.size(); i++)
+            {
+                CustomExpression custom = children.get(i).customExpression();
+                if (custom != null)
+                    return custom;
+            }
+            return null;
         }
 
         private List<Expression> traversedExpressions()
@@ -1840,7 +1904,10 @@ public class RowFilter
 
         public int size()
         {
-            return expressions.size() + children.stream().mapToInt(FilterElement::size).sum();
+            int size = expressions.size();
+            for (int i = 0; i < children.size(); i++)
+                size += children.get(i).size();
+            return size;
         }
 
         public boolean isSatisfiedBy(TableMetadata table, DecoratedKey key, Row row, long nowInSec)
@@ -2591,8 +2658,8 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
+             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, LIKE for
+             * nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
              * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
              * The read then fails for that replica, right away.
              * <p>
@@ -2636,18 +2703,19 @@ public class RowFilter
 
             public void serialize(Expression expression, DataOutputPlus out, int version) throws IOException
             {
-                checkSerializable(expression, version);
-                out.writeByte(expression.kind().getVal());
-
-                // Custom expressions include neither a column or operator, but all
-                // other expressions do.
                 if (expression.kind() == Kind.CUSTOM)
                 {
+                    String reason = ((CustomExpression) expression).serializationError(version);
+                    if (reason != null)
+                        throw serializationRefused(version, reason);
+                    out.writeByte(Kind.CUSTOM.getVal());
                     IndexMetadata.serializer.serialize(((CustomExpression)expression).targetIndex, out, version);
                     ByteBufferUtil.writeWithShortLength(expression.value, out);
                     return;
                 }
 
+                checkSerializable(expression, version);
+                out.writeByte(expression.kind().getVal());
                 if (expression.kind() == Kind.USER)
                 {
                     UserExpression.serialize((UserExpression)expression, out, version);
@@ -2685,7 +2753,7 @@ public class RowFilter
                 // custom expressions (3.0+ only) do not contain a column or operator, only a value
                 if (kind == Kind.CUSTOM)
                 {
-                    return new CustomExpression(metadata,
+                    return CustomExpression.build(metadata,
                             IndexMetadata.serializer.deserialize(in, version, metadata),
                             ByteBufferUtil.readWithShortLength(in));
                 }
@@ -3381,8 +3449,9 @@ public class RowFilter
 
         public static CustomExpression build(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
-            // delegate the expression creation to the target custom index
-            return Keyspace.openAndGetStore(metadata).indexManager.getIndex(targetIndex).customExpressionFor(metadata, value);
+            // delegate the expression creation to the target custom index, which a replica may not have yet
+            Index index = Keyspace.openAndGetStore(metadata).indexManager.getIndex(targetIndex);
+            return index == null ? new UnavailableExpression(metadata, targetIndex, value) : index.customExpressionFor(metadata, value);
         }
 
         private static ColumnMetadata makeDefinition(TableMetadata table, IndexMetadata index)
@@ -3402,15 +3471,47 @@ public class RowFilter
             return value;
         }
 
+        protected void validateForPeers(String keyspace, ConsistencyLevel consistency)
+        {
+        }
+
+        @Nullable
+        protected String serializationError(int version)
+        {
+            return null;
+        }
+
+        /**
+         * @return whether the result depends on the values of a column that isn't among those that its index depends on
+         */
+        public boolean restricts(ColumnMetadata column)
+        {
+            return false;
+        }
+
+        /**
+         * @return whether it gives the order of the rows, which only its index knows
+         */
+        public boolean isOrdered()
+        {
+            return false;
+        }
+
+        @Override
+        public ANNOptions annOptions()
+        {
+            return ANNOptions.NONE;
+        }
+
         @Override
         public String toCQLString(Redaction redaction)
         {
+            // the log of slow queries is written later, when the index or the table can have been dropped
+            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(table.id);
+            Index index = cfs == null ? null : cfs.indexManager.getIndex(targetIndex);
             return String.format("expr(%s, %s)",
                                  ColumnIdentifier.maybeQuote(targetIndex.name),
-                                 Keyspace.openAndGetStore(table)
-                                         .indexManager
-                                         .getIndex(targetIndex)
-                                         .customExpressionValueType());
+                                 index == null ? "?" : index.customExpressionValueType());
         }
 
         @Override
@@ -3424,6 +3525,42 @@ public class RowFilter
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             return true;
+        }
+    }
+
+    /**
+     * The expression of a custom index that this node doesn't have yet. Nothing else can evaluate it, so a read with it
+     * fails.
+     */
+    private static final class UnavailableExpression extends CustomExpression
+    {
+        private UnavailableExpression(TableMetadata table, IndexMetadata targetIndex, ByteBuffer value)
+        {
+            super(table, targetIndex, value);
+        }
+
+        @Override
+        public boolean requiresIndex()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean hasIndexOnlyOperator()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            throw new IndexNotAvailableException(metadata);
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            return String.format("expr(%s, ?)", ColumnIdentifier.maybeQuote(getTargetIndex().name));
         }
     }
 

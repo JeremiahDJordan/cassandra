@@ -20,10 +20,12 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.net.Verb;
@@ -55,8 +57,11 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
 
 /**
  * A read command that selects a (part of a) range of partitions.
@@ -330,8 +335,31 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     }
 
     @Override
+    public QueryPager getPager(PagingState pagingState, ProtocolVersion protocolVersion)
+    {
+        QueryPager pager = indexPager(pagingState);
+        return pager == null ? PartitionRangeReadQuery.super.getPager(pagingState, protocolVersion) : pager;
+    }
+
+    @Nullable
+    private QueryPager indexPager(@Nullable PagingState pagingState)
+    {
+        return indexQueryPlan() == null ? null : indexQueryPlan().pagerFor(this, pagingState);
+    }
+
+    @Override
+    public PartitionIterator executeInternal(ReadExecutionController controller)
+    {
+        QueryPager pager = indexPager(null);
+        return pager == null ? super.executeInternal(controller) : pager.fetchPageInternal(PageSize.NONE, controller);
+    }
+
+    @Override
     public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException
     {
+        QueryPager pager = indexPager(null);
+        if (pager != null)
+            return pager.fetchPage(PageSize.NONE, consistency, state, requestTime);
         return StorageProxy.getRangeSlice(this, consistency, requestTime, state);
     }
 

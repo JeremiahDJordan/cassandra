@@ -19,6 +19,11 @@ package org.apache.cassandra.exceptions;
 
 public class InvalidRequestException extends RequestValidationException
 {
+    public boolean countsAsFailure()
+    {
+        return false;
+    }
+
     public InvalidRequestException(String msg)
     {
         super(ExceptionCode.INVALID, msg);

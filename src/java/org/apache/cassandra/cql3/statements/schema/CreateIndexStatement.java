@@ -221,12 +221,14 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         String name = null == indexName ? generateIndexName(keyspace, indexTargets) : indexName;
 
+        boolean isIgnored = INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement();
         Map<String, String> options = attrs.isCustom ? attrs.getOptions() : Collections.emptyMap();
+        Runnable validatePeers = attrs.isCustom && !isIgnored ? IndexMetadata.prepareIndexCreation(options, table) : null;
 
         IndexMetadata index = IndexMetadata.fromIndexTargets(indexTargets, name, kind, options);
 
         String className = index.getIndexClassName();
-        if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
+        if (isIgnored)
         {
             logger.error("Cannot find index type {}, but '{}' is true so ignoring index {} creation",
                          className, INDEX_UNKNOWN_IGNORE.getKey(), indexName);
@@ -281,6 +283,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
         if (guardRails == IndexGuardrails.SAI)
             StorageAttachedIndex.validateSupportedByAllNodes(table, index);
+
+        if (validatePeers != null)
+            validatePeers.run();
 
         if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
             StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);

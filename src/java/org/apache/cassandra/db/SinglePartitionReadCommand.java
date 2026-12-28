@@ -28,6 +28,7 @@ import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
@@ -39,6 +40,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -70,6 +72,8 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.CassandraException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
@@ -84,8 +88,11 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTreeSet;
@@ -239,17 +246,22 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                       RowFilter rowFilter,
                                                       ClusteringIndexFilter clusteringIndexFilter)
     {
+        if (table.indexes.isEmpty() || rowFilter.isEmpty())
+            return null;
+
         // We can skip the indexes if the query is for a specific set of primary keys, there is no ordering,
         // and there are no hints telling us otherwise. But not if the row filter isn't strict: without an index, the
         // replicas would apply it strictly, each to its own data, and miss the rows whose columns are on different
         // replicas, which the coordinator finds by filtering the candidate rows of an index query (CASSANDRA-19018).
-        // Nor if replicas need the index to apply an analyzer (see RowFilter#requiresIndexBelowDS10).
+        // Nor if replicas need the index to apply an analyzer (see RowFilter#requiresIndexBelowDS10), nor if there is a
+        // custom expression, which only its index can evaluate.
         if (CassandraRelevantProperties.SKIP_INDEXES_ON_FULL_PRIMARY_KEYS.getBoolean()
             && clusteringIndexFilter instanceof ClusteringIndexNamesFilter
             && rowFilter.indexHints.included.isEmpty()
             && !rowFilter.hasOrdering()
             && rowFilter.isStrict()
-            && !rowFilter.requiresIndexBelowDS10(table.keyspace))
+            && !rowFilter.requiresIndexBelowDS10(table.keyspace)
+            && rowFilter.customExpression == null)
             return null;
 
         return findIndexQueryPlan(table, rowFilter);
@@ -1406,6 +1418,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                    List<DecoratedKey> partitionKeys,
                                    ClusteringIndexFilter clusteringIndexFilter)
         {
+            Index.QueryPlan plan = partitionKeys.isEmpty() ? null : findIndexQueryPlan(metadata, rowFilter, clusteringIndexFilter);
             List<SinglePartitionReadCommand> commands = new ArrayList<>(partitionKeys.size());
             for (DecoratedKey partitionKey : partitionKeys)
             {
@@ -1415,7 +1428,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                                rowFilter,
                                                                limits,
                                                                partitionKey,
-                                                               clusteringIndexFilter));
+                                                               clusteringIndexFilter,
+                                                               plan));
             }
 
             return create(commands, limits);
@@ -1438,14 +1452,47 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                    new Group(commands, limits);
         }
 
+        @Override
+        public QueryPager getPager(PagingState pagingState, ProtocolVersion protocolVersion)
+        {
+            QueryPager pager = indexPager(pagingState);
+            return pager == null ? super.getPager(pagingState, protocolVersion) : pager;
+        }
+
+        @Nullable
+        private QueryPager indexPager(@Nullable PagingState pagingState)
+        {
+            Index.QueryPlan plan = queries.get(0).indexQueryPlan();
+            return plan == null ? null : plan.pagerFor(this, pagingState);
+        }
+
+        @Override
+        public PartitionIterator executeInternal(ReadExecutionController controller)
+        {
+            QueryPager pager = indexPager(null);
+            return pager == null ? super.executeInternal(controller) : pager.fetchPageInternal(PageSize.NONE, controller);
+        }
+
         public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException
         {
+            QueryPager pager = indexPager(null);
+            if (pager != null)
+                return pager.fetchPage(PageSize.NONE, consistency, state, requestTime);
             return StorageProxy.read(this, consistency, state, requestTime);
         }
 
         public PartitionIterator postReconciliationProcessing(PartitionIterator result)
         {
             return queries.isEmpty() ? result : queries.get(0).postReconciliationProcessing(result);
+        }
+
+        /**
+         * @return the error for the client of a read that has failed
+         */
+        public CassandraException explainFailure(ReadFailureException failure)
+        {
+            SinglePartitionReadCommand first = queries.get(0);
+            return first.indexQueryPlan() == null ? failure : first.indexQueryPlan().explainFailure(failure, first);
         }
     }
 
