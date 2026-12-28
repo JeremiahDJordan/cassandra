@@ -105,6 +105,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
+    private volatile boolean hasSkippedTerms = false;
 
     private final Memtable memtable;
     private AbstractBounds<PartitionPosition> keyBounds;
@@ -165,6 +166,11 @@ public class TrieMemoryIndex extends MemoryIndex
     public int indexedRows()
     {
         return indexedRows;
+    }
+
+    public boolean hasSkippedTerms()
+    {
+        return hasSkippedTerms;
     }
 
     /**
@@ -279,6 +285,8 @@ public class TrieMemoryIndex extends MemoryIndex
         value = indexContext.asIndexTerm(value, indexContext.version());
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && transformer == primaryKeysAccumulator ? new HashMap<>() : null;
         List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
+        if (terms == ByteLimitedMaterializer.NOT_INDEXED)
+            hasSkippedTerms = true;
         boolean warn = row != null && transformer == primaryKeysAccumulator;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
@@ -325,6 +333,9 @@ public class TrieMemoryIndex extends MemoryIndex
                 primaryKeysAccumulator.positions = null;
             }
         }
+
+        if (termNotIndexed || (!indexContext.isAnalyzed() && !indexContext.isCollection() && tokenCount != 1))
+            hasSkippedTerms = true;
 
         if (warn && termNotIndexed && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.TERM_NOT_INDEXED_WARNING);

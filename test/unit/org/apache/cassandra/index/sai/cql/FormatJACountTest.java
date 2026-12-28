@@ -46,6 +46,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -554,6 +555,119 @@ public class FormatJACountTest extends SAITester
             assertTrue(ReadCostCalculator.lastReadCost > 0);
             assertEquals(ReadCostCalculator.lastReadCost, response.getCustomPayload().get("READ_COST_REQUEST").getDouble(0), 0);
         }
+    }
+
+    @Test
+    public void testMemtableFlushEmitsExactCount() throws Throwable
+    {
+        createTable(SCHEMA);
+        String nIndex = createSAIIndex("n", null);
+        String sIndex = createSAIIndex("s", null);
+        IndexMetrics nMetrics = getIndexContext(nIndex).getIndexMetrics().orElseThrow();
+        IndexMetrics sMetrics = getIndexContext(sIndex).getIndexMetrics().orElseThrow();
+        long nFlushesBefore = nMetrics.memtableIndexFlushCount.getCount();
+        long sFlushesBefore = sMetrics.memtableIndexFlushCount.getCount();
+        long nCompactionsBefore = nMetrics.compactionCount.getCount();
+        long sCompactionsBefore = sMetrics.compactionCount.getCount();
+
+        for (int i = 0; i < 64; i++)
+            execute("INSERT INTO %s (pk, ck, n, s) VALUES (?, ?, ?, ?)", i / 4, i % 4, i % 8, i % 2 == 0 ? "even" : "odd");
+        execute("UPDATE %s SET n = 99, s = 'updated' WHERE pk = 0 AND ck = 0");
+        flush();
+
+        assertEquals(nFlushesBefore + 1, nMetrics.memtableIndexFlushCount.getCount());
+        assertEquals(sFlushesBefore + 1, sMetrics.memtableIndexFlushCount.getCount());
+        assertEquals(nCompactionsBefore, nMetrics.compactionCount.getCount());
+        assertEquals(sCompactionsBefore, sMetrics.compactionCount.getCount());
+
+        long fetchedBefore = metrics().totalRowsFetched.getCount();
+        assertPushed("n = 99", 1);
+        assertPushed("n = 0", 7);
+        assertPushed("n >= 1 AND n <= 3", 24);
+        assertPushed("s = 'even'", 31);
+        assertPushed("s = 'odd'", 32);
+        assertPushed("s = 'updated'", 1);
+        assertEquals(fetchedBefore, metrics().totalRowsFetched.getCount());
+    }
+
+    @Test
+    public void testMemtableFlushWithTombstonesOrTTLOmitsExactCount() throws Throwable
+    {
+        createTable(SCHEMA);
+        createSAIIndex("n", null);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (0, 0, 1)");
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("DELETE FROM %s WHERE pk = 0");
+        flush();
+        assertFallback("n = 1", 1);
+
+        truncate(false);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (0, 0, 1)");
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("DELETE FROM %s WHERE pk = 0 AND ck = 0");
+        flush();
+        assertFallback("n = 1", 1);
+
+        truncate(false);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (0, 0, 1)");
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("DELETE n FROM %s WHERE pk = 0 AND ck = 0");
+        flush();
+        assertFallback("n = 1", 1);
+
+        truncate(false);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck >= 1");
+        flush();
+        assertFallback("n = 1", 1);
+
+        truncate(false);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck = 0");
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 2)");
+        flush();
+        assertFallback("n = 1", 0);
+        assertFallback("n = 2", 1);
+
+        truncate(false);
+        execute("INSERT INTO %s (pk, ck, n) VALUES (1, 0, 1)");
+        execute("INSERT INTO %s (pk, ck, n) VALUES (2, 0, 1) USING TTL 3600");
+        flush();
+        assertFallback("n = 1", 2);
+    }
+
+    @Test
+    public void testMemtableFlushWithInexactValuesOmitsExactCount() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, f float, d double, s text, b blob)");
+        createSAIIndex("f", null);
+        createSAIIndex("d", null);
+        createSAIIndex("s", null);
+        createSAIIndex("b", null);
+
+        // NaN values on float and double
+        execute("INSERT INTO %s (pk, f, d) VALUES (1, 1.0, 1.0)");
+        execute("INSERT INTO %s (pk, f, d) VALUES (2, NaN, NaN)");
+        flush();
+        assertFallback("f = 1.0", 1);
+        assertFallback("d = 1.0", 1);
+
+        // Empty text and empty blob
+        truncate(false);
+        execute("INSERT INTO %s (pk, s, b) VALUES (1, 'a', 0x01)");
+        execute("INSERT INTO %s (pk, s, b) VALUES (2, '', 0x)");
+        flush();
+        assertFallback("s = 'a'", 1);
+        assertFallback("s = ''", 1);
+        assertFallback("b = 0x01", 1);
+        assertFallback("b = 0x", 1);
+
+        // Oversized term skipped during memtable indexing
+        truncate(false);
+        execute("INSERT INTO %s (pk, s) VALUES (1, 'a')");
+        execute("INSERT INTO %s (pk, s) VALUES (2, ?)", "x".repeat((int) IndexContext.MAX_STRING_TERM_SIZE + 1));
+        flush();
+        assertFallback("s = 'a'", 1);
     }
 
     private TableQueryMetrics.PerTableAll metrics()

@@ -52,7 +52,6 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
@@ -218,8 +217,7 @@ public class V1OnDiskFormat implements OnDiskFormat
         // version ec. A flush without a memtable index has nothing to write.
         if (tracker.opType() != OperationType.FLUSH
             || !index.canFlushFromMemtableIndex()
-            || (memtableIndex != null && !perIndexComponents.version().equals(memtableIndex.version()))
-            || (perIndexComponents.version() == Version.JA && V10OnDiskFormat.supportsCount(context)))
+            || (memtableIndex != null && !perIndexComponents.version().equals(memtableIndex.version())))
         {
             NamedMemoryLimiter limiter = SEGMENT_BUILD_MEMORY_LIMITER;
             logger.debug(index.getIndexContext().logMessage("Starting a compaction index build. Global segment memory usage: {}"),

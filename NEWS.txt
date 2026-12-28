@@ -724,13 +724,12 @@ New features
     - `-Dcassandra.sai.enable_count_pushdown=true` (default `false`) lets `SELECT COUNT(*)` with a restriction on a single
       SAI index of format `ja` take the count from the index, without reading rows. The restriction is an equality on a
       `text`, `ascii`, `blob` or numeric column, or a range of a numeric one, and not of a collection, `varint`,
-      `decimal` or an analyzed index. With the property a flush builds these indexes from the rows of the SSTable instead
-      of from the memtable's index. Indexes that were built without it have to be rebuilt to become eligible. The query
-      reads the rows as before when it has other restrictions, a `LIMIT`, `OFFSET`, `DISTINCT` or `GROUP BY`, when other
-      replicas have to be read, or when the data isn't exactly that of the index, which is the case with unflushed writes,
-      SSTables with overlapping partitions, deletions or TTLs, tables with static columns, and indexes of other formats or
-      with empty, too long or `NaN` values. The table metric `TotalCountPushdowns` counts the queries answered from the
-      index. Their request sensors have the execution time, but no read bytes.
+      `decimal` or an analyzed index. Indexes that were built without the property have to be rebuilt to become
+      eligible. The query reads the rows as before when it has other restrictions, a `LIMIT`, `OFFSET`, `DISTINCT` or
+      `GROUP BY`, when other replicas have to be read, or when the data isn't exactly that of the index, which is the
+      case with unflushed writes, SSTables with overlapping partitions, deletions or TTLs, tables with static columns,
+      and indexes of other formats or with empty, too long or `NaN` values. The table metric `TotalCountPushdowns`
+      counts the queries answered from the index. Their request sensors have the execution time, but no read bytes.
     - `SELECT FACET(...)` counts the rows that match the `WHERE` clause in buckets, for example
       `SELECT FACET(brand TOP 10, price RANGES (< 10, >= 10 AND < 50, >= 50), QUERIES (stock > 0 AS available)) FROM products WHERE category = 'shoes'`.
       A request can have several facets, which are counted in one read of the rows:

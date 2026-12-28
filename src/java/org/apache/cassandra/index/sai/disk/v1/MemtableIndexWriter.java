@@ -37,6 +37,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.MemtableTermsIterator;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.ImmutableOneDimPointValues;
@@ -158,11 +159,15 @@ public class MemtableIndexWriter implements PerIndexWriter
             }
             else
             {
+                TrieMemtableIndex trieMemtableIndex = (TrieMemtableIndex) memtableIndex;
+                boolean checkExactCount = perIndexComponents.version() == Version.JA
+                                          && V10OnDiskFormat.supportsCount(indexContext())
+                                          && trieMemtableIndex.hasExactCountValues();
                 var iterator = rowMapping.merge(memtableIndex);
-                BitSet presentRows = ((TrieMemtableIndex) memtableIndex).hasUnindexedValues() ? null : V10PresentRows.builder(perIndexComponents);
+                BitSet presentRows = trieMemtableIndex.hasUnindexedValues() ? null : V10PresentRows.builder(perIndexComponents);
                 try (MemtableTermsIterator terms = new MemtableTermsIterator(memtableIndex.getMinTerm(), memtableIndex.getMaxTerm(), iterator, presentRows))
                 {
-                    long cellCount = flush(minKey, maxKey, indexContext().getValidator(), terms, rowMapping.maxSegmentRowId, presentRows);
+                    long cellCount = flush(minKey, maxKey, indexContext().getValidator(), terms, rowMapping.maxSegmentRowId, presentRows, checkExactCount);
 
                     completeIndexFlush(cellCount, start, stopwatch);
                 }
@@ -177,7 +182,8 @@ public class MemtableIndexWriter implements PerIndexWriter
         }
     }
 
-    private long flush(DecoratedKey minKey, DecoratedKey maxKey, AbstractType<?> termComparator, MemtableTermsIterator terms, int maxSegmentRowId, @Nullable BitSet presentRows) throws IOException
+    private long flush(DecoratedKey minKey, DecoratedKey maxKey, AbstractType<?> termComparator, MemtableTermsIterator terms,
+                       int maxSegmentRowId, @Nullable BitSet presentRows, boolean checkExactCount) throws IOException
     {
         long numPostings;
         long numRows;
@@ -259,7 +265,7 @@ public class MemtableIndexWriter implements PerIndexWriter
                 writer.setPresentRows(presentRows);
                 indexMetas = writer.writeAll(metadataBuilder.intercept(terms));
                 numPostings = writer.getPointCount();
-                numRows = numPostings;
+                numRows = presentRows != null ? presentRows.cardinality() : numPostings;
                 totalTermCount = numPostings;
             }
         }
@@ -287,6 +293,9 @@ public class MemtableIndexWriter implements PerIndexWriter
             perIndexComponents.forceDeleteAllComponents();
             return 0;
         }
+
+        if (checkExactCount && presentRows != null && numPostings == numRows && totalTermCount == numRows)
+            indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
 
         metadataBuilder.setNumRows(numRows);
         metadataBuilder.setTotalTermCount(totalTermCount);

@@ -47,6 +47,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
@@ -91,6 +92,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
     // Whether some row had an empty value of a type whose empty values aren't indexed
     private volatile boolean hasUnindexedValues;
+    // Whether some row had a value without exact byte-comparable order or was removed
+    private volatile boolean hasInexactCountValues;
 
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
@@ -163,8 +166,23 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         return hasUnindexedValues;
     }
 
+    /** Whether every indexed cell in this memtable produced one exact-order term. */
+    public boolean hasExactCountValues()
+    {
+        if (hasUnindexedValues || hasInexactCountValues)
+            return false;
+        for (TrieMemoryIndex shard : rangeIndexes)
+        {
+            if (shard.hasSkippedTerms())
+                return false;
+        }
+        return true;
+    }
+
     private boolean indexesValue(@Nullable ByteBuffer value)
     {
+        if (value != null && !V10OnDiskFormat.hasExactOrder(validator, value) && !hasInexactCountValues)
+            hasInexactCountValues = true;
         boolean indexed = TypeUtil.indexesValue(value, validator);
         if (value != null && !indexed && !hasUnindexedValues)
             hasUnindexedValues = true;
@@ -277,6 +295,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void remove(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, Memtable memtable, OpOrder.Group opGroup)
     {
+        if (!hasInexactCountValues)
+            hasInexactCountValues = true;
         update(key, clustering, oldValue, null, memtable, opGroup, null, false);
     }
 
