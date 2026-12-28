@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.util;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 /**
  * Rebufferer for reading data by a RandomAccessReader.
@@ -40,6 +41,17 @@ public interface Rebufferer extends ReaderFileProxy
      * writer, which are before the length.
      */
     BufferHolder rebuffer(long position);
+
+    /**
+     * Same as {@link #rebuffer} if that doesn't have to wait for a chunk to be loaded into the chunk cache.
+     *
+     * @return {@code null} if it has to
+     */
+    @Nullable
+    default BufferHolder rebufferIfLoaded(long position)
+    {
+        return rebuffer(position);
+    }
 
     /**
      * Called when a reader is closed. Should clean up reader-specific data.

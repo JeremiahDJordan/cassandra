@@ -50,6 +50,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_STO
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
@@ -243,6 +244,59 @@ public class PageCheckTest
                         assertRead(of, start + chunkSize, 1);
                 }
             }
+        }
+    }
+
+    @Test
+    public void testChunksLoadedAhead() throws Exception
+    {
+        assumeTrue(isCached);
+        try (FileHandle file = builder().complete();
+             RandomAccessReader reader = file.createReader();
+             Prefetches prefetches = new Prefetches(new PrefetchPool(Runnable::run, 1, Long.MAX_VALUE), 1, Long.MAX_VALUE))
+        {
+            // as much as fits into the cache, and the incomplete last chunk
+            int end = 128 * PAGE;
+            int last = LENGTH / chunkSize * chunkSize;
+            prefetches.ask(file, 0, end);
+            prefetches.ask(file, last, LENGTH);
+            prefetches.start();
+            int pages = compared.get();
+            assertEquals((end + LENGTH - last) / PAGE + 1, pages);
+            Rebufferer chunks = file.instantiateRebufferer(null, ReadPattern.RANDOM);
+            for (int from = 0; from < LENGTH; from = from + chunkSize == end ? last : from + chunkSize)
+            {
+                Rebufferer.BufferHolder chunk = chunks.rebufferIfLoaded(from);
+                assertTrue(chunk.isCrcVerified());
+                chunk.release();
+            }
+            chunks.closeReader();
+            assertRead(reader, 0, end);
+            assertRead(reader, last, LENGTH - last);
+            assertEquals(pages, compared.get());
+        }
+    }
+
+    @Test
+    public void testDamagedPageBetweenChunksLoadedAhead() throws Exception
+    {
+        // larger chunks aren't read together with one between them
+        assumeTrue(isCached && chunkSize == PAGE);
+        data[chunkSize + 1] ^= 1;
+        Files.write(path.toPath(), data);
+        data[chunkSize + 1] ^= 1;
+        try (FileHandle file = builder().complete();
+             RandomAccessReader reader = file.createReader();
+             Prefetches prefetches = new Prefetches(new PrefetchPool(Runnable::run, 1, Long.MAX_VALUE), 1, Long.MAX_VALUE))
+        {
+            prefetches.ask(file, 0, 1);
+            prefetches.ask(file, 2 * chunkSize, 2 * chunkSize + 1);
+            prefetches.start();
+            assertFalse(file.rebuffererFactory().isLoaded(0));
+            assertFalse(file.rebuffererFactory().isLoaded(2 * chunkSize));
+            assertRead(reader, 0, chunkSize);
+            assertRead(reader, 2 * chunkSize, chunkSize);
+            assertThatThrownBy(() -> assertRead(reader, chunkSize, 1)).isInstanceOf(CorruptSSTableException.class);
         }
     }
 

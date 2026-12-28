@@ -770,7 +770,8 @@ public enum CassandraRelevantProperties
     READ_PREFETCHING_SIZE_KB("cassandra.read_prefetching_size_kb", "-1"),
     /**
      * Number of threads used for read prefetching (when enabled). If unsed, a default based on the number of processors
-     * is used.
+     * is used. Also the number of threads that load chunks into the chunk cache before they are needed, for which the
+     * default is concurrent_reads.
      */
     READ_PREFETCHING_THREADS("cassandra.read_prefetching_threads"),
     /**

@@ -201,6 +201,26 @@ public interface StorageProvider
      */
     FileHandle.Builder indexBuildTimeFileHandleBuilderFor(IndexComponent.ForRead component);
 
+    /**
+     * How much of a file is read at once when chunks are loaded into the chunk cache before they are needed. Such a
+     * read doesn't cross a multiple of this size.
+     *
+     * @return a power of 2
+     */
+    default int prefetchSize()
+    {
+        return 512 << 10;
+    }
+
+    /**
+     * @param threads that load chunks before they are needed, for all requests
+     * @return how many of these loads can run at the same time for one request
+     */
+    default int prefetchesPerRequest(int threads)
+    {
+        return Math.max(1, threads / 2);
+    }
+
     class DefaultProvider implements StorageProvider
     {
         @Override
