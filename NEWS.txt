@@ -715,8 +715,13 @@ New features
       replica doesn't serve queries of the index until its components are rewritten and the index is rebuilt with
       `nodetool rebuild_index`. Drop indexes with the option before downgrading.
       `WHERE body : '"red shoe"'` matches the analyzed terms in order at their relative token positions.
-      `WHERE body : '"red shoe"~2'` allows up to two extra positions across the phrase. Slop ranges from 0
-      to 65535. A stop word removed by the analyzer still occupies a position. Without double quotes,
+      `WHERE body : '"red shoe"~2'` has a slop of 2, which works as in Lucene. The terms can be shifted from their
+      places in the phrase if no two shifts differ by more than 2 positions, so it matches `red leather shoe`. The
+      terms can also be in another order. Swapping two adjacent terms takes a slop of 2, so `'"shoe red"~2'` matches
+      `red shoe` and `'"shoe red"~1'` doesn't. A term repeated at distinct offsets in the phrase needs a distinct
+      position in the value for each offset, while duplicate terms emitted at the same offset by the analyzer share
+      one occurrence at every slop. Slop ranges from 0 to 65535. A stop word removed by the analyzer still occupies a
+      position, so `'"red of shoe"'` only matches `red shoe` with a slop of at least 1. Without double quotes,
       `WHERE body : 'red shoe'` continues to match the terms in any order. On an index with positions, a value that
       starts with a double quote is always a phrase, and is refused if it has no closing quote or has other text than
       a slop after it. Where the index treats `=` as a match (see `equals_behaviour_when_analyzed`), this also applies

@@ -166,6 +166,10 @@ public class QueryEnhancementsCombinedTest extends SAITester
                      2, "{\"category\": [{\"value\": \"b\", \"count\": 3}]}");
         assertFacets("SELECT k FROM %s WHERE dept IS NOT NULL ORDER BY NORMALIZED(name) NULLS FIRST LIMIT 1 FACET BY category",
                      1, "{\"category\": [{\"value\": \"a\", \"count\": 3}, {\"value\": \"b\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+        assertFacets("SELECT k FROM %s WHERE body : '\"shoe red\"~2' ORDER BY category, price LIMIT 2 FACET BY category",
+                     2, "{\"category\": [{\"value\": \"b\", \"count\": 2}, {\"value\": \"a\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+        assertRows(execute("SELECT FACET(QUERIES (body : '\"shoe red\"~2' AS slop, NOT (body : '\"shoe red\"~2') AS other)) FROM %s"),
+                   row("queries", "slop", 4L), row("queries", "other", 4L));
         assertRows(execute("SELECT FACET(dept) FROM %s WHERE NOT (body : 'red')"), row("dept", "sport", 2L), row("dept", null, 1L));
         assertRows(execute("SELECT FACET(dept, price RANGES (>= 5)) FROM %s"),
                    row("dept", "sport", 3L), row("dept", "home", 2L), row("dept", null, 3L),
@@ -182,6 +186,8 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertSelects("body IS NOT NULL", 1, 2, 3, 4, 6, 7, 8);
         assertSelects("NOT (body : '\"red shoe\"')", 2, 3, 4, 5, 7);
         assertSelects("NOT (body : '\"red shoe\"~1') AND dept IS NOT NULL", 5, 7);
+        assertSelects("body : '\"shoe red\"~2'", 1, 2, 6, 8);
+        assertSelects("NOT (body : '\"shoe red\"~2')", 3, 4, 5, 7);
         assertSelects("category = 'a' AND NOT (body : '\"red shoe\"')", 3, 5);
         assertSelects("category = 'b' AND dept IS NULL AND body : '\"red shoe\"'", 8);
         assertSelects("body TOKEN_LIKE 'sh%%' AND NOT (body : 'red')", 4);
@@ -210,6 +216,9 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertOrdered("body : '\"red shoe\"' ORDER BY category NULLS LAST, price", 1, 8, 6);
         assertOrdered("NOT (body : '\"red shoe\"') ORDER BY category DESC, price NULLS FIRST", 7, 2, 4, 3, 5);
         assertOrdered("body TOKEN_LIKE 'sh%%' AND dept IS NULL ORDER BY category, NORMALIZED(name) DESC", 8, 4, 2);
+        assertOrdered("body : '\"shoe red\"~2' ORDER BY category NULLS LAST, price", 1, 8, 2, 6);
+        assertOrdered("NOT (body : '\"shoe red\"~2') ORDER BY category DESC, price NULLS FIRST", 7, 4, 3, 5);
+        assertOrdered("body : '\"shoe red\"~2' AND NOT (body TOKEN_LIKE 'sal_') ORDER BY category, NORMALIZED(name)", 1, 2, 8);
     }
 
     @Test

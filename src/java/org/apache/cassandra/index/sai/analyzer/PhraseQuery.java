@@ -33,7 +33,10 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.utils.FBUtilities;
 
-/** An ordered phrase. Repeated tokens share one posting list but have separate offsets in the phrase. */
+/**
+ * A phrase with the slop of Lucene's {@code PhraseQuery}, which is how many positions the shifts of the tokens from their
+ * offsets in the phrase can differ by. Repeated tokens share one posting list but have separate offsets.
+ */
 public final class PhraseQuery implements Index.Analyzer
 {
     private final IndexContext context;
@@ -41,8 +44,12 @@ public final class PhraseQuery implements Index.Analyzer
     private final List<ByteBuffer> tokens = new ArrayList<>();
     private final Map<ByteBuffer, Integer> ordinals = new HashMap<>();
     private final List<ByteBuffer> terms = new ArrayList<>();
+
+    // The tokens to match, without those that repeat a term at the same offset, which one occurrence satisfies
     private final IntArrayList termIds = new IntArrayList();
-    private final IntArrayList increments = new IntArrayList();
+    private final IntArrayList offsets = new IntArrayList();
+    // the preceding token of the same term, or -1
+    private final IntArrayList repeated = new IntArrayList();
 
     /** Whether a match of the value is a phrase query. An index without positions analyzes the quotes as text. */
     public static boolean isPhrase(IndexContext context, ByteBuffer value)
@@ -64,10 +71,13 @@ public final class PhraseQuery implements Index.Analyzer
         if (end <= 0)
             throw new InvalidRequestException("Missing closing quote in SAI phrase");
         slop = parseSlop(query.substring(end + 1));
+        // the last token to match of each term
+        IntArrayList lastTokens = new IntArrayList();
         AbstractAnalyzer analyzer = context.getQueryAnalyzerFactory().create();
         try
         {
             analyzer.reset(UTF8Type.instance.decompose(query.substring(1, end)));
+            int offset = 0;
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
@@ -78,9 +88,17 @@ public final class PhraseQuery implements Index.Analyzer
                     id = terms.size();
                     terms.add(term);
                     ordinals.put(term, id);
+                    lastTokens.addInt(-1);
                 }
+                if (tokens.size() > 1)
+                    offset += analyzer.positionIncrement();
+                int previous = lastTokens.getInt(id);
+                if (previous >= 0 && offsets.getInt(previous) == offset)
+                    continue;
+                lastTokens.setInt(id, termIds.size());
                 termIds.addInt(id);
-                increments.addInt(analyzer.positionIncrement());
+                offsets.addInt(offset);
+                repeated.addInt(previous);
             }
         }
         finally
@@ -191,31 +209,50 @@ public final class PhraseQuery implements Index.Analyzer
         return matches(positions);
     }
 
+    /**
+     * Whether each token has an occurrence, and a repeated token one of its own, so that the differences between the
+     * position of the occurrence and the offset of the token in the phrase are within the slop of each other.
+     */
     public boolean matches(int[][] positions)
     {
-        // For a fixed start, taking the earliest allowed occurrence minimizes the extra span.
-        // With each later start the lower bounds can only move forward.
-        int[] cursors = new int[tokens.size()];
-        for (int start : positions[0])
+        // Each token takes its earliest occurrence from the start on. If that is too far from the start, all starts
+        // fail until it's within the slop, so the start and the cursors only move forward. Earlier tokens only need
+        // rechecking when one of them falls behind the new start. Without slop this looks for a start that all tokens
+        // line up with. Occurrences of one term can be taken in the order of its tokens, as swapping two of them
+        // doesn't narrow the range of the shifts.
+        int[] cursors = new int[termIds.size()];
+        long start = -offsets.getInt(offsets.size() - 1);
+        long minShift = Long.MAX_VALUE;
+        int i = 0;
+        while (i < cursors.length)
         {
-            int previous = start;
-            int remaining = slop;
-            for (int i = 1; i < tokens.size(); i++)
+            int[] occurrences = positions[termIds.getInt(i)];
+            int offset = offsets.getInt(i);
+            long minimum = start + offset;
+            int previous = repeated.getInt(i);
+            if (previous >= 0)
+                minimum = Math.max(minimum, occurrences[cursors[previous]] + 1L);
+            while (occurrences[cursors[i]] < minimum)
             {
-                int[] next = positions[termIds.getInt(i)];
-                long minimum = (long) previous + increments.getInt(i);
-                while (cursors[i] < next.length && next[cursors[i]] < minimum)
-                    cursors[i]++;
-                if (cursors[i] == next.length)
+                cursors[i]++;
+                if (cursors[i] == occurrences.length)
                     return false;
-                previous = next[cursors[i]];
-                remaining -= previous - minimum;
-                if (remaining < 0)
-                    break;
             }
-            if (remaining >= 0)
-                return true;
+            long shift = (long) occurrences[cursors[i]] - offset;
+            long earliestStart = shift - slop;
+            if (earliestStart > start)
+            {
+                start = earliestStart;
+                if (minShift < earliestStart)
+                {
+                    minShift = Long.MAX_VALUE;
+                    i = 0;
+                    continue;
+                }
+            }
+            minShift = Math.min(minShift, shift);
+            i++;
         }
-        return false;
+        return true;
     }
 }
