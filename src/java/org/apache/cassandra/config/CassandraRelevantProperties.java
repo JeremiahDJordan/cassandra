@@ -1015,6 +1015,12 @@ public enum CassandraRelevantProperties
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
+     * Whether an ORDER BY query planned as an ordered scan of the ordering index falls back to filter-then-sort when it
+     * reads many more rows than planned. ANN and BM25 ordering never fall back.
+     */
+    SAI_SORT_THEN_FILTER_FALLBACK("cassandra.sai.sort_then_filter_fallback", "true"),
+
+    /**
      * Whether to enable SAI table state metrics such as disk usage, queryable index count, and index build progress.
      * These metrics include gauges for table-level SAI state information.
      */

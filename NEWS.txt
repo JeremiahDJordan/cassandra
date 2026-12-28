@@ -1083,6 +1083,17 @@ Upgrading
       last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
       default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
       reads); 0 or a negative value turns the switch off.
+    - An SAI ORDER BY query planned as an ordered scan of the ordering index, post-filtered by the WHERE clause, falls
+      back to filter-then-sort on a replica if the matching rows sort late. It does so once it has read the rows of at
+      least 1024 keys, 8 times as many as planned, and as many as cost the same as the filter-then-sort. The query is
+      then counted as filter-then-sort in the metrics, and other rows with the same ordering value as the last row can
+      be returned. As with any filter-then-sort, rows with an empty value in a restricted column of a non-literal type
+      aren't found through its index, which doesn't hold them. There is no fallback for ANN and BM25 ordering, with
+      hybrid_sort_order: sort_then_filter, with an index hint that includes the ordering index, if the
+      filter-then-sort is expected to exceed cassandra.sai.max_filter_then_sort_keys, or for indexes whose keys can
+      stand for whole partitions: indexes on static columns, and those on partition key columns of a table that has or
+      had static columns. Set the new system property cassandra.sai.sort_then_filter_fallback to false to turn this
+      off.
     - SAI indexes hold the zero-byte values of DESC clustering columns of string and boolean types, and of the frozen
       types that accept a zero-byte value, such as tuples, which they skipped. The =, != and NOT IN restrictions find
       them, and for strings and booleans the ranges too. The SSTable indexes written before don't hold them: rebuild
