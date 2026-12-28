@@ -143,6 +143,12 @@ public final class V10LiteralIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
+    public long count(Expression expression, QueryContext context) throws IOException
+    {
+        byte[] term = ByteBufferUtil.getArray(expression.lower.value.encoded);
+        return reader.count(term, true, term, true, context);
+    }
+
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
     {
         if (logger.isTraceEnabled())
