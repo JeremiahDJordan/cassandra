@@ -334,8 +334,11 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
      */
     private static PrimaryKey lessSpecific(PrimaryKey a, PrimaryKey b)
     {
-        if (a.isTokenOnly() || b.isTokenOnly())
-            return a.isTokenOnly() ? a : b;
-        return a.hasClustering() ? b : a;
+        return specificity(a) <= specificity(b) ? a : b;
+    }
+
+    protected static int specificity(PrimaryKey key)
+    {
+        return key.isTokenOnly() ? 0 : key.hasClustering() ? 2 : 1;
     }
 }
