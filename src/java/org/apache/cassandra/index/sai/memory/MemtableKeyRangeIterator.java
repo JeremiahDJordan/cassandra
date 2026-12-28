@@ -56,9 +56,19 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
                                     PrimaryKey.Factory pkFactory,
                                     AbstractBounds<PartitionPosition> keyRange)
     {
-        super(minKey(memtable, pkFactory),
-              maxKey(memtable, pkFactory),
-              memtable.getOperations());
+        this(memtable, pkFactory, keyRange, maxKey(memtable, pkFactory));
+    }
+
+    // The first write of the memtable can run at the same time. It adds its partition before it raises the operation
+    // count, and partitions are never removed, so a memtable that has a maximum also has a minimum when read after it.
+    private MemtableKeyRangeIterator(Memtable memtable,
+                                     PrimaryKey.Factory pkFactory,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     PrimaryKey maxKey)
+    {
+        super(maxKey == null ? null : minKey(memtable, pkFactory),
+              maxKey,
+              maxKey == null ? 0 : Math.max(1, memtable.getOperations()));
 
         TableMetadata metadata = memtable.metadata();
         this.memtable = memtable;

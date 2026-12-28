@@ -28,7 +28,7 @@ import org.apache.cassandra.utils.AbstractGuavaIterator;
 
 /**
  * Range iterators contain primary keys, in sorted order, with no duplicates.  They also
- * know their minimum and maximum keys, and an upper bound on the number of keys they contain.
+ * know their minimum and maximum keys, and an estimate of the number of keys they contain.
  */
 public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey> implements Closeable
 {
@@ -71,7 +71,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     }
 
     /**
-     * @return an upper bound on the number of keys that can be returned by this iterator.
+     * @return an estimate of the number of keys of this iterator, which is positive if it can return keys.
      */
     public final long getMaxKeys()
     {
