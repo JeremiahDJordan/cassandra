@@ -310,14 +310,17 @@ public class FileHandle extends SharedCloseableImpl
         final ChannelProxy channel;
         final RebuffererFactory rebufferer;
         final CompressionMetadata compressionMetadata;
+        final PageCheck pageCheck;
 
         private Cleanup(ChannelProxy channel,
                         RebuffererFactory rebufferer,
-                        CompressionMetadata compressionMetadata)
+                        CompressionMetadata compressionMetadata,
+                        PageCheck pageCheck)
         {
             this.channel = channel;
             this.rebufferer = rebufferer;
             this.compressionMetadata = compressionMetadata;
+            this.pageCheck = pageCheck;
         }
 
         public String name()
@@ -344,7 +347,15 @@ public class FileHandle extends SharedCloseableImpl
                 }
                 finally
                 {
-                    rebufferer.close();
+                    try
+                    {
+                        rebufferer.close();
+                    }
+                    finally
+                    {
+                        if (pageCheck != null)
+                            pageCheck.close();
+                    }
                 }
             }
         }
@@ -373,6 +384,7 @@ public class FileHandle extends SharedCloseableImpl
         private SliceDescriptor sliceDescriptor = SliceDescriptor.NONE;
         private boolean adviseRandom = false;
         private boolean encryptionOnly = false;
+        private PageCheck pageCheck;
 
         public Builder(File file)
         {
@@ -485,7 +497,7 @@ public class FileHandle extends SharedCloseableImpl
         }
 
         /**
-         * Override the file length.
+         * Override the file length. The length of an uncompressed, unmapped file is not queried from storage when set.
          *
          * @param lengthOverride Override file length (in bytes) so that read cannot go further than this value.
          *                       If the value is less than or equal to 0, then the value is ignored.
@@ -494,6 +506,17 @@ public class FileHandle extends SharedCloseableImpl
         public Builder withLengthOverride(long lengthOverride)
         {
             this.lengthOverride = lengthOverride;
+            return this;
+        }
+
+        /**
+         * Compares each page of the file before a reader sees it, through the chunk cache when loaded and in a mapped
+         * file on first use. The file must be uncompressed and buffers must be whole pages. The check is closed with
+         * the file.
+         */
+        public Builder comparePages(PageCheck pageCheck)
+        {
+            this.pageCheck = pageCheck;
             return this;
         }
 
@@ -544,6 +567,8 @@ public class FileHandle extends SharedCloseableImpl
             MmappedRegions regions = null;
             ChunkChecksums checksums = null;
             checkEncryptionOnly();
+            checkState(pageCheck == null || (compressionMetadata == null && crcFile == null && sliceDescriptor == SliceDescriptor.NONE && Integer.bitCount(bufferSize) == 1 && bufferSize >= PageAware.PAGE_SIZE),
+                       "The pages of %s can't be compared", file);
 
             CompressionMetadata compressionMetadata = null;
             try
@@ -554,6 +579,8 @@ public class FileHandle extends SharedCloseableImpl
                 long fileLength;
                 if (compressionMetadata != null && !encryptionOnly)
                     fileLength = compressionMetadata.compressedFileLength;
+                else if (compressionMetadata == null && !mmapped && lengthOverride >= 0)
+                    fileLength = lengthOverride;
                 else
                     fileLength = channel.size();
                 long length = lengthOverride >= 0 ? lengthOverride : fileLength;
@@ -604,7 +631,8 @@ public class FileHandle extends SharedCloseableImpl
                             if (checksums != null)
                                 verifyingReader = newSimpleChunkReader(channel, length, chunkSize, checksums);
                         }
-                        rebuffererFactory = new MmapRebufferer(channel, sliceDescriptor.dataEndOr(length), regions, verifyingReader);
+                        rebuffererFactory = pageCheck == null ? new MmapRebufferer(channel, sliceDescriptor.dataEndOr(length), regions, verifyingReader)
+                                                              : new CheckedMmapRebufferer(channel, length, regions, pageCheck);
                     }
                 }
                 else
@@ -635,17 +663,19 @@ public class FileHandle extends SharedCloseableImpl
                         int chunkSize = simpleChunkSize();
                         if (crcFile != null)
                             checksums = ChunkChecksums.open(crcFile, channel, sliceDescriptor, chunkSize);
-                        rebuffererFactory = maybeCached(newSimpleChunkReader(channel, length, chunkSize, checksums));
+                        rebuffererFactory = maybeCached(pageCheck == null
+                                                        ? newSimpleChunkReader(channel, length, chunkSize, checksums)
+                                                        : new CheckedChunkReader(channel, length, bufferType, chunkSize, pageCheck));
                     }
                 }
-                Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata);
+                Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata, pageCheck);
 
                 FileHandle fileHandle = new FileHandle(cleanup, channel, rebuffererFactory, compressionMetadata, order, length, sliceDescriptor);
                 return fileHandle;
             }
             catch (Throwable t)
             {
-                Throwables.closeNonNullAndAddSuppressed(t, regions, checksums, channel, compressionMetadata);
+                Throwables.closeNonNullAndAddSuppressed(t, regions, checksums, channel, compressionMetadata, pageCheck);
                 throw t;
             }
         }

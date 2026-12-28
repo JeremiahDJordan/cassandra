@@ -59,12 +59,14 @@ public interface ChunkReader extends RebuffererFactory
 
     /**
      * In some cases we may end up with both compressed and uncompressed data for the same file in
-     * the cache. This type is used to distinguish between them.
+     * the cache, or with chunks whose pages were compared, see {@link PageCheck}, and chunks whose pages were not.
+     * This type is used to distinguish between them.
      */
     enum ReaderType
     {
         SIMPLE,
-        COMPRESSED;
+        COMPRESSED,
+        CHECKED;
         /** The number of types. Declared as a constant to avoid allocating on values(). */
         public static final int COUNT = ReaderType.values().length;
     }
