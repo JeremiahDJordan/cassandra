@@ -275,6 +275,14 @@ include::cassandra:example$CQL/query_nofail_allow_filtering.cql[]
 include::example$CQL/query_with_ann_options.cql[]
 ----
 
+In `ann_options`, you can mix literals with positional or named bind markers for `rerank_k` (`int`) and `use_pruning` (`boolean`).
+
+[source,cql]
+----
+SELECT * FROM embeddings ORDER BY vector ANN OF ? LIMIT ?
+WITH ann_options = {'rerank_k': ?, 'use_pruning': true};
+----
+
 [[index-hints]]
 === Index hints
 

@@ -473,7 +473,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
-            query.validateSelectOptions(selectOptions, state.getClientState());
+            query.validateSelectOptions(selectOptions.bind(options), state.getClientState());
             query.maybeValidateIndexes();
         }
 
@@ -596,7 +596,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               AggregationSpecification aggregationSpec)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter rowFilter = getRowFilter(options, state, indexRegistry);
+        SelectOptions boundOptions = selectOptions.bind(options);
+        RowFilter rowFilter = getRowFilter(options, state, indexRegistry, boundOptions);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         if (restrictions.isKeyRange() && restrictions.usesSecondaryIndexing() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
@@ -637,7 +638,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         else
             query = getSliceCommands(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
 
-        query.validateSelectOptions(selectOptions, state);
+        query.validateSelectOptions(boundOptions, state);
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
         query.maybeValidateIndexes();
@@ -1340,7 +1341,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        return getRowFilter(options, state, indexRegistry, selectOptions.bind(options));
+    }
+
+    private RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry, SelectOptions boundOptions)
+    {
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions);
 
         if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
@@ -1695,7 +1701,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        prepareLimit(bindVariables, limit, ks, limitReceiver()),
                                        prepareLimit(bindVariables, perPartitionLimit, ks, perPartitionLimitReceiver()),
                                        prepareLimit(bindVariables, offset, ks, offsetReceiver()),
-                                       options);
+                                       options.prepare(table, bindVariables));
         }
 
         private Map<ColumnMetadata, Ordering> getScoreOrdering(List<Ordering> orderings)
