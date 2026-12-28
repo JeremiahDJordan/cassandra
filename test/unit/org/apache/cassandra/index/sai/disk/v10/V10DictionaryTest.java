@@ -1,0 +1,1252 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.v10;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32C;
+
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.cache.ChunksInUse;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v1.TermsReader;
+import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
+import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.utils.ByteArrayUtil;
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.vint.VIntCoding;
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.automaton.Automata;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+
+public class V10DictionaryTest
+{
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
+
+    private static Config.DiskAccessMode origAccessMode;
+
+    @BeforeClass
+    public static void setupClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+        origAccessMode = DatabaseDescriptor.getDiskAccessMode();
+    }
+
+    @After
+    public void tearDown()
+    {
+        DatabaseDescriptor.setDiskAccessMode(origAccessMode);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.clear();
+    }
+
+    @Test
+    public void testStringDictionaryUncompressedLz4AndZstd() throws IOException
+    {
+        CompressionParams[] modes = new CompressionParams[]{ null, CompressionParams.lz4(4096), CompressionParams.zstd(4096) };
+        for (CompressionParams comp : modes)
+        {
+            IndexContext ctx = SAITester.createIndexContext("str_idx", UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+            TreeMap<String, int[]> oracle = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                           b.getBytes(StandardCharsets.UTF_8)));
+            // Mix grouped 220-byte prefixes, singletons, inline lists, external (>255) lists, and an oversized 5 KiB key
+            StringBuilder longPrefix = new StringBuilder();
+            for (int i = 0; i < 220; i++)
+                longPrefix.append('p');
+            String lp = longPrefix.toString();
+
+            for (int i = 0; i < 600; i++)
+            {
+                String k = (i % 10 == 0)
+                           ? lp + String.format("_%04d", i)
+                           : String.format("term_%04d_%s", i, (i % 7 == 0) ? "match" : "other");
+                int[] rows;
+                if (i == 42 || i == 333)
+                {
+                    rows = new int[320];
+                    for (int r = 0; r < rows.length; r++)
+                        rows[r] = r * 5 + (i % 3);
+                }
+                else if (i % 5 == 0)
+                {
+                    rows = new int[]{ i, i + 100, i + 5000, i + 90_000 };
+                }
+                else
+                {
+                    rows = new int[]{ i * 7 + 1 };
+                }
+                oracle.put(k, rows);
+            }
+            char[] big = new char[5000];
+            Arrays.fill(big, 'z');
+            oracle.put(new String(big), new int[]{ 99_999 });
+
+            SegmentMetadata.ComponentMetadataMap metas;
+            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, true, 0, comp, Integer.MAX_VALUE, oracle.size()))
+            {
+                for (Map.Entry<String, int[]> e : oracle.entrySet())
+                {
+                    byte[] kBytes = e.getKey().getBytes(StandardCharsets.UTF_8);
+                    int[] rows = e.getValue();
+                    int[] freqs = new int[rows.length];
+                    for (int i = 0; i < rows.length; i++)
+                        freqs[i] = (i % 4 == 0) ? 3 : 1;
+                    writer.addRaw(kBytes, 0, kBytes.length, rows, freqs, rows.length);
+                }
+                metas = writer.complete();
+            }
+
+            for (boolean mmapped : new boolean[]{ true, false })
+            {
+                try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+                {
+                    // Exact hits (including oversized key, inline, external, and frequencies) and misses
+                    for (Map.Entry<String, int[]> e : oracle.entrySet())
+                    {
+                        byte[] kBytes = e.getKey().getBytes(StandardCharsets.UTF_8);
+                        try (PostingList pl = reader.exactMatch(kBytes, 0, kBytes.length, true, null))
+                        {
+                            assertThat(pl).isNotNull();
+                            int[] expected = e.getValue();
+                            for (int i = 0; i < expected.length; i++)
+                            {
+                                assertThat(pl.nextPosting()).isEqualTo(expected[i]);
+                                assertThat(pl.frequency()).isEqualTo((i % 4 == 0) ? 3 : 1);
+                            }
+                            assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                        }
+                    }
+                    assertThat(reader.exactMatch("absent_key".getBytes(StandardCharsets.UTF_8), 0, 10, false, null)).isNull();
+                    assertThat(reader.exactMatch("term_0042_miss".getBytes(StandardCharsets.UTF_8), 0, 14, false, null)).isNull();
+
+                    // Range + LIKE automaton scan
+                    CompiledAutomaton auto = LikePatterns.suffixAutomaton("match");
+                    byte[] lo = "term_0010".getBytes(StandardCharsets.UTF_8);
+                    byte[] hi = "term_0450".getBytes(StandardCharsets.UTF_8);
+                    TreeSet<Integer> expectedRows = new TreeSet<>();
+                    for (Map.Entry<String, int[]> e : oracle.entrySet())
+                    {
+                        if (e.getKey().compareTo("term_0010") >= 0 && e.getKey().compareTo("term_0450") <= 0 && e.getKey().endsWith("match"))
+                        {
+                            for (int r : e.getValue())
+                                expectedRows.add(r);
+                        }
+                    }
+                    try (PostingList pl = reader.rangeMatch(lo, true, hi, true, auto, queryContext(), bounds(0, 200_000), null, null))
+                    {
+                        assertThat(drain(pl)).containsExactlyElementsOf(expectedRows);
+                    }
+
+                    // Ordered ASC and DESC with LIKE filter across block boundaries
+                    List<Integer> expectedOrdered = new ArrayList<>();
+                    for (Map.Entry<String, int[]> e : oracle.entrySet())
+                    {
+                        if (e.getKey().endsWith("match"))
+                        {
+                            for (int r : e.getValue())
+                                expectedOrdered.add(r);
+                        }
+                    }
+                    assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, auto, true, queryContext())))
+                        .containsExactlyElementsOf(expectedOrdered);
+
+                    List<Integer> expectedDesc = new ArrayList<>();
+                    for (Map.Entry<String, int[]> e : oracle.descendingMap().entrySet())
+                    {
+                        if (e.getKey().endsWith("match"))
+                        {
+                            for (int r : e.getValue())
+                                expectedDesc.add(r);
+                        }
+                    }
+                    assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, auto, false, queryContext())))
+                        .containsExactlyElementsOf(expectedDesc);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testUpperTriePageAlignedDenseForksAndLongChains() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("trie_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+        // Generate prefix-of-another separators, >32-way dense forks, and >1200-byte shared chains across many leaves
+        TreeMap<String, Integer> oracle = new TreeMap<>();
+        StringBuilder chain = new StringBuilder();
+        for (int i = 0; i < 1200; i++)
+            chain.append((char) ('a' + (i % 3)));
+        String longChain = chain.toString();
+
+        oracle.put("a", 1);
+        oracle.put("ab", 2);
+        oracle.put("abc", 3);
+        int row = 10;
+        for (int b1 = 0; b1 < 40; b1++)
+        {
+            char c1 = (char) ('!' + b1);
+            for (int b2 = 0; b2 < 35; b2++)
+            {
+                char c2 = (char) ('!' + b2);
+                String key = (b1 % 7 == 0)
+                             ? longChain + c1 + c2
+                             : ("" + c1 + c2 + "_payload_" + b1 + '_' + b2);
+                oracle.put(key, row++);
+            }
+        }
+
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, oracle.size()))
+        {
+            for (Map.Entry<String, Integer> e : oracle.entrySet())
+            {
+                byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, new int[]{ e.getValue() }, null, 1);
+            }
+            metas = writer.complete();
+        }
+
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+            {
+                assertThat(reader.meta().numBlocks).isGreaterThan(10);
+                for (Map.Entry<String, Integer> e : oracle.entrySet())
+                {
+                    byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                    try (PostingList pl = reader.exactMatch(k, 0, k.length, false, null))
+                    {
+                        assertThat(pl).isNotNull();
+                        assertThat(pl.nextPosting()).isEqualTo(e.getValue().intValue());
+                        assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                    }
+                }
+                assertThat(reader.exactMatch("aa".getBytes(StandardCharsets.UTF_8), 0, 2, false, null)).isNull();
+                assertThat(reader.exactMatch((longChain + "~~").getBytes(StandardCharsets.UTF_8), 0, longChain.length() + 2, false, null)).isNull();
+            }
+        }
+    }
+
+    @Test
+    public void testWideRangeBitsetSpilloverAndSparseSpanSafety() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("spill_idx", UTF8Type.instance);
+
+        // 1. Dense spillover: pack 200 inline rows per term so 400 terms produce 80,000 rows (> 65,536 spill threshold)
+        IndexComponents.ForWrite denseComps = newWriteComponents(ctx);
+        TreeSet<Integer> expectedFiltered = new TreeSet<>();
+        int filterLo = 10_000;
+        int filterHi = 69_999;
+        SegmentMetadata.ComponentMetadataMap denseMetas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(denseComps, false, false, 0, null, Integer.MAX_VALUE, 400))
+        {
+            int[] rows = new int[200];
+            for (int t = 0; t < 400; t++)
+            {
+                byte[] k = String.format("k_%04d", t).getBytes(StandardCharsets.UTF_8);
+                int base = t * 200;
+                for (int i = 0; i < 200; i++)
+                {
+                    rows[i] = base + i;
+                    if (rows[i] >= filterLo && rows[i] <= filterHi)
+                        expectedFiltered.add(rows[i]);
+                }
+                writer.addRaw(k, 0, k.length, rows, null, rows.length);
+            }
+            denseMetas = writer.complete();
+        }
+
+        try (V10DictionaryReader reader = openReader(ctx, denseComps, denseMetas, false))
+        {
+            // Small range must NOT invoke firstRow() or lastRow()
+            AtomicBoolean boundsInvoked = new AtomicBoolean(false);
+            LazyMergePostingList.Rows spyBounds = new LazyMergePostingList.Rows()
+            {
+                @Override
+                public int firstRow()
+                {
+                    boundsInvoked.set(true);
+                    return filterLo;
+                }
+
+                @Override
+                public int lastRow()
+                {
+                    boundsInvoked.set(true);
+                    return filterHi;
+                }
+
+                @Override
+                public int lastSegmentRow()
+                {
+                    return 79_999;
+                }
+            };
+            try (PostingList small = reader.rangeMatch("k_0000".getBytes(StandardCharsets.UTF_8), true,
+                                                       "k_0002".getBytes(StandardCharsets.UTF_8), true,
+                                                       null, queryContext(), spyBounds, null, null))
+            {
+                assertThat(drain(small)).hasSize(600);
+                assertThat(boundsInvoked.get()).isFalse();
+            }
+
+            // Full range spills to bitset, and filters cleanly to [filterLo, filterHi]
+            try (PostingList spilled = reader.rangeMatch(null, true, null, true,
+                                                         null, queryContext(), spyBounds, null, null))
+            {
+                assertThat(boundsInvoked.get()).isTrue();
+                assertThat(drain(spilled)).containsExactlyElementsOf(expectedFiltered);
+            }
+        }
+
+        // 2. Sparse 1-billion-row span must stay in compacted sparse mode without allocating a 125 MiB bitset
+        IndexComponents.ForWrite sparseComps = newWriteComponents(ctx);
+        TreeSet<Integer> sparseOracle = new TreeSet<>();
+        SegmentMetadata.ComponentMetadataMap sparseMetas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(sparseComps, false, false, 0, null, Integer.MAX_VALUE, 400))
+        {
+            int[] rows = new int[200];
+            for (int t = 0; t < 400; t++)
+            {
+                byte[] k = String.format("s_%04d", t).getBytes(StandardCharsets.UTF_8);
+                for (int i = 0; i < 200; i++)
+                {
+                    int r = (t == 399 && i == 199) ? 1_000_000_000 : (t * 200 + i);
+                    rows[i] = r;
+                    sparseOracle.add(r);
+                }
+                writer.addRaw(k, 0, k.length, rows, null, rows.length);
+            }
+            sparseMetas = writer.complete();
+        }
+        try (V10DictionaryReader reader = openReader(ctx, sparseComps, sparseMetas, false);
+             PostingList pl = reader.rangeMatch(null, true, null, true, null, queryContext(), bounds(0, 1_000_000_000), null, null))
+        {
+            assertThat(drain(pl)).containsExactlyElementsOf(sparseOracle);
+        }
+    }
+
+    @Test
+    public void testNumericColumnarDictionaryAuxPyramidAndFallback() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("num_idx", Int32Type.instance);
+
+        // 1. Mixed Section B + delta bit-packed singletons + 3-level aux pyramid (base=8, fanout=8 -> level 2 span 512)
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        int numKeys = 65_000;
+        int[] inlinePayload = new int[16];
+        Map<Integer, int[]> oracle = new HashMap<>(numKeys);
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, true, false, Integer.BYTES, null, 8, numKeys))
+        {
+            for (int k = 0; k < numKeys; k++)
+            {
+                int unsignedKey = k ^ 0x80000000;
+                int[] rows;
+                if (k < 4_000)
+                {
+                    // All-singleton contiguous region exercising FLAG_ROW_ID_DELTA_BITPACKED
+                    rows = new int[]{ 500_000 + k };
+                }
+                else if (k % 250 == 0)
+                {
+                    // External list (>255 rows)
+                    rows = new int[300];
+                    for (int r = 0; r < rows.length; r++)
+                        rows[r] = k + r * 3;
+                }
+                else
+                {
+                    // Multi-row inline list (<= MAX_INLINE_ROWS) to reach >520 numeric leaves compactly
+                    for (int i = 0; i < inlinePayload.length; i++)
+                        inlinePayload[i] = k * 300 + i * 200;
+                    rows = inlinePayload.clone();
+                }
+                oracle.put(k, rows);
+                writer.addRawInt4(unsignedKey, rows, rows.length);
+            }
+            metas = writer.complete();
+        }
+
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+            {
+                assertThat(reader.meta().hasAuxPyramid()).isTrue();
+                assertThat(reader.meta().numBlocks).isGreaterThan(520);
+
+                // Spot-check exact hits across singleton delta-bitpacked, inline, and external regions
+                byte[] keyBuf = new byte[4];
+                for (int k : new int[]{ 0, 123, 3999, 4000, 4250, 15000, numKeys - 1 })
+                {
+                    ByteArrayUtil.putInt(keyBuf, 0, k ^ 0x80000000);
+                    assertThat(reader.count(keyBuf, true, keyBuf, true, queryContext())).isEqualTo(oracle.get(k).length);
+                    try (PostingList pl = reader.exactMatch(keyBuf, 0, 4, false, null))
+                    {
+                        assertThat(pl).isNotNull();
+                        assertThat(drain(pl)).containsExactly(Arrays.stream(oracle.get(k)).boxed().toArray(Integer[]::new));
+                    }
+                }
+
+                // Wide range spanning across aux pyramid groups (verifies exact parity against independent oracle)
+                byte[] lo = new byte[4];
+                byte[] hi = new byte[4];
+                ByteArrayUtil.putInt(lo, 0, 100 ^ 0x80000000);
+                // Only the singleton region assigns a distinct row to each term.
+                ByteArrayUtil.putInt(hi, 0, 3900 ^ 0x80000000);
+                assertThat(reader.count(lo, false, hi, true, queryContext())).isEqualTo(3800);
+                ByteArrayUtil.putInt(hi, 0, (numKeys - 100) ^ 0x80000000);
+                TreeSet<Integer> expected = new TreeSet<>();
+                for (int k = 100; k <= numKeys - 100; k++)
+                {
+                    for (int r : oracle.get(k))
+                        expected.add(r);
+                }
+                try (PostingList pl = reader.rangeMatch(lo, true, hi, true, null, queryContext(), bounds(0, 25_000_000), null, null))
+                {
+                    assertThat(drain(pl)).containsExactlyElementsOf(expected);
+                }
+            }
+        }
+
+        // 2. Bounded memory fallback: tiny maxAuxMemoryBytes disables pyramid cleanly with identical range results
+        IndexComponents.ForWrite fallbackComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap fallbackMetas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(fallbackComps, true, false, Integer.BYTES, null, 8, 2_000, 128L))
+        {
+            for (int k = 0; k < 2_000; k++)
+                writer.addRawInt4(k ^ 0x80000000, new int[]{ k * 2, k * 2 + 1 }, 2);
+            fallbackMetas = writer.complete();
+        }
+        try (V10DictionaryReader reader = openReader(ctx, fallbackComps, fallbackMetas, false))
+        {
+            assertThat(reader.meta().hasAuxPyramid()).isFalse();
+            byte[] lo = new byte[4];
+            byte[] hi = new byte[4];
+            ByteArrayUtil.putInt(lo, 0, 100 ^ 0x80000000);
+            ByteArrayUtil.putInt(hi, 0, 1900 ^ 0x80000000);
+            assertThat(reader.count(lo, true, hi, true, queryContext())).isEqualTo(1801 * 2);
+            try (PostingList pl = reader.rangeMatch(lo, true, hi, true, null, queryContext(), bounds(0, 10_000), null, null))
+            {
+                assertThat(drain(pl)).hasSize(1801 * 2);
+            }
+        }
+
+        // 3. Small segment below auxMinBlocks=64 omits unreachable aux groups cleanly
+        IndexComponents.ForWrite exactBoundComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap exactBoundMetas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(exactBoundComps, true, false, Integer.BYTES, null, 64, 500))
+        {
+            for (int k = 0; k < 500; k++)
+                writer.addRawInt4(k ^ 0x80000000, new int[]{ k }, 1);
+            exactBoundMetas = writer.complete();
+        }
+        try (V10DictionaryReader reader = openReader(ctx, exactBoundComps, exactBoundMetas, false))
+        {
+            assertThat(reader.meta().hasAuxPyramid()).isFalse();
+        }
+    }
+
+    @Test
+    public void testAbortedQueryContextCancelsOrderedLikeAndLazyMerge() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("abort_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+        // 80 external lists (> default lazy merge threshold) to exercise LazyMergePostingList open/close balance on abort
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 80))
+        {
+            int[] rows = new int[300];
+            for (int t = 0; t < 80; t++)
+            {
+                byte[] k = String.format("ext_%03d", t).getBytes(StandardCharsets.UTF_8);
+                for (int r = 0; r < rows.length; r++)
+                    rows[r] = r * 10 + (t % 7);
+                writer.addRaw(k, 0, k.length, rows, null, rows.length);
+            }
+            metas = writer.complete();
+        }
+
+        int savedMaxLazy = TermsReader.getMaxLazyPostingLists();
+        TermsReader.setMaxLazyPostingLists(8);
+        try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+        {
+            AtomicInteger checkpoints = new AtomicInteger();
+            AtomicBoolean armAbort = new AtomicBoolean(false);
+            QueryEventListener.PostingListEventListener listener = QueryEventListener.PostingListEventListener.NO_OP;
+            QueryContext abortCtx = new QueryContext()
+            {
+                @Override
+                public void checkpoint()
+                {
+                    if (armAbort.get() || checkpoints.incrementAndGet() >= 5)
+                        throw new RuntimeException("aborted");
+                }
+            };
+
+            assertThatThrownBy(() -> {
+                try (PostingList pl = reader.rangeMatch(null, true, null, true, null, abortCtx, bounds(0, 10_000), null, listener))
+                {
+                    drain(pl);
+                }
+            }).hasMessageContaining("aborted");
+            assertThat(checkpoints.get()).isGreaterThanOrEqualTo(5);
+
+            // Ordered LIKE cancellation
+            armAbort.set(true);
+            assertThatThrownBy(() -> {
+                try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(null, true, null, true,
+                                                                                          LikePatterns.suffixAutomaton("0"), true, abortCtx))
+                {
+                    while (it.hasNext())
+                        it.next();
+                }
+            }).hasMessageContaining("aborted");
+        }
+        finally
+        {
+            TermsReader.setMaxLazyPostingLists(savedMaxLazy);
+        }
+    }
+
+    @Test
+    public void testDictionaryCorruptionCaughtOnMmapAndChunkCache() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("corrupt_dict", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 500))
+        {
+            for (int i = 0; i < 500; i++)
+            {
+                byte[] k = String.format("key_%05d", i).getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
+            }
+            metas = writer.complete();
+        }
+
+        File origTerms = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        File origPostings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        byte[] origBytes = java.nio.file.Files.readAllBytes(origTerms.toPath());
+        SegmentMetadata.ComponentMetadata termsMeta = metas.get(IndexComponentType.TERMS_DATA);
+
+        // Flip 1 bit inside leaf payload and verify InlinePageCheck rejects on both mmap and ChunkCache
+        byte[] flipped = origBytes.clone();
+        flipped[(int) termsMeta.root + 20] ^= 0x01;
+        Path flippedPath = tempFolder.newFile("corrupt_terms.db").toPath();
+        java.nio.file.Files.write(flippedPath, flipped);
+
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            if (!mmapped && ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
+                                                                      openChecked(new File(flippedPath), mmapped),
+                                                                      openChecked(origPostings, mmapped),
+                                                                      termsMeta,
+                                                                      ByteComparable.Version.OSS50))
+            {
+                assertThatThrownBy(() -> reader.exactMatch("key_00010".getBytes(StandardCharsets.UTF_8), 0, 9, false, null))
+                    .isInstanceOf(CorruptSSTableException.class)
+                    .hasRootCauseInstanceOf(CorruptIndexException.class);
+            }
+            catch (CorruptSSTableException e)
+            {
+                assertThat(e).hasRootCauseInstanceOf(CorruptIndexException.class);
+            }
+        }
+
+        // Malformed metadata fails closed with CorruptIndexException
+        SegmentMetadata.ComponentMetadataMap badMap = new SegmentMetadata.ComponentMetadataMap();
+        badMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length,
+                   Collections.singletonMap("num_blocks", "0"));
+        SegmentMetadata.ComponentMetadata badMeta = badMap.get(IndexComponentType.TERMS_DATA);
+        assertThatThrownBy(() -> new V10DictionaryReader(ctx,
+                                                         openChecked(origTerms, false),
+                                                         openChecked(origPostings, false),
+                                                         badMeta,
+                                                         ByteComparable.Version.OSS50))
+            .isInstanceOf(CorruptIndexException.class);
+    }
+
+    @Test
+    public void testMultiBlockAutomatonDfaAndOrderedParityOnMmapAndChunkCache() throws IOException
+    {
+        CompressionParams[] modes = new CompressionParams[]{ null, CompressionParams.lz4(4096), CompressionParams.zstd(4096) };
+        String deepPrefix = "q".repeat(4200);
+        for (CompressionParams comp : modes)
+        {
+            IndexContext ctx = SAITester.createIndexContext("auto_idx", UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+            TreeMap<String, int[]> oracle = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                           b.getBytes(StandardCharsets.UTF_8)));
+            oracle.put("", new int[]{ 0 });
+            oracle.put("a", new int[]{ 1 });
+            oracle.put("é", new int[]{ 2 });
+            oracle.put("😀", new int[]{ 3 });
+            oracle.put("日_本", new int[]{ 4 });
+            oracle.put("日x本", new int[]{ 5 });
+            for (int i = 0; i < 1600; i++)
+            {
+                String key = String.format("grp_%02d/item_%04d_%s", i % 19, i, (i % 13 == 0) ? "hit" : "miss");
+                int[] rows = (i == 39 || i == 780)
+                             ? new int[300]
+                             : (i % 7 == 0 ? new int[]{ i + 10, i + 5000 } : new int[]{ i + 10 });
+                if (rows.length == 300)
+                {
+                    for (int r = 0; r < rows.length; r++)
+                        rows[r] = r * 4 + (i % 3);
+                }
+                oracle.put(key, rows);
+            }
+            for (int i = 0; i < 20; i++)
+                oracle.put(deepPrefix + String.format("_%02d_hit", i), new int[]{ 50_000 + i });
+
+            SegmentMetadata.ComponentMetadataMap metas;
+            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, comp, Integer.MAX_VALUE, oracle.size()))
+            {
+                for (Map.Entry<String, int[]> e : oracle.entrySet())
+                {
+                    byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                    writer.addRaw(k, 0, k.length, e.getValue(), null, e.getValue().length);
+                }
+                metas = writer.complete();
+            }
+
+            CompiledAutomaton[] patterns = new CompiledAutomaton[]
+            {
+                LikePatterns.suffixAutomaton("hit"),
+                LikePatterns.containsAutomaton("item_07"),
+                LikePatterns.patternAutomaton("grp_0_/item_0__0_hit"),
+                LikePatterns.patternAutomaton("_"),
+                LikePatterns.patternAutomaton("日_本"),
+                LikePatterns.patternAutomaton("grp_00/item_0000_hit"), // SINGLE
+                LikePatterns.patternAutomaton("%"), // ALL
+                new CompiledAutomaton(Automata.makeEmpty(), true, true) // NONE
+            };
+
+            for (boolean mmapped : new boolean[]{ true, false })
+            {
+                try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+                {
+                    assertThat(reader.meta().numBlocks).isGreaterThan(10);
+                    for (CompiledAutomaton auto : patterns)
+                    {
+                        TreeSet<Integer> expectedRows = new TreeSet<>();
+                        List<Integer> expectedAsc = new ArrayList<>();
+                        for (Map.Entry<String, int[]> e : oracle.entrySet())
+                        {
+                            if (LikePatterns.accepts(auto, e.getKey().getBytes(StandardCharsets.UTF_8)))
+                            {
+                                for (int r : e.getValue())
+                                {
+                                    expectedRows.add(r);
+                                    expectedAsc.add(r);
+                                }
+                            }
+                        }
+                        List<Integer> expectedDesc = new ArrayList<>();
+                        for (Map.Entry<String, int[]> e : oracle.descendingMap().entrySet())
+                        {
+                            if (LikePatterns.accepts(auto, e.getKey().getBytes(StandardCharsets.UTF_8)))
+                            {
+                                for (int r : e.getValue())
+                                    expectedDesc.add(r);
+                            }
+                        }
+
+                        try (PostingList pl = reader.rangeMatch(null, true, null, true, auto, queryContext(), bounds(0, 100_000), null, null))
+                        {
+                            assertThat(drain(pl)).containsExactlyElementsOf(expectedRows);
+                        }
+                        assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, auto, true, queryContext())))
+                            .containsExactlyElementsOf(expectedAsc);
+                        assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, auto, false, queryContext())))
+                            .containsExactlyElementsOf(expectedDesc);
+                    }
+
+                    // SINGLE automaton outside bounds returns empty.
+                    CompiledAutomaton single = LikePatterns.patternAutomaton("grp_00/item_0000_hit");
+                    byte[] lo = "grp_01".getBytes(StandardCharsets.UTF_8);
+                    try (PostingList pl = reader.rangeMatch(lo, true, null, true, single, queryContext(), bounds(0, 100_000), null, null))
+                    {
+                        assertThat(drain(pl)).isEmpty();
+                    }
+
+                    // QueryContext cancellation aborts DFA automaton rangeMatch cleanly.
+                    QueryContext abortCtx = new QueryContext()
+                    {
+                        @Override
+                        public void checkpoint()
+                        {
+                            throw new RuntimeException("automaton-aborted");
+                        }
+                    };
+                    assertThatThrownBy(() -> reader.rangeMatch(null, true, null, true, LikePatterns.suffixAutomaton("hit"),
+                                                               abortCtx, bounds(0, 100_000), null, null))
+                        .hasMessageContaining("automaton-aborted");
+                }
+                if (!mmapped)
+                    ChunksInUse.assertNone();
+            }
+        }
+    }
+
+    private IndexComponents.ForWrite newWriteComponents(IndexContext ctx) throws IOException
+    {
+        Descriptor sstableDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
+        return desc.newPerIndexComponentsForWrite(ctx);
+    }
+
+    @Test
+    public void testUpperTrieUnaryRunsAndBoundaries() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("upper_trie_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+        // Include empty key, 1-byte keys, multi-byte UTF-8, and long shared-prefix URLs producing deep
+        // SingleNoPayload4 unary runs and a multi-page upper trie.
+        TreeMap<byte[], Integer> keys = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a, 0, a.length, b, 0, b.length));
+        int row = 0;
+        keys.put(new byte[0], row++);
+        for (int b = 0; b < 32; b++)
+            keys.put(new byte[]{ (byte) (b * 8) }, row++);
+
+        String[] prefixes = new String[]
+        {
+            "https://service-alpha.internal.example.com/api/v1/tenants/organization-0001/projects/",
+            "https://service-alpha.internal.example.com/api/v1/tenants/organization-0002/projects/",
+            "https://service-beta.internal.example.com/documents/archive/2026/quarter-four/items/",
+            "utf8-\u00e9\u00e8\u00ea-\u4e2d\u6587-\ud83d\ude80/long-shared-segment-path-for-unary-chains/"
+        };
+        for (int p = 0; p < prefixes.length; p++)
+        {
+            for (int i = 0; i < 2400; i++)
+            {
+                String s = prefixes[p] + String.format("tenant-%02d/resource-identifier-%06d/leaf-value-%04d", i % 37, i, (i * 97) % 9973);
+                keys.put(s.getBytes(StandardCharsets.UTF_8), row++);
+            }
+        }
+        // Add prefix-of-another-key chains to exercise PayloadOnly and prefix-payload fallback paths.
+        String chainBase = "https://chain.example.com/prefix-test-path/";
+        for (int len = 1; len <= 48; len++)
+        {
+            StringBuilder sb = new StringBuilder(chainBase);
+            for (int k = 0; k < len; k++)
+                sb.append((char) ('a' + (k % 26)));
+            keys.put(sb.toString().getBytes(StandardCharsets.UTF_8), row++);
+        }
+
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, keys.size()))
+        {
+            for (Map.Entry<byte[], Integer> entry : keys.entrySet())
+                writer.addRaw(entry.getKey(), 0, entry.getKey().length, new int[]{ entry.getValue().intValue() }, null, 1);
+            metas = writer.complete();
+        }
+
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            if (!mmapped && ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+            {
+                assertThat(reader.meta().numBlocks).isGreaterThan(50);
+                assertThat(reader.meta().trieRoot - reader.meta().blocksEnd).isGreaterThan(PageAware.PAGE_SIZE);
+                for (Map.Entry<byte[], Integer> entry : keys.entrySet())
+                {
+                    byte[] k = entry.getKey();
+                    try (PostingList pl = reader.exactMatch(k, 0, k.length, false, null))
+                    {
+                        assertThat(pl).as("mmapped=%s len=%d", mmapped, k.length).isNotNull();
+                        assertThat(drain(pl)).containsExactly(entry.getValue());
+                    }
+                    // Probe immediate successor and truncated prefix misses across unary runs
+                    byte[] miss = Arrays.copyOf(k, k.length + 1);
+                    miss[k.length] = (byte) 0xFF;
+                    if (!keys.containsKey(miss))
+                    {
+                        try (PostingList pl = reader.exactMatch(miss, 0, miss.length, false, null))
+                        {
+                            assertThat(pl).isNull();
+                        }
+                    }
+                }
+            }
+            if (!mmapped)
+                ChunksInUse.assertNone();
+        }
+    }
+
+    @Test
+    public void testCorruptResolveFloorRelAndExtendedVIntOverflowRejected() throws IOException
+    {
+        // 1. Corrupt negative-overflow extended VInt (15 + Integer.MAX_VALUE) rejected on ByteBuffer and byte[] paths
+        byte[] overflowSuffixSecA;
+        try (DataOutputBuffer out = new DataOutputBuffer(64))
+        {
+            out.writeByte(0); // blockPrefixLen = 0
+            out.writeShort(1); // numRestarts = 1
+            out.writeShort(0); // restartOffset[0] = 0
+            out.writeByte(0x0F); // shared = 0, suffixLen = 15 (extended VInt follows)
+            VIntCoding.writeUnsignedVInt32(Integer.MAX_VALUE, out);
+            out.write(new byte[8]);
+            overflowSuffixSecA = Arrays.copyOf(out.getData(), out.getLength());
+        }
+
+        byte[] overflowSharedSecA;
+        try (DataOutputBuffer out = new DataOutputBuffer(64))
+        {
+            out.writeByte(0); // blockPrefixLen = 0
+            out.writeShort(1); // numRestarts = 1
+            out.writeShort(0); // restartOffset[0] = 0
+            out.writeByte(0x02); // entry 0: "aa"
+            out.writeByte('a');
+            out.writeByte('a');
+            out.writeByte(0xF1); // entry 1: shared = 15 (extended VInt follows), suffixLen = 1
+            VIntCoding.writeUnsignedVInt32(Integer.MAX_VALUE, out);
+            out.writeByte('b');
+            overflowSharedSecA = Arrays.copyOf(out.getData(), out.getLength());
+        }
+
+        byte[] probeA = "a".getBytes(StandardCharsets.UTF_8);
+        byte[] probeAb = "ab".getBytes(StandardCharsets.UTF_8);
+        CompiledAutomaton suffixB = LikePatterns.suffixAutomaton("b");
+
+        for (boolean direct : new boolean[]{ false, true })
+        {
+            ByteBuffer sufBuf = toBuffer(overflowSuffixSecA, direct);
+            assertThatThrownBy(() -> V10StringLeafBlock.findExact(sufBuf, 0, overflowSuffixSecA.length, 1, 0, probeA, 0, 1, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> V10StringLeafBlock.findLowerBound(sufBuf, 0, overflowSuffixSecA.length, 1, 0, probeA, 0, 1, true, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> V10StringLeafBlock.scanAutomatonTerms(sufBuf, 0, overflowSuffixSecA.length, 1, 0, 0, 1,
+                                                                           suffixB, new V10StringLeafBlock.ScanState(), idx -> {}, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+
+            ByteBuffer shBuf = toBuffer(overflowSharedSecA, direct);
+            assertThatThrownBy(() -> V10StringLeafBlock.findExact(shBuf, 0, overflowSharedSecA.length, 2, 0, probeAb, 0, 2, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> V10StringLeafBlock.findLowerBound(shBuf, 0, overflowSharedSecA.length, 2, 0, probeAb, 0, 2, true, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> V10StringLeafBlock.scanAutomatonTerms(shBuf, 0, overflowSharedSecA.length, 2, 0, 0, 2,
+                                                                           suffixB, new V10StringLeafBlock.ScanState(), idx -> {}, "corrupt"))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+
+        // 2. Corrupt upper trie resolveFloorRel: out-of-bounds relOffset and non-decreasing child loop
+        IndexContext ctx = SAITester.createIndexContext("corrupt_trie_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 2000))
+        {
+            for (int i = 0; i < 2000; i++)
+            {
+                byte[] k = String.format("corrupt_trie_key_%05d", i).getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
+            }
+            metas = writer.complete();
+        }
+
+        File origTerms = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        File origPostings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        byte[] origBytes = java.nio.file.Files.readAllBytes(origTerms.toPath());
+        SegmentMetadata.ComponentMetadata termsMeta = metas.get(IndexComponentType.TERMS_DATA);
+        V10SegmentMeta segMeta = V10SegmentMeta.fromComponentMetadata(termsMeta, ctx.getKeyspace(), ctx.getTable(),
+                                                                      origBytes.length, origTerms.path());
+        long blocksEnd = segMeta.blocksEnd;
+        long dataEnd = segMeta.dataEnd;
+        int triePos = (int) blocksEnd;
+        if (V10PageChecksums.usableBytesLeftInPage(triePos) < 16)
+            triePos = (int) PageAware.padded(triePos);
+        int triePage = triePos & ~((int) V10PageChecksums.PAGE_MASK);
+
+        // Case 2a: PayloadOnly relOffset >= blocksSpan reached via resolveFloorRel and floor
+        byte[] oobBytes = origBytes.clone();
+        oobBytes[triePos] = 0x04; // PayloadOnly, 4-byte payload
+        ByteArrayUtil.putInt(oobBytes, triePos + 1, 0x7FFF_0000);
+        oobBytes[triePos + 5] = 0x15; // SingleNoPayload4, delta -5 -> triePos
+        oobBytes[triePos + 6] = 'a';
+        resignPageCrc(oobBytes, dataEnd, triePage);
+        Path oobPath = tempFolder.newFile("corrupt_trie_oob.db").toPath();
+        java.nio.file.Files.write(oobPath, oobBytes);
+
+        Map<String, String> oobAttrs = new HashMap<>(termsMeta.attributes);
+        oobAttrs.put("trie_root", Long.toString(triePos + 5L));
+        SegmentMetadata.ComponentMetadataMap oobMap = new SegmentMetadata.ComponentMetadataMap();
+        oobMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length, oobAttrs);
+        byte[] probeB = "b".getBytes(StandardCharsets.UTF_8);
+        CompiledAutomaton suffixX = LikePatterns.suffixAutomaton("x");
+        try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
+                                                                  openChecked(new File(oobPath), false),
+                                                                  openChecked(origPostings, false),
+                                                                  oobMap.get(IndexComponentType.TERMS_DATA),
+                                                                  ByteComparable.Version.OSS50))
+        {
+            assertThatThrownBy(() -> reader.rangeMatch(probeB, true, null, true, suffixX, queryContext(), bounds(0, 2000), null, null))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> reader.rangeMatch(probeB, true, null, true, null, queryContext(), bounds(0, 2000), null, null))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+
+        // Case 2b: Non-decreasing child pointer (delta 0 self-loop) inside resolveFloorRel and floor
+        byte[] loopBytes = origBytes.clone();
+        loopBytes[triePos] = 0x10; // SingleNoPayload4, delta 0 -> self-loop
+        loopBytes[triePos + 1] = 'a';
+        loopBytes[triePos + 2] = 0x12; // SingleNoPayload4, delta -2 -> triePos
+        loopBytes[triePos + 3] = 'a';
+        resignPageCrc(loopBytes, dataEnd, triePage);
+        Path loopPath = tempFolder.newFile("corrupt_trie_loop.db").toPath();
+        java.nio.file.Files.write(loopPath, loopBytes);
+
+        Map<String, String> loopAttrs = new HashMap<>(termsMeta.attributes);
+        loopAttrs.put("trie_root", Long.toString(triePos + 2L));
+        SegmentMetadata.ComponentMetadataMap loopMap = new SegmentMetadata.ComponentMetadataMap();
+        loopMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length, loopAttrs);
+        try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
+                                                                  openChecked(new File(loopPath), false),
+                                                                  openChecked(origPostings, false),
+                                                                  loopMap.get(IndexComponentType.TERMS_DATA),
+                                                                  ByteComparable.Version.OSS50))
+        {
+            assertThatThrownBy(() -> reader.rangeMatch(probeB, true, null, true, suffixX, queryContext(), bounds(0, 2000), null, null))
+                .isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> reader.rangeMatch(probeB, true, null, true, null, queryContext(), bounds(0, 2000), null, null))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+
+        // Case 2c: a node with a transition starts on the last byte of its page
+        byte[] truncatedBytes = origBytes.clone();
+        int lastByte = triePage + PageAware.PAGE_SIZE - 1;
+        assertThat((long) lastByte).isLessThan(dataEnd);
+        // the last byte is that of the checksum, so look for a page whose checksum ends like such a node
+        for (int i = 0; (truncatedBytes[lastByte] & 0xF0) != 0x10; i++)
+        {
+            ByteArrayUtil.putInt(truncatedBytes, triePos, i);
+            resignPageCrc(truncatedBytes, dataEnd, triePage);
+        }
+        Path truncatedPath = tempFolder.newFile("corrupt_trie_truncated.db").toPath();
+        java.nio.file.Files.write(truncatedPath, truncatedBytes);
+
+        Map<String, String> truncatedAttrs = new HashMap<>(termsMeta.attributes);
+        truncatedAttrs.put("trie_root", Long.toString(lastByte));
+        SegmentMetadata.ComponentMetadataMap truncatedMap = new SegmentMetadata.ComponentMetadataMap();
+        truncatedMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length, truncatedAttrs);
+        try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
+                                                                  openChecked(new File(truncatedPath), false),
+                                                                  openChecked(origPostings, false),
+                                                                  truncatedMap.get(IndexComponentType.TERMS_DATA),
+                                                                  ByteComparable.Version.OSS50))
+        {
+            assertThatThrownBy(() -> reader.rangeMatch(probeB, true, null, true, null, queryContext(), bounds(0, 2000), null, null))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+        ChunksInUse.assertNone();
+    }
+
+    /**
+     * Each pair of keys has a long prefix of its own, so the separators of the blocks fill many pages of the trie.
+     */
+    @Test
+    public void testAbortedQueryStopsReadingUpperTrie() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("walk_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        int pairs = 40;
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 2 * pairs))
+        {
+            for (int i = 0; i < 2 * pairs; i++)
+            {
+                byte[] k = (String.format("%03d", i / 2) + "p".repeat(3000) + i % 2 + "s".repeat(3000)).getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
+            }
+            metas = writer.complete();
+        }
+
+        File terms = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        File postings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        AtomicInteger reads = new AtomicInteger();
+        FileChannel channel = spy(FileChannel.open(terms.toPath()));
+        doAnswer(read -> {
+            reads.incrementAndGet();
+            return read.callRealMethod();
+        }).when(channel).read(any(ByteBuffer.class), anyLong());
+        FileHandle termsHandle = new FileHandle.Builder(terms).order(ByteOrder.BIG_ENDIAN)
+                                                              .bufferSize(PageAware.PAGE_SIZE)
+                                                              .comparePages(V10PageChecksums.pageCheck(terms))
+                                                              .complete(file -> new ChannelProxy(file, channel));
+        CompiledAutomaton broad = LikePatterns.containsAutomaton("absent");
+        try (V10DictionaryReader reader = new V10DictionaryReader(ctx, termsHandle, openChecked(postings, false),
+                                                                  metas.get(IndexComponentType.TERMS_DATA), ByteComparable.Version.OSS50))
+        {
+            int triePages = (int) ((reader.meta().trieRoot - reader.meta().blocksEnd) / PageAware.PAGE_SIZE);
+            assertThat(triePages).isGreaterThan(20);
+
+            // the query times out once the search has begun
+            AtomicBoolean hasBegun = new AtomicBoolean();
+            QueryContext abortCtx = new QueryContext()
+            {
+                @Override
+                public void checkpoint()
+                {
+                    if (hasBegun.getAndSet(true))
+                        throw new AbortedOperationException();
+                }
+            };
+            reads.set(0);
+            assertThatThrownBy(() -> reader.rangeMatch(null, true, null, true, broad, abortCtx, bounds(0, 2 * pairs), null, null))
+                .isInstanceOf(AbortedOperationException.class);
+            assertThat(reads.get()).isLessThan(triePages / 2);
+        }
+    }
+
+    @Test
+    public void testChunkCacheCrossPageDeferredSectionBMultipleMatchesInSameBlock() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("cross_page_secb_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+        // High min-compress-ratio LZ4 keeps Section A uncompressed while allowing blocks to pack across
+        // 4 KiB page boundaries so header + Section A stay on one page while Section B crosses to the next.
+        CompressionParams crossPageUncompressed = CompressionParams.lz4(4096, 128);
+        TreeMap<String, int[]> oracle = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                       b.getBytes(StandardCharsets.UTF_8)));
+        for (int i = 0; i < 160; i++)
+        {
+            String key = String.format("k%03d_%s", i, (i % 2 == 0) ? "hit" : "miss");
+            int[] rows = new int[40];
+            for (int r = 0; r < rows.length; r++)
+                rows[r] = i * 500 + r * 3 + 1;
+            oracle.put(key, rows);
+        }
+
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, crossPageUncompressed, Integer.MAX_VALUE, oracle.size()))
+        {
+            for (Map.Entry<String, int[]> e : oracle.entrySet())
+            {
+                byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, e.getValue(), null, e.getValue().length);
+            }
+            metas = writer.complete();
+        }
+
+        // Verify at least one uncompressed multi-entry leaf block defers Section B across a 4 KiB page boundary.
+        File termsFile = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.clear();
+        int deferredMultiEntryBlocks = 0;
+        try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false);
+             FileHandle fh = openChecked(termsFile, false);
+             V10RebuffererCursor cursor = new V10RebuffererCursor(fh);
+             V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            long cur = reader.meta().blocksStart;
+            while (cur < reader.meta().blocksEnd)
+            {
+                V10BlockCodec.readSectionAOnly(cursor, cur, reader.meta().blocksEnd, crossPageUncompressed, view);
+                if (view.secBBuf == null
+                    && (view.flags & V10BlockCodec.FLAG_SECTION_A_COMPRESSED) == 0
+                    && view.entryCount >= 6)
+                    deferredMultiEntryBlocks++;
+                cur = view.nextBlockStart;
+            }
+            assertThat(deferredMultiEntryBlocks).isGreaterThan(0);
+
+            CompiledAutomaton hitAuto = LikePatterns.suffixAutomaton("hit");
+            TreeSet<Integer> expectedRows = new TreeSet<>();
+            for (Map.Entry<String, int[]> e : oracle.entrySet())
+            {
+                if (!e.getKey().endsWith("hit"))
+                    continue;
+                for (int r : e.getValue())
+                    expectedRows.add(r);
+            }
+
+            try (PostingList pl = reader.rangeMatch(null, true, null, true, hitAuto, queryContext(), bounds(0, 200_000), null, null))
+            {
+                assertThat(drain(pl)).containsExactlyElementsOf(expectedRows);
+            }
+        }
+        ChunksInUse.assertNone();
+    }
+
+    private static ByteBuffer toBuffer(byte[] bytes, boolean direct)
+    {
+        if (!direct)
+            return ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.BIG_ENDIAN);
+        buf.put(bytes).flip();
+        return buf;
+    }
+
+    private static void resignPageCrc(byte[] fileBytes, long dataEnd, int pageBase)
+    {
+        long pageIdx = pageBase >>> V10PageChecksums.PAGE_SIZE_SHIFT;
+        int payloadLen = (int) Math.min(V10PageChecksums.USABLE_PAGE_BYTES, dataEnd - V10PageChecksums.CRC_BYTES - pageBase);
+        CRC32C crc = new CRC32C();
+        byte[] idxBuf = new byte[Long.BYTES];
+        ByteArrayUtil.putLong(idxBuf, 0, pageIdx);
+        crc.update(idxBuf, 0, Long.BYTES);
+        crc.update(fileBytes, pageBase, payloadLen);
+        ByteArrayUtil.putInt(fileBytes, pageBase + payloadLen, (int) crc.getValue());
+    }
+
+    private static V10DictionaryReader openReader(IndexContext ctx,
+                                                  IndexComponents.ForWrite comps,
+                                                  SegmentMetadata.ComponentMetadataMap metas,
+                                                  boolean mmapped) throws IOException
+    {
+        if (!mmapped && ChunkCache.instance != null)
+            ChunkCache.instance.clear();
+        File termsFile = comps.get(IndexComponentType.TERMS_DATA).file();
+        File postingsFile = comps.get(IndexComponentType.POSTING_LISTS).file();
+        return new V10DictionaryReader(ctx,
+                                       openChecked(termsFile, mmapped),
+                                       openChecked(postingsFile, mmapped),
+                                       metas.get(IndexComponentType.TERMS_DATA),
+                                       ByteComparable.Version.OSS50);
+    }
+
+    private static FileHandle openChecked(File file, boolean mmapped)
+    {
+        FileHandle.Builder b = new FileHandle.Builder(file)
+                               .order(ByteOrder.BIG_ENDIAN)
+                               .mmapped(mmapped)
+                               .comparePages(V10PageChecksums.pageCheck(file));
+        if (!mmapped)
+        {
+            b.bufferSize(4096);
+            if (ChunkCache.instance != null)
+                b.withChunkCache(ChunkCache.instance);
+        }
+        return b.complete();
+    }
+
+    private static QueryContext queryContext()
+    {
+        return new QueryContext();
+    }
+
+    private static LazyMergePostingList.Rows bounds(int first, int last)
+    {
+        return new LazyMergePostingList.Rows()
+        {
+            @Override
+            public int firstRow()
+            {
+                return first;
+            }
+
+            @Override
+            public int lastRow()
+            {
+                return last;
+            }
+
+            @Override
+            public int lastSegmentRow()
+            {
+                return last;
+            }
+        };
+    }
+
+    private static List<Integer> drain(PostingList pl) throws IOException
+    {
+        List<Integer> out = new ArrayList<>();
+        int r;
+        while ((r = pl.nextPosting()) != PostingList.END_OF_STREAM)
+            out.add(r);
+        return out;
+    }
+
+    private static List<Integer> drainOrdered(CloseableIterator<RowIdWithByteComparable> it)
+    {
+        List<Integer> out = new ArrayList<>();
+        try (CloseableIterator<RowIdWithByteComparable> closeable = it)
+        {
+            while (closeable.hasNext())
+                out.add(closeable.next().getSegmentRowId());
+        }
+        return out;
+    }
+}

@@ -1,0 +1,505 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.v10;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.lucene.index.CorruptIndexException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+
+/**
+ * Unit tests for {@link Bp128} (BP128 and PFOR-128), {@link V10PostingsWriter}, {@link V10PostingList},
+ * and {@link V10PageChecksums} / {@link org.apache.cassandra.io.util.InlinePageCheck}.
+ */
+public class V10PostingsTest
+{
+    @Rule
+    public final TemporaryFolder tempFolder = new TemporaryFolder();
+
+    private static Config.DiskAccessMode savedDiskMode;
+
+    @BeforeClass
+    public static void initDD()
+    {
+        DatabaseDescriptor.daemonInitialization();
+        savedDiskMode = DatabaseDescriptor.getDiskAccessMode();
+    }
+
+    @After
+    public void resetDefaults()
+    {
+        SAIUtil.resetCurrentVersion();
+        DatabaseDescriptor.setDiskAccessMode(savedDiskMode);
+    }
+
+    @Test
+    public void testPforAllBitWidthsAndExceptions() throws IOException
+    {
+        Random rng = new Random(2026L);
+        int[] out = new int[Bp128.BLOCK_SIZE];
+        byte[] packed = new byte[Bp128.BLOCK_SIZE * Integer.BYTES + 128];
+
+        // Every bit width, and narrow and wide exceptions (including large gaps and outlier frequencies)
+        int[] hist = new int[32];
+        int[] low = new int[Bp128.BLOCK_SIZE];
+        List<int[]> pforCases = new ArrayList<>();
+        for (int bw = 0; bw <= Bp128.MAX_BIT_WIDTH; bw++)
+        {
+            int max = (int) ((1L << bw) - 1L);
+            int[] vals = new int[Bp128.BLOCK_SIZE];
+            // mostly values of all bits, so that fewer bits with exceptions aren't smaller
+            for (int i = 0; i < vals.length; i++)
+                vals[i] = i % 4 == 0 ? rng.nextInt() & max : max;
+            pforCases.add(vals);
+        }
+        pforCases.add(buildSkewed(rng, 2, 3, 200));
+        pforCases.add(buildSkewed(rng, 4, 7, 50_000));
+        pforCases.add(buildSkewed(rng, 0, 5, 1_000_000));
+        pforCases.add(buildSkewed(rng, 9, Bp128.MAX_PFOR_EXCEPTIONS, 1_000_000));
+        File f = new File(tempFolder.newFile("pfor_test.db"));
+        try (SequentialWriter sw = new SequentialWriter(f, SequentialWriterOption.DEFAULT))
+        {
+            V10PageChecksums.Writer pw = new V10PageChecksums.Writer(sw);
+            for (int[] vals : pforCases)
+            {
+                int len = Bp128.packPfor(vals, hist, low, packed, 0);
+                pw.write(packed, 0, len);
+            }
+            pw.padToPageBoundary();
+            pw.finishSegment();
+            sw.finish();
+        }
+        try (FileHandle fh = openChecked(f, false, 4096, null);
+             V10RebuffererCursor cursor = new V10RebuffererCursor(fh))
+        {
+            byte[] scratch = new byte[Bp128.BLOCK_SIZE * Integer.BYTES];
+            int[] wordScratch = new int[Bp128.BLOCK_SIZE];
+            for (int[] expected : pforCases)
+            {
+                Bp128.unpackPfor(cursor, 0, out, scratch, wordScratch);
+                assertThat(out).containsExactly(expected);
+            }
+        }
+    }
+
+    @Test
+    public void testInlineAndExternalPforPostingsRoundtripAdvanceAndFrequencies() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("post_idx", UTF8Type.instance);
+        Descriptor sstableDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
+        IndexComponents.ForWrite writeComps = desc.newPerIndexComponentsForWrite(ctx);
+
+        // Inline tests: singleton + multi with frequencies
+        int[] inlineRows = new int[]{ 5, 17, 42, 1000, 1001, 50_000 };
+        int[] inlineFreqs = new int[]{ 1, 3, 1, 260, 2, 1 };
+        try (DataOutputBuffer buf = new DataOutputBuffer(256))
+        {
+            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, inlineRows, inlineFreqs, inlineRows.length, true, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
+            ByteBuffer bb = ByteBuffer.wrap(buf.getData(), 0, buf.getLength()).order(ByteOrder.BIG_ENDIAN);
+            try (PostingList pl = V10PostingList.decodeInlineList(bb, 0, buf.getLength(), true, true, null, "inline"))
+            {
+                assertThat(pl.size()).isEqualTo(inlineRows.length);
+                for (int i = 0; i < inlineRows.length; i++)
+                {
+                    assertThat(pl.nextPosting()).isEqualTo(inlineRows[i]);
+                    assertThat(pl.frequency()).isEqualTo(inlineFreqs[i]);
+                }
+                assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+            }
+        }
+
+        // Lists that are in memory report their advances, too
+        try (DataOutputBuffer buf = new DataOutputBuffer(256))
+        {
+            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, inlineRows, null, inlineRows.length, false, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
+            ByteBuffer bb = ByteBuffer.wrap(buf.getData(), 0, buf.getLength()).order(ByteOrder.BIG_ENDIAN);
+            CountingListener listener = new CountingListener();
+            try (PostingList inline = V10PostingList.decodeInlineList(bb, 0, buf.getLength(), false, false, listener, "inline");
+                 PostingList singleton = V10PostingList.singleton(5, listener))
+            {
+                assertThat(inline.advance(18)).isEqualTo(42);
+                assertThat(inline.advance(50_001)).isEqualTo(PostingList.END_OF_STREAM);
+                assertThat(listener.advances).isEqualTo(2);
+                assertThat(singleton.advance(4)).isEqualTo(5);
+                assertThat(listener.advances).isEqualTo(3);
+            }
+        }
+
+        // External lists: (a) single-block <= 128 rows (no directory), (b) multi-block skewed + outliers
+        int[] smallRows = new int[90];
+        int[] smallFreqs = new int[90];
+        for (int i = 0; i < smallRows.length; i++)
+        {
+            smallRows[i] = i * 500 + 7;
+            smallFreqs[i] = (i % 7) + 1;
+        }
+
+        int bigN = 6_000;
+        int[] bigRows = new int[bigN];
+        int[] bigFreqs = new int[bigN];
+        Random rng = new Random(77);
+        int cur = 3;
+        for (int i = 0; i < bigN; i++)
+        {
+            cur += (i % 97 == 0) ? (500 + rng.nextInt(3000)) : (1 + rng.nextInt(4));
+            bigRows[i] = cur;
+            bigFreqs[i] = (i % 64 == 5) ? (20 + rng.nextInt(300)) : (1 + (i % 3));
+        }
+
+        long smallStart, smallFooter, bigStart, bigFooter;
+        try (V10PostingsWriter writer = new V10PostingsWriter(writeComps, true))
+        {
+            assertThat(writer.write(smallRows, smallFreqs, smallRows.length)).isTrue();
+            smallStart = writer.lastBlocksStart();
+            smallFooter = writer.lastFooterOffset();
+
+            assertThat(writer.write(bigRows, bigFreqs, bigRows.length)).isTrue();
+            bigStart = writer.lastBlocksStart();
+            bigFooter = writer.lastFooterOffset();
+            writer.complete();
+        }
+        File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            try (FileHandle fh = openChecked(postFile, mmapped, 4096, null))
+            {
+                // Single-block full drain
+                try (V10PostingList pl = V10PostingList.openExternal(fh, smallStart, smallFooter, smallRows.length, true, true, null))
+                {
+                    assertThat(pl.size()).isEqualTo(smallRows.length);
+                    for (int i = 0; i < smallRows.length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(smallRows[i]);
+                        assertThat(pl.frequency()).isEqualTo(smallFreqs[i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+
+                // Single-block lists have no skip directory
+                try (V10PostingList pl = V10PostingList.openExternal(fh, smallStart, smallFooter, smallRows.length, true, true, null))
+                {
+                    int last = smallRows[smallRows.length - 1];
+                    assertThat(pl.findBlock(0, last)).isEqualTo(0);
+                    assertThat(pl.findBlock(0, last + 1)).isEqualTo(pl.blockCount());
+                    assertThat(pl.blockMaxRowId(0)).isEqualTo(last);
+                    assertThat(pl.advance(smallRows[40])).isEqualTo(smallRows[40]);
+                }
+
+                // Multi-block sequential drain + idempotent double close
+                try (V10PostingList pl = V10PostingList.openExternal(fh, bigStart, bigFooter, bigRows.length, true, true, QueryEventListener.PostingListEventListener.NO_OP))
+                {
+                    for (int i = 0; i < bigRows.length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(bigRows[i]);
+                        assertThat(pl.frequency()).isEqualTo(bigFreqs[i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                    pl.close(); // idempotent double close
+                }
+
+                // The listener gets each advance, and the decoded postings once the list is closed
+                CountingListener listener = new CountingListener();
+                try (V10PostingList pl = V10PostingList.openExternal(fh, bigStart, bigFooter, bigRows.length, true, true, listener))
+                {
+                    pl.advance(bigRows[3_500]);
+                    pl.advance(bigRows[5_900]);
+                }
+                assertThat(listener.advances).isEqualTo(2);
+                assertThat(listener.decoded).isBetween(1L, 1_000L);
+                listener.decoded = 0;
+                verifyDrain(V10PostingList.openExternal(fh, bigStart, bigFooter, bigRows.length, true, true, listener), bigRows);
+                assertThat(listener.decoded).isEqualTo(bigRows.length);
+
+                // Initial advance() skipping far past block 0 directly via skip directory
+                try (V10PostingList pl = V10PostingList.openExternal(fh, bigStart, bigFooter, bigRows.length, true, true, null))
+                {
+                    int idx = 3_500;
+                    assertThat(pl.advance(bigRows[idx] - 1)).isEqualTo(bigRows[idx]);
+                    assertThat(pl.frequency()).isEqualTo(bigFreqs[idx]);
+                    idx = 5_900;
+                    assertThat(pl.advance(bigRows[idx])).isEqualTo(bigRows[idx]);
+                    assertThat(pl.frequency()).isEqualTo(bigFreqs[idx]);
+                    assertThat(pl.advance(bigRows[bigN - 1] + 1)).isEqualTo(PostingList.END_OF_STREAM);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testInlinePageCheckMultiSegmentCorruptionRetryAndIoErrors() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("crc_idx", UTF8Type.instance);
+        Descriptor sstableDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
+        IndexComponents.ForWrite writeComps = desc.newPerIndexComponentsForWrite(ctx);
+
+        // Write two multi-page segments appended to the same POSTING_LISTS file (verifying 4 KiB alignment and footer-page CRC)
+        Random gapRng = new Random(1234L);
+        int[] seg0Rows = new int[5000];
+        int[] seg1Rows = new int[5000];
+        int r0 = 0;
+        int r1 = 0;
+        for (int i = 0; i < 5000; i++)
+        {
+            r0 += 1 + gapRng.nextInt(1000);
+            r1 += 1 + gapRng.nextInt(1000);
+            seg0Rows[i] = r0;
+            seg1Rows[i] = r1;
+        }
+        long seg0Start, seg0Footer, seg1Start, seg1Footer;
+        try (V10PostingsWriter w0 = new V10PostingsWriter(writeComps, false))
+        {
+            w0.write(seg0Rows, null, seg0Rows.length);
+            seg0Start = w0.lastBlocksStart();
+            seg0Footer = w0.lastFooterOffset();
+            w0.complete();
+        }
+        try (V10PostingsWriter w1 = new V10PostingsWriter(writeComps, false))
+        {
+            w1.write(seg1Rows, null, seg1Rows.length);
+            seg1Start = w1.lastBlocksStart();
+            seg1Footer = w1.lastFooterOffset();
+            w1.complete();
+        }
+        File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        // Segment 1 begins on a 4 KiB boundary
+        assertThat(seg1Start & V10PageChecksums.PAGE_MASK).isEqualTo(0L);
+
+        // 1. Both segments read cleanly under mmap and ChunkCache (4 KiB and 16 KiB)
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            try (FileHandle fh = openChecked(postFile, mmapped, mmapped ? 4096 : 16384, null))
+            {
+                verifyDrain(fh, seg0Start, seg0Footer, seg0Rows);
+                verifyDrain(fh, seg1Start, seg1Footer, seg1Rows);
+            }
+        }
+
+        // 2. Transient corrupt network read is retried once by CheckedChunkReader and succeeds without caching corrupt bytes
+        if (ChunkCache.instance != null)
+        {
+            ChunkCache.instance.clear();
+            AtomicBoolean injectedCorrupt = new AtomicBoolean(false);
+            try (FileChannel real = FileChannel.open(postFile.toPath(), StandardOpenOption.READ))
+            {
+                FileChannel spyCh = spy(real);
+                doAnswer(inv -> {
+                    ByteBuffer dst = inv.getArgument(0);
+                    long pos = inv.getArgument(1);
+                    int before = dst.position();
+                    int n = real.read(dst, pos);
+                    if (n > 64 && injectedCorrupt.compareAndSet(false, true))
+                        dst.put(before + 32, (byte) (dst.get(before + 32) ^ 0x01));
+                    return n;
+                }).when(spyCh).read(any(ByteBuffer.class), anyLong());
+
+                try (FileHandle fh = openChecked(postFile, false, 4096, spyCh))
+                {
+                    verifyDrain(fh, seg0Start, seg0Footer, seg0Rows);
+                    assertThat(injectedCorrupt.get()).isTrue();
+                }
+            }
+        }
+
+        // 3. Storage IOException propagates as FSReadError (never misclassified as CorruptSSTableException)
+        if (ChunkCache.instance != null)
+        {
+            ChunkCache.instance.clear();
+            try (FileChannel real = FileChannel.open(postFile.toPath(), StandardOpenOption.READ))
+            {
+                FileChannel failCh = spy(real);
+                doAnswer(inv -> {
+                    throw new IOException("simulated storage disconnect");
+                }).when(failCh).read(any(ByteBuffer.class), anyLong());
+
+                try (FileHandle fh = openChecked(postFile, false, 4096, failCh);
+                     V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
+                {
+                    assertThatThrownBy(pl::nextPosting)
+                        .isInstanceOf(FSReadError.class)
+                        .hasRootCauseMessage("simulated storage disconnect");
+                }
+            }
+        }
+
+        // 4. Persistent 1-bit flip and page swap are caught on both mmap and ChunkCache
+        byte[] origBytes = java.nio.file.Files.readAllBytes(postFile.toPath());
+        byte[] flipped = origBytes.clone();
+        flipped[(int) seg0Start + 10] ^= 0x01;
+        Path flippedPath = tempFolder.newFile("flipped.db").toPath();
+        java.nio.file.Files.write(flippedPath, flipped);
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            if (!mmapped && ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            try (FileHandle fh = openChecked(new File(flippedPath), mmapped, 4096, null);
+                 V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
+            {
+                assertThatThrownBy(pl::nextPosting)
+                    .isInstanceOf(CorruptSSTableException.class)
+                    .hasRootCauseInstanceOf(CorruptIndexException.class);
+            }
+        }
+
+        // Page swap between page 0 and segment 1's first page (valid page payloads, wrong page indices)
+        int seg1PageOff = (int) seg1Start;
+        byte[] swapped = origBytes.clone();
+        System.arraycopy(origBytes, 0, swapped, seg1PageOff, V10PageChecksums.PAGE_SIZE);
+        System.arraycopy(origBytes, seg1PageOff, swapped, 0, V10PageChecksums.PAGE_SIZE);
+        Path swappedPath = tempFolder.newFile("swapped.db").toPath();
+        java.nio.file.Files.write(swappedPath, swapped);
+        try (FileHandle fh = openChecked(new File(swappedPath), false, 4096, null);
+             V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
+        {
+            assertThatThrownBy(pl::nextPosting)
+                .isInstanceOf(CorruptSSTableException.class)
+                .hasRootCauseInstanceOf(CorruptIndexException.class);
+        }
+
+        // 5. Direct ByteBuffer writes crossing a 4 KiB page boundary advance position and frame cleanly
+        File directFile = new File(tempFolder.newFile("direct_framed.db"));
+        byte[] directExpected = new byte[5_000];
+        new Random(77L).nextBytes(directExpected);
+        ByteBuffer directBuf = ByteBuffer.allocateDirect(directExpected.length);
+        directBuf.put(directExpected).flip();
+        try (SequentialWriter sw = new SequentialWriter(directFile, SequentialWriterOption.DEFAULT))
+        {
+            V10PageChecksums.Writer pw = new V10PageChecksums.Writer(sw);
+            pw.write(directBuf);
+            assertThat(directBuf.hasRemaining()).isFalse();
+            pw.padToPageBoundary();
+            pw.finishSegment();
+            sw.finish();
+        }
+        try (FileHandle fh = openChecked(directFile, false, 16384, null);
+             V10RebuffererCursor cursor = new V10RebuffererCursor(fh))
+        {
+            byte[] actual = new byte[directExpected.length];
+            cursor.readBytes(actual, 0, actual.length);
+            assertThat(actual).isEqualTo(directExpected);
+        }
+    }
+
+    private static final class CountingListener implements QueryEventListener.PostingListEventListener
+    {
+        private int advances;
+        private long decoded;
+
+        @Override
+        public void onAdvance()
+        {
+            advances++;
+        }
+
+        @Override
+        public void postingDecoded(long postingsDecoded)
+        {
+            decoded += postingsDecoded;
+        }
+    }
+
+    private static void verifyDrain(FileHandle fh, long start, long footer, int[] expected) throws IOException
+    {
+        verifyDrain(V10PostingList.openExternal(fh, start, footer, expected.length, false, false, null), expected);
+    }
+
+    private static void verifyDrain(V10PostingList postings, int[] expected) throws IOException
+    {
+        try (V10PostingList pl = postings)
+        {
+            for (int row : expected)
+                assertThat(pl.nextPosting()).isEqualTo(row);
+            assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+        }
+    }
+
+    private static FileHandle openChecked(File file, boolean mmapped, int chunkSize, FileChannel customChannel)
+    {
+        FileHandle.Builder b = new FileHandle.Builder(file)
+                               .order(ByteOrder.BIG_ENDIAN)
+                               .mmapped(mmapped)
+                               .comparePages(V10PageChecksums.pageCheck(file));
+        if (!mmapped)
+        {
+            b.bufferSize(chunkSize);
+            if (ChunkCache.instance != null)
+                b.withChunkCache(ChunkCache.instance);
+        }
+        if (customChannel != null)
+            return b.complete(f -> new ChannelProxy(f, customChannel));
+        return b.complete();
+    }
+
+    private static int[] buildSkewed(Random rng, int baseBw, int excCount, int excVal)
+    {
+        int[] vals = new int[Bp128.BLOCK_SIZE];
+        int mask = baseBw == 0 ? 0 : (1 << baseBw) - 1;
+        for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            vals[i] = baseBw == 0 ? 0 : rng.nextInt(mask + 1);
+        for (int e = 0; e < excCount; e++)
+            vals[(e * 17 + 3) % Bp128.BLOCK_SIZE] = excVal + e;
+        return vals;
+    }
+}
