@@ -82,6 +82,7 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.CellWithSource;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
@@ -1087,10 +1088,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         {
             Orderer orderer = controller.getOrderer();
             IndexContext context = orderer.context;
-            // The score of BM25 needs more than the value of the row.
-            if (orderer.isBM25())
-                return null;
-
             Cell<?> cell = row.getCell(context.getDefinition());
             if (cell == null || !cell.isLive(nowInSec) || !(cell instanceof CellWithSource))
                 return null;
@@ -1100,6 +1097,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             CellSourceIdentifier source = ((CellWithSource<?>) cell).sourceTable();
             if (!(source instanceof Memtable))
                 return null;
+
+            if (orderer.isBM25())
+                return BM25Utils.computeScore(pk, cell, orderer, (Memtable) source);
 
             if (orderer.isANN())
             {

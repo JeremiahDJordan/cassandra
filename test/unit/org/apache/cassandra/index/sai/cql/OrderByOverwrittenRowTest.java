@@ -28,6 +28,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.Injections;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
@@ -35,6 +37,7 @@ import static org.apache.cassandra.inject.Expression.expr;
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests ordered queries on rows that are overwritten after the index has given their keys and before they are read.
@@ -47,6 +50,7 @@ public class OrderByOverwrittenRowTest extends SAITester
     // The place of each row in the order of the query, 10 * k at first
     private final Map<Integer, Integer> places = new HashMap<>();
     private String order;
+    private Version bm25Version = Version.LATEST;
 
     public static void beforeRead()
     {
@@ -70,6 +74,7 @@ public class OrderByOverwrittenRowTest extends SAITester
     public void deleteInjections()
     {
         Injections.deleteAll();
+        SAIUtil.resetCurrentVersion();
     }
 
     @Test
@@ -90,6 +95,62 @@ public class OrderByOverwrittenRowTest extends SAITester
     public void testANN() throws Throwable
     {
         testOldValueInSSTable("v ANN OF [0, 0]");
+    }
+
+    @Test
+    public void testBM25() throws Throwable
+    {
+        testOldValueInSSTable("t BM25 OF 'apple'");
+    }
+
+    @Test
+    public void testBM25BeforeVersionED() throws Throwable
+    {
+        bm25Version = Version.EC;
+        createRows("t BM25 OF 'apple'", true);
+        // the memtable's other texts are much shorter
+        for (int k = 100; k < 200; k++)
+            execute("INSERT INTO %s (k, m, t) VALUES (?, 0, 'pear')", k);
+        beforeFirstRead.set(() -> write(2, 5));
+        // each index scores with an average document length of its own, so the order isn't exactly the one of a plain sort
+        assertTrue(search(5).contains(2));
+        assertNull(beforeFirstRead.get());
+
+        // no other text of the memtable matches
+        createRows("t BM25 OF 'apple'", true);
+        execute("UPDATE %s SET t = 'pear' WHERE k = ?", ROWS);
+        beforeFirstRead.set(() -> write(2, 5));
+        assertTrue(search(ROWS).contains(2));
+        assertNull(beforeFirstRead.get());
+    }
+
+    @Test
+    public void testBM25OverwrittenBeforeQueryBeforeVersionED() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.EC);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (k, t) VALUES (1, 'apple')");
+        execute("INSERT INTO %s (k, t) VALUES (2, 'apple pear pear')");
+        flush();
+        execute("INSERT INTO %s (k, t) VALUES (1, 'apple pear pear pear pear pear pear pear pear')");
+        execute("INSERT INTO %s (k, t) VALUES (3, 'pear')");
+        assertRows(execute("SELECT k FROM %s ORDER BY t BM25 OF 'apple' LIMIT 1"), row(1));
+        assertRows(execute("SELECT k FROM %s ORDER BY t BM25 OF 'apple' LIMIT 2"), row(1), row(2));
+    }
+
+    @Test
+    public void testBM25TextWithoutAllTerms() throws Throwable
+    {
+        createRows("t BM25 OF 'apple fruit'", true);
+        beforeFirstRead.set(() -> {
+            execute("UPDATE %s SET t = 'apple' WHERE k = 1");
+            places.remove(1);
+            write(2, 35);
+        });
+        List<Integer> found = search(5);
+        assertNull(beforeFirstRead.get());
+        assertEquals(expected(5), found);
     }
 
     private void testOldValueInSSTable(String order) throws Throwable
@@ -133,11 +194,11 @@ public class OrderByOverwrittenRowTest extends SAITester
     @Test
     public void testDeletedValue() throws Throwable
     {
-        for (String order : new String[]{ "n ASC", "v ANN OF [0, 0]" })
+        for (String order : new String[]{ "n ASC", "v ANN OF [0, 0]", "t BM25 OF 'apple'" })
         {
             createRows(order, true);
             beforeFirstRead.set(() -> {
-                execute("UPDATE %s SET n = null, v = null WHERE k = 1");
+                execute("UPDATE %s SET n = null, t = null, v = null WHERE k = 1");
                 places.remove(1);
                 write(2, 35);
             });
@@ -150,7 +211,7 @@ public class OrderByOverwrittenRowTest extends SAITester
     @Test
     public void testFilter() throws Throwable
     {
-        for (String order : new String[]{ "n ASC", "v ANN OF [0, 0]" })
+        for (String order : new String[]{ "n ASC", "v ANN OF [0, 0]", "t BM25 OF 'apple'" })
         {
             createRows(order, true);
             beforeFirstRead.set(() -> {
@@ -217,7 +278,7 @@ public class OrderByOverwrittenRowTest extends SAITester
     @Test
     public void testOverwrittenBeforeQuery() throws Throwable
     {
-        for (String order : new String[]{ "n ASC", "n DESC", "v ANN OF [0, 0]" })
+        for (String order : new String[]{ "n ASC", "n DESC", "v ANN OF [0, 0]", "t BM25 OF 'apple'" })
         {
             createRows(order, true);
             write(0, 35);
@@ -231,10 +292,13 @@ public class OrderByOverwrittenRowTest extends SAITester
     private void createRows(String order, boolean flush) throws Throwable
     {
         this.order = order;
+        if (order.contains("BM25"))
+            SAIUtil.setCurrentVersion(bm25Version);
         places.clear();
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, m int, n int, v vector<float, 2>)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m int, n int, t text, v vector<float, 2>)");
         createIndex("CREATE CUSTOM INDEX ON %s(m) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
         for (int k = 0; k < ROWS; k++)
             write(k, 10 * k);
@@ -249,9 +313,10 @@ public class OrderByOverwrittenRowTest extends SAITester
     private void write(int k, int place)
     {
         places.put(k, place);
-        execute("INSERT INTO %s (k, m, n, v) VALUES (?, 0, ?, ?)",
+        execute("INSERT INTO %s (k, m, n, t, v) VALUES (?, 0, ?, ?, ?)",
                 k,
                 order.endsWith("DESC") ? -place : place,
+                "apple fruit" + " pear".repeat(place),
                 vector((float) (place * Math.cos(k)), (float) (place * Math.sin(k))));
     }
 
