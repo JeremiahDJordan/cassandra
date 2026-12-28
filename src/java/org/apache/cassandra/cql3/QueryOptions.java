@@ -638,6 +638,25 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             assert orderedValues != null; // We should have called prepare first!
             return orderedValues;
         }
+
+        @Override
+        public ByteBuffer getValue(int index)
+        {
+            return getValues().get(index);
+        }
+
+        @Override
+        public int getValuesSize()
+        {
+            return getValues().size();
+        }
+
+        // the arrays are in the order in which the client sent the values
+        @Override
+        public boolean isByteArrayValuesGetSupported()
+        {
+            return false;
+        }
     }
 
     // Options that are likely to not be present in most queries
