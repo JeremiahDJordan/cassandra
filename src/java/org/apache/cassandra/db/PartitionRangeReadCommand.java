@@ -18,8 +18,12 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -43,13 +47,18 @@ import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.OutboundConnections;
+import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -68,7 +77,17 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1L, TimeUnit.SECONDS);
     protected static final SelectionDeserializer selectionDeserializer = new Deserializer();
 
+    /**
+     * The key of the custom message parameter with the ranges for {@link #replicatedRanges()}. Nodes that don't know it
+     * ignore it.
+     */
+    private static final String REPLICATED_RANGES_PARAM = "sai.topk.token_ranges";
+
     protected final Slices requestedSlices;
+
+    /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, ReplicatedRanges)}. */
+    @Nullable
+    private ReplicatedRanges replicatedRanges;
 
     @VisibleForTesting
     protected PartitionRangeReadCommand(Epoch serializedAtEpoch,
@@ -528,6 +547,41 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     public Verb verb()
     {
         return Verb.RANGE_REQ;
+    }
+
+    /**
+     * Creates a message for this command to a node that replicates only the given ranges of those it selects.
+     */
+    public Message<ReadCommand> createMessage(Dispatcher.RequestTime requestTime, ReplicatedRanges ranges)
+    {
+        return createMessage(false, requestTime).withParam(ParamType.CUSTOM_MAP, Collections.singletonMap(REPLICATED_RANGES_PARAM, ranges.serialize(metadata().partitioner)));
+    }
+
+    /**
+     * @throws InvalidRequestException if a message to a node that replicates only the given ranges would be too large
+     */
+    public void validateReplicatedRanges(InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        int size = ranges.serializedSize(metadata().partitioner);
+        if (size > OutboundConnections.MAX_CUSTOM_PARAM_SIZE)
+            throw new InvalidRequestException(String.format("Node %s replicates too many separate token ranges for a query that is ordered by an index. " +
+                                                            "They take %d bytes, and at most %d can be sent", node, size, OutboundConnections.MAX_CUSTOM_PARAM_SIZE));
+    }
+
+    /**
+     * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
+     * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
+     */
+    @Nullable
+    public ReplicatedRanges replicatedRanges()
+    {
+        return replicatedRanges;
+    }
+
+    void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    {
+        byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
+        replicatedRanges = ranges == null ? null : ReplicatedRanges.deserialize(ranges, metadata().partitioner);
     }
 
     @Override
