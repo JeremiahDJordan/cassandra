@@ -168,6 +168,7 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
 
         try (V10NumericIndexWriter writer = new V10NumericIndexWriter(components, fixedLen, writerConfig, compression, distinctAtMost, maxAuxMemoryBytes))
         {
+            writer.setPresentRows(presentRows);
             if (keys32 != null)
                 writeSortedInt4(writer, metadataBuilder);
             else if (keys64 != null)

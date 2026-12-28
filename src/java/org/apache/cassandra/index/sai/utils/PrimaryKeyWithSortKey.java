@@ -55,6 +55,13 @@ public abstract class PrimaryKeyWithSortKey implements PrimaryKey
         this.primaryKey = primaryKey;
     }
 
+    protected PrimaryKeyWithSortKey(IndexContext context, PrimaryKey primaryKey)
+    {
+        this.context = context;
+        this.primaryKey = primaryKey;
+        this.sourceTable = null;
+    }
+
     public PrimaryKey primaryKey()
     {
         return primaryKey;
@@ -75,6 +82,8 @@ public abstract class PrimaryKeyWithSortKey implements PrimaryKey
             return true;
 
         var cell = row.getCell(column);
+        if (sourceTable == null)
+            return cell == null || !cell.isLive(nowInSecs);
         // The live row might not have the indexed column at all (e.g. the partition was deleted and re-inserted
         // without it, while an older sstable still scored the previous value), in which case the index data is stale.
         if (cell == null || !cell.isLive(nowInSecs))
@@ -105,6 +114,8 @@ public abstract class PrimaryKeyWithSortKey implements PrimaryKey
             return true;
         if (isStatic != column.isStatic())
             return true;
+        if (sourceTable == null)
+            return liveCell == null || !liveCell.isLive(nowInSecs);
         if (liveCell == null || !liveCell.isLive(nowInSecs))
             return false;
         if (liveCellSource != null && !sourceTable.equals(liveCellSource))

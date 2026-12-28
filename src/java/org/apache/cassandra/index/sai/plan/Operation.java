@@ -90,6 +90,16 @@ public class Operation
             IndexContext indexContext = controller.getContext(e);
             List<Expression> perColumn = analyzed.get(e.column());
 
+            if (e.operator().isNullPredicate())
+            {
+                perColumn.add(new Expression(indexContext).add(e.operator(), e.getIndexValue()));
+                continue;
+            }
+            Operator termOperator = e.operator().termOperator();
+            if ((termOperator == Operator.ORDER_BY_ASC || termOperator == Operator.ORDER_BY_DESC)
+                && e.getIndexValue().hasRemaining())
+                continue;
+
             // filtered as it is (see FilterTree), without the CompositeType terms of an entries index, or with the
             // analyzer of the = it negates for a != that no index serves
             if ((e instanceof RowFilter.MapComparisonExpression && !controller.isIndexScanned(indexContext))
@@ -99,11 +109,12 @@ public class Operation
                 continue;
             }
 
-            if (e.operator() == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
+            if ((e.operator() == Operator.ANALYZER_MATCHES || e.operator() == Operator.NOT_ANALYZER_MATCHES)
+                && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
             {
                 PhraseQuery phrase = e.analyzer() instanceof PhraseQuery
                                      ? (PhraseQuery) e.analyzer() : new PhraseQuery(indexContext, e.getIndexValue());
-                perColumn.add(Expression.phrase(indexContext, phrase));
+                perColumn.add(Expression.phrase(indexContext, phrase, e.operator()));
                 columnIsMultiExpression.put(e.column(), true);
                 continue;
             }
@@ -164,6 +175,7 @@ public class Operation
                     case LIKE_CONTAINS:
                     case LIKE_MATCHES:
                     case ANALYZER_MATCHES:
+                    case NOT_ANALYZER_MATCHES:
                         isMultiExpression = true;
                         break;
                     case NEQ:
@@ -180,7 +192,8 @@ public class Operation
                     {
                         perColumn.add(Expression.withoutTerms(indexContext, e.operator()));
                     }
-                    else if (e.operator() == Operator.NOT_CONTAINS || e.operator() == Operator.NOT_CONTAINS_KEY)
+                    else if (e.operator() == Operator.NOT_CONTAINS || e.operator() == Operator.NOT_CONTAINS_KEY
+                             || e.operator() == Operator.NOT_ANALYZER_MATCHES)
                     {
                         // The negation of a value of several terms is one expression holding all of them, not one
                         // per term: those would be ANDed, excluding the rows holding any of the terms
@@ -232,6 +245,7 @@ public class Operation
                     // index and the second one applied as a filter.
                     if (perColumn.size() == 0
                         || op != OperationType.AND
+                        || Iterables.getLast(perColumn).getOp().isNullPredicate()
                         || e instanceof RowFilter.MapComparisonExpression
                         || !Iterables.getLast(perColumn).context.equals(indexContext))
                     {
@@ -582,7 +596,7 @@ public class Operation
         FilterTree filterTree(QueryController controller, boolean isStrict)
         {
             assert expressionMap != null;
-            var tree = new FilterTree(operationType(), expressionMap, isStrict, controller.queryContext(), unindexedColumns(controller, expressionMap, isStrict));
+            FilterTree tree = new FilterTree(operationType(), expressionMap, isStrict, controller.queryContext(), controller.command().nowInSec(), unindexedColumns(controller, expressionMap, isStrict));
             for (Node child : children())
                 if (child.canFilter())
                     tree.addChild(child.filterTree(controller, isStrict));
@@ -699,7 +713,7 @@ public class Operation
         FilterTree filterTree(QueryController controller, boolean isStrict)
         {
             assert expressionMap != null;
-            return new FilterTree(OperationType.AND, expressionMap, isStrict, controller.queryContext(), unindexedColumns(controller, expressionMap, isStrict));
+            return new FilterTree(OperationType.AND, expressionMap, isStrict, controller.queryContext(), controller.command().nowInSec(), unindexedColumns(controller, expressionMap, isStrict));
         }
 
         public ExpressionNode(RowFilter.Expression expression)
@@ -732,7 +746,7 @@ public class Operation
     public static class EmptyNode extends Node
     {
         // A FilterTree that filters out all rows
-        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create(), true, null, Collections.emptySet());
+        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create(), true, null, 0, Collections.emptySet());
 
         @Override
         boolean canFilter()

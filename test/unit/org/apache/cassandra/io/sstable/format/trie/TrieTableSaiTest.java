@@ -148,6 +148,41 @@ public class TrieTableSaiTest extends SAITester
         assertRows(execute("SELECT val FROM %s ORDER BY val DESC LIMIT 2"), row(79), row(78));
     }
 
+    /// The memtable trie is written directly with scalar indexes in format JA, whose segments record the rows with a value.
+    @Test
+    public void testDirectFlushWithFormatJA() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int, ck int, val int, body text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(val) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (1, 1, 1)");
+        execute("INSERT INTO %s (pk, ck, body) VALUES (1, 2, 'red')");
+        execute("INSERT INTO %s (pk, ck, val, body) VALUES (1, 3, 3, 'blue')");
+
+        Injections.Counter directWrites = Injections.newCounter("DirectTrieWrites")
+                                                    .add(InvokePointBuilder.newInvokePoint()
+                                                                           .onClass(TrieTableWriter.class)
+                                                                           .onMethod("appendTrie"))
+                                                    .build();
+        Injections.inject(directWrites);
+        try
+        {
+            flush();
+            assertTrue(directWrites.get() > 0);
+        }
+        finally
+        {
+            directWrites.disable();
+        }
+
+        assertRows(execute("SELECT ck FROM %s WHERE val IS NULL"), row(2));
+        assertRows(execute("SELECT ck FROM %s WHERE val IS NOT NULL"), row(1), row(3));
+        assertRows(execute("SELECT ck FROM %s WHERE body IS NULL"), row(1));
+        assertRows(execute("SELECT ck FROM %s WHERE body IS NOT NULL"), row(2), row(3));
+    }
+
     /// Rows of which only collections or elements are deleted are in the deletion branch, and the index counts them like others.
     @Test
     public void testRowsOfDeletedCollectionsAmongIndexedRows() throws Throwable

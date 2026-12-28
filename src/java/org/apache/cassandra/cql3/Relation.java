@@ -206,6 +206,7 @@ public abstract class Relation
             case CONTAINS_KEY: return newContainsRestriction(table, boundNames, true);
             case NOT_CONTAINS: return newNotContainsRestriction(table, boundNames, false);
             case NOT_CONTAINS_KEY: return newNotContainsRestriction(table, boundNames, true);
+            case IS_NULL:
             case IS_NOT: return newIsNotRestriction(table, boundNames);
             case LIKE_PREFIX:
             case LIKE_SUFFIX:
@@ -217,6 +218,7 @@ public abstract class Relation
                 return newAnnRestriction(table, boundNames);
             case BM25:
                 return newBm25Restriction(table, boundNames);
+            case NOT_ANALYZER_MATCHES:
             case ANALYZER_MATCHES:
                 return newAnalyzerMatchesRestriction(table, boundNames);
             default: throw invalidRequest("Unsupported \"!=\" relation: %s", this);

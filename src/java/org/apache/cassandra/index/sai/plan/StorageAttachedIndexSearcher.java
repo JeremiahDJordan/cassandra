@@ -80,6 +80,7 @@ import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
@@ -249,6 +250,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return;
 
         int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller);
+        Orderer orderer = controller.getOrderer();
+        // Explicit null placement has no existence check in the filter tree.
+        if (orderer != null && orderer.includesNulls())
+        {
+            int count = 0;
+            for (SSTableIndex index : orderer.context.getView().getIndexes())
+                if (controller.indexInRange(index))
+                    count++;
+            numReferencedIndexes = Math.max(count, numReferencedIndexes);
+        }
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(numReferencedIndexes, null))
         {
@@ -773,7 +784,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.isOrderedColumnPrimaryKey = orderedColumn.isPrimaryKeyColumn();
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
-            this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null;
+            this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
         }
 
         @Override
@@ -1002,7 +1013,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     {
                         // Each of these primary keys are equal, but they have different source tables.
                         // Only one can be valid.
-                        if (sourceKey.isIndexDataValid((Row) row, nowInSec))
+                        if (sourceKey.isIndexDataValid((Row) row, nowInSec)
+                            && (sourceKey.sourceTable() != null || ((Row) row).hasLiveData(nowInSec, partition.metadata().enforceStrictLiveness())))
                         {
                             // We can only count the pk as processed once we know it was valid for one of the
                             // scored keys.
@@ -1170,7 +1182,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         public boolean matchesStaticRow()
         {
-            return filter.isSatisfiedBy(key, staticRow, staticRow);
+            return filter.isSatisfiedByStaticRow(key, staticRow);
         }
 
         @Override
@@ -1185,31 +1197,34 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
                 if (row.isRangeTombstoneMarker())
                 {
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
+                    if (marker.isClose(isReverseOrder()))
+                        activeDeletion = DeletionTime.LIVE;
+                    if (marker.isOpen(isReverseOrder()))
+                        activeDeletion = marker.openDeletionTime(isReverseOrder());
+
                     if (matchTombstones)
                     {
                         // Once something matched, the markers can be returned directly; until then, hold them back.
                         if (matchedRow)
                             return row;
                         pending.add(row);
-                        continue;
                     }
-
-                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
-                    if (marker.isClose(isReverseOrder()))
-                        activeDeletion = DeletionTime.LIVE;
-                    if (marker.isOpen(isReverseOrder()))
-                        activeDeletion = marker.openDeletionTime(isReverseOrder());
                     continue;
                 }
 
                 if (((Row) row).isStatic())
                     continue;
 
-                if (filter.isSatisfiedBy(key, row, staticRow))
+                Unfiltered shadowed = activeDeletion.isLive()
+                                      ? row
+                                      : ((Row) row).filter(ColumnFilter.all(metadata()), activeDeletion, true, metadata());
+                if (filter.isSatisfiedBy(key, shadowed, staticRow))
                 {
-                    if (!matchTombstones && !activeDeletion.isLive())
-                        row = ((Row) row).filter(ColumnFilter.all(metadata()), activeDeletion, true, metadata());
                     matchedRow = true;
+                    // with the markers, the row is returned as it was read
+                    if (!matchTombstones)
+                        row = shadowed;
                     if (pending.isEmpty())
                         return row;
                     pending.add(row);

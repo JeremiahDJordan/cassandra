@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,7 @@ import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
@@ -128,6 +130,7 @@ public abstract class SegmentBuilder
     private long minSSTableRowId = -1;
     private long maxSSTableRowId = -1;
     private long segmentRowIdOffset = 0;
+    protected final BitSet presentRows;
     int rowCount = 0;
     private long lastCountedRowId = -1;
     long totalTermCount = 0;
@@ -272,6 +275,7 @@ public abstract class SegmentBuilder
                 boolean writeBM25 = V10OnDiskFormat.supportsBM25(ctx);
                 try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeBM25, compression, ramIndexer.termCount()))
                 {
+                    writer.setPresentRows(presentRows);
                     SegmentMetadata.ComponentMetadataMap metadataMap = writer.writeAll(ramIndexer, metadataBuilder,
                                                                                        writeBM25 ? ramIndexer.getDocLengths() : null);
                     metadataBuilder.setComponentsMetadata(metadataMap);
@@ -546,6 +550,7 @@ public abstract class SegmentBuilder
         this.positions = context.hasPositions() ? new HashMap<>() : null;
         this.limiter = limiter;
         this.segmentRowIdOffset = rowIdOffset;
+        this.presentRows = V10PresentRows.builder(components);
         this.lastValidSegmentRowID = testLastValidSegmentRowId >= 0 ? testLastValidSegmentRowId : LAST_VALID_SEGMENT_ROW_ID;
 
         minimumFlushBytes = limiter.limitBytes() / ACTIVE_BUILDER_COUNT.getAndIncrement();
@@ -587,6 +592,7 @@ public abstract class SegmentBuilder
                               long sstableRowId,
                               @Nullable IndexMetrics indexMetrics)
     {
+        recordPresence(key, sstableRowId);
         long totalSize = 0;
         if (TypeUtil.isLiteral(type))
         {
@@ -617,17 +623,8 @@ public abstract class SegmentBuilder
         if (terms.isEmpty())
             return 0;
 
-        Preconditions.checkState(!flushed, "Cannot add to flushed segment");
-        Preconditions.checkArgument(sstableRowId >= maxSSTableRowId,
-                                    "rowId must be greater than or equal to the last rowId added: %s < %s", sstableRowId, maxSSTableRowId);
-        Preconditions.checkArgument(maxKey == null || key.compareTo(maxKey) >= 0,
-                                    "Key must be greater than or equal to the last key added: %s < %s", key, maxKey);
-
-        minSSTableRowId = minSSTableRowId < 0 ? sstableRowId : minSSTableRowId;
-        maxSSTableRowId = sstableRowId;
-
-        minKey = minKey == null ? key : minKey;
-        maxKey = key;
+        if (presentRows == null)
+            updateBounds(key, sstableRowId);
 
         // Update term boundaries for all terms in this row
         for (ByteBuffer term : terms)
@@ -736,6 +733,33 @@ public abstract class SegmentBuilder
         return rowCount;
     }
 
+    void recordPresence(PrimaryKey key, long sstableRowId)
+    {
+        if (presentRows == null)
+            return;
+        int bytes = presentRows.size() / Byte.SIZE;
+        presentRows.set(Math.toIntExact(sstableRowId - segmentRowIdOffset));
+        long added = presentRows.size() / Byte.SIZE - bytes;
+        totalBytesAllocated += added;
+        limiter.increment(added);
+        updateBounds(key, sstableRowId);
+    }
+
+    private void updateBounds(PrimaryKey key, long sstableRowId)
+    {
+        Preconditions.checkState(!flushed, "Cannot add to flushed segment");
+        Preconditions.checkArgument(sstableRowId >= maxSSTableRowId,
+                                    "rowId must be greater than or equal to the last rowId added: %s < %s", sstableRowId, maxSSTableRowId);
+        Preconditions.checkArgument(maxKey == null || key.compareTo(maxKey) >= 0,
+                                    "Key must be greater than or equal to the last key added: %s < %s", key, maxKey);
+
+        minSSTableRowId = minSSTableRowId < 0 ? sstableRowId : minSSTableRowId;
+        maxSSTableRowId = sstableRowId;
+
+        minKey = minKey == null ? key : minKey;
+        maxKey = key;
+    }
+
     /**
      * Counts a row that has a term in this segment. The other terms of the same row must follow without those of another.
      */
@@ -753,7 +777,7 @@ public abstract class SegmentBuilder
      */
     boolean exceedsSegmentLimit(long ssTableRowId)
     {
-        if (totalTermCount == 0)
+        if (totalTermCount == 0 && presentRows == null)
             return false;
 
         // To handle the case where there are many non-indexable rows. eg. rowId-1 and rowId-3B are indexable,

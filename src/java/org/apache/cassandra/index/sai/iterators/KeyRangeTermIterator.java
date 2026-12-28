@@ -117,6 +117,9 @@ public class KeyRangeTermIterator extends KeyRangeIterator
         // still found through a source holding a fragment of it that doesn't match. Apache-written indexes leave out
         // fragments without live data, so with one of them no source subtracts: the coordinator filters the rows.
         boolean subtractMatches = allowSubtraction && e.getOp().isNonEquality() && !hasApacheIndex(view);
+        if (subtractMatches && (e.getOp() == Expression.Op.IS_NULL || e.getOp() == Expression.Op.NOT_MATCH)
+            && view.mayHaveDeletions())
+            subtractMatches = false;
 
         KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange, subtractMatches);
         if (memtableIterator != null)

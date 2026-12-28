@@ -35,6 +35,7 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -148,7 +149,8 @@ public class TopKProcessor
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
-                            ByteBuffer value = indexContext.sortKey(row.getCell(expression.column()).buffer());
+                            Cell<?> cell = row.getCell(expression.column());
+                            ByteBuffer value = cell == null ? null : indexContext.sortKey(cell.buffer());
                             rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
                         }
                         addPartitionRows(topK, rows, comparator);
@@ -232,10 +234,11 @@ public class TopKProcessor
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
         }
 
-        Comparator<Triple<PartitionInfo, Row, ?>> comparator = Comparator.comparing(t -> (ByteBuffer) t.getRight(), indexContext.getValidator());
+        Comparator<ByteBuffer> values = indexContext.getValidator();
         if (expression.operator().termOperator() == Operator.ORDER_BY_DESC)
-            comparator = comparator.reversed();
-        return comparator;
+            values = values.reversed();
+        boolean nullsFirst = NullPlacement.decode(expression.getIndexValue()) == NullPlacement.FIRST;
+        return Comparator.comparing(t -> (ByteBuffer) t.getRight(), nullsFirst ? Comparator.nullsFirst(values) : Comparator.nullsLast(values));
     }
 
     /**

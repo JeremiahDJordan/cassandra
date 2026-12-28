@@ -37,6 +37,13 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
 {
     private final ByteComparable byteComparable;
 
+    /** A null sort value belongs to the reconciled row, with no source cell. */
+    public PrimaryKeyWithByteComparable(IndexContext context, PrimaryKey primaryKey)
+    {
+        super(context, primaryKey);
+        this.byteComparable = null;
+    }
+
     public PrimaryKeyWithByteComparable(IndexContext context, Memtable sourceTable, PrimaryKey primaryKey, ByteComparable byteComparable)
     {
         this(context, (Object) sourceTable, primaryKey, byteComparable);
@@ -56,7 +63,8 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     @Override
     public PrimaryKeyWithByteComparable forStaticRow()
     {
-        return new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
+        return byteComparable == null ? new PrimaryKeyWithByteComparable(context, primaryKey.forStaticRow())
+                                      : new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
     }
 
     @Override
@@ -82,7 +90,10 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         if (!(o instanceof PrimaryKeyWithByteComparable))
             throw new IllegalArgumentException("Cannot compare PrimaryKeyWithByteComparable with " + o.getClass().getSimpleName());
 
-        return ByteSource.compare(TypeUtil.termBytes(byteComparable), TypeUtil.termBytes(((PrimaryKeyWithByteComparable) o).byteComparable));
+        ByteComparable other = ((PrimaryKeyWithByteComparable) o).byteComparable;
+        if (byteComparable == null || other == null)
+            return Boolean.compare(byteComparable == null, other == null);
+        return ByteSource.compare(TypeUtil.termBytes(byteComparable), TypeUtil.termBytes(other));
     }
 
     @Override

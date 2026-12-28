@@ -84,6 +84,30 @@ public class FormatJANetworkStorageTest
         }
 
         @Test
+        public void testSparseRows() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int, c int, n int, body text, PRIMARY KEY (k, c))");
+            createIndex("CREATE INDEX ON %s (n) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            execute("INSERT INTO %s (k, c, n, body) VALUES (1, 1, 5, 'red')");
+            execute("INSERT INTO %s (k, c) VALUES (1, 2)");
+            execute("INSERT INTO %s (k, c, n, body) VALUES (1, 3, 3, 'blue')");
+            flush();
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            StorageReads.Recording reads = NetworkStorageProvider.readsOf(() -> {
+                assertRows(execute("SELECT c FROM %s ORDER BY n NULLS LAST LIMIT 1"), row(3));
+                return null;
+            });
+            assertThat(reads.reads()).noneMatch(r -> "SAI PostingLists.db".equals(r.kind));
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            assertRows(executeCheckingComponentRead("SELECT c FROM %s WHERE n IS NULL", "SAI PostingLists.db"), row(2));
+            assertRows(execute("SELECT c FROM %s ORDER BY n NULLS FIRST LIMIT 2"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT c FROM %s WHERE NOT (body : 'red')"), row(2), row(3));
+        }
+
+        @Test
         public void testStringNumericAndCompressedWritesQueriesAndCompaction() throws Throwable
         {
             createTable("CREATE TABLE %s ("

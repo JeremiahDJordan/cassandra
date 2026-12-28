@@ -248,6 +248,35 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * IS NULL is rejected while a node that the query can contact is on a DataStax version without it.
+     */
+    @Test
+    public void testNullPredicateBelowDS23() throws Throwable
+    {
+        String query = "SELECT k FROM %s WHERE a IS NULL ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                MessagingService.instance().versions.set(peer, version);
+                assertThatThrownBy(() -> execute(query)).isInstanceOf(InvalidRequestException.class)
+                                                        .hasMessageContaining("IS NULL is not supported")
+                                                        .hasMessageContaining(peer.toString());
+                assertAccepted();
+            }
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+            assertEmpty(execute(query));
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
      * In a DSE mode, a DSE node of the ring counts as below DS 10.
      */
     @Test

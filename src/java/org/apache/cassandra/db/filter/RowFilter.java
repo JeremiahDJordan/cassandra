@@ -49,6 +49,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
@@ -1458,7 +1459,7 @@ public class RowFilter
         private Index.Analyzer analyzer(ColumnMetadata def, Operator op, ByteBuffer value)
         {
             // an IN on an analyzed index is sent as a disjunction of analyzer matches, so an IN compares raw values
-            if (op == Operator.IN || indexRegistry == null)
+            if (op == Operator.IN || op.isNullPredicate() || indexRegistry == null)
                 return null;
 
             if (op == Operator.NEQ)
@@ -2354,7 +2355,8 @@ public class RowFilter
 
         /**
          * Returns a description of the given expression if only nodes whose messaging version {@link
-         * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise.
+         * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise. Other
+         * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value.
          */
         @Nullable
         private static String dataStax23Feature(Expression expression)
@@ -2375,6 +2377,16 @@ public class RowFilter
                 case NORMALIZED_GT:
                 case NORMALIZED_GTE:
                     return "A range restriction on NORMALIZED";
+                case IS_NULL:
+                    return "IS NULL";
+                case IS_NOT:
+                    return "IS NOT NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return "NOT (column : term)";
+                case ORDER_BY_ASC:
+                case ORDER_BY_DESC:
+                    NullPlacement nulls = NullPlacement.decode(expression.value);
+                    return nulls == NullPlacement.DEFAULT ? null : "ORDER BY with NULLS " + nulls;
                 default:
                     return null;
             }
@@ -2484,7 +2496,7 @@ public class RowFilter
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
         {
             if (foundValue == null)
-                return false;
+                return operator == Operator.NOT_ANALYZER_MATCHES;
 
             try
             {
@@ -2777,7 +2789,7 @@ public class RowFilter
                         ByteBuffer value = ByteBufferUtil.readWithShortLength(in);
                         ANNOptions annOptions = operator == Operator.ANN ? ANNOptions.serializer.deserialize(in, version) : null;
                         // nodes below DS 10 compare the raw values of !=
-                        Index.Analyzer analyzer = operator == Operator.IN || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
+                        Index.Analyzer analyzer = operator == Operator.IN || operator.isNullPredicate() || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
                                                   ? null
                                                   : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
                         return new SimpleExpression(column, operator, value, analyzer, annOptions);
@@ -2881,9 +2893,9 @@ public class RowFilter
         @Override
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            // We support null conditions for LWT (in ColumnCondition) but not for RowFilter.
-            // TODO: we should try to merge both code someday.
             assert value != null;
+            if (operator.isNullPredicate())
+                return hasLiveValue(row, column, nowInSec) == (operator == Operator.IS_NOT);
 
             switch (operator)
             {
@@ -2925,6 +2937,7 @@ public class RowFilter
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
                 case ANALYZER_MATCHES:
+                case NOT_ANALYZER_MATCHES:
                 case ANN:
                 case BM25:
                     {
@@ -2943,6 +2956,23 @@ public class RowFilter
                     return !containsKey(metadata, partitionKey, row, nowInSec);
             }
             throw new AssertionError("Unsupported operator: " + operator);
+        }
+
+        public static boolean hasLiveValue(Row row, ColumnMetadata column, long nowInSec)
+        {
+            if (row == null || row.isStatic() != column.isStatic())
+                return false;
+            if (!column.isComplex())
+            {
+                Cell<?> cell = row.getCell(column);
+                return cell != null && cell.isLive(nowInSec);
+            }
+            ComplexColumnData data = row.getComplexColumnData(column);
+            if (data != null)
+                for (Cell<?> cell : data)
+                    if (cell.isLive(nowInSec))
+                        return true;
+            return false;
         }
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -3055,7 +3085,7 @@ public class RowFilter
                     break;
                 case NORMALIZED_ASC:
                 case NORMALIZED_DESC:
-                    return String.format("ORDER BY NORMALIZED(%s) %s", column.name.toCQLString(), operator.termOperator());
+                    return String.format("ORDER BY NORMALIZED(%s) %s%s", column.name.toCQLString(), operator.termOperator(), NullPlacement.decode(value).suffix());
                 case NORMALIZED_LT:
                 case NORMALIZED_LTE:
                 case NORMALIZED_GT:
@@ -3065,7 +3095,12 @@ public class RowFilter
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
-                    return String.format("ORDER BY %s %s", column.name.toCQLString(), operator);
+                    return String.format("ORDER BY %s %s%s", column.name.toCQLString(), operator, NullPlacement.decode(value).suffix());
+                case IS_NULL:
+                case IS_NOT:
+                    return column.name.toCQLString() + ' ' + operator + " NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return String.format("NOT (%s : %s)", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case LIKE_PREFIX:

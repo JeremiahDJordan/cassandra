@@ -23,6 +23,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -38,16 +39,20 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -399,6 +404,61 @@ public class V10PostingsTest
             assertThatThrownBy(list::positions).isInstanceOf(CorruptSSTableException.class)
                                                .hasRootCauseInstanceOf(CorruptIndexException.class);
         }
+    }
+
+    @Test
+    public void testPresentRowsAcrossPagesAndSegments() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        IndexContext context = SAITester.createIndexContext("present_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexDescriptor descriptor = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR);
+        IndexComponents.ForWrite components = descriptor.newPerIndexComponentsForWrite(context);
+        BitSet dense = new BitSet();
+        dense.set(0, 100);
+        BitSet sparse = new BitSet();
+        sparse.set(0);
+        sparse.set(32735, 32739);
+        sparse.set(40000);
+        List<SegmentMetadata> segments = List.of(writePresence(components, 2, dense), writePresence(components, 110, sparse));
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        for (boolean mmapped : new boolean[]{ true, false })
+        {
+            try (FileHandle handle = openChecked(file, mmapped, mmapped ? 4096 : 16384, null);
+                 V10PresentRows present = new V10PresentRows(segments, handle.sharedCopy(), true, new QueryContext());
+                 V10PresentRows absent = new V10PresentRows(segments, handle.sharedCopy(), false, new QueryContext()))
+            {
+                assertThat(present.next(0)).isEqualTo(2);
+                assertThat(present.next(101)).isEqualTo(101);
+                assertThat(present.next(102)).isEqualTo(110);
+                assertThat(present.next(111)).isEqualTo(32845);
+                assertThat(present.next(32847)).isEqualTo(32847);
+                assertThat(present.next(32849)).isEqualTo(40110);
+                assertThat(present.next(40111)).isEqualTo(-1);
+                assertThat(absent.next(0)).isZero();
+                assertThat(absent.next(2)).isEqualTo(102);
+                assertThat(absent.next(110)).isEqualTo(111);
+                assertThat(absent.next(32845)).isEqualTo(32849);
+                assertThat(absent.next(40110)).isEqualTo(40111);
+            }
+        }
+    }
+
+    private SegmentMetadata writePresence(IndexComponents.ForWrite components, int base, BitSet rows) throws IOException
+    {
+        SegmentMetadata.ComponentMetadataMap metadata = new SegmentMetadata.ComponentMetadataMap();
+        try (V10PostingsWriter writer = new V10PostingsWriter(components, false))
+        {
+            long start = writer.getFilePointer();
+            long root = writer.writePresentRows(rows);
+            if (rows.cardinality() == rows.length())
+                assertThat(writer.getFilePointer()).isEqualTo(start);
+            writer.complete();
+            metadata.put(IndexComponentType.POSTING_LISTS, root, start, writer.getFilePointer() - start);
+        }
+        PrimaryKey key = SAITester.TEST_FACTORY.createTokenOnly(DatabaseDescriptor.getPartitioner().getMinimumToken());
+        return new SegmentMetadata(base, rows.cardinality(), base, base + rows.length() - 1, key, key,
+                                   ByteBuffer.allocate(0), ByteBuffer.allocate(0), null, metadata, rows.cardinality(), Version.JA);
     }
 
     @Test

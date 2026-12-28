@@ -152,7 +152,7 @@ public final class PhraseQuery implements Index.Analyzer
     @Override
     public boolean isSatisfiedBy(Operator operator, AbstractType<?> type, ByteBuffer value)
     {
-        return matches(value) != (operator == Operator.NEQ);
+        return matches(value) != (operator == Operator.NEQ || operator == Operator.NOT_ANALYZER_MATCHES);
     }
 
     public boolean matches(ByteBuffer value)

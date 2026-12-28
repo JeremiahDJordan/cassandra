@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10.postings;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.BitSet;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -27,6 +28,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.Throwables;
@@ -691,6 +693,11 @@ public final class V10PostingsWriter implements Closeable
             }
         }
         return true;
+    }
+
+    public long writePresentRows(BitSet rows) throws IOException
+    {
+        return V10PresentRows.write(out, rows);
     }
 
     public void complete() throws IOException

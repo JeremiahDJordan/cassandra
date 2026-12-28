@@ -384,6 +384,23 @@ New features
       ORDER BY NORMALIZED requires a regular column. Plain ranges, LIKE and ORDER BY keep their existing semantics.
       Neither TOKEN_LIKE nor NORMALIZED works on primary key columns. Use them after all nodes have been upgraded.
       Neither feature requires rebuilding indexes.
+    - SELECT supports IS NULL and IS NOT NULL on regular and static columns with SAI, or with ALLOW FILTERING.
+      A row matches IS NULL when the column has no live value, including after a deletion or TTL expiry. An empty
+      string or blob is a value. A non-frozen collection has a value if any element is live. The != operator still
+      excludes missing values. Use (dept != 'sport' OR dept IS NULL) to include them.
+    - SAI ordering by a regular scalar column, or by NORMALIZED of one, accepts NULLS FIRST or NULLS LAST, after ASC or
+      DESC if given. Both forms include rows without a live value and break ties between those rows in primary key
+      order. Omitting the clause keeps the existing behavior of returning only rows with a value. The empty value of a
+      type for which it has no meaning, such as int, is a value for IS NULL and IS NOT NULL, but SAI doesn't index it,
+      so no form of the ordering returns its row.
+    - NOT (body : 'red car') on an analyzed SAI column matches rows missing at least one of the query terms,
+      including rows without a body. A query that produces no terms matches nothing, so its negation matches every
+      live row. On an index with positions, NOT (body : '"red shoe"') matches the rows without the phrase.
+    - IS NULL and IS NOT NULL in a SELECT, NULLS FIRST, NULLS LAST, NOT (column : term), TOKEN_LIKE and NORMALIZED need
+      every node that the query can contact on DataStax 5.0 messaging version DS 23. Until the nodes on DataStax 4.0 or
+      an earlier 5.0 release are upgraded, such a query is rejected. DataStax 6.0 nodes don't support them. With
+      new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query or leave out
+      rows. IS NOT NULL in CREATE MATERIALIZED VIEW is unchanged.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

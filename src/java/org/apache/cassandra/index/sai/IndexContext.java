@@ -957,6 +957,9 @@ public class IndexContext
      */
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange, boolean subtractMatches)
     {
+        if (expression.getOp().isNullPredicate() || expression.getOp() == Expression.Op.NOT_MATCH)
+            return scanMemtable(keyRange, memtables);
+
         if (expression.getOp().isNonEquality())
         {
             return getNonEqIterator(context, memtables, expression, keyRange, subtractMatches);
@@ -1259,6 +1262,16 @@ public class IndexContext
         return !isNonFrozenCollection() && !isAnalyzed;
     }
 
+    /**
+     * Returns the term that orders the row of the given cell, or {@code null} if there is no cell or the index doesn't
+     * hold its value, as the ordered scan of the index leaves out those rows too.
+     */
+    @Nullable
+    public ByteBuffer sortKey(@Nullable Cell<?> cell)
+    {
+        return cell == null || !TypeUtil.indexesValue(cell.buffer(), validator) ? null : sortKey(cell.buffer());
+    }
+
     /** The term used to order a live cell or compare it to a key read from the index. */
     public ByteBuffer sortKey(ByteBuffer value)
     {
@@ -1276,6 +1289,10 @@ public class IndexContext
             return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn()
                    && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER)
                    && (!op.isOrderBy() || column.isRegular());
+        if (op.isNullPredicate())
+            return !column.isPrimaryKeyColumn();
+        if (op == Operator.NOT_ANALYZER_MATCHES)
+            return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
         if (op.isLike())
             return supportsLikeQueries();
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.

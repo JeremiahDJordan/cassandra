@@ -73,7 +73,7 @@ public final class SingleColumnRelation extends Relation
         this.inValues = inValues;
         this.escape = escape;
 
-        if (type == Operator.IS_NOT)
+        if (type.isNullPredicate())
             assert value == Constants.NULL_LITERAL;
     }
 
@@ -192,6 +192,9 @@ public final class SingleColumnRelation extends Relation
 
         if (relationType.isNormalized())
             return String.format("NORMALIZED(%s) %s %s", entityAsString, relationType.termOperator(), value);
+
+        if (relationType == Operator.NOT_ANALYZER_MATCHES)
+            return String.format("NOT (%s : %s)", entityAsString, value);
 
         if (escape != null)
             return String.format("%s %s %s ESCAPE %s", entityAsString, relationType, value, escape);
@@ -394,7 +397,7 @@ public final class SingleColumnRelation extends Relation
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         // currently enforced by the grammar
         assert value == Constants.NULL_LITERAL : "Expected null literal for IS NOT relation: " + this.toString();
-        return new SingleColumnRestriction.IsNotNullRestriction(columnDef);
+        return new SingleColumnRestriction.NullRestriction(columnDef, operator());
     }
 
     @Override
@@ -440,7 +443,7 @@ public final class SingleColumnRelation extends Relation
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
 
-        return new SingleColumnRestriction.AnalyzerMatchesRestriction(columnDef, term);
+        return new SingleColumnRestriction.AnalyzerMatchesRestriction(columnDef, term, operator());
     }
 
     /**

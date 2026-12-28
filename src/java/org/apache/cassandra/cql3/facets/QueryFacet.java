@@ -23,7 +23,6 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
-import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.VariableSpecifications;
@@ -118,8 +117,10 @@ public final class QueryFacet extends Facet
             checkTrue(element.expressions().isEmpty(), "Custom index expressions are not supported in a facet: %s", element);
             for (Relation relation : element.relations())
             {
-                checkFalse(relation.onToken() || relation.operator() == Operator.IS_NOT, "Unsupported condition in a facet: %s", relation);
+                checkFalse(relation.onToken(), "Unsupported condition in a facet: %s", relation);
                 Restriction restriction = relation.toRestriction(table, boundNames, indexRegistry, indexHints);
+                checkFalse(relation.operator().isNullPredicate() && restriction.getFirstColumn().isPrimaryKeyColumn(),
+                           "Unsupported condition in a facet: %s", relation);
                 checkTrue(!relation.operator().requiresIndex() || restriction.hasSupportingIndex(indexRegistry, indexHints),
                           "The condition %s in a facet needs an index that supports it", relation);
                 restrictions.add(restriction);

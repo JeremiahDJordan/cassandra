@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.BitSet;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -73,6 +74,11 @@ public final class V10LiteralIndexWriter implements Closeable
             }
         }
         this.docLengthsWriter = dlWriter;
+    }
+
+    public void setPresentRows(BitSet rows)
+    {
+        dictionaryWriter.setPresentRows(rows);
     }
 
     public SegmentMetadata.ComponentMetadataMap writeAll(TermsIterator terms, @Nullable Int2IntHashMap docLengths) throws IOException
