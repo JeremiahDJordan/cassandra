@@ -86,6 +86,7 @@ public class PlanTest
         Mockito.when(orderer.toString(Redaction.REDACT)).thenReturn("ORDER BY v BM25 OF ?");
         Mockito.when(orderer.toString(Redaction.NONE)).thenReturn("ORDER BY v BM25 OF 'test'");
         Mockito.when(orderer.getQueryTerms()).thenReturn(List.of());
+        Mockito.when(orderer.contexts()).thenReturn(List.of(Mockito.mock(IndexContext.class)));
         return orderer;
     }
 

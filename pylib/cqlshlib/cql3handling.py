@@ -200,7 +200,7 @@ JUNK ::= /([ \t\r\f\v]+|(--|[/][/])[^\n\r]*([\n\r]|$)|[/][*].*?[*][/])/ ;
 <colon> ::=         ":" ;
 <star> ::=          "*" ;
 <endtoken> ::=      ";" ;
-<op> ::=            /[-+=%/,().~]/ ;
+<op> ::=            /[-+=%/,().~^]/ ;
 <cmp> ::=           /[<>!]=?/ ;
 <brackets> ::=      /[][{}]/ ;
 
@@ -781,7 +781,10 @@ syntax_rules += r'''
 <selectionFunctionArguments> ::= "(" ( <selector> ( "," <selector> )* )? ")"
                           ;
 <orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> | "BM25" "OF" <term> )? ( "ASC" | "DESC" )?
+                  | "(" <bm25Column> ( "," <bm25Column> )* ")" "BM25" "OF" <term>
                   ;
+<bm25Column> ::= [bm25col]=<cident> ( "^" ( <float> | <wholenumber> ) )?
+               ;
 <groupByClause> ::= [groupcol]=<cident>
                   | <functionName><groupByFunctionArguments>
                   ;

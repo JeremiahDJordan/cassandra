@@ -24,7 +24,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -72,6 +74,31 @@ public class QueryValueSizeTest extends SAITester
             assertTooLarge("Query value", "v", MAX + 1, "SELECT k FROM %s WHERE n = 0 AND (v = ? OR n = 1)", huge);
             assertTooLarge("Query value", "u", MAX + 1, "SELECT k FROM %s WHERE token(k) >= token(0) AND n = 0 AND u = ? ALLOW FILTERING", huge);
         });
+    }
+
+    @Test
+    public void testBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, u text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(u) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            execute("INSERT INTO %s (k, v, u) VALUES (0, 'a', 'b')");
+
+            String max = "a" + " ".repeat(MAX - 1);
+            for (String columns : new String[]{ "v", "(v ^ 2)", "(v, u)" })
+            {
+                String query = "SELECT k FROM %s ORDER BY " + columns + " BM25 OF ? LIMIT 1";
+                assertRows(execute(query, max), row(0));
+                assertTooLarge("Query value", "v", MAX + 1, query, max + ' ');
+            }
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     @Test

@@ -119,6 +119,8 @@ public class Version implements Comparable<Version>
     public static final Version ROW_AWARE_EARLIEST = BA;
     public static final Version JVECTOR_EARLIEST = CA;
     public static final Version BM25_EARLIEST = EC;
+    // The average document length, which the scores of several columns need, comes from the total term counts
+    public static final Version MULTI_COLUMN_BM25_EARLIEST = ED;
     // GA stays the default and fallback version while JA is opt-in.
     public static final Version LATEST = GA;
 

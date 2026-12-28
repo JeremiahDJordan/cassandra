@@ -29,6 +29,8 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
@@ -328,6 +330,31 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
         return super.getWarnings().stream()
                     .filter(w -> !w.contains("has analyzed indexes"))
                     .collect(Collectors.toList());
+    }
+
+    @Test
+    public void testBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, x text, y text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+            createIndex("CREATE CUSTOM INDEX ON %s(y) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+            assertValid("SELECT * FROM %s ORDER BY x BM25 OF 'a b' LIMIT 1");
+            assertWarns("SELECT * FROM %s ORDER BY x BM25 OF 'a b c' LIMIT 1", 3);
+            assertFails("SELECT * FROM %s ORDER BY x BM25 OF 'a b c d e' LIMIT 1", 5);
+
+            // the terms count for each column
+            assertValid("SELECT * FROM %s ORDER BY (x, y) BM25 OF 'a' LIMIT 1");
+            assertWarns("SELECT * FROM %s ORDER BY (x, y) BM25 OF 'a b' LIMIT 1", 4);
+            assertFails("SELECT * FROM %s ORDER BY (x, y) BM25 OF 'a b c' LIMIT 1", 6);
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     private void assertWarns(String query, int operations) throws Throwable

@@ -41,6 +41,8 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
@@ -310,6 +312,49 @@ public class RowFilterPeerGateTest extends CQLTester
         {
             StorageService.instance.getTokenMetadata().removeEndpoint(peer);
             MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * BM25 on several columns is rejected while a node that the query can contact doesn't support it.
+     */
+    @Test
+    public void testMultiColumnBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+            addToRing(peer);
+            try
+            {
+                for (String columns : new String[]{ "(title, body)", "(title ^ 2)" })
+                {
+                    String query = "SELECT k FROM %s ORDER BY " + columns + " BM25 OF 'red green' LIMIT 5";
+                    MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                    getQuery(query, ConsistencyLevel.LOCAL_ONE);
+                    for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                    {
+                        MessagingService.instance().versions.set(peer, version);
+                        assertThatThrownBy(() -> getQuery(query, ConsistencyLevel.LOCAL_ONE)).isInstanceOf(InvalidRequestException.class)
+                                                                                             .hasMessageContaining("ORDER BY BM25 on several columns or with weights is not supported");
+                    }
+                }
+                MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
+                getQuery("SELECT k FROM %s ORDER BY (title) BM25 OF 'red green' LIMIT 5", ConsistencyLevel.LOCAL_ONE);
+            }
+            finally
+            {
+                StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+                MessagingService.instance().versions.reset(peer);
+            }
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
         }
     }
 

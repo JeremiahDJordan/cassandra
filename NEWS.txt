@@ -459,7 +459,7 @@ New features
       with the same value of the columns before them, and can be regular, static, clustering or partition key columns.
       They are read from the rows, so they need an index only for NORMALIZED, which included_indexes can name. Their
       types must be among those that SAI can order by, which excludes inet, decimal, varint, duration, counters,
-      vectors, collections, tuples and user-defined types. ANN OF and BM25 OF can't be combined with other columns.
+      vectors, collections, tuples and user-defined types. ANN OF and BM25 OF can't be combined with other orderings.
       Rows without a value for the first column are only returned with NULLS FIRST or NULLS LAST, as above. Rows without
       a value for another column are always returned, last unless it has NULLS FIRST. There, an empty value that SAI
       doesn't index, such as an empty int, counts as no value, and static columns accept NULLS FIRST and NULLS LAST too.
@@ -676,6 +676,21 @@ New features
       terms count once for matching and scoring. Disjunctive queries require messaging version DS 23 in the
       5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
       minimum_should_match, as facets only count the rows with all the terms.
+    - BM25 ordering accepts several columns, as in ORDER BY (title ^ 2.0, body, summary ^ 0.5) BM25 OF 'red shoe'
+      LIMIT 10. Each must be a regular text, varchar or ascii column with an analyzed SAI index. Collections aren't
+      supported. The index needs version ed or later, but by default the storage compatibility modes before UPGRADING
+      write ec. After the switch to a later mode, run nodetool upgradesstables -a, as a query is refused while one of
+      its indexes has sstables with an older version. The score of a row is the sum of the BM25 scores of the columns,
+      each with its own statistics and multiplied by its weight, a positive finite number that can be a bind marker
+      and is 1 by default. The terms of the query can be in different columns, so the row with the title 'red' and the
+      body 'shoe' matches. bm25_options applies to the distinct terms found in any of the columns. If the analyzers of
+      the columns make different terms of the query, the columns with the same terms are searched together, and a row
+      matches if one of these groups of columns has enough of its terms. All the columns count for its score. A
+      replica reads all the postings of the terms in all the columns, as it doesn't skip any with the block-max
+      impacts of version ja, but usually only the rows that it returns. The memory that this takes grows with the
+      number of rows that match the terms, as for one column in version ga. FACET BY isn't supported with several
+      columns or with weights. All the nodes that the query can contact need messaging version DS 23 in the 5.0
+      family. If one of the columns is masked, the query needs the UNMASK or SELECT_MASKED permission.
     - An opt-in storage-attached index (SAI) on-disk format version (`ja`) is available for string (literal) and
       1D numeric indexes by setting `-Dcassandra.sai.latest.version=ja`. The default write version remains `ga`, and
       existing versions (`aa` through `ga`) continue to read and write unchanged. Enable

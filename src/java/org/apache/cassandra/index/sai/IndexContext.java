@@ -122,6 +122,7 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_METRICS_ENABLED;
 import static org.apache.cassandra.index.sai.plan.QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25;
+import static org.apache.cassandra.index.sai.plan.QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_MULTI_COLUMN_BM25;
 
 /**
  * Manage metadata for each column index.
@@ -1628,7 +1629,8 @@ public class IndexContext
         // Only iterate over the top level expressions because that is where the ANN and BM25 expressions are located.
         for (RowFilter.Expression expression : rowFilter.root.expressions())
         {
-            if (!expression.column().equals(column))
+            List<ColumnMetadata> scoredColumns = scoredColumns(expression);
+            if (!expression.column().equals(column) && !scoredColumns.contains(column))
                 continue;
 
             Operator operator = expression.operator();
@@ -1642,7 +1644,7 @@ public class IndexContext
                 Set<IndexMetadata> normalizing = Orderer.normalizingIndexes(cfs.indexManager, expression, rowFilter.indexHints);
                 for (IndexMetadata included : rowFilter.indexHints.included)
                 {
-                    if (!included.name.equals(config.name) && !normalizing.contains(included))
+                    if (!included.name.equals(config.name) && !normalizing.contains(included) && !ordersAny(included, scoredColumns))
                         throw new InvalidRequestException(MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE);
                 }
             }
@@ -1654,13 +1656,31 @@ public class IndexContext
                     VectorValidation.validateIndexable(value, vectorSimilarityFunction);
                     return;
                 case BM25:
-                    if (version().onOrAfter(Version.BM25_EARLIEST))
+                    if (version().onOrAfter(scoredColumns.isEmpty() ? Version.BM25_EARLIEST : Version.MULTI_COLUMN_BM25_EARLIEST))
                         return;
+                    if (!scoredColumns.isEmpty())
+                        throw new InvalidRequestException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_MULTI_COLUMN_BM25, getIndexName()));
                     throw new InvalidRequestException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25, getIndexName()));
                 default:
                     return;
             }
         }
+    }
+
+    private static List<ColumnMetadata> scoredColumns(RowFilter.Expression expression)
+    {
+        List<ColumnMetadata> columns = new ArrayList<>();
+        for (RowFilter.Expression scored : expression.scoredColumns())
+            columns.add(scored.column());
+        return columns;
+    }
+
+    private boolean ordersAny(IndexMetadata index, List<ColumnMetadata> columns)
+    {
+        for (ColumnMetadata scored : columns)
+            if (cfs.indexManager.getIndex(index).supportsExpression(scored, Operator.BM25))
+                return true;
+        return false;
     }
 
     /**

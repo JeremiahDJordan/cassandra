@@ -49,9 +49,11 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -59,17 +61,23 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 public abstract class SingleColumnRestriction implements SingleRestriction
 {
+    public static final String BM25_WITHOUT_TERMS_MESSAGE =
+    "BM25 query must contain at least one term (perhaps your analyzer is discarding tokens you didn't expect)";
+    public static final String INVALID_BM25_WEIGHT_MESSAGE = "The weight of column %s in ORDER BY BM25 must be a positive finite number";
+
     /**
      * The definition of the column to which apply the restriction.
      */
@@ -1938,7 +1946,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             var valueBytes = value.bindAndGet(options);
             var terms = index.getAnalyzer(valueBytes).get().queriedTokens();
             if (terms.isEmpty())
-                throw invalidRequest("BM25 query must contain at least one term (perhaps your analyzer is discarding tokens you didn't expect)");
+                throw invalidRequest(BM25_WITHOUT_TERMS_MESSAGE);
             filter.add(columnDef, Operator.BM25, valueBytes);
         }
 
@@ -1981,6 +1989,148 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             //
             // (Note that because ORDER BY is processed before WHERE, we only need this check in the BM25 class)
             return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTermPattern(other);
+        }
+    }
+
+    /**
+     * The BM25 ordering by several columns. It is a restriction of the first one, and separate from those that the WHERE
+     * clause has on any of them.
+     */
+    public static final class MultiColumnBm25Restriction extends SingleColumnRestriction
+    {
+        private final List<ColumnMetadata> columns;
+        // Null for the columns without a weight
+        private final List<Term> weights;
+        private final Term value;
+
+        public MultiColumnBm25Restriction(List<ColumnMetadata> columns, List<Term> weights, Term value)
+        {
+            super(columns.get(0));
+            this.columns = columns;
+            this.weights = weights;
+            this.value = value;
+        }
+
+        public List<ColumnMetadata> getOrderingColumns()
+        {
+            return columns;
+        }
+
+        /**
+         * Returns a column that no index can order by BM25, or {@code null} if there is none.
+         */
+        @Nullable
+        public ColumnMetadata findUnsupportedColumn(IndexRegistry indexRegistry, IndexHints indexHints)
+        {
+            for (ColumnMetadata column : columns)
+                if (indexRegistry.getBestIndexFor(column, Operator.BM25, indexHints).isEmpty())
+                    return column;
+            return null;
+        }
+
+        @Override
+        public void addFunctionsTo(List<Function> functions)
+        {
+            for (Term weight : weights)
+                if (weight != null)
+                    weight.addFunctionsTo(functions);
+            value.addFunctionsTo(functions);
+        }
+
+        @Override
+        MultiColumnRestriction toMultiColumnRestriction()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void addToRowFilter(RowFilter.Builder filter,
+                                   IndexRegistry indexRegistry,
+                                   QueryOptions options,
+                                   ANNOptions annOptions,
+                                   IndexHints indexHints)
+        {
+            ByteBuffer query = value.bindAndGet(options);
+            checkNotNull(query, "Unsupported null value for column %s", columnDef.name);
+            checkBindValueSet(query, "Unsupported unset value for column %s", columnDef.name);
+
+            float[] bound = new float[columns.size()];
+            List<RowFilter.Expression> expressions = new ArrayList<>(bound.length);
+            boolean hasTerms = false;
+            for (int i = 0; i < bound.length; i++)
+            {
+                ColumnMetadata column = columns.get(i);
+                bound[i] = bindWeight(column, weights.get(i), options);
+                validateQuery(column, query);
+                Index index = indexRegistry.getBestIndexFor(column, Operator.BM25, indexHints)
+                                           .orElseThrow(() -> invalidRequest(StatementRestrictions.BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, column));
+                Index.Analyzer analyzer = index.getAnalyzer(query).get();
+                hasTerms |= !analyzer.queriedTokens().isEmpty();
+                expressions.add(new RowFilter.SimpleExpression(column, Operator.BM25, query, analyzer, null));
+            }
+            checkTrue(hasTerms, BM25_WITHOUT_TERMS_MESSAGE);
+            filter.add(new RowFilter.MultiColumnBm25Expression(expressions, bound));
+        }
+
+        // The query is bound as text, which isn't always valid for an ascii column.
+        private static void validateQuery(ColumnMetadata column, ByteBuffer query)
+        {
+            try
+            {
+                column.type.validate(query);
+            }
+            catch (MarshalException e)
+            {
+                throw new InvalidRequestException(e.getMessage());
+            }
+        }
+
+        private static float bindWeight(ColumnMetadata column, @Nullable Term term, QueryOptions options)
+        {
+            if (term == null)
+                return RowFilter.MultiColumnBm25Expression.DEFAULT_WEIGHT;
+
+            ByteBuffer bytes = term.bindAndGet(options);
+            checkTrue(bytes != null && bytes != ByteBufferUtil.UNSET_BYTE_BUFFER && bytes.hasRemaining(), INVALID_BM25_WEIGHT_MESSAGE, column);
+            float weight = FloatType.instance.compose(bytes);
+            checkTrue(weight > 0 && Float.isFinite(weight), INVALID_BM25_WEIGHT_MESSAGE, column);
+            return weight;
+        }
+
+        @Override
+        public MultiClusteringBuilder appendTo(MultiClusteringBuilder builder, QueryOptions options)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String toString()
+        {
+            return String.format("BM25(%s, %s)", columns, value);
+        }
+
+        @Override
+        public SingleRestriction doMergeWith(SingleRestriction otherRestriction)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected boolean isSupportedBy(Index index)
+        {
+            return index.supportsExpression(columnDef, Operator.BM25);
+        }
+
+        @Override
+        public boolean isIndexBasedOrdering()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return false;
         }
     }
 

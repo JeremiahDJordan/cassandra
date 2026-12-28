@@ -515,8 +515,10 @@ orderByClause[List<Ordering.Raw> orderings]
         Ordering.Raw.Expression expr = null;
         Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
         boolean normalized = false;
+        List<Ordering.Raw.WeightedColumn> columns = new ArrayList<>();
     }
     : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
+      | '(' bm25Column[columns] ( ',' bm25Column[columns] )* ')' K_BM25 K_OF t=term { expr = Ordering.Raw.bm25(columns, t); }
       | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
@@ -532,6 +534,16 @@ orderByClause[List<Ordering.Raw> orderings]
             addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
+    ;
+
+bm25Column[List<Ordering.Raw.WeightedColumn> columns]
+    : c=cident ( '^' w=bm25Weight )? { columns.add(new Ordering.Raw.WeightedColumn(c, w)); }
+    ;
+
+bm25Weight returns [Term.Raw weight]
+    : c=constant           { $weight = c; }
+    | ':' id=noncol_ident  { $weight = newBindVariables(id); }
+    | QMARK                { $weight = newBindVariables(null); }
     ;
 
 groupByClause[List<Selectable.Raw> groups]

@@ -37,6 +37,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
+import org.apache.cassandra.index.sai.disk.Bm25Postings;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -79,7 +80,7 @@ import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOT
  * Executes literal (string, bytes, composite, frozen) {@link Expression} and {@link Orderer} queries
  * against a SAI format JA {@link V10DictionaryReader}.
  */
-public final class V10LiteralIndexSearcher extends IndexSearcher implements V10CountingSearcher
+public final class V10LiteralIndexSearcher extends IndexSearcher implements V10CountingSearcher, Bm25Postings
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
     private static final int SCRATCH_TERM_LIMIT = 4096;
@@ -522,6 +523,19 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         PostingList postings = exactMatchEncoded(term, true, listener.postingListEventListener());
         listener.onTraversalComplete(Clock.Global.nanoTime() - start, TimeUnit.NANOSECONDS);
         return postings;
+    }
+
+    @Override
+    @Nullable
+    public PostingList bm25Postings(ByteBuffer term, QueryContext queryContext) throws IOException
+    {
+        return lookupBM25Term(term, MulticastQueryEventListeners.of(queryContext, perColumnEventListener));
+    }
+
+    @Override
+    public DocLengthsReader docLengths()
+    {
+        return new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
     }
 
     private CloseableIterator<RowIdWithByteComparable> openOrderedPostings(@Nullable Expression slice,

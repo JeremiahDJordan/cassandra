@@ -224,6 +224,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public static final String FACET_BY_DISJUNCTIVE_BM25_ERROR = "FACET BY is not supported with the operator OR or a minimum_should_match in " +
                                                                  "bm25_options, as its facets only count the rows with all the terms.";
+    public static final String FACET_BY_MULTI_COLUMN_BM25_ERROR = "FACET BY is not supported with ORDER BY BM25 on several columns or with weights";
 
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
@@ -2453,6 +2454,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             WhereClause where = whereClause;
             for (Ordering.Raw ordering : parameters.orderings)
             {
+                checkFalse(ordering.isMultiColumnBm25(), FACET_BY_MULTI_COLUMN_BM25_ERROR);
                 Relation relation = ordering.selectingRelation();
                 if (relation != null)
                     where = where.and(relation);

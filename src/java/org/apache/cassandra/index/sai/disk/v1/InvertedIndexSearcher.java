@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.disk.Bm25Postings;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.TermsIterator;
@@ -80,7 +81,7 @@ import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOT
 /**
  * Executes {@link Expression}s against the trie-based terms dictionary for an individual index segment.
  */
-public class InvertedIndexSearcher extends IndexSearcher
+public class InvertedIndexSearcher extends IndexSearcher implements Bm25Postings
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
@@ -244,11 +245,28 @@ public class InvertedIndexSearcher extends IndexSearcher
                            perColumnEventListener,
                            queryContext,
                            orderer,
-                           (term, listener) -> {
-                               ByteComparable encodedTerm = version.onDiskFormat().encodeForTrie(term, indexContext.getValidator());
-                               return reader.exactMatch(encodedTerm, listener, queryContext);
-                           },
+                           (term, listener) -> lookupTerm(term, listener, queryContext),
                            false);
+    }
+
+    @Nullable
+    private PostingList lookupTerm(ByteBuffer term, QueryEventListener.TrieIndexEventListener listener, QueryContext queryContext)
+    {
+        ByteComparable encodedTerm = version.onDiskFormat().encodeForTrie(term, indexContext.getValidator());
+        return reader.exactMatch(encodedTerm, listener, queryContext);
+    }
+
+    @Override
+    @Nullable
+    public PostingList bm25Postings(ByteBuffer term, QueryContext queryContext)
+    {
+        return lookupTerm(term, MulticastQueryEventListeners.of(queryContext, perColumnEventListener), queryContext);
+    }
+
+    @Override
+    public DocLengthsReader docLengths()
+    {
+        return new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
     }
 
     @FunctionalInterface

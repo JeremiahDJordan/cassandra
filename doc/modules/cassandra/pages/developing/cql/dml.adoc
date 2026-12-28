@@ -275,6 +275,29 @@ include::cassandra:example$CQL/query_nofail_allow_filtering.cql[]
 include::example$CQL/query_with_ann_options.cql[]
 ----
 
+[[multi-column-bm25]]
+=== BM25 ordering by several columns
+
+A `BM25` ordering can search several columns, each with an SAI index that has an analyzer:
+
+[source,cql]
+----
+include::example$CQL/query_with_multi_column_bm25.cql[]
+----
+
+The score of a row is the sum of its `BM25` scores for each column. A column can have a weight, a positive number that
+multiplies its score. Without one, the weight is `1`.
+
+The terms of the query can be in different columns of a row. For example, a product with `red` in its name and `shoe` in
+its description matches `red shoe`. The xref:#bm25-options[BM25 options] apply to the distinct terms that are in any of
+the columns.
+
+If the analyzers of the columns make different terms of the query, for example because only one of them stems the words,
+the columns with the same terms are searched together. A row matches if one of these groups of columns has enough of its
+terms, and all the columns count for its score.
+
+Only regular columns that aren't collections are supported, and `FACET BY` isn't supported with these orderings.
+
 [[bm25-options]]
 === BM25 options
 

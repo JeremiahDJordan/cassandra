@@ -240,6 +240,15 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         if (expression.isUserDefined())
             return false;
 
+        List<RowFilter.Expression> scoredColumns = expression.scoredColumns();
+        if (!scoredColumns.isEmpty())
+        {
+            boolean hasIndexes = true;
+            for (RowFilter.Expression column : scoredColumns)
+                hasIndexes &= selectedIndexes(column, allIndexes, selectedIndexes, hints);
+            return hasIndexes;
+        }
+
         // collect the indexes that support the specified expression
         Set<StorageAttachedIndex> candidates = new HashSet<>();
         for (StorageAttachedIndex index : allIndexes)

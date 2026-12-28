@@ -1890,6 +1890,15 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         private static boolean hasIndexInGroup(Index.Group indexGroup, RowFilter.Expression expression, IndexHints hints)
         {
+            List<RowFilter.Expression> columns = expression.scoredColumns();
+            if (!columns.isEmpty())
+            {
+                for (RowFilter.Expression column : columns)
+                    if (!hasIndexInGroup(indexGroup, column, hints))
+                        return false;
+                return true;
+            }
+
             for (Index index : indexGroup.getIndexes())
             {
                 if (!hints.excludes(index) && index.supportsExpression(expression))

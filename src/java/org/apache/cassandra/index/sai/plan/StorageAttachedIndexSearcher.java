@@ -32,6 +32,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
@@ -251,14 +252,17 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller);
         Orderer orderer = controller.getOrderer();
-        // Explicit null placement has no existence check in the filter tree.
-        if (orderer != null && orderer.includesNulls())
+        // Explicit null placement and BM25 on several columns have no existence check in the filter tree.
+        if (orderer != null && (orderer.includesNulls() || orderer.multiColumnBm25() != null))
         {
-            int count = 0;
-            for (SSTableIndex index : orderer.context.getView().getIndexes())
-                if (controller.indexInRange(index))
-                    count++;
-            numReferencedIndexes = Math.max(count, numReferencedIndexes);
+            for (IndexContext context : orderer.contexts())
+            {
+                int count = 0;
+                for (SSTableIndex index : context.getView().getIndexes())
+                    if (controller.indexInRange(index))
+                        count++;
+                numReferencedIndexes = Math.max(count, numReferencedIndexes);
+            }
         }
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(numReferencedIndexes, null))
@@ -750,6 +754,14 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // Whether we materialize one key at a time, to return the rows in score order: see fillPendingRows
         private final boolean oneKeyAtATime;
 
+        // Null unless BM25 orders the rows by several columns: see nextScoredRow
+        @Nullable
+        private final MultiColumnBm25 multiColumnBm25;
+        private final TreeSet<ScoredRow> scoredRows = new TreeSet<>();
+        @Nullable
+        private PrimaryKeyWithSortKey nextKey;
+        private boolean hasNextKey = false;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -787,16 +799,82 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
             this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
+            this.multiColumnBm25 = controller.getOrderer().multiColumnBm25();
         }
 
         @Override
         public UnfilteredRowIterator computeNext()
         {
+            if (multiColumnBm25 != null)
+                return nextScoredRow();
+
             if (pendingRows.isEmpty())
                 fillPendingRows();
             returnedRowCount++;
             // Because we know ordered keys are fully qualified, we do not iterate partitions
             return !pendingRows.isEmpty() ? pendingRows.poll() : endOfData();
+        }
+
+        /**
+         * Returns the rows by the scores of their live values. The keys come with an upper bound of the score of their
+         * row, from the highest one, so a row is next once no other key can have a higher score.
+         */
+        private UnfilteredRowIterator nextScoredRow()
+        {
+            while (true)
+            {
+                if (!hasNextKey)
+                {
+                    nextKey = nextSelectedKeyInRange();
+                    hasNextKey = true;
+                }
+
+                ScoredRow best = scoredRows.isEmpty() ? null : scoredRows.first();
+                if (best != null && (nextKey == null || best.score >= ((PrimaryKeyWithScore) nextKey).indexScore))
+                {
+                    scoredRows.pollFirst();
+                    DecoratedKey partitionKey = best.key.partitionKey();
+                    if (isPartitionFull(partitionKey))
+                        continue;
+                    countReturnedRow(partitionKey);
+                    returnedRowCount++;
+                    return best.row;
+                }
+                if (nextKey == null)
+                    return endOfData();
+
+                ScoredRow row = readScoredRow((PrimaryKeyWithScore) nextKey);
+                if (row != null)
+                    scoredRows.add(row);
+                // the limit doesn't let more rows be in the results
+                if (rowsByPartition == null && scoredRows.size() > Math.max(1, softLimit - returnedRowCount))
+                    scoredRows.pollLast();
+                hasNextKey = false;
+            }
+        }
+
+        @Nullable
+        private ScoredRow readScoredRow(PrimaryKeyWithScore sourceKey)
+        {
+            PrimaryKey pk = sourceKey.primaryKey();
+            try (UnfilteredRowIterator partition = controller.getPartition(pk, view, executionController))
+            {
+                queryContext.checkpoint();
+                queryContext.addKeysFetched(1);
+                Row staticRow = partition.staticRow();
+                UnfilteredRowIterator clusters = applyIndexFilter(fetchedRowsCounter.apply(partition), filterTree, false);
+                if (clusters == null || !clusters.hasNext())
+                    return null;
+
+                Row row = (Row) clusters.next();
+                float score = multiColumnBm25.score(pk, row, nowInSec);
+                if (score == MultiColumnBm25.NO_MATCH)
+                    return null;
+
+                PrimaryKeyWithScore exactKey = sourceKey.withExactScore(score);
+                return new ScoredRow(pk, score, new PrimaryKeyIterator(partition, staticRow, Collections.singletonList(row), exactKey,
+                                                                       syntheticScoreColumn, controller.getOrderer()));
+            }
         }
 
         /**
@@ -1120,7 +1198,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 // would shadow the score, and the coordinator would drop it when it deserializes the row.
                 float score = ((PrimaryKeyWithScore) primaryKeyWithSortKey).getExactScore(orderer, originalRow);
                 columnData.add(BufferCell.live(syntheticScoreColumn,
-                                               originalRow.getCell(orderer.context.getDefinition()).timestamp(),
+                                               orderer.scoreTimestamp(originalRow),
                                                FloatType.instance.decompose(score)));
 
                 Unfiltered row = BTreeRow.create(originalRow.clustering(),
@@ -1138,6 +1216,28 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             {
                 return rows.hasNext() ? rows.next() : endOfData();
             }
+        }
+    }
+
+    /** A row with its score, before those with a lower score, or with the same one and a higher key. */
+    private static final class ScoredRow implements Comparable<ScoredRow>
+    {
+        private final PrimaryKey key;
+        private final float score;
+        private final UnfilteredRowIterator row;
+
+        private ScoredRow(PrimaryKey key, float score, UnfilteredRowIterator row)
+        {
+            this.key = key;
+            this.score = score;
+            this.row = row;
+        }
+
+        @Override
+        public int compareTo(ScoredRow other)
+        {
+            int cmp = Float.compare(other.score, score);
+            return cmp != 0 ? cmp : key.compareTo(other.key);
         }
     }
 

@@ -67,6 +67,14 @@ public class PrimaryKeyWithScore extends PrimaryKeyWithSortKey
         return new PrimaryKeyWithScore(context, sourceTable, primaryKey.forStaticRow(), indexScore, isScoreApproximate);
     }
 
+    /**
+     * Returns this key with the score of the live data of its row.
+     */
+    public PrimaryKeyWithScore withExactScore(float score)
+    {
+        return new PrimaryKeyWithScore(context, sourceTable, primaryKey, score, false);
+    }
+
     @Override
     protected boolean isIndexDataEqualToLiveData(ByteBuffer value)
     {

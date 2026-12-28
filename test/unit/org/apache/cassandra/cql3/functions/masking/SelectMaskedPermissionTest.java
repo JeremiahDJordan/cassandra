@@ -27,6 +27,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.awaitility.core.ThrowingRunnable;
 
 import static java.lang.String.format;
@@ -402,6 +404,33 @@ public class SelectMaskedPermissionTest extends CQLTester
     {
         assertAuthorizedQuery("SELECT k, c, count(*) FROM %s GROUP BY k, floor(c, 10m)", row(0, first, 10L), row(0, second, 10L), row(0, third, 10L));
         assertAuthorizedQuery("SELECT k, count(*) FROM %s GROUP BY k, floor(c, 10m) LIMIT 2", row(0, 10L), row(0, 10L));
+    }
+
+    /**
+     * A BM25 search of several columns tells the terms of the clear values of each of them.
+     */
+    @Test
+    public void testMultiColumnBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            alterTable("ALTER TABLE %s ADD title text");
+            alterTable("ALTER TABLE %s ADD body text");
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            executeNet("INSERT INTO %s(k, c, title, body) VALUES (7, 7, 'x', 'red')");
+            alterTable("ALTER TABLE %s ALTER body MASKED WITH DEFAULT");
+
+            String query = "SELECT k, c FROM %s ORDER BY (title, body) BM25 OF 'red' LIMIT 5";
+            assertWithUser(() -> assertUnauthorizedQuery(query, "[body]"));
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertAuthorizedQuery(query, row(7, 7)));
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     /**

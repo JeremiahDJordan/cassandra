@@ -958,6 +958,13 @@ public class StatementRestrictions
 
                 ColumnMetadata column = restriction.getFirstColumn();
 
+                if (restriction instanceof SingleColumnRestriction.MultiColumnBm25Restriction)
+                {
+                    validateBm25Columns((SingleColumnRestriction.MultiColumnBm25Restriction) restriction, indexRegistry);
+                    receiver.addRestriction(restriction, false);
+                    return;
+                }
+
                 if (!restriction.hasSupportingIndex(indexRegistry, indexHints))
                 {
                     var type = column.type.asCQL3Type().getType();
@@ -973,16 +980,31 @@ public class StatementRestrictions
                         throw new InvalidRequestException(String.format(NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, column));
                 }
 
-                if (ordering.expression instanceof Ordering.Bm25 && !column.isRegular())
-                    throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE,
-                                                                    column.kind.name().toLowerCase().replace("_", " "),
-                                                                    column.name));
+                if (ordering.expression instanceof Ordering.Bm25)
+                    checkRegularBm25Column(column);
 
                 if (restriction instanceof SingleColumnRestriction.OrderRestriction)
                     validateTieBreakers(((SingleColumnRestriction.OrderRestriction) restriction).getTieBreakers(), indexRegistry);
 
                 receiver.addRestriction(restriction, false);
             }
+        }
+
+        private void validateBm25Columns(SingleColumnRestriction.MultiColumnBm25Restriction restriction, IndexRegistry indexRegistry)
+        {
+            ColumnMetadata unsupported = restriction.findUnsupportedColumn(indexRegistry, indexHints);
+            if (unsupported != null)
+                throw invalidRequest(BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, unsupported);
+            for (ColumnMetadata column : restriction.getOrderingColumns())
+                checkRegularBm25Column(column);
+        }
+
+        private void checkRegularBm25Column(ColumnMetadata column)
+        {
+            if (!column.isRegular())
+                throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE,
+                                                                column.kind.name().toLowerCase().replace("_", " "),
+                                                                column.name));
         }
 
         /**
@@ -1080,7 +1102,8 @@ public class StatementRestrictions
     private boolean hasBm25Ordering()
     {
         for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
-            if (restriction instanceof SingleColumnRestriction.Bm25Restriction)
+            if (restriction instanceof SingleColumnRestriction.Bm25Restriction
+                || restriction instanceof SingleColumnRestriction.MultiColumnBm25Restriction)
                 return true;
         return false;
     }
@@ -1164,6 +1187,11 @@ public class StatementRestrictions
                     columns.add(def);
         }
 
+        // the replicas compute the score of a row from all the columns that it is ordered by
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+            if (restriction instanceof SingleColumnRestriction.MultiColumnBm25Restriction)
+                columns.addAll(((SingleColumnRestriction.MultiColumnBm25Restriction) restriction).getOrderingColumns());
+
         if (includeNotNullRestrictions)
         {
             for (ColumnMetadata def : notNullColumns())
@@ -1195,7 +1223,7 @@ public class StatementRestrictions
         if (notNullColumns().contains(column))
             return true;
 
-        if (getRestrictions(column.kind).getColumnDefs().contains(column) || isTieBreaker(column))
+        if (getRestrictions(column.kind).getColumnDefs().contains(column) || isNextOrderingColumn(column))
             return true;
 
         for (StatementRestrictions child : children)
@@ -1215,10 +1243,14 @@ public class StatementRestrictions
      * Whether the column is one of those after the first one of a multi-column ordering by an index, which the
      * restriction of the first one holds.
      */
-    private boolean isTieBreaker(ColumnMetadata column)
+    private boolean isNextOrderingColumn(ColumnMetadata column)
     {
         for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
         {
+            if (restriction instanceof SingleColumnRestriction.MultiColumnBm25Restriction
+                && ((SingleColumnRestriction.MultiColumnBm25Restriction) restriction).getOrderingColumns().contains(column))
+                return true;
+
             if (!(restriction instanceof SingleColumnRestriction.OrderRestriction))
                 continue;
 

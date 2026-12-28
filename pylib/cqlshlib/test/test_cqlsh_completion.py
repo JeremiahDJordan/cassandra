@@ -1122,6 +1122,13 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH bm25_options = { 'operator': 'OR' } ", choices=[';', 'AND'])
 
 
+    def test_complete_in_select_order_by_bm25_of_several_columns(self):
+        self.trycompletions('SELECT * FROM system.peers ORDER BY (col ', choices=[')', ',', '^'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY (col ^ ', choices=['<float>', '<wholenumber>'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY (col ^ 2.0, other ^ 3) ', immediate='BM25 OF ')
+        self.trycompletions("SELECT * FROM system.peers ORDER BY (col ^ 2.0, other) BM25 OF 'red green' LIMIT 10 ", choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
+
+
 class FakeUsersSession(object):
     def __init__(self, names):
         self.names = names

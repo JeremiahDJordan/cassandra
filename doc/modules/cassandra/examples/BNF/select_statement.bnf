@@ -29,6 +29,8 @@ group_by_clause::= column_name ( ',' column_name )*
 ordering_clause::= column_name [ ASC | DESC ] ( ',' column_name [ ASC | DESC ] )*
 	| column_name ANN OF term
 	| column_name BM25 OF term
+	| '(' `bm25_column` ( ',' `bm25_column` )* ')' BM25 OF term
+bm25_column::= column_name [ '^' ( `integer` | `float` | `bind_marker` ) ]
 select_options::= `select_option` ( AND `select_option` )*
 select_option::= ann_options '=' <map-literal>
 	| bm25_options '=' <map-literal>

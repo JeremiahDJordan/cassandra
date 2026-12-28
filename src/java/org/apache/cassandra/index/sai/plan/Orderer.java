@@ -42,9 +42,11 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -91,6 +93,12 @@ public class Orderer
     // BM25 aggregated statistics
     public final DocBm25Stats bm25stats = new DocBm25Stats();
 
+    // Null unless this is a BM25 ordering by several columns, or with weights
+    @Nullable
+    private final MultiColumnBm25 multiColumnBm25;
+    private final List<IndexContext> contexts;
+    private final RowFilter.Expression expression;
+
     /**
      * Create an orderer for the given index context, operator, and term.
      * @param context the index context, used to build the view of memtables and sstables for query execution.
@@ -105,12 +113,15 @@ public class Orderer
 
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options)
     {
-        this(context, operator, term, annOptions, bm25Options, false, null, List.of());
+        this(List.of(context), operator, term, annOptions, bm25Options, false, null, null);
     }
 
-    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
-                    boolean paged, @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers)
+    private Orderer(List<IndexContext> contexts, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
+                    boolean paged, @Nullable SortedPagingState cursor, @Nullable RowFilter.Expression expression)
     {
+        IndexContext context = contexts.get(0);
+        this.contexts = contexts;
+        this.expression = expression;
         this.bm25Options = bm25Options;
         this.paged = paged;
         this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
@@ -125,12 +136,15 @@ public class Orderer
             TypeUtil.toComparableBytes(resumeValue, context.getValidator(), resumeTerm);
         }
         this.context = context;
-        this.tieBreakers = tieBreakers;
+        this.tieBreakers = expression == null ? List.of() : expression.tieBreakers();
         assert operator.isOrderBy() : "Invalid operator for order by clause " + operator;
         this.operator = operator;
         this.annOptions = annOptions;
         this.term = term;
         this.nulls = isANN() || isBM25() ? NullPlacement.DEFAULT : NullPlacement.decode(term);
+        this.multiColumnBm25 = expression instanceof RowFilter.MultiColumnBm25Expression
+                               ? new MultiColumnBm25(contexts, (RowFilter.MultiColumnBm25Expression) expression, bm25Options)
+                               : null;
     }
 
     public String getIndexName()
@@ -272,6 +286,31 @@ public class Orderer
         return operator == Operator.BM25;
     }
 
+    /**
+     * The columns of a BM25 ordering by several ones, or with weights, or null for any other ordering.
+     */
+    @Nullable
+    public MultiColumnBm25 multiColumnBm25()
+    {
+        return multiColumnBm25;
+    }
+
+    /**
+     * The indexes that order the rows, which are several only for a BM25 ordering by several columns.
+     */
+    public List<IndexContext> contexts()
+    {
+        return contexts;
+    }
+
+    /**
+     * The timestamp to send the score of a row with, not older than the deletion of any data that the row superseded.
+     */
+    long scoreTimestamp(Row row)
+    {
+        return multiColumnBm25 == null ? row.getCell(context.getDefinition()).timestamp() : multiColumnBm25.scoreTimestamp(row);
+    }
+
     @Nullable
     public static Orderer from(SecondaryIndexManager indexManager, RowFilter filter)
     {
@@ -279,16 +318,20 @@ public class Orderer
         if (expressions.isEmpty())
             return null;
         var orderExpression = expressions.get(0);
-        var index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
-                                .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
+        List<IndexContext> contexts = new ArrayList<>();
+        List<RowFilter.Expression> scored = orderExpression.scoredColumns();
+        for (RowFilter.Expression expression : scored.isEmpty() ? List.of(orderExpression) : scored)
+            contexts.add(indexManager.getBestIndexFor(expression, filter.indexHints, StorageAttachedIndex.class)
+                                     .orElseThrow(() -> new IllegalStateException("No index found for order by clause"))
+                                     .getIndexContext());
 
-        IndexContext context = index.getIndexContext();
+        IndexContext context = contexts.get(0);
         ByteBuffer cursor = filter.orderingCursor;
         SortedPagingState state = cursor == null || !cursor.hasRemaining()
                                   ? null
                                   : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
-        return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options,
-                           cursor != null, state, orderExpression.tieBreakers());
+        return new Orderer(contexts, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options,
+                           cursor != null, state, orderExpression);
     }
 
     /**
@@ -331,6 +374,8 @@ public class Orderer
         String annOptionsString = annOptions != null ? annOptions.toCQLString() : "";
         if (isANN())
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
+        if (multiColumnBm25 != null)
+            return ((RowFilter.MultiColumnBm25Expression) expression).orderingToCQLString(redaction) + ' ' + direction + bm25Options.toCQLString();
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction + bm25Options.toCQLString();
         StringBuilder sb = new StringBuilder();
@@ -370,6 +415,14 @@ public class Orderer
         return context.getIndexWriterConfig().getSimilarityFunction().compare(getVectorTerm(), floatVector);
     }
 
+    /**
+     * The number of BM25 terms to search, in all the columns.
+     */
+    int searchedTerms()
+    {
+        return multiColumnBm25 == null ? getQueryTerms().size() : multiColumnBm25.searchedTerms();
+    }
+
     public int minimumShouldMatch()
     {
         return bm25Options.minimumShouldMatch(getQueryTerms().size());
@@ -377,12 +430,16 @@ public class Orderer
 
     public List<ByteBuffer> getQueryTerms()
     {
-        if (queryTerms != null)
-            return queryTerms;
+        if (queryTerms == null)
+            queryTerms = new ArrayList<>(queryTerms(context, term));
+        return queryTerms;
+    }
 
-        var queryAnalyzer = context.getQueryAnalyzerFactory().create();
+    static Set<ByteBuffer> queryTerms(IndexContext context, ByteBuffer term)
+    {
+        AbstractAnalyzer queryAnalyzer = context.getQueryAnalyzerFactory().create();
         // Split query into terms
-        var uniqueTerms = new HashSet<ByteBuffer>();
+        Set<ByteBuffer> uniqueTerms = new HashSet<>();
         queryAnalyzer.reset(term);
         try
         {
@@ -392,7 +449,6 @@ public class Orderer
         {
             queryAnalyzer.end();
         }
-        queryTerms = new ArrayList<>(uniqueTerms);
-        return queryTerms;
+        return uniqueTerms;
     }
 }

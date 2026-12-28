@@ -20,6 +20,7 @@ package org.apache.cassandra.db.filter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2446,7 +2447,7 @@ public class RowFilter
         // VECTOR
         protected enum Kind
         {
-            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100);
+            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), MULTI_COLUMN_BM25(102);
             private final int val;
             Kind(int v) { val = v; }
             public int getVal() { return val; }
@@ -2460,6 +2461,7 @@ public class RowFilter
                     case 3: return CUSTOM;
                     case 4: return USER;
                     case 100: return VECTOR_RADIUS;
+                    case 102: return MULTI_COLUMN_BM25;
                     default: throw new IllegalArgumentException("Unknown index expression kind: " + val);
                 }
             }
@@ -2529,6 +2531,9 @@ public class RowFilter
 
             if (!expression.tieBreakers().isEmpty())
                 return "ORDER BY on several columns";
+
+            if (expression.kind() == Kind.MULTI_COLUMN_BM25)
+                return "ORDER BY BM25 on several columns or with weights";
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -2675,6 +2680,14 @@ public class RowFilter
          * by its first one, which is the only one that needs an index.
          */
         public List<Expression> tieBreakers()
+        {
+            return Collections.emptyList();
+        }
+
+        /**
+         * The BM25 orderings by each of the columns, if this is a {@link MultiColumnBm25Expression}.
+         */
+        public List<Expression> scoredColumns()
         {
             return Collections.emptyList();
         }
@@ -2943,6 +2956,9 @@ public class RowFilter
                         ByteBufferUtil.writeWithShortLength(gexpr.distance, out);
                         ByteBufferUtil.writeWithShortLength(gexpr.value, out);
                         break;
+                    case MULTI_COLUMN_BM25:
+                        ((MultiColumnBm25Expression) expression).serialize(out);
+                        break;
                 }
             }
 
@@ -2965,15 +2981,9 @@ public class RowFilter
                     return UserExpression.deserialize(in, version, metadata);
                 }
 
-                ByteBuffer name = ByteBufferUtil.readWithShortLength(in);
+                ColumnMetadata column = readColumn(in, metadata);
                 Operator operator = Operator.readFrom(in);
-                ColumnMetadata column = metadata.getColumn(name);
                 IndexRegistry indexRegistry = IndexRegistry.obtain(metadata);
-
-                // Compact storage tables, when used with thrift, used to allow falling through this withouot throwing an
-                // exception. However, since thrift was removed in 4.0, this behaviour was not restored in CASSANDRA-16217
-                if (column == null)
-                    throw new RuntimeException("Unknown (or dropped) column " + UTF8Type.instance.getString(name) + " during deserialization");
 
                 switch (kind)
                 {
@@ -2997,8 +3007,22 @@ public class RowFilter
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer searchVector = ByteBufferUtil.readWithShortLength(in);
                         return new GeoDistanceExpression(column, searchVector, boundaryOperator, distance);
+                    case MULTI_COLUMN_BM25:
+                        return MultiColumnBm25Expression.deserialize(column, in, metadata);
                 }
                 throw new AssertionError();
+            }
+
+            private static ColumnMetadata readColumn(DataInputPlus in, TableMetadata metadata) throws IOException
+            {
+                ByteBuffer name = ByteBufferUtil.readWithShortLength(in);
+                ColumnMetadata column = metadata.getColumn(name);
+
+                // Compact storage tables, when used with thrift, used to allow falling through this withouot throwing an
+                // exception. However, since thrift was removed in 4.0, this behaviour was not restored in CASSANDRA-16217
+                if (column == null)
+                    throw new RuntimeException("Unknown (or dropped) column " + UTF8Type.instance.getString(name) + " during deserialization");
+                return column;
             }
 
             public long serializedSize(Expression expression, int version)
@@ -3035,6 +3059,9 @@ public class RowFilter
                         size += ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.distance)
                                 + ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.value)
                                 + geoDistanceRelation.distanceOperator.serializedSize();
+                        break;
+                    case MULTI_COLUMN_BM25:
+                        size += ((MultiColumnBm25Expression) expression).serializedSize();
                         break;
                 }
                 return size;
@@ -3798,6 +3825,137 @@ public class RowFilter
         protected Kind kind()
         {
             return Kind.VECTOR_RADIUS;
+        }
+    }
+
+    /**
+     * An ordering by the weighted sum of the BM25 scores of several columns for the same query. The rows are sent with
+     * their score under the first column, which is the one of this expression.
+     */
+    public static class MultiColumnBm25Expression extends Expression
+    {
+        public static final float DEFAULT_WEIGHT = 1.0f;
+
+        private final List<Expression> columns;
+        private final float[] weights;
+
+        /**
+         * @param columns the BM25 orderings by each of the columns, for the same query
+         */
+        public MultiColumnBm25Expression(List<Expression> columns, float[] weights)
+        {
+            super(columns.get(0).column, Operator.BM25, columns.get(0).value);
+            assert columns.size() == weights.length;
+            this.columns = columns;
+            this.weights = weights;
+        }
+
+        @Override
+        public List<Expression> scoredColumns()
+        {
+            return columns;
+        }
+
+        @Override
+        protected int numFilteredValues()
+        {
+            int result = 0;
+            for (Expression scored : columns)
+                result += scored.numFilteredValues();
+            return result;
+        }
+
+        public float weight(int column)
+        {
+            return weights[column];
+        }
+
+        // An ordering isn't a condition on the rows
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            return true;
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            return "ORDER BY " + orderingToCQLString(redaction);
+        }
+
+        public String orderingToCQLString(Redaction redaction)
+        {
+            StringBuilder sb = new StringBuilder("(");
+            for (int i = 0; i < weights.length; i++)
+            {
+                sb.append(i == 0 ? "" : ", ").append(columns.get(i).column.name.toCQLString());
+                if (weights[i] != DEFAULT_WEIGHT)
+                    sb.append(" ^ ").append(weights[i]);
+            }
+            return sb.append(") BM25 OF ").append(UTF8Type.instance.toCQLString(value, redaction)).toString();
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (!super.equals(o))
+                return false;
+
+            MultiColumnBm25Expression that = (MultiColumnBm25Expression) o;
+            return columns.equals(that.columns) && Arrays.equals(weights, that.weights);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hashCode(super.hashCode(), columns, Arrays.hashCode(weights));
+        }
+
+        @Override
+        protected Kind kind()
+        {
+            return Kind.MULTI_COLUMN_BM25;
+        }
+
+        private void serialize(DataOutputPlus out) throws IOException
+        {
+            ByteBufferUtil.writeWithShortLength(value, out);
+            out.writeUnsignedVInt32(weights.length);
+            for (int i = 0; i < weights.length; i++)
+            {
+                // the name of the first column precedes the operator
+                if (i > 0)
+                    ByteBufferUtil.writeWithShortLength(columns.get(i).column.name.bytes, out);
+                out.writeFloat(weights[i]);
+            }
+        }
+
+        private static MultiColumnBm25Expression deserialize(ColumnMetadata first, DataInputPlus in, TableMetadata metadata) throws IOException
+        {
+            ByteBuffer query = ByteBufferUtil.readWithShortLength(in);
+            int size = in.readUnsignedVInt32();
+            if (size <= 0 || size > metadata.regularColumns().size())
+                throw new IOException("Invalid number of columns in ORDER BY BM25: " + size);
+
+            List<Expression> columns = new ArrayList<>(size);
+            float[] weights = new float[size];
+            for (int i = 0; i < size; i++)
+            {
+                ColumnMetadata scored = i == 0 ? first : Serializer.readColumn(in, metadata);
+                columns.add(new SimpleExpression(scored, Operator.BM25, query, null, null));
+                weights[i] = in.readFloat();
+            }
+            return new MultiColumnBm25Expression(columns, weights);
+        }
+
+        private long serializedSize()
+        {
+            long size = ByteBufferUtil.serializedSizeWithShortLength(value)
+                        + TypeSizes.sizeofUnsignedVInt(weights.length)
+                        + (long) weights.length * Float.BYTES;
+            for (int i = 1; i < weights.length; i++)
+                size += ByteBufferUtil.serializedSizeWithShortLength(columns.get(i).column.name.bytes);
+            return size;
         }
     }
 

@@ -41,6 +41,8 @@ import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -111,6 +113,41 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             assertThat(copy.bm25Options.minimumShouldMatch(3)).isEqualTo(2);
             assertThat(copy.bm25Options.minimumShouldMatch(4)).isEqualTo(3);
             assertThat(serialize(copy, ds23)).isEqualTo(bytes);
+        }
+    }
+
+    @Test
+    public void testMultiColumnBM25() throws Exception
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            previousNonStrict = DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            String query = "SELECT k FROM %s ORDER BY (title ^ 2.5, body) BM25 OF 'red green' LIMIT 5";
+            RowFilter filter = rowFilter(query);
+            for (int version : new int[]{ APACHE_50, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                assertThatThrownBy(() -> serialize(filter, version)).hasMessageContaining("ORDER BY BM25 on several columns or with weights");
+
+            int ds23 = MessagingService.VERSION_DS_23;
+            assertReadRequestSize(query, ds23);
+            byte[] bytes = serialize(filter, ds23);
+            assertThat(RowFilter.serializer.serializedSize(filter, ds23)).isEqualTo(bytes.length);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter copy = RowFilter.serializer.deserialize(in, ds23, currentTableMetadata(), filter.needsReconciliation());
+                assertThat(in.available()).isZero();
+                assertThat(copy.expressions()).isEqualTo(filter.expressions());
+                assertThat(copy.expressions()).isNotEqualTo(rowFilter(query.replace("2.5", "2")).expressions());
+                assertThat(copy.toString()).isEqualTo("ORDER BY (title ^ 2.5, body) BM25 OF 'red green'");
+            }
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
         }
     }
 

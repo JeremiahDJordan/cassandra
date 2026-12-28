@@ -1552,13 +1552,13 @@ abstract public class Plan
         {
             double expectedKeys = access.expectedAccessCount(source.expectedKeys());
 
-            int termCount = ordering.getQueryTerms().size();
+            int termCount = ordering.searchedTerms();
             // all of the cost for BM25 is up front since the index doesn't give us the information we need
             // to return results in order, in isolation.  The big cost is reading the indexed cells out of
             // the sstables.
             // VSTODO if we had stats on cell size _per column_ we could usefully include ROW_BYTE_COST
             double initCost = source.fullCost()
-                              + source.expectedKeys() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+                              + source.expectedKeys() * ordering.contexts().size() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
             return new KeysIterationCost(expectedKeys, initCost, 0);
         }
@@ -1711,7 +1711,10 @@ abstract public class Plan
         @Override
         protected boolean usesIncludedIndex()
         {
-            return factory.hints.includes(getIndexName());
+            for (IndexContext context : ordering.contexts())
+                if (factory.hints.includes(context.getIndexName()))
+                    return true;
+            return false;
         }
 
         @Override
@@ -1797,8 +1800,8 @@ abstract public class Plan
             double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
             int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
 
-            int termCount = ordering.getQueryTerms().size();
-            double initCost = expectedKeysInt * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+            int termCount = ordering.searchedTerms();
+            double initCost = expectedKeysInt * ordering.contexts().size() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
 
             return new KeysIterationCost(expectedKeys, initCost, 0);
@@ -1815,7 +1818,7 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            ordering.contexts().forEach(consumer);
         }
 
         @Override

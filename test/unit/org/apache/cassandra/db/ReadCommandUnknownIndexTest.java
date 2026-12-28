@@ -38,6 +38,8 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -105,6 +107,27 @@ public class ReadCommandUnknownIndexTest extends CQLTester
 
         String vectorIndex = createIndex("CREATE INDEX ON %s (vec) USING 'sai'");
         assertIndexNotAvailable(deserializeWithoutIndex("SELECT * FROM %s ORDER BY vec ANN OF [1.0, 2.0] LIMIT 1", vectorIndex));
+    }
+
+    @Test
+    public void testExecuteWithUnknownIndexOfOneBM25Column() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, t text, u text)");
+            execute("INSERT INTO %s (k, t, u) VALUES (0, 'a', 'a')");
+            createIndex("CREATE CUSTOM INDEX ON %s (u) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            for (String columns : new String[]{ "t, u", "u, t" })
+            {
+                String index = createIndex("CREATE CUSTOM INDEX ON %s (t) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+                assertIndexNotAvailable(deserializeWithoutIndex("SELECT * FROM %s ORDER BY (" + columns + ") BM25 OF 'a' LIMIT 1", index));
+            }
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     @Test

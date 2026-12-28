@@ -26,6 +26,8 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -227,6 +229,52 @@ public class Ordering
         }
     }
 
+    /**
+     * An expression used in BM25 ordering by several columns, or by one with a weight.
+     * <code>ORDER BY (column ^ weight, column, ...) BM25 OF value</code>
+     */
+    public static class MultiColumnBm25 implements Expression
+    {
+        private final List<ColumnMetadata> columns;
+        // Null for the columns without a weight
+        private final List<Term> weights;
+        private final Term queryValue;
+
+        MultiColumnBm25(List<ColumnMetadata> columns, List<Term> weights, Term queryValue)
+        {
+            this.columns = columns;
+            this.weights = weights;
+            this.queryValue = queryValue;
+        }
+
+        @Override
+        public boolean hasNonClusteredOrdering()
+        {
+            return true;
+        }
+
+        @Override
+        public SingleRestriction toRestriction()
+        {
+            return new SingleColumnRestriction.MultiColumnBm25Restriction(columns, weights, queryValue);
+        }
+
+        /**
+         * The first column, which the score of a row is sent with.
+         */
+        @Override
+        public ColumnMetadata getColumn()
+        {
+            return columns.get(0);
+        }
+
+        @Override
+        public boolean isScored()
+        {
+            return true;
+        }
+    }
+
     public enum NullPlacement
     {
         DEFAULT, FIRST, LAST;
@@ -286,6 +334,14 @@ public class Ordering
         public Relation selectingRelation()
         {
             return expression.selectingRelation();
+        }
+
+        /**
+         * Whether the rows that this ordering selects depend on several columns, so that no relation selects them.
+         */
+        public boolean isMultiColumnBm25()
+        {
+            return expression instanceof MultiColumnBm25;
         }
 
         public interface Expression
@@ -367,6 +423,69 @@ public class Ordering
             public Relation selectingRelation()
             {
                 return new SingleColumnRelation(columnId, Operator.ANALYZER_MATCHES, queryValue);
+            }
+        }
+
+        /**
+         * Returns the BM25 ordering by a parenthesized list of columns.
+         */
+        public static Expression bm25(List<WeightedColumn> columns, Term.Raw queryValue)
+        {
+            return columns.size() == 1 && columns.get(0).weight == null
+                   ? new Bm25(columns.get(0).columnId, queryValue)
+                   : new MultiColumnBm25(columns, queryValue);
+        }
+
+        public static class WeightedColumn
+        {
+            private final ColumnIdentifier columnId;
+            @Nullable
+            private final Term.Raw weight;
+
+            public WeightedColumn(ColumnIdentifier columnId, @Nullable Term.Raw weight)
+            {
+                this.columnId = columnId;
+                this.weight = weight;
+            }
+        }
+
+        public static class MultiColumnBm25 implements Expression
+        {
+            private final List<WeightedColumn> weightedColumns;
+            private final Term.Raw queryValue;
+
+            private MultiColumnBm25(List<WeightedColumn> weightedColumns, Term.Raw queryValue)
+            {
+                this.weightedColumns = weightedColumns;
+                this.queryValue = queryValue;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
+            {
+                List<ColumnMetadata> columns = new ArrayList<>(weightedColumns.size());
+                List<Term> weights = new ArrayList<>(weightedColumns.size());
+                for (WeightedColumn weighted : weightedColumns)
+                {
+                    ColumnMetadata column = table.getExistingColumn(weighted.columnId);
+                    if (columns.contains(column))
+                        throw new InvalidRequestException(String.format("Column %s cannot appear more than once in ORDER BY", column));
+                    columns.add(column);
+
+                    Term weight = null;
+                    if (weighted.weight != null)
+                    {
+                        ColumnIdentifier name = new ColumnIdentifier("[weight(" + column.name + ")]", true);
+                        weight = weighted.weight.prepare(table.keyspace, new ColumnSpecification(table.keyspace, table.name, name, FloatType.instance));
+                        weight.collectMarkerSpecification(boundNames);
+                    }
+                    weights.add(weight);
+                }
+
+                ColumnMetadata first = columns.get(0);
+                Term value = queryValue.prepare(table.keyspace, new ColumnSpecification(first.ksName, first.cfName, first.name, UTF8Type.instance));
+                value.collectMarkerSpecification(boundNames);
+                return new Ordering.MultiColumnBm25(columns, weights, value);
             }
         }
     }
