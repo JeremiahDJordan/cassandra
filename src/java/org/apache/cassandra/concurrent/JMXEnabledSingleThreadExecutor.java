@@ -36,6 +36,12 @@ public class JMXEnabledSingleThreadExecutor extends JMXEnabledThreadPoolExecutor
     }
 
     @Override
+    public void setCorePoolSize(int newCorePoolSize)
+    {
+        setCoreThreads(newCorePoolSize);
+    }
+
+    @Override
     public void setMaximumThreads(int number)
     {
         throw new UnsupportedOperationException("Cannot change max threads for single threaded executor.");
