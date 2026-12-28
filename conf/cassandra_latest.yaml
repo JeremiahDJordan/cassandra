@@ -2282,7 +2282,8 @@ drop_compact_storage_enabled: false
 # version below DS 22 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes before
 # 5.0.10, which may match them as a plain "contains" and return wrong rows (see NEWS.txt for the nodes a query can
 # contact). CREATE INDEX of a storage-attached index on blob values is rejected while any node, even down, is below
-# DS 22, as such nodes don't support blob indexes. The DataStax-only SELECT features (see NEWS.txt) are rejected
+# DS 22, as such nodes don't support blob indexes. A JSON index is neither created nor searched while such a node is
+# below DS 24. The DataStax-only SELECT features (see NEWS.txt) are rejected
 # while the query can contact a node below DS 10, and ANN options, index hints and SAI optimizer options while a
 # connection to a node the query can contact is below DS 11, DS 12 and DS 20 respectively. This setting can also be
 # set at runtime through the StorageService MBean (setNewFeaturePeerVersionCheck).

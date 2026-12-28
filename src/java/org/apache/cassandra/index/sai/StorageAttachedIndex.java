@@ -125,8 +125,6 @@ import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -502,19 +500,7 @@ public class StorageAttachedIndex implements Index
         if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
-        // The schema reaches every node: the endpoints with a host ID, which include the ring members, and the other
-        // peers known to Nodes, such as joining nodes. A node that is down gets it when it comes back, so a node whose
-        // version isn't known counts even when it's down.
-        List<InetAddressAndPort> peers = new ArrayList<>();
-        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
-        {
-            IPeerInfo peer = iter.next();
-            if (!peer.isRemoved())
-                peers.add(peer.getPeerAddressAndPort());
-        }
-        Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
-                                                              peers);
-        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax22OrLater, true);
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupportingSchema(table.keyspace, MessagingService::isDataStax22OrLater);
         if (!unsupported.isEmpty())
             throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
     }

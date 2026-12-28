@@ -33,11 +33,11 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_24;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A rolling upgrade to 5.0.10: nodes on {@link MessagingService#VERSION_DS_22} and a node on
+ * A rolling upgrade to 5.0.10: nodes on {@link MessagingService#VERSION_DS_24} and a node on
  * {@link MessagingService#VERSION_DS_20} work together.
  */
 public class DataStax22MessagingVersionTest extends TestBaseImpl
@@ -50,7 +50,7 @@ public class DataStax22MessagingVersionTest extends TestBaseImpl
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start()))
         {
-            assertThat(currentVersion(cluster, 1)).isEqualTo(VERSION_DS_22);
+            assertThat(currentVersion(cluster, 1)).isEqualTo(VERSION_DS_24);
             assertThat(currentVersion(cluster, 3)).isEqualTo(VERSION_DS_20);
 
             // schema changes from either version
@@ -60,8 +60,8 @@ public class DataStax22MessagingVersionTest extends TestBaseImpl
                                  false, cluster.get(3));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ADD w int"), false, cluster.get(3));
 
-            // a node on DS 22 knows which of the others are on DS 22
-            assertThat(peerVersion(cluster, 1, 2)).isEqualTo(VERSION_DS_22);
+            // a node on DS 24 knows which of the others are on DS 24
+            assertThat(peerVersion(cluster, 1, 2)).isEqualTo(VERSION_DS_24);
             assertThat(peerVersion(cluster, 1, 3)).isEqualTo(VERSION_DS_20);
 
             for (int coordinator = 1; coordinator <= 3; coordinator++)
@@ -125,7 +125,7 @@ public class DataStax22MessagingVersionTest extends TestBaseImpl
     }
 
     /**
-     * A node on DS 22 forwards a write to the other node of its datacenter as it received it, cells of a column it has
+     * A node on DS 24 forwards a write to the other node of its datacenter as it received it, cells of a column it has
      * dropped included.
      */
     @Test

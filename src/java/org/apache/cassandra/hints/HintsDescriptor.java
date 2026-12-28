@@ -203,6 +203,7 @@ final class HintsDescriptor
                 return VERSION_DS_12;
             case MessagingService.VERSION_DS_20:
             case MessagingService.VERSION_DS_22: // serialized as VERSION_DS_20
+            case MessagingService.VERSION_DS_24: // serialized as VERSION_DS_20
                 return VERSION_DS_20;
             default:
                 throw new IllegalStateException("Unknown messaging version " + messagingVersion);

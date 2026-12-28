@@ -68,6 +68,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_24;
 
 public class Mutation implements IMutation, Supplier<Mutation>
 {
@@ -437,6 +438,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 return serializedSizeDS12;
             case VERSION_DS_20:
             case VERSION_DS_22: // serialized as VERSION_DS_20
+            case VERSION_DS_24: // serialized as VERSION_DS_20
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;

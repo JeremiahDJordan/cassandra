@@ -17,6 +17,7 @@ package org.apache.cassandra.gms;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
 import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
@@ -57,6 +58,11 @@ public final class DataStaxFeatureSupport
         new PeerCheckCache<>(DataStaxFeatureSupport::checkRead50,
                              () -> nodesNotSupporting(Collections.emptySet(), MessagingService::isVersion50OrLater, false));
 
+    /** The results of {@link #checkJsonIndexRead} per keyspace and scope. */
+    private static final PeerCheckCache<Set<InetAddressAndPort>> jsonIndexReadChecks =
+        new PeerCheckCache<>(DataStaxFeatureSupport::checkJsonIndexRead,
+                             () -> nodesNotSupporting(Collections.emptySet(), MessagingService::supportsJsonIndex, false));
+
     private DataStaxFeatureSupport()
     {
     }
@@ -84,6 +90,37 @@ public final class DataStaxFeatureSupport
     private static boolean supportsLike(int version)
     {
         return MessagingService.isDataStax22OrLater(version) || DseCompat.isPre40Layout(DseCompat.dialectFor(version));
+    }
+
+    /**
+     * As {@link #nodesNotSupportingRead}, for the nodes that don't have JSON indexes.
+     */
+    public static Set<InetAddressAndPort> nodesWithoutJsonIndexForRead(String keyspace, ConsistencyLevel consistency)
+    {
+        return jsonIndexReadChecks.get(keyspace, consistency);
+    }
+
+    private static Set<InetAddressAndPort> checkJsonIndexRead(String keyspace, @Nullable String datacenter)
+    {
+        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::supportsJsonIndex, false);
+    }
+
+    /**
+     * Returns the nodes that can't be relied on to support a schema change of the given keyspace. The schema reaches every
+     * node: the endpoints with a host ID, which include the ring members, and the other peers known to {@link Nodes}, such
+     * as joining nodes. A node that is down gets it when it comes back, so a node whose version isn't known counts even
+     * when it's down.
+     */
+    public static Set<InetAddressAndPort> nodesNotSupportingSchema(String keyspace, IntPredicate supportedVersion)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>(StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints());
+        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
+        {
+            IPeerInfo peer = iter.next();
+            if (!peer.isRemoved())
+                nodes.add(peer.getPeerAddressAndPort());
+        }
+        return nodesNotSupporting(nodes, supportedVersion, true);
     }
 
     /**

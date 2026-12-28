@@ -86,6 +86,7 @@ public class GossipShutdownTest
                 case VERSION_50:
                 case VERSION_DS_20:
                 case VERSION_DS_22:
+                case VERSION_DS_24:
                     expected = true;
                     break;
                 default:
