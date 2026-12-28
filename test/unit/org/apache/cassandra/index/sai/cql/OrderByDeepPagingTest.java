@@ -23,7 +23,12 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.junit.After;
 import org.junit.Before;
@@ -56,6 +61,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -320,12 +326,12 @@ public class OrderByDeepPagingTest extends SAITester
                 if ((int) write[1] == 29)
                     flush();
             }
-            checkType();
+            checkType(values);
             flush();
-            checkType();
+            checkType(values);
             for (Object[] write : writes.subList(60, 90))
                 insert(write);
-            checkType();
+            checkType(values);
         }
     }
 
@@ -334,24 +340,189 @@ public class OrderByDeepPagingTest extends SAITester
         execute(String.format("INSERT INTO %%s (pk, ck, v, category) VALUES (%s, %s, %s, %s)", write));
     }
 
-    private void checkType()
+    private void checkType(String... values)
+    {
+        checkRestriction(null, r -> true);
+        for (String value : values)
+            checkRestriction("v = " + value, r -> values[r.getInt("ck") % 7 % values.length].equals(value));
+    }
+
+    private void checkRestriction(String restriction, Predicate<UntypedResultSet.Row> matches)
     {
         AbstractType<?> column = getCurrentColumnFamilyStore().metadata().getColumn(ColumnIdentifier.getInterned("v", true)).type;
         Comparator<UntypedResultSet.Row> byValue = (a, b) -> column.compare(a.getBlob("v"), b.getBlob("v"));
         for (boolean asc : new boolean[]{ true, false })
         {
-            for (String where : new String[]{ "", "WHERE category = 1 " })
+            for (String filter : new String[]{ null, "category = 1" })
             {
                 List<Integer> expected = new ArrayList<>();
                 execute("SELECT ck, v, category FROM %s").stream()
-                                                         .filter(r -> where.isEmpty() || r.getInt("category") == 1)
+                                                         .filter(r -> matches.test(r) && (filter == null || r.getInt("category") == 1))
                                                          .sorted(asc ? byValue : byValue.reversed())
                                                          .forEach(r -> expected.add(r.getInt("ck")));
-                String query = "SELECT ck FROM %s " + where + "ORDER BY v " + (asc ? "ASC" : "DESC");
+                String where = Stream.of(restriction, filter).filter(Objects::nonNull).collect(Collectors.joining(" AND "));
+                String query = "SELECT ck FROM %s " + (where.isEmpty() ? "" : "WHERE " + where + ' ') + "ORDER BY v " + (asc ? "ASC" : "DESC");
                 assertPages(query + (where.isEmpty() ? "" : SORT_THEN_FILTER), 4, expected);
                 if (!where.isEmpty())
                     assertPages(query + FILTER_THEN_SORT, 4, expected);
             }
+        }
+    }
+
+    @Test
+    public void testEqualityOnSortColumn() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTableWithCompositeKey();
+            for (int i = 0; i < 80; i++)
+                insertWithCompositeKey(i, i % 4, "l" + i % 4, i % 3 == 0 ? "x" : "y");
+            checkEqualityOnSortColumn();
+            flush();
+            checkEqualityOnSortColumn();
+
+            for (int i = 80; i < 120; i++)
+                insertWithCompositeKey(i, i % 4, "l" + i % 4, i % 3 == 0 ? "x" : "y");
+            // rows that leave, enter and keep the value
+            for (int i = 0; i < 80; i += 5)
+                insertWithCompositeKey(i, i % 3, "l" + i % 3, "x");
+            execute("DELETE FROM %s WHERE a = 1 AND b = 'b1' AND c = 1");
+            checkEqualityOnSortColumn();
+        }
+    }
+
+    private void createTableWithCompositeKey()
+    {
+        createTable("CREATE TABLE %s (a int, b text, c int, ck int, price int, label text, dept text, PRIMARY KEY ((a, b), c, ck)) " +
+                    "WITH CLUSTERING ORDER BY (c DESC, ck ASC)");
+        disableCompaction();
+        for (String column : new String[]{ "price", "label", "dept" })
+            createIndex("CREATE INDEX ON %s(" + column + ") USING 'sai'");
+    }
+
+    private void insertWithCompositeKey(int i, Integer price, String label, String dept)
+    {
+        execute("INSERT INTO %s (a, b, c, ck, price, label, dept) VALUES (?, ?, ?, ?, ?, ?, ?)", i % 3, "b" + i % 2, i % 5, i, price, label, dept);
+    }
+
+    private void checkEqualityOnSortColumn()
+    {
+        Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
+        filters.put("", r -> true);
+        filters.put(" AND dept = 'x'", r -> r.getString("dept").equals("x"));
+        filters.put(" AND a = 2 AND b = 'b0'", r -> r.getInt("a") == 2 && r.getString("b").equals("b0"));
+
+        for (Map.Entry<String, Predicate<UntypedResultSet.Row>> filter : filters.entrySet())
+        {
+            List<Integer> expected = new ArrayList<>();
+            execute("SELECT * FROM %s").stream()
+                                       .filter(r -> r.getInt("price") == 2 && filter.getValue().test(r))
+                                       .forEach(r -> expected.add(r.getInt("ck")));
+            for (String equality : new String[]{ "price = 2%s ORDER BY price", "label = 'l2'%s ORDER BY label" })
+            {
+                for (String direction : new String[]{ " ASC", " DESC" })
+                {
+                    String query = "SELECT ck FROM %s WHERE " + equality.replace("%s", filter.getKey()) + direction;
+                    assertPages(query, 2, expected);
+                    assertPages(query + SORT_THEN_FILTER, 3, expected);
+                    assertPages(query + FILTER_THEN_SORT, 3, expected);
+                    assertPages(query + " LIMIT 5", 2, expected.subList(0, Math.min(5, expected.size())));
+                }
+            }
+        }
+    }
+
+    /**
+     * The ordered scan that replaces filter-then-sort only reads the rows with the value.
+     */
+    @Test
+    public void testSwitchToSortThenFilterKeepsEquality() throws Throwable
+    {
+        properties.set(SAI_MAX_FILTER_THEN_SORT_KEYS, 2);
+        createTableWithCompositeKey();
+        for (int i = 0; i < 300; i++)
+            insertWithCompositeKey(i, i / 10, "l" + i / 10, i % 2 == 0 ? "x" : "y");
+
+        beforeAndAfterFlush(() -> {
+            List<Integer> expected = new ArrayList<>();
+            execute("SELECT ck, price, dept FROM %s").stream()
+                                                     .filter(r -> r.getInt("price") == 20 && r.getString("dept").equals("x"))
+                                                     .forEach(r -> expected.add(r.getInt("ck")));
+            for (String restriction : new String[]{ "price = 20 AND dept = 'x' ORDER BY price", "label = 'l20' AND dept = 'x' ORDER BY label" })
+            {
+                String query = "SELECT ck FROM %s WHERE " + restriction + " DESC" + FILTER_THEN_SORT;
+                long keysFetched = perTableMetrics().totalKeysFetched.getCount();
+                assertNodeLocalPages(query, 2, expected);
+                // 5 matching rows of the 10 with the value, in 3 pages
+                assertThat(perTableMetrics().totalKeysFetched.getCount() - keysFetched).as(query).isLessThan(30);
+            }
+        });
+    }
+
+    @Test
+    public void testRandomQueries() throws Throwable
+    {
+        Random random = new Random(20325);
+        SAIUtil.setCurrentVersion(Version.GA);
+        createTableWithCompositeKey();
+        for (int i = 0; i < 400; i++)
+        {
+            if (i == 150 || i == 300)
+            {
+                flush();
+                SAIUtil.setCurrentVersion(Version.JA);
+            }
+            // some of them overwrite a row
+            int row = random.nextInt(300);
+            insertWithCompositeKey(row, random.nextInt(20) == 0 ? null : random.nextInt(8),
+                                   random.nextInt(20) == 0 ? null : "l" + random.nextInt(8), "x");
+        }
+
+        List<UntypedResultSet.Row> rows = new ArrayList<>();
+        execute("SELECT ck, price, label FROM %s").forEach(rows::add);
+        String[] plans = { "", FILTER_THEN_SORT, SORT_THEN_FILTER };
+        for (int i = 0; i < 100; i++)
+        {
+            String column = random.nextBoolean() ? "price" : "label";
+            Function<UntypedResultSet.Row, String> value = r -> column.equals("price") ? String.valueOf(r.getInt("price"))
+                                                                                       : '\'' + r.getString("label") + '\'';
+            String low = column.equals("price") ? String.valueOf(random.nextInt(8)) : "'l" + random.nextInt(8) + '\'';
+            String high = column.equals("price") ? "6" : "'l6'";
+            String restriction;
+            Predicate<String> matches;
+            switch (random.nextInt(5))
+            {
+                case 0:
+                    restriction = " >= " + low;
+                    matches = v -> v.compareTo(low) >= 0;
+                    break;
+                case 1:
+                    restriction = " <= " + low;
+                    matches = v -> v.compareTo(low) <= 0;
+                    break;
+                case 2:
+                    restriction = " BETWEEN " + low + " AND " + high;
+                    matches = v -> v.compareTo(low) >= 0 && v.compareTo(high) <= 0;
+                    break;
+                default:
+                    restriction = " = " + low;
+                    matches = low::equals;
+            }
+            boolean asc = random.nextBoolean();
+            int fetchSize = 1 + random.nextInt(20);
+            int limit = random.nextBoolean() ? Integer.MAX_VALUE : fetchSize + 1 + random.nextInt(50);
+
+            // the values have one digit, so they sort as strings
+            Comparator<UntypedResultSet.Row> byValue = Comparator.comparing(value);
+            List<Integer> expected = new ArrayList<>();
+            rows.stream().filter(r -> r.has(column) && matches.test(value.apply(r)))
+                         .sorted(asc ? byValue : byValue.reversed())
+                         .limit(limit)
+                         .forEach(r -> expected.add(r.getInt("ck")));
+            String query = "SELECT ck FROM %s WHERE " + column + restriction + " ORDER BY " + column + (asc ? " ASC" : " DESC")
+                           + (limit == Integer.MAX_VALUE ? "" : " LIMIT " + limit) + plans[random.nextInt(plans.length)];
+            assertPages(query, executeNetWithPaging(query, fetchSize), fetchSize, expected);
         }
     }
 
@@ -395,6 +566,8 @@ public class OrderByDeepPagingTest extends SAITester
         Map<String, Predicate<String>> restrictions = new LinkedHashMap<>();
         restrictions.put("label LIKE 'abc%%'", label -> label.startsWith("abc"));
         restrictions.put("label LIKE '%%xyz'", label -> label.endsWith("xyz"));
+        restrictions.put("label = 'abc'", label -> label.equals("abc"));
+        restrictions.put("label LIKE 'abc'", label -> label.equals("abc"));
         restrictions.put("label > 'abc' AND label < 'xyz'", label -> label.compareTo("abc") > 0 && label.compareTo("xyz") < 0);
 
         int optimizationLevel = CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.getInt();

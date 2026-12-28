@@ -19,6 +19,7 @@ package org.apache.cassandra.distributed.test.sai;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.function.Predicate;
 
 import org.junit.Test;
 
@@ -56,20 +57,21 @@ public class OrderByDeepPagingDistributedTest extends TestBaseImpl
                                                                  .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name()))
                                            .start(), replicationFactor))
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int, ck int, price int, PRIMARY KEY (pk, ck))"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int, ck int, price int, dept text, PRIMARY KEY (pk, ck))"));
             cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(price) USING 'sai'"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(dept) USING 'sai'"));
             SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
-            String insert = withKeyspace("INSERT INTO %s.t (pk, ck, price) VALUES (?, ?, ?)");
+            String insert = withKeyspace("INSERT INTO %s.t (pk, ck, price, dept) VALUES (?, ?, ?, ?)");
             for (int i = 0; i < 2103; i++)
             {
-                cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, i % 103, i, i % 3);
+                cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, i % 103, i, i % 3, i % 2 == 0 ? "a" : "b");
                 if (i == 1600)
                     cluster.forEach(node -> node.flush(KEYSPACE));
             }
             cluster.coordinator(2).execute(withKeyspace("DELETE FROM %s.t WHERE pk = 0 AND ck = 0"), ConsistencyLevel.ALL);
-            cluster.coordinator(2).execute(insert, ConsistencyLevel.ALL, 1, 1, -1);
+            cluster.coordinator(2).execute(insert, ConsistencyLevel.ALL, 1, 1, -1, "b");
 
-            Object[][] rows = cluster.coordinator(1).execute(withKeyspace("SELECT token(pk), pk, ck, price FROM %s.t"), ConsistencyLevel.ONE);
+            Object[][] rows = cluster.coordinator(1).execute(withKeyspace("SELECT token(pk), pk, ck, price, dept FROM %s.t"), ConsistencyLevel.ONE);
             assertEquals(2102, rows.length);
             for (boolean asc : new boolean[]{ true, false })
             {
@@ -77,16 +79,31 @@ public class OrderByDeepPagingDistributedTest extends TestBaseImpl
                 Arrays.sort(rows, (asc ? price : price.reversed()).thenComparingLong(r -> (long) r[0])
                                                                  .thenComparingInt(r -> (int) r[1])
                                                                  .thenComparingInt(r -> (int) r[2]));
-                String query = withKeyspace("SELECT ck FROM %s.t ORDER BY price " + (asc ? "ASC" : "DESC LIMIT 1500"));
-                Iterator<Object[]> actual = cluster.coordinator(asc ? 2 : 3).executeWithPaging(query, ConsistencyLevel.ONE, 50);
-                int count = asc ? rows.length : 1500;
-                for (int i = 0; i < count; i++)
-                {
-                    assertTrue(actual.hasNext());
-                    assertEquals(rows[i][2], actual.next()[0]);
-                }
-                assertFalse(actual.hasNext());
+                assertPages(cluster, rows, "ORDER BY price", asc);
+                Object[][] equalPrice = filter(rows, r -> r[3].equals(2));
+                assertPages(cluster, equalPrice, "WHERE price = 2 ORDER BY price", asc);
+                Object[][] equalPriceAndDept = filter(equalPrice, r -> r[4].equals("a"));
+                assertPages(cluster, equalPriceAndDept, "WHERE price = 2 AND dept = 'a' ORDER BY price", asc);
+                assertPages(cluster, equalPriceAndDept, "WHERE price = 2 AND dept = 'a' ORDER BY dept", asc);
             }
         }
+    }
+
+    private static Object[][] filter(Object[][] rows, Predicate<Object[]> predicate)
+    {
+        return Arrays.stream(rows).filter(predicate).toArray(Object[][]::new);
+    }
+
+    private static void assertPages(Cluster cluster, Object[][] rows, String clauses, boolean asc)
+    {
+        String query = withKeyspace("SELECT ck FROM %s.t " + clauses + (asc ? " ASC" : " DESC LIMIT 1500"));
+        Iterator<Object[]> actual = cluster.coordinator(asc ? 2 : 3).executeWithPaging(query, ConsistencyLevel.ONE, 50);
+        int count = asc ? rows.length : Math.min(rows.length, 1500);
+        for (int i = 0; i < count; i++)
+        {
+            assertTrue(query, actual.hasNext());
+            assertEquals(query, rows[i][2], actual.next()[0]);
+        }
+        assertFalse(query, actual.hasNext());
     }
 }

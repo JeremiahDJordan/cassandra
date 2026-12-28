@@ -958,11 +958,11 @@ abstract public class Plan
             Preconditions.checkArgument(ordering == null || scope == DataScope.ALL,
                                         "Ordered scans must search all the indexed data");
             this.predicate = predicate;
-            // If we match by equality, ordering makes no sense because all term values would be the same, unless other
-            // columns order the rows that have the same term.
+            // If we match by equality, ordering makes no sense because all term values would be the same, unless the
+            // order of the rows that have the same term matters.
             boolean isOrdered = predicate == null
                                 || predicate.getOp() != Expression.Op.EQ
-                                || (ordering != null && ordering.hasTieBreakers());
+                                || (ordering != null && ordering.ordersEqualValues());
             this.ordering = isOrdered ? ordering : null;
             this.matchingKeysCount = matchingKeysCount;
             this.scope = scope;
@@ -1630,7 +1630,7 @@ abstract public class Plan
          * there is none. The ordered scan that replaces this node after a switch uses that range to read only the
          * matching part of the ordering index, as when {@link Factory#sort} merges the sort into the index scan.
          * <p>
-         * Only a range predicate is returned, or an equality if other columns order the rows with its value, which
+         * Only a range predicate is returned, or an equality if the order of the rows with its value matters, which
          * is then scanned as a range. Other predicates on the ordering column, such as LIKE, are checked by
          * the post-filter: if the ordered scan applied them, it would skip the index terms they don't match without
          * checking the query timeout.
@@ -1652,7 +1652,7 @@ abstract public class Plan
                     IndexScan scan = (IndexScan) restriction;
                     if (scan.predicate != null
                         && (scan.predicate.getOp() == Expression.Op.RANGE
-                            || (scan.predicate.getOp() == Expression.Op.EQ && ordering.hasTieBreakers()))
+                            || (scan.predicate.getOp() == Expression.Op.EQ && ordering.ordersEqualValues()))
                         && scan.getIndexName().equals(ordering.getIndexName()))
                         return scan;
                 }

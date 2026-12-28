@@ -156,6 +156,15 @@ public class Orderer
         return !tieBreakers.isEmpty();
     }
 
+    /**
+     * Whether the order of the rows with the same value of the column of this orderer matters, because other columns
+     * order them, or because a paged read returns them in primary key order and resumes after the last one.
+     */
+    public boolean ordersEqualValues()
+    {
+        return paged || hasTieBreakers();
+    }
+
     public boolean isAscending()
     {
         // Note: ANN is always descending.

@@ -16,6 +16,7 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -24,6 +25,7 @@ import java.util.stream.Collectors;
 
 import com.codahale.metrics.Counter;
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
 import org.junit.After;
@@ -331,12 +333,14 @@ public class QueryEnhancementsCombinedTest extends SAITester
                 String order = " ORDER BY NORMALIZED(name) " + (isAscending ? "ASC" : "DESC");
                 for (int fetchSize : new int[]{ 1, 2, 5, 100 })
                 {
-                    assertEquals(expected, pagedKeys("SELECT k FROM %s" + order, fetchSize));
-                    assertEquals(expected, pagedKeys("SELECT k FROM %s" + order + " FACET BY dept", fetchSize));
-                    assertEquals(expected.stream().filter(k -> names[k].toLowerCase().compareTo("b") > 0).collect(Collectors.toList()),
-                                 pagedKeys("SELECT k FROM %s WHERE NORMALIZED(name) > 'B'" + order, fetchSize));
-                    assertEquals(expected.stream().filter(k -> !names[k].equalsIgnoreCase("bee")).collect(Collectors.toList()),
-                                 pagedKeys("SELECT k FROM %s WHERE NOT (name FUZZY 'BEA'~1)" + order, fetchSize));
+                    assertPagedKeys(expected, "SELECT k FROM %s" + order, fetchSize);
+                    assertPagedKeys(expected, "SELECT k FROM %s" + order + " FACET BY dept", fetchSize);
+                    assertPagedKeys(expected.stream().filter(k -> names[k].toLowerCase().compareTo("b") > 0).collect(Collectors.toList()),
+                                    "SELECT k FROM %s WHERE NORMALIZED(name) > 'B'" + order, fetchSize);
+                    assertPagedKeys(expected.stream().filter(k -> names[k].equalsIgnoreCase("bee")).collect(Collectors.toList()),
+                                    "SELECT k FROM %s WHERE name TOKEN_LIKE 'bee'" + order, fetchSize);
+                    assertPagedKeys(expected.stream().filter(k -> !names[k].equalsIgnoreCase("bee")).collect(Collectors.toList()),
+                                    "SELECT k FROM %s WHERE NOT (name FUZZY 'BEA'~1)" + order, fetchSize);
                 }
             }
 
@@ -382,11 +386,17 @@ public class QueryEnhancementsCombinedTest extends SAITester
         });
     }
 
-    private List<Integer> pagedKeys(String query, int fetchSize) throws Throwable
+    private void assertPagedKeys(List<Integer> expected, String query, int fetchSize) throws Throwable
     {
         ResultSet rows = executeNetWithPaging(query, fetchSize);
         assertTrue(query, rows.getAvailableWithoutFetching() <= fetchSize);
-        return rows.all().stream().map(row -> row.getInt(0)).collect(Collectors.toList());
+        List<Integer> actual = new ArrayList<>();
+        for (Row row : rows)
+        {
+            actual.add(row.getInt(0));
+            assertTrue(query, actual.size() <= expected.size());
+        }
+        assertEquals(query, expected, actual);
     }
 
     @Test

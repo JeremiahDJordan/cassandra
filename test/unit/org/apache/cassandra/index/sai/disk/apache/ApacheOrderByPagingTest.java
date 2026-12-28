@@ -16,9 +16,11 @@
 
 package org.apache.cassandra.index.sai.disk.apache;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -92,22 +94,32 @@ public class ApacheOrderByPagingTest extends Cassandra5ModeIndexTester
         {
             AbstractType<?> type = getCurrentColumnFamilyStore().metadata().getColumn(ColumnIdentifier.getInterned(column, true)).type;
             Comparator<UntypedResultSet.Row> byValue = (a, b) -> type.compare(a.getBlob(column), b.getBlob(column));
+            // the value of most rows
+            ByteBuffer value = rows.stream().filter(r -> r.getInt("ck") == 1).findFirst().get().getBlob(column);
+            List<UntypedResultSet.Row> rowsWithValue = rows.stream().filter(r -> r.getBlob(column).equals(value)).collect(Collectors.toList());
             for (boolean asc : new boolean[]{ true, false })
             {
-                List<Integer> expected = new ArrayList<>();
-                rows.stream().sorted(asc ? byValue : byValue.reversed()).forEach(r -> expected.add(r.getInt("ck")));
-
-                String query = "SELECT ck FROM %s ORDER BY " + column + (asc ? " ASC" : " DESC");
-                ResultSet result = executeNetWithPaging(query, 270);
-                assertThat(result.getAvailableWithoutFetching()).as(query).isEqualTo(270);
-                List<Integer> actual = new ArrayList<>();
-                for (Row row : result)
-                {
-                    actual.add(row.getInt("ck"));
-                    assertThat(actual.size()).as(query).isLessThanOrEqualTo(expected.size());
-                }
-                assertThat(actual).as(query).isEqualTo(expected);
+                String order = " ORDER BY " + column + (asc ? " ASC" : " DESC");
+                Comparator<UntypedResultSet.Row> comparator = asc ? byValue : byValue.reversed();
+                assertPages("SELECT ck FROM %s" + order, rows, comparator);
+                assertPages("SELECT ck FROM %s WHERE " + column + " = " + type.asCQL3Type().toCQLLiteral(value) + order, rowsWithValue, comparator);
             }
         }
+    }
+
+    private void assertPages(String query, List<UntypedResultSet.Row> rows, Comparator<UntypedResultSet.Row> comparator)
+    {
+        List<Integer> expected = new ArrayList<>();
+        rows.stream().sorted(comparator).forEach(r -> expected.add(r.getInt("ck")));
+
+        ResultSet result = executeNetWithPaging(query, 270);
+        assertThat(result.getAvailableWithoutFetching()).as(query).isEqualTo(270);
+        List<Integer> actual = new ArrayList<>();
+        for (Row row : result)
+        {
+            actual.add(row.getInt("ck"));
+            assertThat(actual.size()).as(query).isLessThanOrEqualTo(expected.size());
+        }
+        assertThat(actual).as(query).isEqualTo(expected);
     }
 }

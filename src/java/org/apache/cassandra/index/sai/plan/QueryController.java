@@ -1193,8 +1193,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * The ordered scans of literal indexes only read a part of the terms for a range, so an equality, which only a
-     * multi-column ordering scans in order, is the range of its value.
+     * The ordered scans of literal indexes only read a part of the terms for a range, so an equality, which is only
+     * scanned in order for an ordering by several columns or a paged read, is the range of its value.
      */
     private Expression toSlice(Expression predicate)
     {
