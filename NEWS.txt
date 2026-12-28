@@ -129,6 +129,12 @@ New features
 
 Upgrading
 ---------
+    - CREATE INDEX refuses an SAI index with index_analyzer unless what it indexes is text or ascii, as it already does
+      with the other analyzer options. It used to log a warning only, but the index then ignored the analyzer, and
+      queries on types such as int, uuid, boolean or a tuple, or on the entries of a map, missed rows or failed.
+      Existing indexes of this kind still load, their tables can still be altered and their queries don't change. Drop
+      such an index and, unless the column also has an index without an analyzer, create it without the analyzer
+      options. The output of DESCRIBE for such a table needs the same change before it is executed.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted

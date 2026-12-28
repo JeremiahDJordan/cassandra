@@ -19,19 +19,27 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.filter.BuiltInAnalyzers;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientWarn;
 import org.assertj.core.api.Assertions;
 
@@ -717,6 +725,52 @@ public class LuceneAnalyzerTest extends SAITester
 
         assertThatThrownBy(() -> execute("SELECT * FROM %s WHERE some_num : 1"))
         .isInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    public void testAnalyzerOnTypesThatCannotBeAnalyzed()
+    {
+        createTable("CREATE TABLE %s (pk int, ck timestamp, num int, bool boolean, tup frozen<tuple<int, text>>, vec vector<float, 2>, " +
+                    "m map<text, text>, nums map<int, int>, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck DESC)");
+
+        for (String target : new String[]{ "ck", "num", "bool", "tup", "vec", "entries(m)", "keys(nums)", "values(nums)" })
+            assertThatThrownBy(() -> execute("CREATE CUSTOM INDEX ON %s(" + target + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'standard'}"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Cannot use index_analyzer on column")
+            .hasMessageContaining("cannot be analyzed");
+
+        createIndex("CREATE CUSTOM INDEX ON %s(keys(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(values(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'standard'}");
+    }
+
+    @Test
+    public void testExistingIndexWithAnalyzerOnNumericColumn()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, num int, val text)");
+        execute("INSERT INTO %s (id, num, val) VALUES (1, 1, 'a')");
+
+        // CREATE INDEX refuses such an index, but the schema can have it from an earlier version
+        TableMetadata table = getCurrentColumnFamilyStore().metadata();
+        List<IndexTarget> targets = List.of(new IndexTarget(ColumnIdentifier.getInterned("num", false), IndexTarget.Type.SIMPLE));
+        Map<String, String> options = Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getName(),
+                                             LuceneAnalyzer.INDEX_ANALYZER, "standard");
+        IndexMetadata index = IndexMetadata.fromIndexTargets(targets, "analyzed_num", IndexMetadata.Kind.CUSTOM, options);
+        SchemaTestUtil.announceTableUpdate(table.unbuild().indexes(table.indexes.with(index)).build());
+        waitForIndexQueryable("analyzed_num");
+
+        // the table can still be altered and get other indexes
+        alterTable("ALTER TABLE %s ADD other text");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'standard'}");
+        String createIfNotExists = "CREATE CUSTOM INDEX IF NOT EXISTS analyzed_num ON %s(num) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'standard'}";
+        execute(createIfNotExists);
+        execute("INSERT INTO %s (id, num, val) VALUES (2, 2, 'b')");
+        flush();
+        assertRows(execute("SELECT id FROM %s WHERE val : 'b'"), row(2));
+
+        dropIndex("DROP INDEX %s.analyzed_num");
+        assertThatThrownBy(() -> execute(createIfNotExists)).isInstanceOf(InvalidRequestException.class);
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        assertRows(execute("SELECT id FROM %s WHERE num = 1"), row(1));
     }
 
     @Test

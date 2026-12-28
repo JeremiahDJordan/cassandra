@@ -243,6 +243,23 @@ public class StorageAttachedIndex implements Index
     private volatile boolean unloaded = false;
 
     /**
+     * Refuses a new index with index_analyzer on a type that cannot be analyzed, as {@link #validateOptions} does for the
+     * other analyzer options. It is separate because {@link #validateOptions} also validates the existing indexes of an
+     * altered table.
+     */
+    public static void validateAnalyzerOfNewIndex(IndexMetadata index, TableMetadata metadata)
+    {
+        if (!index.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER))
+            return;
+
+        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(metadata, index);
+        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+        if (!TypeUtil.isIn(type, AbstractAnalyzer.ANALYZABLE_TYPES))
+            throw new InvalidRequestException(String.format("Cannot use %s on column %s because CQL type %s cannot be analyzed.",
+                                                            LuceneAnalyzer.INDEX_ANALYZER, target.left.name, type.asCQL3Type()));
+    }
+
+    /**
      * Called via reflection from SecondaryIndexManager
      */
     public StorageAttachedIndex(ColumnFamilyStore baseCfs, IndexMetadata config)
