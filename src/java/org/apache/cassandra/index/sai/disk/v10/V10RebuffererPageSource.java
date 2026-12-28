@@ -58,6 +58,15 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
         attach(fileHandle);
     }
 
+    /**
+     * @param rebufferer reads the file until {@link #release()}, which closes it
+     */
+    public V10RebuffererPageSource(FileHandle fileHandle, Rebufferer rebufferer)
+    {
+        attach(fileHandle);
+        this.rebufferer = rebufferer;
+    }
+
     public void attach(FileHandle fileHandle)
     {
         detach();

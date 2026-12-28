@@ -267,6 +267,10 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         {
             throw new UncheckedIOException(e);
         }
+        finally
+        {
+            context.closePrefetches();
+        }
         return Math.min(meta.postingCount, Math.round(rows));
     }
 

@@ -28,6 +28,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,6 +46,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -62,6 +64,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
@@ -74,6 +77,9 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
+import org.apache.cassandra.io.util.PrefetchPoolUsage;
+import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.io.util.PrefetchesTest;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -1146,6 +1152,160 @@ public class V10DictionaryTest
             assertThatThrownBy(() -> reader.rangeMatch(null, true, null, true, broad, abortCtx, bounds(0, 2 * pairs), null, null))
                 .isInstanceOf(AbortedOperationException.class);
             assertThat(reads.get()).isLessThan(triePages / 2);
+        }
+    }
+
+    /**
+     * The blocks of many keys are the same however the pages of the trie come, mapped, through the chunk cache, or
+     * without it.
+     */
+    @Test
+    public void testBlockPositions() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("positions_idx", LongType.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        int numKeys = 600_000;
+        long[] keys = new long[numKeys / 200];
+        Random random = new Random(5);
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Long.BYTES, null, Integer.MAX_VALUE, numKeys))
+        {
+            long key = 0;
+            for (int i = 0; i < numKeys; i++)
+            {
+                key += 1 + (random.nextLong() >>> 20);
+                writer.addRawInt8(key, new int[]{ i }, 1);
+                if (i % 200 == 0)
+                    keys[i / 200] = key - i / 200 % 2;
+            }
+            metas = writer.complete();
+            outputs.finish();
+        }
+
+        long[] expected;
+        int triePages;
+        try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, true);
+             V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(queryContext()))
+        {
+            // with a part of a page at the start and at the end
+            triePages = (int) ((reader.meta().trieRoot - reader.meta().blocksEnd) / PageAware.PAGE_SIZE) + 2;
+            assertThat(triePages).isGreaterThan(4);
+            expected = positions.of(keys);
+            assertThat(expected[keys.length - 1]).isGreaterThan(expected[0]);
+        }
+
+        File terms = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        File postings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long termsPages = terms.length() >>> PageChecksums.PAGE_SHIFT;
+        AtomicInteger reads = new AtomicInteger();
+        for (ChunkCache cache : new ChunkCache[]{ ChunkCache.instance, null })
+        {
+            FileChannel channel = spy(FileChannel.open(terms.toPath()));
+            doAnswer(read -> {
+                Object bytes = read.callRealMethod();
+                // not the one that finds the end of the file
+                if ((int) bytes > 0)
+                    reads.incrementAndGet();
+                return bytes;
+            }).when(channel).read(any(ByteBuffer.class), anyLong());
+            FileHandle termsHandle;
+            try (FileHandle crcHandle = openSelfChecked(crcFile, false))
+            {
+                termsHandle = new FileHandle.Builder(terms).order(ByteOrder.BIG_ENDIAN)
+                                                           .bufferSize(PageAware.PAGE_SIZE)
+                                                           .comparePages(new PageChecksums(terms, crcHandle.sharedCopy(), 0L, 0L, terms.length(), null))
+                                                           .withChunkCache(cache)
+                                                           .complete(file -> new ChannelProxy(file, channel));
+            }
+            try (V10DictionaryReader reader = new V10DictionaryReader(ctx, termsHandle, openChecked(postings, crcFile, termsPages, false),
+                                                                      metas.get(IndexComponentType.TERMS_DATA), ByteComparable.Version.OSS50))
+            {
+                // as many pages at once as there are, one, or none
+                for (long maxInFlight : new long[]{ Long.MAX_VALUE, PageAware.PAGE_SIZE, 0 })
+                {
+                    if (cache != null)
+                        cache.clear();
+                    reads.set(0);
+                    try (Prefetches prefetches = PrefetchesTest.limitedTo(maxInFlight);
+                         V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(new LoadingContext(prefetches)))
+                    {
+                        assertThat(positions.of(keys)).isEqualTo(expected);
+                        assertThat(prefetches.available()).isEqualTo(maxInFlight);
+                    }
+                    if (cache != null)
+                        assertThat(reads.get()).isLessThanOrEqualTo(triePages);
+
+                    // the query times out during the first read
+                    if (cache != null)
+                        cache.clear();
+                    reads.set(0);
+                    try (Prefetches prefetches = PrefetchesTest.limitedTo(maxInFlight);
+                         V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(new LoadingContext(prefetches)
+                         {
+                             @Override
+                             boolean isAborted()
+                             {
+                                 return reads.get() > 0;
+                             }
+                         }))
+                    {
+                        assertThatThrownBy(() -> positions.of(keys)).isInstanceOf(AbortedOperationException.class);
+                    }
+                    assertThat(reads.get()).isLessThanOrEqualTo(2);
+                }
+
+                // a search gives back the room of the loads that haven't begun when it ends, not when the query does
+                if (cache != null)
+                {
+                    long maxInFlight = 4 * PageAware.PAGE_SIZE;
+                    cache.clear();
+                    try (Prefetches prefetches = PrefetchPoolUsage.withoutThreads(maxInFlight))
+                    {
+                        QueryContext context = new LoadingContext(prefetches);
+                        try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
+                        {
+                            assertThat(positions.of(keys)).isEqualTo(expected);
+                            assertThat(prefetches.available()).isLessThan(maxInFlight);
+                        }
+                        assertThat(prefetches.available()).isEqualTo(maxInFlight);
+
+                        GeoKeyRanges ranges = new GeoKeyRanges();
+                        ranges.add(keys[0], keys[keys.length - 1], true);
+                        assertThat(reader.numericRangesCount(ranges, key -> true, context)).isGreaterThan(0);
+                        assertThat(prefetches.available()).isEqualTo(maxInFlight);
+                    }
+                }
+            }
+        }
+    }
+
+    private static class LoadingContext extends QueryContext
+    {
+        private final Prefetches prefetches;
+
+        private LoadingContext(Prefetches prefetches)
+        {
+            this.prefetches = prefetches;
+        }
+
+        @Override
+        public Prefetches prefetches()
+        {
+            return prefetches;
+        }
+
+        @Override
+        public void checkpoint()
+        {
+            if (isAborted())
+                throw new AbortedOperationException();
+        }
+
+        boolean isAborted()
+        {
+            return false;
         }
     }
 

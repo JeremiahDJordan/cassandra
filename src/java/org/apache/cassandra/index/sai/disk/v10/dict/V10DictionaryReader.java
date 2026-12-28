@@ -27,6 +27,7 @@ import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
 
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.LongArrayList;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -41,6 +42,9 @@ import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.LoadedPages;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -80,6 +84,8 @@ public final class V10DictionaryReader implements Closeable
     };
 
     private final FileHandle termsFile;
+    // whether searches of several ranges load the pages they need next, which only the chunk cache can keep
+    private final boolean loadsAhead;
     private final FileHandle postingsFile;
     private final String termsPath;
     private final V10SegmentMeta meta;
@@ -105,6 +111,7 @@ public final class V10DictionaryReader implements Closeable
                                ByteComparable.Version encodingVersion) throws IOException
     {
         this.termsFile = termsFile;
+        this.loadsAhead = termsFile.rebuffererFactory().usesChunkCache();
         this.postingsFile = postingsFile;
         this.termsPath = termsFile.path();
         this.encodingVersion = encodingVersion;
@@ -700,7 +707,8 @@ public final class V10DictionaryReader implements Closeable
             endPositions = positions.of(ranges.last());
         }
 
-        try (V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(startPositions, endPositions, context.prefetches().part()) : null;
+             V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
              V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
         {
             V10PageCursor cursor = new V10PageCursor(source);
@@ -718,6 +726,8 @@ public final class V10DictionaryReader implements Closeable
                 while (true)
                 {
                     context.checkpoint();
+                    if (ahead != null)
+                        ahead.beforeRead(range, pos);
                     boolean isStart = pos == startPos;
                     boolean isEnd = pos == endPos;
                     if (ranges.isInside(range) && !isStart && !isEnd)
@@ -775,16 +785,78 @@ public final class V10DictionaryReader implements Closeable
     }
 
     /**
+     * Loads the blocks of key ranges into the chunk cache while the ones before them are read, as far as a search may
+     * load ahead.
+     */
+    private final class RangesAhead implements Closeable
+    {
+        private final long[] startPositions;
+        private final long[] endPositions;
+        private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
+        private final Prefetches prefetches;
+        private final long available;
+        private int range;
+        private long nextPosition;
+
+        private RangesAhead(long[] startPositions, long[] endPositions, Prefetches prefetches)
+        {
+            this.startPositions = startPositions;
+            this.endPositions = endPositions;
+            this.prefetches = prefetches;
+            this.available = prefetches.available();
+        }
+
+        /**
+         * Called before a block is read, to load more if at least half of what is allowed is free.
+         */
+        private void beforeRead(int range, long position)
+        {
+            if (this.range == startPositions.length || prefetches.available() < available / 2)
+                return;
+
+            this.range = Math.max(this.range, range);
+            // the reader loads the chunk of its block itself
+            nextPosition = Math.max(nextPosition, (position & -chunkSize) + chunkSize);
+            while (this.range < startPositions.length)
+            {
+                long from = Math.max(nextPosition, startPositions[this.range]);
+                // the end of the last block isn't known, and most end in the page they start in
+                long to = Math.min(meta.blocksEnd, PageAware.pageLimit(endPositions[this.range]));
+                nextPosition = Math.max(nextPosition, prefetches.ask(termsFile, from, to));
+                if (nextPosition < to)
+                    break;
+                this.range++;
+            }
+            prefetches.start();
+        }
+
+        @Override
+        public void close()
+        {
+            prefetches.close();
+        }
+    }
+
+    /**
      * Finds the leaf blocks of 8-byte keys. The keys of a range are in the blocks from that of its first key to that of
-     * its last key.
+     * its last key. Loads the pages of the trie that several keys need at the same time.
      */
     public final class BlockPositions implements Closeable
     {
-        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        // the trie has fewer pages on the way to most keys, and the others are found without loading ahead
+        private static final int MAX_ROUNDS = 8;
+
+        private final QueryContext context;
+        private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
+        @Nullable
+        private final LoadedPages pages = loadsAhead ? new LoadedPages(termsFile) : null;
+        private final V10RebuffererPageSource source = loadsAhead ? new V10RebuffererPageSource(termsFile, pages) : new V10RebuffererPageSource(termsFile);
         private final V10PageCursor cursor = new V10PageCursor(source);
         private final V10UpperTrie.BlockLocation location = new V10UpperTrie.BlockLocation();
         private final byte[] keyBytes = new byte[Long.BYTES];
-        private final QueryContext context;
+        // made when more than one page isn't in the cache
+        @Nullable
+        private Prefetches prefetches;
 
         public BlockPositions(QueryContext context)
         {
@@ -798,20 +870,102 @@ public final class V10DictionaryReader implements Closeable
         public long[] of(long[] keys) throws IOException
         {
             long[] positions = new long[keys.length];
-            for (int i = 0; i < keys.length; i++)
+            if (!loadsAhead)
             {
-                context.checkpoint();
-                ByteArrayUtil.putLong(keyBytes, 0, keys[i]);
-                floorBlock(cursor, keyBytes, 0, Long.BYTES, location);
-                positions[i] = meta.blocksStart + location.relOffset;
+                for (int i = 0; i < keys.length; i++)
+                {
+                    context.checkpoint();
+                    positions[i] = find(keys[i]);
+                }
+                return positions;
             }
+
+            Arrays.fill(positions, -1);
+            for (int next = 0; next < keys.length; )
+                next = find(keys, positions, next);
             return positions;
+        }
+
+        /**
+         * Finds the blocks of the keys from the given one on, of as many as their missing pages may be loaded for at once.
+         *
+         * @return the first key that is left
+         */
+        private int find(long[] keys, long[] positions, int from) throws IOException
+        {
+            int to = keys.length;
+            boolean isAnyMissing = true;
+            for (int round = 0; round < MAX_ROUNDS && isAnyMissing; round++)
+            {
+                LongArrayList missing = null;
+                pages.setWaiting(false);
+                for (int i = from; i < to; i++)
+                {
+                    context.checkpointPeriodically(i - from);
+                    if (positions[i] >= 0)
+                        continue;
+                    try
+                    {
+                        positions[i] = find(keys[i]);
+                    }
+                    catch (LoadedPages.NotLoadedException e)
+                    {
+                        long chunk = e.position & -chunkSize;
+                        if (missing == null)
+                            missing = new LongArrayList(); // this thread loads the first one
+                        else if (missing.getLong(missing.size() - 1) == chunk)
+                            continue;
+                        else if (!ask(chunk))
+                        {
+                            to = i;
+                            continue;
+                        }
+                        missing.addLong(chunk);
+                    }
+                }
+
+                pages.setWaiting(true);
+                isAnyMissing = missing != null;
+                context.checkpoint();
+                if (isAnyMissing && missing.size() > 1)
+                    prefetches.start();
+                for (int i = 0; isAnyMissing && i < missing.size(); i++)
+                {
+                    context.checkpoint();
+                    source.contiguousOffset(missing.getLong(i), 1);
+                }
+            }
+
+            for (int i = from; i < to; i++)
+            {
+                if (positions[i] >= 0)
+                    continue;
+                context.checkpoint();
+                positions[i] = find(keys[i]);
+            }
+            return to;
+        }
+
+        private boolean ask(long chunk)
+        {
+            if (prefetches == null)
+                prefetches = context.prefetches().part();
+            return prefetches.ask(termsFile, chunk, chunk + 1) > chunk;
+        }
+
+        private long find(long key) throws IOException
+        {
+            ByteArrayUtil.putLong(keyBytes, 0, key);
+            floorBlock(cursor, keyBytes, 0, Long.BYTES, location);
+            return meta.blocksStart + location.relOffset;
         }
 
         @Override
         public void close()
         {
             source.close();
+            if (prefetches != null)
+                prefetches.close();
         }
     }
 
