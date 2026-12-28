@@ -39,6 +39,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -46,6 +47,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.AbstractAllocatorMemtable;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
@@ -60,6 +62,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -70,9 +73,15 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.ActiveRequestSensors;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -195,6 +204,73 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
         assertTrue(String.format("TrieMemtableIndex (10k distinct values): reported=%d B, actual=%d B (ratio=%.3f, error=%.1f%% > 15.0%%)",
                                  reported, actual, ratio, error * 100.0),
                    error <= 0.15);
+    }
+
+    @Test
+    public void indexWriteBytesSensorNeverDecrementsOnShrinkOrClearTest()
+    {
+        TableMetadata textTable = TableMetadata.builder("ks", "tb_analyzed")
+                                               .addPartitionKeyColumn("pk", Int32Type.instance)
+                                               .addRegularColumn("val", UTF8Type.instance)
+                                               .build();
+        ColumnFamilyStore textCfs = MockSchema.newCFS(textTable);
+        AbstractAllocatorMemtable textMemtable = (AbstractAllocatorMemtable) textCfs.getCurrentMemtable();
+        Map<String, String> options = new HashMap<>();
+        options.put(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getCanonicalName());
+        options.put("target", "val");
+        options.put("index_analyzer", "standard");
+        IndexMetadata idxMeta = IndexMetadata.fromSchemaMetadata("analyzed_idx", IndexMetadata.Kind.CUSTOM, options);
+        IndexContext analyzedContext = new IndexContext(textTable.keyspace,
+                                                        textTable.name,
+                                                        textTable.id,
+                                                        textTable.partitionKeyType,
+                                                        textTable.comparator,
+                                                        textTable.getColumn(ByteBufferUtil.bytes("val")),
+                                                        IndexTarget.Type.SIMPLE,
+                                                        idxMeta,
+                                                        textCfs);
+        TrieMemtableIndex analyzedIndex = new TrieMemtableIndex(analyzedContext, textMemtable, 1);
+        Context sensorContext = Context.from(analyzedContext);
+
+        try
+        {
+            ActiveRequestSensors insertSensors = new ActiveRequestSensors();
+            insertSensors.registerSensor(sensorContext, Type.INDEX_WRITE_BYTES);
+            RequestTracker.instance.set(insertSensors);
+            analyzedIndex.index(makeKey(textTable, 1), Clustering.EMPTY, UTF8Type.instance.decompose("red blue"), textMemtable, new OpOrder().start());
+            assertTrue(insertSensors.getSensor(sensorContext, Type.INDEX_WRITE_BYTES).get().getValue() > 0.0);
+            long heapAfterInsert = analyzedIndex.estimatedOnHeapMemoryUsed();
+
+            // Shrinking "red blue" -> "red" releases the removed entry from memtable ownership without decrementing the sensor
+            ActiveRequestSensors shrinkSensors = new ActiveRequestSensors();
+            shrinkSensors.registerSensor(sensorContext, Type.INDEX_WRITE_BYTES);
+            RequestTracker.instance.set(shrinkSensors);
+            analyzedIndex.update(makeKey(textTable, 1), Clustering.EMPTY,
+                                 UTF8Type.instance.decompose("red blue"),
+                                 UTF8Type.instance.decompose("red"),
+                                 textMemtable, new OpOrder().start());
+            long heapAfterShrink = analyzedIndex.estimatedOnHeapMemoryUsed();
+            assertTrue(heapAfterShrink < heapAfterInsert);
+            assertTrue("Shrinking an analyzed value must not produce a negative INDEX_WRITE_BYTES sensor",
+                       shrinkSensors.getSensor(sensorContext, Type.INDEX_WRITE_BYTES).get().getValue() >= 0.0);
+
+            // Clearing "red" -> null releases the remaining entry from memtable ownership without decrementing the sensor
+            ActiveRequestSensors clearSensors = new ActiveRequestSensors();
+            clearSensors.registerSensor(sensorContext, Type.INDEX_WRITE_BYTES);
+            RequestTracker.instance.set(clearSensors);
+            analyzedIndex.update(makeKey(textTable, 1), Clustering.EMPTY,
+                                 UTF8Type.instance.decompose("red"),
+                                 null,
+                                 textMemtable, new OpOrder().start());
+            long heapAfterClear = analyzedIndex.estimatedOnHeapMemoryUsed();
+            assertTrue(heapAfterClear < heapAfterShrink);
+            assertTrue("Clearing an indexed column must not produce a negative INDEX_WRITE_BYTES sensor",
+                       clearSensors.getSensor(sensorContext, Type.INDEX_WRITE_BYTES).get().getValue() >= 0.0);
+        }
+        finally
+        {
+            RequestTracker.instance.set(null);
+        }
     }
 
     @Test
