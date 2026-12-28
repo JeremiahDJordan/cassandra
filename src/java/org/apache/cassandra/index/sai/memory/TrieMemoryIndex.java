@@ -39,6 +39,7 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
@@ -48,7 +49,6 @@ import com.google.common.collect.Iterators;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.cql3.LikePatterns;
@@ -86,6 +86,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BinaryHeap;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -96,6 +97,17 @@ public class TrieMemoryIndex extends MemoryIndex
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieMemoryIndex.class);
     private static final int MINIMUM_QUEUE_SIZE = 128;
+    private static final int INTEGER_CACHE_HIGH = 127;
+    private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
+    private static final long DOC_LENGTHS_ENTRY_OVERHEAD = measureDocLengthsEntryOverhead();
+    private static final ClassValue<AtomicLong> SHALLOW_SIZES = new ClassValue<AtomicLong>()
+    {
+        @Override
+        protected AtomicLong computeValue(Class<?> type)
+        {
+            return new AtomicLong(-1L);
+        }
+    };
 
     private final InMemoryTrie<PrimaryKeys> data;
     private final LongAdder primaryKeysHeapAllocations;
@@ -103,6 +115,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private final PrimaryKeysRemover primaryKeysRemover;
     private final SeenPrimaryKeys seenPrimaryKeys = new SeenPrimaryKeys();
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
+    private DecoratedKey lastPartitionKey;
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
 
@@ -219,7 +232,7 @@ public class TrieMemoryIndex extends MemoryIndex
             if (indexesNewValue)
                 recordUpdatedDocLength(primaryKey, newTokenCount, onHeapAllocationsTracker);
             else
-                forgetDocLength(primaryKey);
+                forgetDocLength(primaryKey, onHeapAllocationsTracker);
         }
         finally
         {
@@ -342,9 +355,18 @@ public class TrieMemoryIndex extends MemoryIndex
         Integer previous = docLengths.put(primaryKey, tokenCount);
         totalTermCount += tokenCount;
         if (previous == null)
+        {
             indexedRows++;
+            onHeapAllocationsTracker.accept(DOC_LENGTHS_ENTRY_OVERHEAD
+                                            + primaryKeyHeapSize(primaryKey)
+                                            + boxedIntegerHeapSize(tokenCount));
+        }
         else
-            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+        {
+            long boxedDelta = boxedIntegerHeapSize(tokenCount) - boxedIntegerHeapSize(previous.intValue());
+            if (boxedDelta != 0)
+                onHeapAllocationsTracker.accept(boxedDelta);
+        }
     }
 
     // Only the new value of an update sets the document length
@@ -355,29 +377,30 @@ public class TrieMemoryIndex extends MemoryIndex
         {
             indexedRows++;
             totalTermCount += tokenCount;
+            onHeapAllocationsTracker.accept(DOC_LENGTHS_ENTRY_OVERHEAD
+                                            + primaryKeyHeapSize(primaryKey)
+                                            + boxedIntegerHeapSize(tokenCount));
         }
         else
         {
             totalTermCount += tokenCount - previous;
-            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+            long boxedDelta = boxedIntegerHeapSize(tokenCount) - boxedIntegerHeapSize(previous.intValue());
+            if (boxedDelta != 0)
+                onHeapAllocationsTracker.accept(boxedDelta);
         }
     }
 
-    private void forgetDocLength(PrimaryKey primaryKey)
+    private void forgetDocLength(PrimaryKey primaryKey, LongConsumer onHeapAllocationsTracker)
     {
         Integer previous = docLengths.remove(primaryKey);
         if (previous != null)
         {
             indexedRows--;
             totalTermCount -= previous;
+            onHeapAllocationsTracker.accept(-(DOC_LENGTHS_ENTRY_OVERHEAD
+                                              + primaryKeyHeapSize(primaryKey)
+                                              + boxedIntegerHeapSize(previous.intValue())));
         }
-    }
-
-    private static long docLengthHeapSize(PrimaryKey primaryKey)
-    {
-        return RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
-               + primaryKey.ramBytesUsed() // TODO do we count these bytes?
-               + Integer.BYTES;
     }
 
     @Override
@@ -433,6 +456,58 @@ public class TrieMemoryIndex extends MemoryIndex
                 return endOfData();
             }
         };
+    }
+
+    private static long boxedIntegerHeapSize(int value)
+    {
+        return value > INTEGER_CACHE_HIGH ? BOXED_INTEGER_SIZE : 0;
+    }
+
+    private static long measureDocLengthsEntryOverhead()
+    {
+        int entries = 12;
+        HashMap<Integer, Integer> map = new HashMap<>(16);
+        Integer value = Integer.valueOf(1);
+        long intSize = ObjectSizes.measure(value);
+        for (int i = 0; i < entries; i++)
+            map.put(Integer.valueOf(1000 + i), value);
+        long deep = ObjectSizes.measureDeep(map);
+        long empty = ObjectSizes.measureDeep(new HashMap<>(0));
+        return Math.round((deep - empty - (entries + 1L) * intSize) / (double) entries);
+    }
+
+    private static long shallowSize(Object o)
+    {
+        AtomicLong cached = SHALLOW_SIZES.get(o.getClass());
+        long size = cached.get();
+        if (size < 0)
+        {
+            size = ObjectSizes.measure(o);
+            cached.set(size);
+        }
+        return size;
+    }
+
+    private long primaryKeyHeapSize(PrimaryKey primaryKey)
+    {
+        long size = shallowSize(primaryKey);
+        DecoratedKey partitionKey = primaryKey.partitionKey();
+        if (partitionKey != lastPartitionKey)
+        {
+            lastPartitionKey = partitionKey;
+            size += shallowSize(partitionKey) + partitionKey.getToken().getHeapSize();
+            ByteBuffer key = partitionKey.getKey();
+            if (key.isDirect())
+                size += ObjectSizes.DIRECT_BUFFER_SHALLOW_SIZE;
+            else if (key.hasArray() && !key.isReadOnly())
+                size += ObjectSizes.sizeOnHeapOf(key);
+            else
+                size += ObjectSizes.HEAP_BUFFER_SHALLOW_SIZE + key.remaining();
+        }
+        Clustering<?> clustering = primaryKey.clustering();
+        if (clustering != null)
+            size += clustering.unsharedHeapSize();
+        return size;
     }
 
     @VisibleForTesting
