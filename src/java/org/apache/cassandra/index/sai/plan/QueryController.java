@@ -1175,7 +1175,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private boolean addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
     {
-        QueryView view = getQueryView(orderer.context);
+        QueryView view = getOrderingQueryView();
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
         int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
         Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
@@ -1241,7 +1241,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
-    private QueryView getOrderingQueryView()
+    QueryView getOrderingQueryView()
     {
         try
         {
@@ -1668,7 +1668,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Preconditions.checkArgument(limit > 0, "limit must be > 0");
 
-        QueryView queryView = getQueryView(orderer.context);
+        QueryView queryView = getOrderingQueryView();
 
         int memoryRerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
         double cost = 0;
