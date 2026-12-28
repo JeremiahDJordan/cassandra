@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
@@ -82,6 +83,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     private final BooleanSupplier isIndexDropped;
     private final BooleanSupplier isIndexUnloaded;
     private final long keyCount;
+    private final boolean isFlush;
 
     private boolean aborted = false;
 
@@ -92,6 +94,13 @@ public class SSTableIndexWriter implements PerIndexWriter
     public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
                               BooleanSupplier isIndexDropped, BooleanSupplier isIndexUnloaded, long keyCount)
     {
+        this(perIndexComponents, limiter, isIndexDropped, isIndexUnloaded, keyCount, false);
+    }
+
+    public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
+                              BooleanSupplier isIndexDropped, BooleanSupplier isIndexUnloaded, long keyCount,
+                              boolean isFlush)
+    {
         this.perIndexComponents = perIndexComponents;
         this.indexContext = perIndexComponents.context();
         this.apacheTermType = perIndexComponents.version().isApache() ? ApacheTermType.of(indexContext.getValidator()) : null;
@@ -101,6 +110,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         this.isIndexDropped = isIndexDropped;
         this.isIndexUnloaded = isIndexUnloaded;
         this.keyCount = keyCount;
+        this.isFlush = isFlush;
     }
 
     @Override
@@ -444,11 +454,15 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         else if (indexContext.isLiteral())
         {
-            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter);
+            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter, isFlush);
         }
         else if (apacheTermType != null)
         {
             builder = new SegmentBuilder.ApacheNumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter);
+        }
+        else if (perIndexComponents.version().onOrAfter(Version.JA))
+        {
+            builder = new V10NumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter, indexContext.getIndexWriterConfig(), isFlush);
         }
         else
         {

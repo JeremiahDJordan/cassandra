@@ -50,6 +50,9 @@ import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.TrackingIndexFileUtils;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.KDTreeIndexBuilder;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
@@ -293,15 +296,27 @@ public class InvertedIndexSearcherTest extends SaiRandomizedTest
         metadataBuilder.setTermRange(termsEnum.get(0).originalTermBytes,
                                      termsEnum.get(terms - 1).originalTermBytes);
 
-        try (InvertedIndexWriter writer = new InvertedIndexWriter(components))
+        var iter = termsEnum.stream().map(InvertedIndexBuilder::toTermWithFrequency).iterator();
+        Int2IntHashMap docLengths = createMockDocLengths(termsEnum);
+        MemtableTermsIterator termsIterator = new MemtableTermsIterator(null, null, iter);
+        SegmentMetadata.ComponentMetadataMap indexMetas;
+        if (version.onOrAfter(Version.JA))
         {
-            var iter = termsEnum.stream().map(InvertedIndexBuilder::toTermWithFrequency).iterator();
-            Int2IntHashMap docLengths = createMockDocLengths(termsEnum);
-            MemtableTermsIterator termsIterator = new MemtableTermsIterator(null, null, iter);
-            SegmentMetadata.ComponentMetadataMap indexMetas = writer.writeAll(metadataBuilder.intercept(termsIterator), docLengths);
-            metadataBuilder.setComponentsMetadata(indexMetas);
-            metadataBuilder.setNumRows(docLengths.values().stream().mapToInt(i -> i).sum());
+            boolean writeBM25 = V10OnDiskFormat.supportsBM25(indexContext);
+            try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeBM25, null, terms))
+            {
+                indexMetas = writer.writeAll(metadataBuilder.intercept(termsIterator), writeBM25 ? docLengths : null);
+            }
         }
+        else
+        {
+            try (InvertedIndexWriter writer = new InvertedIndexWriter(components))
+            {
+                indexMetas = writer.writeAll(metadataBuilder.intercept(termsIterator), docLengths);
+            }
+        }
+        metadataBuilder.setComponentsMetadata(indexMetas);
+        metadataBuilder.setNumRows(docLengths.values().stream().mapToInt(i -> i).sum());
 
         final SegmentMetadata segmentMetadata = metadataBuilder.build();
 
@@ -314,7 +329,7 @@ public class InvertedIndexSearcherTest extends SaiRandomizedTest
                                                                                    indexContext,
                                                                                    indexFiles,
                                                                                    segmentMetadata);
-            Assertions.assertThat(searcher).isInstanceOf(InvertedIndexSearcher.class);
+            Assertions.assertThat(searcher).isInstanceOf(version.onOrAfter(Version.JA) ? V10LiteralIndexSearcher.class : InvertedIndexSearcher.class);
             return searcher;
         }
     }

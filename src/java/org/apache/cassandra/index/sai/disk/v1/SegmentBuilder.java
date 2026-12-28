@@ -56,6 +56,8 @@ import org.apache.cassandra.index.sai.disk.v1.kdtree.BKDTreeRamBuffer;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.MutableOneDimPointValues;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
@@ -63,6 +65,7 @@ import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.metrics.QuickSlidingWindowReservoir;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.util.BytesRef;
@@ -200,11 +203,18 @@ public abstract class SegmentBuilder
     {
         final RAMStringIndexer ramIndexer;
         private final ByteComparable.Version byteComparableVersion;
+        private final boolean isFlush;
 
         RAMStringSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
         {
+            this(components, rowIdOffset, limiter, false);
+        }
+
+        RAMStringSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter, boolean isFlush)
+        {
             super(components, rowIdOffset, limiter);
             this.byteComparableVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
+            this.isFlush = isFlush;
             ramIndexer = new RAMStringIndexer(writeFrequencies());
             totalBytesAllocated = ramIndexer.estimatedBytesUsed();
             totalBytesAllocatedConcurrent.add(totalBytesAllocated);
@@ -212,6 +222,8 @@ public abstract class SegmentBuilder
 
         private boolean writeFrequencies()
         {
+            if (components.version().onOrAfter(Version.JA))
+                return V10OnDiskFormat.supportsBM25(components.context());
             return !(analyzer instanceof NoOpAnalyzer) && components.version().onOrAfter(Version.BM25_EARLIEST);
         }
 
@@ -238,6 +250,20 @@ public abstract class SegmentBuilder
         @Override
         protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
         {
+            if (components.version().onOrAfter(Version.JA))
+            {
+                IndexContext ctx = components.context();
+                CompressionParams compression = ctx.getIndexWriterConfig().compressionFor(ctx.getKeyspace(), isFlush);
+                boolean writeBM25 = V10OnDiskFormat.supportsBM25(ctx);
+                try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeBM25, compression, ramIndexer.termCount()))
+                {
+                    SegmentMetadata.ComponentMetadataMap metadataMap = writer.writeAll(ramIndexer, metadataBuilder,
+                                                                                       writeBM25 ? ramIndexer.getDocLengths() : null);
+                    metadataBuilder.setComponentsMetadata(metadataMap);
+                }
+                return;
+            }
+
             try (InvertedIndexWriter writer = new InvertedIndexWriter(components, writeFrequencies()))
             {
                 TermsIterator termsWithPostings = ramIndexer.getTermsWithPostings(minTerm, maxTerm, byteComparableVersion);
@@ -495,7 +521,7 @@ public abstract class SegmentBuilder
         }
     }
 
-    private SegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
+    protected SegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
     {
         IndexContext context = Objects.requireNonNull(components.context(), "IndexContext must be set on segment builder");
         this.components = components;
@@ -507,6 +533,12 @@ public abstract class SegmentBuilder
         this.lastValidSegmentRowID = testLastValidSegmentRowId >= 0 ? testLastValidSegmentRowId : LAST_VALID_SEGMENT_ROW_ID;
 
         minimumFlushBytes = limiter.limitBytes() / ACTIVE_BUILDER_COUNT.getAndIncrement();
+    }
+
+    protected void initMemoryTracking(long initialBytes)
+    {
+        totalBytesAllocated = initialBytes;
+        totalBytesAllocatedConcurrent.add(initialBytes);
     }
 
     public SegmentMetadata flush() throws IOException

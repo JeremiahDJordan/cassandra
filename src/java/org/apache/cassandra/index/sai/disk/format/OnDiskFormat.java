@@ -23,6 +23,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -41,6 +42,8 @@ import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.PageCheck;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
@@ -198,6 +201,16 @@ public interface OnDiskFormat
      * @return The {@link ByteOrder} for the file associated with the {@link IndexComponentType}
      */
     public ByteOrder byteOrderFor(IndexComponentType component, IndexContext context);
+
+    /**
+     * Returns an optional {@link PageCheck} to verify pages on load via
+     * {@link org.apache.cassandra.io.util.FileHandle.Builder#comparePages(PageCheck)}, or {@code null} if none.
+     */
+    @Nullable
+    default PageCheck pageCheckFor(IndexComponentType component, @Nullable IndexContext context, File file)
+    {
+        return null;
+    }
 
     /**
      * Encode the given {@link ByteBuffer} into a {@link ByteComparable} object based on the provided {@link AbstractType}

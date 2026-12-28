@@ -481,6 +481,27 @@ New features
       Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
       and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
       the row order.
+    - An opt-in storage-attached index (SAI) on-disk format version (`ja`) is available for string (literal) and
+      1D numeric indexes by setting `-Dcassandra.sai.latest.version=ja`. The default write version remains `ga`, and
+      existing versions (`aa` through `ga`) continue to read and write unchanged. Enable
+      `-Dcassandra.sai.latest.version=ja` only after all cluster nodes have been upgraded to a release that supports
+      `ja`. Before downgrading to a release without `ja`, first unset `cassandra.sai.latest.version` (do not set it to
+      `ga` if rolling back to HCD 1.2 in `HCD_1`, because HCD 1.2 uses `ec`), second restart the node so the static
+      property takes effect, third drop and recreate any indexes using the `compression` option without it, and fourth
+      run `nodetool upgradesstables -a` to rewrite SSTable SAI components. When set explicitly,
+      `-Dcassandra.sai.latest.version=ja` overrides the storage compatibility mode default SAI version except in
+      `DSE_6_8`, `DSE_6_9`, and `CASSANDRA_5` (which writes Apache `aa` components). Format `ja` stores literal and 1D
+      numeric terms in a unified page-aligned trie and split-block Bloom filter over self-framing two-section leaf
+      blocks with inline small postings, streaming PFOR-128 posting lists, Pareto Block-Max WAND impacts for BM25
+      queries, an auxiliary postings pyramid for wide numeric ranges, and document-length components emitted only on
+      BM25-eligible analyzed literal indexes. Every 4 KiB page of `TERMS_DATA` and `POSTING_LISTS` carries an inline
+      page-index-bound CRC32C trailer verified on each chunk-cache and mmap load with no extra I/O. Optional key-only
+      block compression is available on non-vector SAI indexes via the `compression` index option (for example,
+      `WITH OPTIONS = {'compression': '{"class": "ZstdCompressor", "compression_level": 1}'}`), compressing key blocks
+      up to 32 KiB (4 KiB by default) when compression saves at least 12.5% while leaving postings uncompressed (only
+      format `ja` compresses blocks, while `ga` accepts the option in schema and ignores it). Creating an index with
+      the `compression` option requires all cluster nodes to support it (DataStax 5.0 messaging version DS 23,
+      excluding 6.0 / DS 30) and a `storage_compatibility_mode` of `UPGRADING` or `NONE`.
 
 Upgrading
 ---------
@@ -496,13 +517,13 @@ Upgrading
       the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
       configuration to `inherits: skiplist`.
     - This release speaks messaging version DS 23 (113), which tells the other nodes that it supports LIKE and blob
-      indexes, trie sstables and trie reads, and serializes partition updates as DS 21 (111), which can hold them in the
-      trie encoding. It serializes everything as DS 20 (110) to the nodes of the earlier 5.0 releases. Upgrade from an
-      earlier 5.0 release in two rolling restarts:
+      indexes, SAI block compression, trie sstables and trie reads, and serializes partition updates as DS 21 (111),
+      which can hold them in the trie encoding. It serializes everything as DS 20 (110) to the nodes of the earlier 5.0
+      releases. Upgrade from an earlier 5.0 release in two rolling restarts:
       * first start 5.0.10 with -Dds.current_messaging_version=110. These nodes speak DS 20, so schema changes and
-        repairs work with the earlier releases, and a node can be rolled back. LIKE and blob indexes, trie reads and
-        whole trie sstables in streams stay unavailable, as a node started with the option counts as one that doesn't
-        support them;
+        repairs work with the earlier releases, and a node can be rolled back. LIKE and blob indexes, SAI block
+        compression, trie reads and whole trie sstables in streams stay unavailable, as a node started with the option
+        counts as one that doesn't support them;
       * then, once every node runs 5.0.10, remove the option. Until every node is restarted without it, make no schema
         changes and run no repairs. Nodes with it, or with it set to 112, and nodes without it neither exchange schema
         nor repair with each other. A node in UPGRADING or NONE that is started without it writes commit logs, hints,

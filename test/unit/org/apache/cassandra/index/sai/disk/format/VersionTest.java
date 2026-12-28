@@ -32,6 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public class VersionTest
@@ -123,11 +124,37 @@ public class VersionTest
             assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
             assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+            assertEquals(Version.APACHE_AA, Version.JA.forNewComponents());
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertEquals(Version.AA, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+            assertEquals(Version.CA, Version.Selector.DEFAULT.select("ks"));
+
+            // Default and fallback stay on GA while JA is opt-in
+            assertEquals(Version.GA, Version.LATEST);
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertNotEquals(Version.JA, Version.Selector.DEFAULT.select("ks"));
+            }
         }
         finally
         {
             DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
         }
+    }
+
+    @Test
+    public void testJAOptInAndComponentSupport()
+    {
+        assertEquals(Version.JA, Version.parse("ja"));
+        assertTrue(Version.JA.onOrAfter(Version.GA));
+        assertTrue(Version.JA.after(Version.GA));
+        assertTrue(Version.JA.onOrAfter(Version.VECTOR_EARLIEST));
+        assertTrue(Version.JA.onOrAfter(Version.BM25_EARLIEST));
+        assertFileFormatting("nb-1-big-SAI+ja+idx+TermsData.db", Version.JA, 0, IndexComponentType.TERMS_DATA, "idx");
+        assertFileFormatting("nb-1-big-SAI+ja+idx+PostingLists.db", Version.JA, 0, IndexComponentType.POSTING_LISTS, "idx");
     }
 
     // Specific test for AA because it doesn't use the same file formatter than other versions.
