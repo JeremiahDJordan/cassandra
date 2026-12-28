@@ -207,7 +207,8 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             upper = encodeBound(slice.upper);
             upperInc = slice.upper == null || slice.upper.inclusive;
         }
-        return toMetaSortedIterator(reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(), queryContext), queryContext);
+        return toMetaSortedIterator(reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(),
+                                                            queryContext, orderer.resumeTerm, resumeRow(orderer)), queryContext);
     }
 
     private byte[] borrowEqScratch()

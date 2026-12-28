@@ -109,6 +109,20 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
      */
     public abstract CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException;
 
+    /** First segment row to consider for the cursor term. The cursor row itself is excluded after the merge. */
+    protected int resumeRow(Orderer orderer) throws IOException
+    {
+        if (orderer.resumeKey == null || orderer.resumeKey.compareTo(metadata.minKey) <= 0)
+            return 0;
+        if (orderer.resumeKey.compareTo(metadata.maxKey) > 0)
+            return Integer.MAX_VALUE;
+        try (PrimaryKeyMap map = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+        {
+            long row = map.ceiling(orderer.resumeKey);
+            return row < 0 ? Integer.MAX_VALUE : (int) Math.min(Integer.MAX_VALUE, Math.max(0, row - metadata.segmentRowIdOffset));
+        }
+    }
+
     /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when the WHERE predicates
      * have been applied first, yielding a list of primary keys.  Again, `limit` is a planner hint for ANN to determine

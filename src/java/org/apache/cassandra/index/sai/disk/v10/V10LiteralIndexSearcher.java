@@ -368,7 +368,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException
     {
         if (!orderer.isBM25())
-            return toMetaSortedIterator(openOrderedPostings(slice, orderer.isAscending(), queryContext), queryContext);
+            return toMetaSortedIterator(openOrderedPostings(slice, orderer, queryContext), queryContext);
 
         return orderByBM25(orderer, queryContext, limit, null);
     }
@@ -525,7 +525,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     }
 
     private CloseableIterator<RowIdWithByteComparable> openOrderedPostings(@Nullable Expression slice,
-                                                                           boolean ascending,
+                                                                           Orderer orderer,
                                                                            QueryContext queryContext) throws IOException
     {
         if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
@@ -544,7 +544,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             }
             byte[] lower = prefix.length == 0 ? null : prefix;
             byte[] upper = AutomatonQueries.prefixUpperBound(prefix);
-            return reader.orderedPostings(lower, true, upper, false, automaton, ascending, queryContext);
+            return reader.orderedPostings(lower, true, upper, false, automaton, orderer.isAscending(), queryContext,
+                                          orderer.resumeTerm, resumeRow(orderer));
         }
 
         if (slice != null && slice.isLiteralTermRange())
@@ -553,10 +554,12 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             boolean lowerInc = slice.lower == null || slice.lower.inclusive;
             byte[] upper = slice.upper == null ? null : ByteBufferUtil.getArray(slice.upper.value.encoded);
             boolean upperInc = slice.upper == null || slice.upper.inclusive;
-            return reader.orderedPostings(lower, lowerInc, upper, upperInc, null, ascending, queryContext);
+            return reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(), queryContext,
+                                          orderer.resumeTerm, resumeRow(orderer));
         }
 
-        return reader.orderedPostings(null, true, null, true, null, ascending, queryContext);
+        return reader.orderedPostings(null, true, null, true, null, orderer.isAscending(), queryContext,
+                                      orderer.resumeTerm, resumeRow(orderer));
     }
 
     @Override

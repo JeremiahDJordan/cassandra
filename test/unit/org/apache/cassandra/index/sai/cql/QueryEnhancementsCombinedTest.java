@@ -18,9 +18,12 @@ package org.apache.cassandra.index.sai.cql;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import com.codahale.metrics.Counter;
+import com.datastax.driver.core.ResultSet;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -44,7 +47,10 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 /**
@@ -241,6 +247,51 @@ public class QueryEnhancementsCombinedTest extends SAITester
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}]}");
         });
         assertInvalidMessage(SelectStatement.FACET_BY_DISJUNCTIVE_BM25_ERROR, "SELECT k FROM %s" + order + " FACET BY dept" + or);
+    }
+
+    @Test
+    public void testSortedPaging() throws Throwable
+    {
+        requireNetwork();
+        properties.set(SAI_ENABLE_DEEP_PAGING, true);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, name text, dept text)");
+        createSAIIndex("name", "{'case_sensitive': 'false'}");
+        String[] names = { "bee", "BEE", "Ant", null, "cat", "ant", "Bee", "CAT" };
+        for (int k = 0; k < names.length; k++)
+            insert(String.format(names[k] == null ? "{\"k\": %d, \"dept\": \"a\"}" : "{\"k\": %d, \"name\": \"%s\", \"dept\": \"a\"}", k, names[k]));
+
+        // rows with equal normalized names are in token order
+        List<Integer> tokenOrder = Arrays.stream(getRows(execute("SELECT k FROM %s"))).map(row -> (Integer) row[0]).collect(Collectors.toList());
+        beforeAndAfterFlush(() -> {
+            for (boolean isAscending : new boolean[]{ true, false })
+            {
+                Comparator<Integer> byName = Comparator.comparing(k -> names[k].toLowerCase());
+                List<Integer> expected = tokenOrder.stream().filter(k -> names[k] != null)
+                                                   .sorted(isAscending ? byName : byName.reversed()).collect(Collectors.toList());
+                String order = " ORDER BY NORMALIZED(name) " + (isAscending ? "ASC" : "DESC");
+                for (int fetchSize : new int[]{ 1, 2, 5, 100 })
+                {
+                    assertEquals(expected, pagedKeys("SELECT k FROM %s" + order, fetchSize));
+                    assertEquals(expected, pagedKeys("SELECT k FROM %s" + order + " FACET BY dept", fetchSize));
+                    assertEquals(expected.stream().filter(k -> names[k].toLowerCase().compareTo("b") > 0).collect(Collectors.toList()),
+                                 pagedKeys("SELECT k FROM %s WHERE NORMALIZED(name) > 'B'" + order, fetchSize));
+                }
+            }
+
+            // the rows without a value can't be paged, so a query within the top-K limit returns all its rows at once
+            String nullsLast = "SELECT k FROM %s ORDER BY NORMALIZED(name) NULLS LAST";
+            ResultSet rows = executeNetWithPaging(nullsLast + " LIMIT 1000", 2);
+            assertEquals(names.length, rows.getAvailableWithoutFetching());
+            assertThatThrownBy(() -> executeNetWithPaging(nullsLast, 2))
+                .hasMessageContaining("Sorted paging doesn't support NULLS FIRST and NULLS LAST");
+        });
+    }
+
+    private List<Integer> pagedKeys(String query, int fetchSize) throws Throwable
+    {
+        ResultSet rows = executeNetWithPaging(query, fetchSize);
+        assertTrue(query, rows.getAvailableWithoutFetching() <= fetchSize);
+        return rows.all().stream().map(row -> row.getInt(0)).collect(Collectors.toList());
     }
 
     private void assertSelects(String where, Integer... keys) throws Throwable

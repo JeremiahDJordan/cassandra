@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.disk.apache;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
@@ -32,6 +33,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.v1.DescendingRowsIterator;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
@@ -41,6 +43,7 @@ import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -121,8 +124,43 @@ public class ApacheNumericIndexSearcher extends IndexSearcher
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext context, int limit) throws IOException
     {
-        BlockBalancedTreeReader.IntersectVisitor query = slice != null && slice.getOp().isEqualityOrRange() ? query(slice) : null;
+        RangeQueryVisitor query = slice != null && slice.getOp().isEqualityOrRange() ? query(slice) : null;
+        if (orderer.paged)
+            return toMetaSortedIterator(orderPage(orderer, query == null ? new RangeQueryVisitor(null, false, null, false) : query), context);
         return toMetaSortedIterator(treeReader.iterate(query, orderer.isAscending(), this::asOrderingTerm), context);
+    }
+
+    private CloseableIterator<RowIdWithByteComparable> orderPage(Orderer orderer, RangeQueryVisitor query) throws IOException
+    {
+        byte[] resumeTerm = orderer.resumeValue == null ? null : termType.asNumericTerm(orderer.resumeValue);
+        int resumeRow = resumeRow(orderer);
+        if (orderer.isAscending())
+            return treeReader.iterate(resumeTerm == null ? query : query.atLeast(resumeTerm), true, this::asOrderingTerm, resumeTerm, resumeRow);
+
+        RangeQueryVisitor range = resumeTerm == null ? query : query.atMost(resumeTerm, false);
+        return new DescendingRowsIterator(orderer, resumeRow)
+        {
+            @Override
+            protected CloseableIterator<RowIdWithByteComparable> scanBelow(@Nullable ByteComparable term)
+            {
+                return treeReader.iterate(term == null ? range : range.atMost(asTreeTerm(term), true), false, ApacheNumericIndexSearcher.this::asOrderingTerm);
+            }
+
+            @Override
+            protected CloseableIterator<RowIdWithByteComparable> rowsOf(ByteComparable term, int firstRow)
+            {
+                byte[] treeTerm = asTreeTerm(term);
+                return treeReader.iterate(new RangeQueryVisitor(treeTerm, false, treeTerm, false), true,
+                                          ApacheNumericIndexSearcher.this::asOrderingTerm, treeTerm, firstRow);
+            }
+        };
+    }
+
+    // the inverse of asOrderingTerm
+    private byte[] asTreeTerm(ByteComparable orderingTerm)
+    {
+        ByteSource.Peekable bytes = ByteSource.peekable(TypeUtil.termBytes(orderingTerm));
+        return termType.asNumericTerm(indexContext.getValidator().fromComparableBytes(bytes, TypeUtil.BYTE_COMPARABLE_VERSION));
     }
 
     // The TypeUtil#toComparableBytes form of the value, as for our numeric indexes; the tree holds it in full for the
@@ -147,7 +185,7 @@ public class ApacheNumericIndexSearcher extends IndexSearcher
         return ByteComparable.preencoded(TypeUtil.BYTE_COMPARABLE_VERSION, term);
     }
 
-    private BlockBalancedTreeReader.IntersectVisitor query(Expression expression)
+    private RangeQueryVisitor query(Expression expression)
     {
         Expression.Bound lower = expression.lower;
         Expression.Bound upper = expression.upper;
@@ -195,6 +233,21 @@ public class ApacheNumericIndexSearcher extends IndexSearcher
             this.lowerExclusive = lowerExclusive;
             this.upper = upper;
             this.upperExclusive = upperExclusive;
+        }
+
+        RangeQueryVisitor atLeast(byte[] term)
+        {
+            return lower != null && Arrays.compareUnsigned(lower, term) >= 0
+                   ? this
+                   : new RangeQueryVisitor(term, false, upper, upperExclusive);
+        }
+
+        RangeQueryVisitor atMost(byte[] term, boolean exclusive)
+        {
+            int cmp = upper == null ? 1 : Arrays.compareUnsigned(upper, term);
+            return cmp < 0 || cmp == 0 && (upperExclusive || !exclusive)
+                   ? this
+                   : new RangeQueryVisitor(lower, lowerExclusive, term, exclusive);
         }
 
         // whether the lower bound excludes the value

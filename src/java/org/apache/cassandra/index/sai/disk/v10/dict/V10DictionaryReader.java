@@ -639,7 +639,7 @@ public final class V10DictionaryReader implements Closeable
     /** Visits each term in order. */
     public void visitTerms(TermVisitor visitor, QueryContext context) throws IOException
     {
-        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context))
+        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context, null, 0))
         {
             while (terms.advanceToNextTerm())
                 visitor.visit(terms.currentTermBytes, terms.currentPostings);
@@ -857,7 +857,34 @@ public final class V10DictionaryReader implements Closeable
                                                                       boolean ascending,
                                                                       @Nullable QueryContext context) throws IOException
     {
-        return new OrderedPostingsIterator(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context);
+        return orderedPostings(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context, null, 0);
+    }
+
+    public CloseableIterator<RowIdWithByteComparable> orderedPostings(@Nullable byte[] lower,
+                                                                      boolean lowerInclusive,
+                                                                      @Nullable byte[] upper,
+                                                                      boolean upperInclusive,
+                                                                      @Nullable CompiledAutomaton automaton,
+                                                                      boolean ascending,
+                                                                      @Nullable QueryContext context,
+                                                                      @Nullable byte[] resumeTerm,
+                                                                      int resumeRow) throws IOException
+    {
+        if (resumeTerm != null)
+        {
+            if (ascending && (lower == null || Arrays.compareUnsigned(resumeTerm, lower) > 0))
+            {
+                lower = resumeTerm;
+                lowerInclusive = true;
+            }
+            else if (!ascending && (upper == null || Arrays.compareUnsigned(resumeTerm, upper) < 0))
+            {
+                upper = resumeTerm;
+                upperInclusive = true;
+            }
+        }
+        return new OrderedPostingsIterator(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context,
+                                           resumeTerm, resumeRow);
     }
 
     @Override
@@ -1137,6 +1164,9 @@ public final class V10DictionaryReader implements Closeable
         private int numCursorIdx;
         private int numEndIdx;
 
+        private final byte[] resumeTerm;
+        private final int resumeRow;
+        private int skipTo;
         private byte[] currentTermBytes;
         private ByteComparable currentTerm;
         private PostingList currentPostings = PostingList.EMPTY;
@@ -1147,8 +1177,12 @@ public final class V10DictionaryReader implements Closeable
                                 boolean upperInclusive,
                                 @Nullable CompiledAutomaton automaton,
                                 boolean ascending,
-                                @Nullable QueryContext context) throws IOException
+                                @Nullable QueryContext context,
+                                @Nullable byte[] resumeTerm,
+                                int resumeRow) throws IOException
         {
+            this.resumeTerm = resumeTerm;
+            this.resumeRow = resumeRow;
             this.lower = lower;
             this.lowerInclusive = lowerInclusive;
             this.upper = upper;
@@ -1285,7 +1319,8 @@ public final class V10DictionaryReader implements Closeable
             {
                 while (true)
                 {
-                    int rowId = currentPostings.nextPosting();
+                    int rowId = skipTo > 0 ? currentPostings.advance(skipTo) : currentPostings.nextPosting();
+                    skipTo = 0;
                     if (rowId != PostingList.END_OF_STREAM)
                         return new RowIdWithByteComparable(rowId, currentTerm);
 
@@ -1344,6 +1379,8 @@ public final class V10DictionaryReader implements Closeable
             V10BlockCodec.ensureSectionBLoaded(termsCursor, currentBlockPos, view);
             currentTermBytes = termBytes;
             currentTerm = ByteComparable.preencoded(encodingVersion, termBytes);
+            if (resumeRow > 0 && Arrays.equals(termBytes, resumeTerm))
+                skipTo = resumeRow;
             currentPostings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen,
                                                         view.entryCount, view.flags, entryIdx,
                                                         false, false, postingsFile, null, termsPath);

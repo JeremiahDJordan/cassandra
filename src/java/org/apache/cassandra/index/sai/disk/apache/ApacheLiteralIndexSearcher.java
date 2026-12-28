@@ -199,10 +199,17 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
         // compare, see IndexSearcher#encode). Apache's terms are in that order (strings and frozen values are
         // escaped, booleans are a single byte), except that a reversed type stores them in reverse.
         boolean ascendingTerms = orderer.isAscending() != termType.isReversed();
-        TermsIterator scan = lower == null && upper == null ? reader.allTerms(ascendingTerms)
-                                                            : reader.rangeTerms(lower, upper, ascendingTerms);
+        int resumeRow = resumeRow(orderer);
+        TermsIterator scan;
+        if (orderer.resumeValue != null)
+            scan = reader.resumeTerms(lower, upper, true, null, termType.asComparableBytes(orderer.resumeValue), ascendingTerms);
+        else
+            scan = lower == null && upper == null ? reader.allTerms(ascendingTerms)
+                                                  : reader.rangeTerms(lower, upper, ascendingTerms);
+        if (scan == null)
+            return CloseableIterator.emptyIterator();
         TermsIterator terms = new DecodedTerms(scan, termType, filter);
-        return toMetaSortedIterator(new InvertedIndexSearcher.RowIdWithTermsIterator(terms), context);
+        return toMetaSortedIterator(new InvertedIndexSearcher.RowIdWithTermsIterator(terms, orderer, resumeRow), context);
     }
 
     @Override

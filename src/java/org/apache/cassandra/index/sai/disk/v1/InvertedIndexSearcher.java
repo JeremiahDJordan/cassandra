@@ -223,15 +223,17 @@ public class InvertedIndexSearcher extends IndexSearcher
         {
             // A LIKE or literal range restriction on the ordering column only scans the terms it can match;
             // otherwise the whole terms dictionary is scanned, and the ordered rows are post-filtered by the query.
+            int resumeRow = resumeRow(orderer);
             TermsIterator terms;
-            if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
+            if (orderer.resumeTerm != null)
+                terms = reader.resumeTerms(slice, orderer.resumeTerm, orderer.isAscending());
+            else if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
                 terms = reader.patternTerms(slice, orderer.isAscending());
             else if (slice != null && slice.isLiteralTermRange())
                 terms = reader.rangeTerms(slice, orderer.isAscending());
             else
                 terms = reader.allTerms(orderer.isAscending());
-            var iter = new RowIdWithTermsIterator(terms);
-            return toMetaSortedIterator(iter, queryContext);
+            return toMetaSortedIterator(terms == null ? null : new RowIdWithTermsIterator(terms, orderer, resumeRow), queryContext);
         }
         return orderByBM25(sstable,
                            primaryKeyMapFactory,
@@ -626,12 +628,25 @@ public class InvertedIndexSearcher extends IndexSearcher
     public static class RowIdWithTermsIterator extends AbstractIterator<RowIdWithByteComparable>
     {
         private final TermsIterator source;
+        private final Orderer orderer;
+        private final int resumeRow;
         private PostingList currentPostingList = PostingList.EMPTY;
         private ByteComparable currentTerm = null;
 
         public RowIdWithTermsIterator(TermsIterator source)
         {
+            this(source, null, 0);
+        }
+
+        /**
+         * @param resumeRow the first row to return of the term that a page resumes from, zero for all its rows; if it
+         *                  isn't zero, the postings of that term must support skipping
+         */
+        public RowIdWithTermsIterator(TermsIterator source, @Nullable Orderer orderer, int resumeRow)
+        {
             this.source = source;
+            this.orderer = orderer;
+            this.resumeRow = resumeRow;
         }
 
         @Override
@@ -651,6 +666,14 @@ public class InvertedIndexSearcher extends IndexSearcher
                     currentTerm = source.next();
                     FileUtils.closeQuietly(currentPostingList);
                     currentPostingList = source.postings();
+                    if (resumeRow > 0 && orderer.isResumeTerm(currentTerm))
+                    {
+                        int row = currentPostingList.advance(resumeRow);
+                        if (row != END_OF_STREAM)
+                            return new RowIdWithByteComparable(row, currentTerm);
+                        FileUtils.closeQuietly(currentPostingList);
+                        currentPostingList = PostingList.EMPTY;
+                    }
                 }
             }
             catch (IOException e)

@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.filter;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -110,6 +111,42 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             assertThat(copy.bm25Options.minimumShouldMatch(4)).isEqualTo(3);
             assertThat(serialize(copy, ds23)).isEqualTo(bytes);
         }
+    }
+
+    @Test
+    public void testSortedPaging() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        RowFilter base = rowFilter("SELECT k FROM %s ORDER BY v DESC LIMIT 7");
+        BM25Options or = BM25Options.fromMap(Collections.singletonMap("operator", "OR"));
+        assertThat(serialize(base, MessagingService.VERSION_DS_23)[0]).isEqualTo((byte) 0);
+        assertThat(serialize(base.withBM25Options(or), MessagingService.VERSION_DS_23)[0]).isEqualTo((byte) 2);
+        for (byte[] cursor : new byte[][]{ new byte[0], new byte[]{ 1, 2, 3, 4 }, new byte[65536] })
+        {
+            assertSortedPaging(base, cursor, 1);
+            assertSortedPaging(base.withBM25Options(or), cursor, 3);
+        }
+    }
+
+    private void assertSortedPaging(RowFilter base, byte[] cursor, int flags) throws Exception
+    {
+        RowFilter filter = base.withOrderingCursor(ByteBuffer.wrap(cursor));
+        int version = MessagingService.VERSION_DS_23;
+        byte[] bytes = serialize(filter, version);
+        assertThat(bytes[0]).isEqualTo((byte) flags);
+        assertThat(RowFilter.serializer.serializedSize(filter, version)).isEqualTo(bytes.length);
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            RowFilter copy = RowFilter.serializer.deserialize(in, version, currentTableMetadata(), false);
+            assertThat(copy.orderingCursor).isEqualTo(filter.orderingCursor);
+            assertThat(copy.bm25Options).isEqualTo(base.bm25Options);
+            assertThat(copy.expressions()).isEqualTo(base.expressions());
+            assertThat(in.available()).isZero();
+        }
+
+        for (int old : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            assertThatThrownBy(() -> serialize(filter, old)).isInstanceOf(IncompatibleMessagingVersionException.class);
     }
 
     @Test
