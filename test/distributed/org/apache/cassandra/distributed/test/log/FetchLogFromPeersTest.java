@@ -28,6 +28,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -41,12 +42,16 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.transformations.TriggerSnapshot;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -190,6 +195,32 @@ public class FetchLogFromPeersTest extends TestBaseImpl
         }
     }
 
+
+    @Test
+    public void catchupCoordinatorAheadPlacementsPaxosTest() throws Throwable
+    {
+        try (Cluster cluster = init(builder().withNodes(3)
+                                             .withConfig(config -> config.set("paxos_variant", "v1"))
+                                             .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int primary key, v int)"));
+            // only node1 replicates this key at first, and the others are the majority afterwards
+            int key = cluster.get(1).callOnInstance(() -> {
+                int k = 0;
+                while (!StorageService.instance.isEndpointValidForWrite(KEYSPACE, Murmur3Partitioner.instance.getToken(ByteBufferUtil.bytes(k))))
+                    k++;
+                return k;
+            });
+
+            IMessageFilters.Filter isolateNode1 = cluster.filters().outbound().from(1).drop();
+            cluster.get(1).schemaChangeInternal(withKeyspace("alter keyspace %s with replication = {'class':'SimpleStrategy', 'replication_factor':3}"));
+            isolateNode1.off();
+
+            // node2 and node3 are behind, but catch up before they answer
+            assertRows(cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, v) values (?, 1) if not exists"), ConsistencyLevel.QUORUM, key),
+                       row(true));
+        }
+    }
 
     @Test
     public void catchupWithSnapshot() throws Exception
