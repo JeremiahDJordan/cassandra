@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -171,6 +172,11 @@ public class TrieSaiTopKDistributedTest extends TestBaseImpl
             assertFalse(pair.equals(Arrays.asList(0, 0)));
             assertFalse(pair.equals(Arrays.asList(1, 1)));
         }
+
+        // the other four rows have one of the terms
+        List<List<Integer>> disjunctive = executeTopKAtAll(cluster, withKeyspace("SELECT pk, ck, meta FROM %s.t_ord ORDER BY doc BM25 OF 'apple banana' LIMIT 4 WITH bm25_options = {'operator': 'OR'}"));
+        assertEquals(Set.of(Arrays.asList(2, 2), Arrays.asList(0, 3), Arrays.asList(1, 4), Arrays.asList(2, 5)), new HashSet<>(disjunctive));
+        assertEquals(4, disjunctive.size());
     }
 
     /// The keys of an index in version aa only have the partition, so they don't tell which of its rows are deleted. The replica

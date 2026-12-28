@@ -28,6 +28,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -44,6 +45,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assume.assumeTrue;
 
 /**
  * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates and negated matches.
@@ -52,12 +54,15 @@ import static org.junit.Assert.assertEquals;
 public class QueryEnhancementsCombinedTest extends SAITester
 {
     @Parameterized.Parameter
+    public Version version;
+
+    @Parameterized.Parameter(1)
     public boolean countPushdown;
 
-    @Parameterized.Parameters(name = "countPushdown={0}")
+    @Parameterized.Parameters(name = "version={0} countPushdown={1}")
     public static List<Object[]> data()
     {
-        return Arrays.asList(new Object[]{ false }, new Object[]{ true });
+        return Arrays.asList(new Object[]{ Version.GA, false }, new Object[]{ Version.JA, false }, new Object[]{ Version.JA, true });
     }
 
     private final WithProperties properties = new WithProperties();
@@ -68,7 +73,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
     {
         savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-        SAIUtil.setCurrentVersion(Version.JA);
+        SAIUtil.setCurrentVersion(version);
         properties.set(SAI_ENABLE_COUNT_PUSHDOWN, countPushdown);
     }
 
@@ -84,6 +89,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
     @Test
     public void testCombinedQueries() throws Throwable
     {
+        assumePositions();
         createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text, dept text, category text, price int)");
         disableCompaction();
         createSAIIndex("body", "{'index_analyzer': 'standard', 'positions': 'true'}");
@@ -120,6 +126,11 @@ public class QueryEnhancementsCombinedTest extends SAITester
             checkPredicates();
             checkOrderings();
         }
+    }
+
+    private void assumePositions()
+    {
+        assumeTrue("Phrases need format JA", version == Version.JA);
     }
 
     private void insert(String json) throws Throwable
@@ -206,6 +217,30 @@ public class QueryEnhancementsCombinedTest extends SAITester
                 assertEquals(restriction, fetched + 2, rowsFetched.getCount());
             }
         });
+    }
+
+    @Test
+    public void testDisjunctiveBM25() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, dept text)");
+        createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        createSAIIndex("dept", null);
+        insert("{\"k\": 1, \"body\": \"red shoe\", \"dept\": \"sport\"}");
+        insert("{\"k\": 2, \"body\": \"red hat\"}");
+        insert("{\"k\": 3, \"body\": \"blue shoe\", \"dept\": \"home\"}");
+        insert("{\"k\": 4, \"body\": \"green\", \"dept\": \"sport\"}");
+        insert("{\"k\": 5, \"dept\": \"sport\"}");
+
+        String order = " ORDER BY body BM25 OF 'red shoe' LIMIT 10";
+        String or = " WITH bm25_options = {'operator': 'OR'}";
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body : 'hat')" + order + or), rows(1, 3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE dept IS NULL" + order + or), rows(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_LIKE 'h%%'" + order + or), rows(2));
+            assertFacets("SELECT k FROM %s" + order + " FACET BY dept WITH bm25_options = {'operator': 'AND'}",
+                         1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}]}");
+        });
+        assertInvalidMessage(SelectStatement.FACET_BY_DISJUNCTIVE_BM25_ERROR, "SELECT k FROM %s" + order + " FACET BY dept" + or);
     }
 
     private void assertSelects(String where, Integer... keys) throws Throwable

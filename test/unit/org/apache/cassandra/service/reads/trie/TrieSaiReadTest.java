@@ -313,6 +313,64 @@ public class TrieSaiReadTest extends SAITester
     }
 
     @Test
+    public void testDisjunctiveBm25TopK() throws Throwable
+    {
+        String keys = "SELECT pk, ck FROM %s ORDER BY v BM25 OF 'apple banana cherry' LIMIT ";
+        String values = "SELECT pk, ck, v FROM %s ORDER BY v BM25 OF 'apple banana cherry' LIMIT ";
+        String or = " WITH bm25_options = {'operator': 'OR'}";
+        String two = " WITH bm25_options = {'minimum_should_match': '2'}";
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+                disableCompaction();
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 'apple banana cherry')");
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 'apple banana fig grape')");
+                execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 'cherry fig grape kiwi lemon mango')");
+                execute("INSERT INTO %s (pk, ck, v) VALUES (3, 1, 'fig')");
+                execute("INSERT INTO %s (pk, ck, v) VALUES (4, 1, 'banana cherry fig grape kiwi lemon mango')");
+                flush();
+                for (String query : Arrays.asList(keys, values))
+                {
+                    assertTopKParity(query + 4 + or, 4);
+                    assertTopKParity(query + 3 + two, 3);
+                    assertEquals(Arrays.asList(1, 1), legacyKeys(query + 1 + or).get(0));
+                }
+
+                // the best row gets a lower score, one stops matching and another starts to
+                execute("UPDATE %s SET v = 'apple fig grape kiwi lemon mango orange papaya' WHERE pk = 1 AND ck = 1");
+                execute("UPDATE %s SET v = 'fig' WHERE pk = 4 AND ck = 1");
+                execute("UPDATE %s SET v = 'apple banana cherry' WHERE pk = 3 AND ck = 1");
+                for (int stage = 0; stage < 3; stage++)
+                {
+                    if (stage == 1)
+                        flush();
+                    else if (stage == 2)
+                        compact();
+                    for (String query : Arrays.asList(keys, values))
+                    {
+                        assertTopKParity(query + 4 + or, 4);
+                        assertTopKParity(query + 2 + two, 2);
+                        assertEquals(Arrays.asList(Arrays.asList(3, 1), Arrays.asList(1, 2)), legacyKeys(query + 10 + two));
+                        List<List<Integer>> any = legacyKeys(query + 10 + or);
+                        assertEquals(4, any.size());
+                        assertEquals(Arrays.asList(3, 1), any.get(0));
+                        assertEquals(Arrays.asList(1, 1), any.get(3));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    @Test
     public void testFilteredReads() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, n int, meta text, PRIMARY KEY (pk, ck))");

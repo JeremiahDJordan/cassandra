@@ -96,6 +96,7 @@ public final class V10Bm25Scorer
                                                                  DocLengthsReader docLengthsReader,
                                                                  PostingList[] postingLists,
                                                                  List<ByteBuffer> queryTerms,
+                                                                 int minimumShouldMatch,
                                                                  DocBm25Stats docStats,
                                                                  QueryContext queryContext,
                                                                  int limit,
@@ -122,6 +123,7 @@ public final class V10Bm25Scorer
                                                        docLengthsReader,
                                                        postingLists,
                                                        origIdfs,
+                                                       minimumShouldMatch,
                                                        avgDocLength,
                                                        normLenTerm,
                                                        queryContext,
@@ -197,6 +199,7 @@ public final class V10Bm25Scorer
         private final Stats stats;
 
         private final TermCursor[] cursors;
+        private final int minimumShouldMatch;
         private final boolean singleTerm;
         private final boolean anyCoarseLevels;
 
@@ -230,6 +233,7 @@ public final class V10Bm25Scorer
                         DocLengthsReader docLengthsReader,
                         PostingList[] rawPostings,
                         double[] origIdfs,
+                        int minimumShouldMatch,
                         double avgDocLength,
                         double[] normLenTerm,
                         QueryContext queryContext,
@@ -251,6 +255,7 @@ public final class V10Bm25Scorer
             this.stats = stats;
 
             int termCount = rawPostings.length;
+            this.minimumShouldMatch = minimumShouldMatch;
             this.singleTerm = termCount == 1;
 
             // Order query terms by ascending posting list size so the rarest term drives intersection.
@@ -278,7 +283,7 @@ public final class V10Bm25Scorer
                 this.origToSorted[origIdx] = s;
                 if (!singleTerm)
                 {
-                    TermCursor cursor = new TermCursor(this.postingLists[s]);
+                    TermCursor cursor = new TermCursor(this.postingLists[s], origIdx, origIdfs[origIdx]);
                     this.cursors[s] = cursor;
                     if (cursor.coarseLevelCount > 0)
                         hasCoarse = true;
@@ -313,7 +318,13 @@ public final class V10Bm25Scorer
                 }
                 catch (IOException e)
                 {
+                    close();
                     throw new UncheckedIOException(e);
+                }
+                catch (RuntimeException | Error e)
+                {
+                    close();
+                    throw e;
                 }
                 if (batchPos >= batchLen)
                     return endOfData();
@@ -349,12 +360,22 @@ public final class V10Bm25Scorer
             if (stats != null)
                 stats.passes++;
 
-            // The shortest list bounds the matches, while the limit can be the planner's soft limit.
-            TopKHeap heap = fullDrainPass ? null : new TopKHeap(Math.max(1, Math.min(batchK, postingLists[0].size())));
+            // Only a conjunction is bounded by the shortest list. Each disjunctive hit consumes
+            // at least minimumShouldMatch postings across the lists.
+            long maxHits = postingLists[0].size();
+            if (minimumShouldMatch < postingLists.length)
+            {
+                for (int i = 1; i < postingLists.length; i++)
+                    maxHits += postingLists[i].size();
+                maxHits /= minimumShouldMatch;
+            }
+            TopKHeap heap = fullDrainPass ? null : new TopKHeap(Math.max(1, (int) Math.min(batchK, maxHits)));
             FullDrainCollector fullDrain = fullDrainPass ? new FullDrainCollector() : null;
 
             if (singleTerm)
                 scoreSingleTerm(heap, fullDrain);
+            else if (minimumShouldMatch < postingLists.length)
+                scoreDisjunction(heap, fullDrain);
             else
                 scoreMultiTerm(heap, fullDrain, batchK);
 
@@ -536,6 +557,157 @@ public final class V10Bm25Scorer
                         fullDrain.add(score, rowId);
                 }
                 b++;
+            }
+        }
+
+        /**
+         * Each window ends at the first block boundary, so every term bound holds up to that row.
+         * Skip uncompetitive windows before decoding postings. Within a window the first prefix
+         * that can meet both the score and term count determines the WAND pivot.
+         */
+        private void scoreDisjunction(@Nullable TopKHeap heap, @Nullable FullDrainCollector fullDrain) throws IOException
+        {
+            TermCursor[] active = new TermCursor[cursors.length];
+            int count = 0;
+            for (TermCursor cursor : cursors)
+            {
+                if (cursor.init(stats))
+                    active[count++] = cursor;
+                if (stats != null && cursor.external != null)
+                    stats.totalBlocks += cursor.blockCount;
+            }
+
+            int target = 0;
+            int lastFailedSbEnd = -1;
+            while (count >= minimumShouldMatch)
+            {
+                queryContext.checkpoint();
+                if (filter != null)
+                {
+                    if (target >= filter.length())
+                        return;
+                    target = filter.nextSetBit(target);
+                    if (target == PostingList.END_OF_STREAM)
+                        return;
+                }
+
+                int end = PostingList.END_OF_STREAM;
+                for (int i = 0; i < count; )
+                {
+                    TermCursor cursor = active[i];
+                    if (!cursor.advanceBlockTo(target))
+                    {
+                        active[i] = active[--count];
+                        continue;
+                    }
+                    end = Math.min(end, cursor.curBlockMaxRowId);
+                    i++;
+                }
+                if (count < minimumShouldMatch)
+                    return;
+
+                boolean prune = heap != null && heap.isFull();
+                if (prune && anyCoarseLevels && target > lastFailedSbEnd)
+                {
+                    double upper = 0;
+                    int coarseEnd = PostingList.END_OF_STREAM;
+                    for (int i = 0; i < count; i++)
+                    {
+                        TermCursor cursor = active[i];
+                        cursor.ensureSuperblockImpactLoaded();
+                        boolean coarse = cursor.coarseLevelCount > 0;
+                        coarseEnd = Math.min(coarseEnd, coarse ? cursor.curSbMaxRowId : cursor.curBlockMaxRowId);
+                        upper += coarse ? paretoUpperBound(cursor.curSbFreqs, cursor.curSbNorms, cursor.curSbCount, 0, cursor.idf, normLenTerm)
+                                        : cursor.blockUpperBound(normLenTerm);
+                    }
+                    if (Math.nextUp((float) upper) <= heap.threshold())
+                    {
+                        if (stats != null)
+                            stats.superblocksSkipped++;
+                        if (coarseEnd == PostingList.END_OF_STREAM)
+                            return;
+                        target = coarseEnd + 1;
+                        continue;
+                    }
+                    lastFailedSbEnd = coarseEnd;
+                }
+
+                double upper = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    TermCursor cursor = active[i];
+                    cursor.upper = prune ? cursor.blockUpperBound(normLenTerm) : cursor.idf;
+                    upper += cursor.upper;
+                }
+                if (!prune || Math.nextUp((float) upper) > heap.threshold())
+                    scoreWindow(active, count, target, end, heap, fullDrain);
+                if (end == PostingList.END_OF_STREAM)
+                    return;
+                target = end + 1;
+            }
+        }
+
+        private int pivotRow(TermCursor[] active, int count, @Nullable TopKHeap heap)
+        {
+            if (heap == null || !heap.isFull())
+                return active[minimumShouldMatch - 1].row;
+
+            double prefix = 0;
+            for (int i = 0; i < count; i++)
+            {
+                prefix += active[i].upper;
+                if (i + 1 >= minimumShouldMatch && Math.nextUp((float) prefix) > heap.threshold())
+                    return active[i].row;
+            }
+            return PostingList.END_OF_STREAM;
+        }
+
+        private void scoreWindow(TermCursor[] active, int count, int target, int end,
+                                 @Nullable TopKHeap heap, @Nullable FullDrainCollector fullDrain) throws IOException
+        {
+            int steps = 0;
+            for (int i = 0; i < count; i++)
+                active[i].row = active[i].advanceRowInBlock(target, stats);
+
+            while (true)
+            {
+                queryContext.checkpointPeriodically(steps++);
+                Arrays.sort(active, 0, count, TermCursor::compareByRow);
+                int row = pivotRow(active, count, heap);
+                if (row > end)
+                    return;
+                if (filter != null)
+                {
+                    if (row >= filter.length())
+                        return;
+                    row = filter.nextSetBit(row);
+                    if (row > end)
+                        break;
+                }
+                if (active[0].row < row)
+                {
+                    for (int i = 0; i < count && active[i].row < row; i++)
+                        active[i].row = active[i].advanceRowInBlock(row, stats);
+                    continue;
+                }
+
+                if (stats != null)
+                    stats.docLenReads++;
+                int length = docLengthsReader.get(row);
+                double score = 0;
+                for (int i = 0; i < count && active[i].row == row; i++)
+                {
+                    TermCursor cursor = active[i];
+                    score += BM25Utils.termScore(cursor.currentFreq(), length, avgDocLength, cursor.idf);
+                    cursor.row = cursor.nextRowInBlock();
+                }
+                float exact = (float) score;
+                if (hasCeiling && isAlreadyEmitted(exact, row, ceilingScore, ceilingRowId))
+                    continue;
+                if (heap != null)
+                    heap.offer(exact, row);
+                else
+                    fullDrain.add(exact, row);
             }
         }
 
@@ -857,8 +1029,15 @@ public final class V10Bm25Scorer
         int decodedBlockIdx;
         int posInBlock;
 
-        TermCursor(PostingList pl) throws IOException
+        final int ordinal;
+        final double idf;
+        int row;
+        double upper;
+
+        TermCursor(PostingList pl, int ordinal, double idf) throws IOException
         {
+            this.ordinal = ordinal;
+            this.idf = idf;
             if (pl instanceof V10PostingList)
             {
                 V10PostingList vpl = (V10PostingList) pl;
@@ -891,6 +1070,19 @@ public final class V10Bm25Scorer
             {
                 throw new IllegalArgumentException("Unsupported posting list type for V10Bm25Scorer: " + pl.getClass().getName());
             }
+        }
+
+        // Sum ties in query order, as in the exhaustive scorer.
+        static int compareByRow(TermCursor left, TermCursor right)
+        {
+            int cmp = Integer.compare(left.row, right.row);
+            return cmp != 0 ? cmp : Integer.compare(left.ordinal, right.ordinal);
+        }
+
+        double blockUpperBound(double[] normLenTerm) throws IOException
+        {
+            ensureBlockImpactLoadedMinNorm();
+            return paretoUpperBound(curBlockFreqs, curBlockNorms, curBlockCount, 0, idf, normLenTerm);
         }
 
         boolean init(@Nullable Stats stats) throws IOException

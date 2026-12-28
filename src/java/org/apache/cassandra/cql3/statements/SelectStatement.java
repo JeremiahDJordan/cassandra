@@ -218,6 +218,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String FACET_BY_BM25_PHRASE_ERROR = "FACET BY is not supported with a BM25 search of a value that starts with a double quote on an " +
                                                             "index with positions, as its facets would only count the rows with the phrase.";
 
+    public static final String FACET_BY_DISJUNCTIVE_BM25_ERROR = "FACET BY is not supported with the operator OR or a minimum_should_match in " +
+                                                                 "bm25_options, as its facets only count the rows with all the terms.";
+
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
     private final String rawCQLStatement;
@@ -2346,6 +2349,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             checkFalse(parameters.isDistinct, "FACET BY is not supported with SELECT DISTINCT");
             checkTrue(parameters.groups.isEmpty(), "FACET BY is not supported with GROUP BY");
+
+            checkFalse(options.parseBM25Options().isDisjunctive(), FACET_BY_DISJUNCTIVE_BM25_ERROR);
 
             WhereClause where = whereClause;
             for (Ordering.Raw ordering : parameters.orderings)

@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -397,7 +398,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         }
 
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
-        if (queryTerms.isEmpty())
+        int minimum = orderer.minimumShouldMatch();
+        if (queryTerms.isEmpty() || minimum > queryTerms.size())
             return CloseableIterator.emptyIterator();
 
         boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
@@ -430,17 +432,30 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         try
         {
             boolean anyBlockImpacts = false;
+            List<ByteBuffer> presentTerms = minimum < termCount ? new ArrayList<>(termCount) : null;
+            int opened = 0;
             for (int i = 0; i < termCount; i++)
             {
+                queryContext.checkpointPeriodically(i);
                 PostingList postings = lookupBM25Term(queryTerms.get(i), listener);
                 if (postings == null || postings.isEmpty())
                 {
                     FileUtils.closeQuietly(postings);
-                    return CloseableIterator.emptyIterator();
+                    if (opened + termCount - i - 1 < minimum)
+                        return CloseableIterator.emptyIterator();
+                    continue;
                 }
-                postingLists[i] = postings;
+                postingLists[opened++] = postings;
+                if (presentTerms != null)
+                    presentTerms.add(queryTerms.get(i));
                 if (postings instanceof V10PostingList && ((V10PostingList) postings).hasBlockImpacts())
                     anyBlockImpacts = true;
+            }
+
+            if (opened < termCount)
+            {
+                postingLists = Arrays.copyOf(postingLists, opened);
+                queryTerms = presentTerms;
             }
 
             if (!anyBlockImpacts && keys == null)
@@ -478,6 +493,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                                                                                   docLengthsReader,
                                                                                   postingLists,
                                                                                   queryTerms,
+                                                                                  minimum,
                                                                                   orderer.bm25stats,
                                                                                   queryContext,
                                                                                   limit,
@@ -490,8 +506,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         {
             if (!handedOff)
             {
-                for (int i = 0; i < termCount; i++)
-                    FileUtils.closeQuietly(postingLists[i]);
+                for (PostingList postings : postingLists)
+                    FileUtils.closeQuietly(postings);
                 FileUtils.closeQuietly(docLengthsReader);
                 FileUtils.closeQuietly(pkm);
             }

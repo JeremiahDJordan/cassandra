@@ -513,6 +513,15 @@ New features
       Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
       and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
       the row order.
+    - SAI queries with ORDER BY body BM25 OF 'red running shoe' still require all distinct analyzed terms by
+      default (operator AND). After LIMIT, add WITH bm25_options = {'operator': 'OR'} to match any term, or
+      WITH bm25_options = {'minimum_should_match': '2'} to require at least two distinct terms. The minimum
+      implies OR and cannot be combined with explicit AND. An integer greater than the number of distinct
+      query terms matches no rows. For a percentage from 1% through 100%, multiply the distinct term count by
+      the percentage, round down and use at least one term (75% of three terms requires two). Repeated query
+      terms count once for matching and scoring. Disjunctive queries require messaging version DS 23 in the
+      5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
+      minimum_should_match, as facets only count the rows with all the terms.
     - An opt-in storage-attached index (SAI) on-disk format version (`ja`) is available for string (literal) and
       1D numeric indexes by setting `-Dcassandra.sai.latest.version=ja`. The default write version remains `ga`, and
       existing versions (`aa` through `ga`) continue to read and write unchanged. Enable

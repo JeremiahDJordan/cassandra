@@ -2432,8 +2432,7 @@ abstract public class Plan
 
         /**
          * Returns the estimated selectivity of a BM25 ordering clause, i.e. the estimated fraction of rows in the
-         * table that contain all query terms. BM25 uses intersection semantics: only rows containing every query
-         * term are returned. The estimate assumes independence of term occurrences across rows.
+         * table that match the query. The estimate assumes independence of term occurrences across rows.
          *
          * @param ordering the BM25 orderer whose query terms are used for the estimate
          * @return a value in [0.0, 1.0] representing the estimated fraction of matching rows

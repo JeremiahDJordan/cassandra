@@ -1088,14 +1088,21 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('SELECT * FROM system.peers LIMIT 1 OFFSET 1 ', choices=[';', 'ALLOW', 'WITH'])
 
     def test_complete_in_select_order_by_ann_of(self):
-        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ', choices=[',', ';', 'ALLOW', 'ANN', 'ASC', 'DESC', 'LIMIT', 'PER', 'WITH'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ', choices=[',', ';', 'ALLOW', 'ANN', 'ASC', 'BM25', 'DESC', 'LIMIT', 'PER', 'WITH'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN ', immediate='OF [ ')
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.2, ', choices=['<float>'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 ', choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
-        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH ', choices=['ann_options', 'included_indexes', 'excluded_indexes'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH ', choices=['ann_options', 'bm25_options', 'included_indexes', 'excluded_indexes'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH a', immediate='nn_options = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH i', immediate='ncluded_indexes = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH e', immediate='xcluded_indexes = { ',)
+
+    def test_complete_in_select_order_by_bm25_of(self):
+        self.trycompletions('SELECT * FROM system.peers ORDER BY col B', immediate='M25 OF ')
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 ", choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH ", choices=['ann_options', 'bm25_options', 'included_indexes', 'excluded_indexes'])
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH b", immediate='m25_options = { ')
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH bm25_options = { 'operator': 'OR' } ", choices=[';', 'AND'])
 
 
 class FakeUsersSession(object):

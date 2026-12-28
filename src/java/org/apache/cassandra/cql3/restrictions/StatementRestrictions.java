@@ -976,6 +976,14 @@ public class StatementRestrictions
         return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(r -> r instanceof SingleColumnRestriction.AnnRestriction);
     }
 
+    private boolean hasBm25Ordering()
+    {
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+            if (restriction instanceof SingleColumnRestriction.Bm25Restriction)
+                return true;
+        return false;
+    }
+
     public boolean hasIndexBasedOrdering()
     {
         for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
@@ -1286,6 +1294,9 @@ public class StatementRestrictions
                                   SelectOptions selectOptions,
                                   boolean guardFilters)
     {
+        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !hasBm25Ordering())
+            throw new InvalidRequestException("bm25_options requires ORDER BY ... BM25 OF ...");
+
         boolean hasAnnOptions = selectOptions.hasANNOptions();
 
         if (filterRestrictions.isEmpty() && children.isEmpty())
@@ -1309,6 +1320,7 @@ public class StatementRestrictions
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
         return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
+                            .withBM25Options(selectOptions.parseBM25Options())
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 
