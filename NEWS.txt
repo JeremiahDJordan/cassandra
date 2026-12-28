@@ -502,6 +502,25 @@ New features
       format `ja` compresses blocks, while `ga` accepts the option in schema and ignores it). Creating an index with
       the `compression` option requires all cluster nodes to support it (DataStax 5.0 messaging version DS 23,
       excluding 6.0 / DS 30) and a `storage_compatibility_mode` of `UPGRADING` or `NONE`.
+    - To search for phrases on an analyzed `text` or `varchar` column, create its SAI index with
+      `WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}`. Positions are off by default.
+      Creating an index with the `positions` option requires a `storage_compatibility_mode` of `UPGRADING` or `NONE`
+      and support for the option on all cluster nodes, and `'positions': 'true'` also requires that all of them write
+      format `ja`. If the table has SAI indexes in an older format, first rewrite their components with
+      `nodetool upgradesstables -a` and wait for it to finish on every node. Only the node that receives the
+      `CREATE INDEX` checks its own components. On a replica that still has older ones the index build fails, and the
+      replica doesn't serve queries of the index until its components are rewritten and the index is rebuilt with
+      `nodetool rebuild_index`. Drop indexes with the option before downgrading.
+      `WHERE body : '"red shoe"'` matches the analyzed terms in order at their relative token positions.
+      `WHERE body : '"red shoe"~2'` allows up to two extra positions across the phrase. Slop ranges from 0
+      to 65535. A stop word removed by the analyzer still occupies a position. Without double quotes,
+      `WHERE body : 'red shoe'` continues to match the terms in any order. On an index with positions, a value that
+      starts with a double quote is always a phrase, and is refused if it has no closing quote or has other text than
+      a slop after it. Where the index treats `=` as a match (see `equals_behaviour_when_analyzed`), this also applies
+      to `=`, `IN`, `!=` and `NOT IN`. On primary key columns those four never search for a phrase, and `:` is only
+      allowed on partition key columns, so clustering columns cannot perform phrase searches. On analyzed indexes
+      without positions, quotes keep being part of the value to analyze. `ORDER BY body BM25 OF` never searches for a
+      phrase, so `FACET BY` is refused with it if the value starts with a double quote and the index has positions.
     - `-Dcassandra.sai.enable_count_pushdown=true` (default `false`) lets `SELECT COUNT(*)` with a restriction on a single
       SAI index of format `ja` take the count from the index, without reading rows. The restriction is an equality on a
       `text`, `ascii`, `blob` or numeric column, or a range of a numeric one, and not of a collection, `varint`,

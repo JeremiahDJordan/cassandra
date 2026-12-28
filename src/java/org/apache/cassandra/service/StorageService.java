@@ -154,6 +154,7 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.IndexStatusManager;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.SSTableLoader;
@@ -231,6 +232,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -1306,6 +1308,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // Seed the host ID-to-endpoint map with our own ID.
             getTokenMetadata().updateHostId(localHostId, FBUtilities.getBroadcastAddressAndPort());
             appStates.put(ApplicationState.NET_VERSION, valueFactory.networkVersion());
+            StorageCompatibilityMode compatibilityMode = DatabaseDescriptor.getStorageCompatibilityMode();
+            if (!compatibilityMode.isBefore(5) && compatibilityMode != StorageCompatibilityMode.CASSANDRA_5)
+                appStates.put(StorageAttachedIndex.POSITIONS_STATE, valueFactory.saiPositions(StorageAttachedIndex.supportsPositions()));
             appStates.put(ApplicationState.HOST_ID, valueFactory.hostId(localHostId));
             appStates.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(FBUtilities.getBroadcastNativeAddressAndPort()));
             appStates.put(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(FBUtilities.getJustBroadcastNativeAddress()));

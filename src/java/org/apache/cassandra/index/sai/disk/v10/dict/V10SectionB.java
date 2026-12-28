@@ -454,6 +454,7 @@ public final class V10SectionB
                                             int flags,
                                             int entryIdx,
                                             boolean readFrequencies,
+                                            boolean readPositions,
                                             FileHandle postingsFile,
                                             @Nullable QueryEventListener.PostingListEventListener listener,
                                             String filePath) throws IOException
@@ -467,6 +468,8 @@ public final class V10SectionB
 
         if ((flags & FLAG_ALL_SINGLETONS) != 0)
         {
+            if (readPositions)
+                throw new CorruptIndexException("Missing token positions of singleton entry " + entryIdx, filePath);
             if ((flags & FLAG_ROW_ID_DELTA_BITPACKED) != 0)
             {
                 if (secBLen < Integer.BYTES + Byte.BYTES)
@@ -506,6 +509,8 @@ public final class V10SectionB
             int rank = countTagBefore(secB, secBOff, entryIdx, tag);
             if (tag == TAG_SINGLETON_FREQ1)
             {
+                if (readPositions)
+                    throw new CorruptIndexException("Missing token positions of singleton entry " + entryIdx, filePath);
                 if (rank >= singCnt)
                     throw new CorruptIndexException("Singleton rank out of bounds: " + rank, filePath);
                 return V10PostingList.singleton(readSlot(secB, singBase + rank * singW, singW), listener);
@@ -518,7 +523,7 @@ public final class V10SectionB
                 int poolBase = (int) poolBaseL;
                 if (slot < 0 || slot >= secBEnd - poolBase)
                     throw new CorruptIndexException("Invalid Section B inline list slot " + slot, filePath);
-                return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs, readFrequencies, listener, filePath);
+                return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs, readFrequencies, readPositions, listener, filePath);
             }
             if (tag == TAG_EXTERNAL_LIST)
             {
@@ -548,14 +553,18 @@ public final class V10SectionB
         int tag = readTag(secB, secBOff, entryIdx);
         int slot = readSlot(secB, slotsBase + entryIdx * width, width);
         if (tag == TAG_SINGLETON_FREQ1)
+        {
+            if (readPositions)
+                throw new CorruptIndexException("Missing token positions of singleton entry " + entryIdx, filePath);
             return V10PostingList.singleton(slot, listener);
+        }
 
         if (tag == TAG_INLINE_LIST)
         {
             int poolBase = extTableBase + extCount * EXT_ENTRY_BYTES;
             if (slot < 0 || slot >= secBEnd - poolBase)
                 throw new CorruptIndexException("Invalid Section B inline list slot " + slot, filePath);
-            return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs, readFrequencies, listener, filePath);
+            return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs, readFrequencies, readPositions, listener, filePath);
         }
 
         if (tag == TAG_EXTERNAL_LIST)

@@ -288,6 +288,120 @@ public class V10PostingsTest
     }
 
     @Test
+    public void testPositionDeltasAndBlockJumps() throws IOException
+    {
+        int[][] inline = { { 4 }, { 5, 200, 4000 }, { 10 } };
+        try (DataOutputBuffer buf = new DataOutputBuffer(256))
+        {
+            for (int count : new int[]{ 1, 3 })
+            {
+                assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 1, 3, 5 }, new int[]{ 1, 3, 1 },
+                                                                 count, true, V10PostingsWriter.MAX_INLINE_BYTES, inline)).isTrue();
+                ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
+                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, true, null, "inline"))
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        assertThat(list.nextPosting()).isEqualTo(i * 2 + 1);
+                        assertThat(list.positions()).containsExactly(inline[i]);
+                    }
+                }
+            }
+
+            // a single row read for its frequency only
+            for (int[] occurrences : inline)
+            {
+                assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ occurrences.length }, 1, true,
+                                                                 V10PostingsWriter.MAX_INLINE_BYTES, new int[][]{ occurrences })).isTrue();
+                ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
+                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, false, null, "inline"))
+                {
+                    assertThat(list.nextPosting()).isEqualTo(7);
+                    assertThat(list.frequency()).isEqualTo(occurrences.length);
+                    assertThat(list.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+            }
+
+            // two deltas whose sum isn't a valid position
+            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ 2 }, 1, true, V10PostingsWriter.MAX_INLINE_BYTES,
+                                                             new int[][]{ { Integer.MAX_VALUE, -2 } })).isTrue();
+            ByteBuffer overflow = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
+            assertThatThrownBy(() -> V10PostingList.decodeInlineList(overflow, 0, overflow.limit(), true, true, true, null, "inline"))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+
+        IndexContext ctx = SAITester.createIndexContext("pos_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        int[][] positions = new int[2401][];
+        long start, footer;
+        try (V10PostingsWriter writer = new V10PostingsWriter(components, true, true))
+        {
+            writer.startList();
+            for (int i = 0; i < positions.length; i++)
+            {
+                positions[i] = i < 128 || i % 3 == 0 ? new int[]{ i } : new int[]{ i, i + 2, i + 8000 };
+                writer.addRow(i * 2, positions[i].length, positions[i]);
+            }
+            writer.finishList();
+            start = writer.lastBlocksStart();
+            footer = writer.lastFooterOffset();
+            writer.complete();
+        }
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        for (boolean mmap : new boolean[]{ false, true })
+        {
+            try (FileHandle handle = openChecked(file, mmap, 4096, null);
+                 PostingList list = V10PostingList.openExternal(handle, start, footer, positions.length, true, true, null))
+            {
+                for (int i : new int[]{ 0, 120, 127, 128, 134, 250, 1271, 2300, 2400 })
+                {
+                    assertThat(list.advance(i * 2)).isEqualTo(i * 2);
+                    assertThat(list.frequency()).isEqualTo(positions[i].length);
+                    assertThat(list.positions()).containsExactly(positions[i]);
+                }
+                assertThat(list.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+            }
+        }
+    }
+
+    @Test
+    public void testPositionPagesAreCheckedOnlyWhenRead() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("pos_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        int[] positions = new int[3 * V10PageChecksums.PAGE_SIZE];
+        for (int i = 0; i < positions.length; i++)
+            positions[i] = i + 1;
+        long start, footer;
+        try (V10PostingsWriter writer = new V10PostingsWriter(components, true, true))
+        {
+            writer.startList();
+            writer.addRow(7, positions.length, positions);
+            writer.finishList();
+            start = writer.lastBlocksStart();
+            footer = writer.lastFooterOffset();
+            writer.complete();
+        }
+
+        // Only position deltas occupy the second page of this single-row list.
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+        bytes[V10PageChecksums.PAGE_SIZE + 1] ^= 1;
+        Path damaged = tempFolder.newFile("positions.db").toPath();
+        java.nio.file.Files.write(damaged, bytes);
+        try (FileHandle handle = openChecked(new File(damaged), false, 4096, null);
+             PostingList list = V10PostingList.openExternal(handle, start, footer, 1, true, true, null))
+        {
+            assertThat(list.nextPosting()).isEqualTo(7);
+            assertThat(list.frequency()).isEqualTo(positions.length);
+            assertThatThrownBy(list::positions).isInstanceOf(CorruptSSTableException.class)
+                                               .hasRootCauseInstanceOf(CorruptIndexException.class);
+        }
+    }
+
+    @Test
     public void testInlinePageCheckMultiSegmentCorruptionRetryAndIoErrors() throws IOException
     {
         IndexContext ctx = SAITester.createIndexContext("crc_idx", UTF8Type.instance);

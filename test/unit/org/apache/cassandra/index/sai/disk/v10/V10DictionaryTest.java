@@ -240,6 +240,41 @@ public class V10DictionaryTest
     }
 
     @Test
+    public void testMissingPositionsAreCorruption() throws IOException
+    {
+        // only singletons, and singletons between lists
+        for (int rowsOfOddTerms : new int[]{ 1, 4 })
+        {
+            IndexContext ctx = SAITester.createIndexContext("str_idx", UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+            SegmentMetadata.ComponentMetadataMap metas;
+            int terms = 8;
+            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, true, 0, null, Integer.MAX_VALUE, terms))
+            {
+                for (int i = 0; i < terms; i++)
+                {
+                    int[] rows = new int[i % 2 == 0 ? 1 : rowsOfOddTerms];
+                    int[] freqs = new int[rows.length];
+                    Arrays.fill(freqs, 1);
+                    for (int j = 0; j < rows.length; j++)
+                        rows[j] = i * 10 + j;
+                    writer.addRaw(new byte[]{ (byte) ('a' + i) }, 0, 1, rows, freqs, rows.length);
+                }
+                metas = writer.complete();
+            }
+
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+            {
+                for (int i = 0; i < terms; i++)
+                {
+                    byte[] term = { (byte) ('a' + i) };
+                    assertThatThrownBy(() -> reader.exactMatch(term, 0, 1, true, true, null)).isInstanceOf(CorruptIndexException.class);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testUpperTriePageAlignedDenseForksAndLongChains() throws IOException
     {
         IndexContext ctx = SAITester.createIndexContext("trie_idx", UTF8Type.instance);

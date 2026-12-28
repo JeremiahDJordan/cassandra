@@ -48,6 +48,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
@@ -206,6 +207,21 @@ public class Expression
     // The terms of an analyzed CONTAINS, CONTAINS KEY, NOT CONTAINS or NOT CONTAINS KEY value of several terms, of
     // which the lower bound is one: an element or key holds the value if it holds all of them (see #addAllTerms)
     private List<ByteBuffer> allTerms;
+    private PhraseQuery phrase;
+
+    public PhraseQuery phrase()
+    {
+        return phrase;
+    }
+
+    static Expression phrase(IndexContext context, PhraseQuery query)
+    {
+        if (query.terms().isEmpty())
+            return withoutTerms(context, Operator.ANALYZER_MATCHES);
+        Expression result = new Expression(context).add(Operator.ANALYZER_MATCHES, query.terms().get(0));
+        result.phrase = query;
+        return result;
+    }
 
     // Whether the query analyzer makes no terms of the value of this expression (see #withoutTerms)
     private boolean withoutTerms;
@@ -457,6 +473,9 @@ public class Expression
         Value value = validator.isVector()
                       ? new Value(columnValue, validator)
                       : new Value(columnValue, columnValue, null);
+
+        if (phrase != null)
+            return phrase.matches(columnValue);
 
         if (operation == Op.BOUNDED_ANN)
         {
@@ -861,7 +880,7 @@ public class Expression
 
     public String toString(boolean redact)
     {
-        return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s}",
+        return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s%s}",
                              context.getColumnName(),
                              patternOperator == null ? operation : operation + " " + patternOperator,
                              lower == null ? "null" : validator.getString(lower.value.raw, redact ? Redaction.REDACT : Redaction.NONE),
@@ -869,7 +888,8 @@ public class Expression
                              upper == null ? "null" : validator.getString(upper.value.raw, redact ? Redaction.REDACT : Redaction.NONE),
                              upper != null && upper.inclusive,
                              Iterators.toString(Iterators.transform(exclusions.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))),
-                             allTerms == null ? "" : ", all terms: " + Iterators.toString(Iterators.transform(allTerms.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))));
+                             allTerms == null ? "" : ", all terms: " + Iterators.toString(Iterators.transform(allTerms.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))),
+                             phrase == null ? "" : ", phrase: " + Iterators.toString(Iterators.transform(phrase.queriedTokens().iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))) + '~' + phrase.slop());
     }
 
     public String getIndexName()
@@ -886,6 +906,7 @@ public class Expression
                                     .append(lower).append(upper)
                                     .append(exclusions)
                                     .append(allTerms)
+                                    .append(phrase)
                                     .append(withoutTerms)
                                     .append(unindexed).build();
     }
@@ -908,6 +929,7 @@ public class Expression
                 && Objects.equals(upper, o.upper)
                 && exclusions.equals(o.exclusions)
                 && Objects.equals(allTerms, o.allTerms)
+                && Objects.equals(phrase, o.phrase)
                 && withoutTerms == o.withoutTerms
                 && Objects.equals(unindexed, o.unindexed);
     }

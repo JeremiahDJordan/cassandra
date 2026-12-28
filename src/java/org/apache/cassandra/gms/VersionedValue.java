@@ -327,6 +327,11 @@ public class VersionedValue implements Comparable<VersionedValue>
             return new VersionedValue(version);
         }
 
+        public VersionedValue saiPositions(boolean enabled)
+        {
+            return new VersionedValue(enabled ? "ja" : "disabled");
+        }
+
         public VersionedValue compatibilityModes(String modes)
         {
             return new VersionedValue(modes);

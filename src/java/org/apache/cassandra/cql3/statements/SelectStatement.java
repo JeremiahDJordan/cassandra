@@ -63,6 +63,7 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.EncodedRows;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -140,6 +141,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.plan.FacetIndexCount;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -212,6 +214,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String FACET_BY_NONDETERMINISTIC_FUNCTION_ERROR = "FACET BY is not supported with the function %s in the WHERE clause or a BM25 search, " +
                                                                           "as the reads of the rows and of the facets can get different values from it. " +
                                                                           "Bind its value instead.";
+
+    public static final String FACET_BY_BM25_PHRASE_ERROR = "FACET BY is not supported with a BM25 search of a value that starts with a double quote on an " +
+                                                            "index with positions, as its facets would only count the rows with the phrase.";
 
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
@@ -874,6 +879,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         return getQuery(options, state, columnFilter, nowInSec, userLimit, perPartitionLimit, userOffset, aggregationSpec, null);
     }
 
+    private boolean isPhrase(RowFilter.Expression expression, IndexRegistry indexRegistry)
+    {
+        return indexRegistry.getAnalyzerFor(expression.column(), Operator.ANALYZER_MATCHES, expression.getIndexValue(), restrictions.indexHints())
+                            .orElse(null) instanceof PhraseQuery;
+    }
+
     /**
      * @param facetCounts the bound facets of a request with FACET BY, see {@code executeInternal}
      */
@@ -893,7 +904,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         boolean guardFilters = facets == null && facetCounts == null;
         RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions, guardFilters);
         if (facets == null && facetCounts != null)
+        {
             facetCounts.guardFilters(restrictionsFilter, state);
+            for (RowFilter.Expression expression : restrictionsFilter.expressions())
+                checkFalse(expression.operator() == Operator.BM25 && isPhrase(expression, indexRegistry), FACET_BY_BM25_PHRASE_ERROR);
+        }
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictionsFilter, table, state);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 

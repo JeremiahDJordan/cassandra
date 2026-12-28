@@ -427,6 +427,8 @@ public class IndexDescriptor
     private IndexComponents.ForWrite newComponentsForWrite(@Nullable IndexContext context, IndexComponentsImpl currentComponents)
     {
         Version version = versionForNewComponents();
+        if (context != null && context.hasPositions() && !version.onOrAfter(Version.JA))
+            throw new IllegalStateException("SAI positions require format JA for index " + context.getIndexName());
         var currentBuildId = currentComponents == null ? null : currentComponents.buildId;
         return new IndexComponentsImpl(context, ComponentsBuildId.forNewBuild(descriptor.ksname, version, currentBuildId, candidateId -> {
             // This checks that there is no existing files on disk we would overwrite by using `candidateId` for our

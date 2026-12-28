@@ -82,6 +82,7 @@ import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -93,7 +94,11 @@ import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
 import org.apache.cassandra.index.IndexRegistry;
@@ -105,6 +110,7 @@ import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -156,6 +162,8 @@ import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K
 public class StorageAttachedIndex implements Index
 {
     public static final String NAME = "sai";
+    // JA and earlier builds can announce the same messaging version. They ignore this padding state.
+    public static final ApplicationState POSITIONS_STATE = ApplicationState.X9;
     public static final String QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE =
     "%s of column %s is too large to be sent to the replicas: %d bytes, the maximum is %d bytes.";
     public static final String MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE =
@@ -187,6 +195,14 @@ public class StorageAttachedIndex implements Index
     "messaging version without it, because nodes %s do not support it";
     public static final String COMPRESSION_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
     "Cannot create a storage-attached index with the compression option while storage_compatibility_mode is %s; " +
+    "set storage_compatibility_mode to UPGRADING or NONE";
+    public static final String POSITIONS_OPTION_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index with the positions option on column %s because nodes %s do not support it";
+    public static final String POSITIONS_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index with positions on column %s because nodes %s do not support them or do not " +
+    "write format ja";
+    public static final String POSITIONS_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
+    "Cannot create a storage-attached index with the positions option while storage_compatibility_mode is %s; " +
     "set storage_compatibility_mode to UPGRADING or NONE";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
@@ -422,6 +438,7 @@ public class StorageAttachedIndex implements Index
                                                                      IndexWriterConfig.SOURCE_MODEL,
                                                                      IndexWriterConfig.OPTIMIZE_FOR,
                                                                      IndexWriterConfig.COMPRESSION,
+                                                                     IndexWriterConfig.POSITIONS,
                                                                      LuceneAnalyzer.INDEX_ANALYZER,
                                                                      LuceneAnalyzer.QUERY_ANALYZER,
                                                                      AnalyzerEqOperatorSupport.OPTION);
@@ -513,10 +530,16 @@ public class StorageAttachedIndex implements Index
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
     }
 
+    /** Whether this node can write token positions. A custom selector decides the format when the index is created. */
+    public static boolean supportsPositions()
+    {
+        return Version.canSelect(Version.JA);
+    }
+
     /**
-     * Rejects the creation of an index on blob values (CASSANDRA-20012) or with the {@code compression} option while
+     * Rejects an index on blob values (CASSANDRA-20012) or with the compression or positions option while
      * some node of the cluster may not be able to build it (see {@link DataStaxFeatureSupport}), or when creating an
-     * index with {@code compression} in a compatibility mode that still allows rolling back to an earlier release.
+     * index with compression or positions in a compatibility mode that still allows rolling back to an earlier release.
      * Frozen ({@code FULL}) indexes of blobs are not affected by the blob check. Only checked when the index is
      * created, so an existing index does not block other schema changes.
      */
@@ -528,8 +551,28 @@ public class StorageAttachedIndex implements Index
 
         boolean hasBlobTerms = indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right));
         boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
-        if (!hasBlobTerms && !hasCompression)
+        boolean hasPositionsOption = index.options.containsKey(IndexWriterConfig.POSITIONS);
+        if (!hasBlobTerms && !hasCompression && !hasPositionsOption)
             return;
+
+        boolean positions = Boolean.parseBoolean(index.options.get(IndexWriterConfig.POSITIONS));
+        if (hasPositionsOption)
+        {
+            StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+            if (mode.isBefore(5) || mode == StorageCompatibilityMode.CASSANDRA_5)
+                throw new InvalidRequestException(String.format(POSITIONS_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE, mode));
+        }
+
+        if (positions)
+        {
+            if (!Version.current(table.keyspace).onOrAfter(Version.JA))
+                throw new InvalidRequestException("SAI positions require format JA");
+            ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(table.id);
+            StorageAttachedIndexGroup group = cfs == null ? null : StorageAttachedIndexGroup.getIndexGroup(cfs);
+            Version minVersion = group == null ? null : group.getMinVersion();
+            if (minVersion != null && !minVersion.onOrAfter(Version.JA))
+                throw new InvalidRequestException("Rewrite existing SAI indexes in format JA before enabling positions");
+        }
 
         if (hasCompression)
         {
@@ -553,6 +596,23 @@ public class StorageAttachedIndex implements Index
         }
         Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
                                                               peers);
+        if (hasPositionsOption)
+        {
+            Set<InetAddressAndPort> unsupported = new HashSet<>();
+            for (InetAddressAndPort node : nodes)
+            {
+                if (node.equals(FBUtilities.getBroadcastAddressAndPort()))
+                    continue;
+                EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(node);
+                VersionedValue support = state == null ? null : state.getApplicationState(POSITIONS_STATE);
+                if (support == null || (positions && !"ja".equals(support.value)))
+                    unsupported.add(node);
+            }
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(positions ? POSITIONS_UNSUPPORTED_BY_NODES_MESSAGE : POSITIONS_OPTION_UNSUPPORTED_BY_NODES_MESSAGE,
+                                                                target.left.name, unsupported));
+        }
+
         if (hasBlobTerms)
         {
             Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax22OrLater);
@@ -668,6 +728,9 @@ public class StorageAttachedIndex implements Index
         }
 
         AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+
+        if (Boolean.parseBoolean(options.get(IndexWriterConfig.POSITIONS)) && (!isAnalyzed || target.left.type != UTF8Type.instance))
+            throw new InvalidRequestException("SAI positions require an analyzed text or varchar column");
 
         // Blob values can't be analyzed, alone or in map entries. Unlike the other non-string types, whose
         // index_analyzer is ignored with a warning, reject any analyzer option, query_analyzer included: blob indexes
@@ -1686,6 +1749,14 @@ public class StorageAttachedIndex implements Index
     public boolean isAnalyzed()
     {
         return indexContext.isAnalyzed();
+    }
+
+    @Override
+    public Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        if (operator == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, queriedValue))
+            return Optional.of(new PhraseQuery(indexContext, queriedValue));
+        return getAnalyzer(queriedValue);
     }
 
     @Override

@@ -49,7 +49,8 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
      */
     static final Comparator<PrimaryKey> KEY_COMPARATOR = PrimaryKey.STATIC_BEFORE_ROWS;
 
-    private final ConcurrentSkipListMap<PrimaryKey, Integer> keys = new ConcurrentSkipListMap<>(KEY_COMPARATOR);
+    // A position array replaces the frequency on positional indexes. Its length is the frequency.
+    private final ConcurrentSkipListMap<PrimaryKey, Object> keys = new ConcurrentSkipListMap<>(KEY_COMPARATOR);
 
     /**
      * Adds the specified {@link PrimaryKey} incrementing its frequency.
@@ -59,7 +60,13 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
      */
     public long addAndIncrementFrequency(PrimaryKey key)
     {
-        return keys.compute(key, (k, v) -> v == null ? 1 : v + 1) == 1 ? MAP_ENTRY_OVERHEAD : 0;
+        return (Integer) keys.compute(key, (k, v) -> v == null ? 1 : (Integer) v + 1) == 1 ? MAP_ENTRY_OVERHEAD : 0;
+    }
+
+    public long putPositions(PrimaryKey key, int[] positions)
+    {
+        int[] old = (int[]) keys.put(key, positions);
+        return ObjectSizes.sizeOfArray(positions) + (old == null ? MAP_ENTRY_OVERHEAD : -ObjectSizes.sizeOfArray(old));
     }
 
     /**
@@ -81,7 +88,10 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
      */
     public long remove(PrimaryKey key)
     {
-        return keys.remove(key) != null ? -MAP_ENTRY_OVERHEAD : 0;
+        Object old = keys.remove(key);
+        if (old instanceof int[])
+            return -MAP_ENTRY_OVERHEAD - ObjectSizes.sizeOfArray((int[]) old);
+        return old != null ? -MAP_ENTRY_OVERHEAD : 0;
     }
 
     /**
@@ -96,7 +106,7 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
         // Compare and set, rather than computeIfPresent, so as not to allocate a capturing lambda per removed term
         while (true)
         {
-            Integer frequency = keys.get(key);
+            Integer frequency = (Integer) keys.get(key);
             if (frequency == null)
                 return 0;
             if (frequency > 1)
@@ -118,13 +128,13 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
 
     public @Nullable PrimaryKey first()
     {
-        Map.Entry<PrimaryKey, Integer> entry = keys.firstEntry();
+        Map.Entry<PrimaryKey, Object> entry = keys.firstEntry();
         return entry == null ? null : entry.getKey();
     }
 
     public @Nullable PrimaryKey last()
     {
-        Map.Entry<PrimaryKey, Integer> entry = keys.lastEntry();
+        Map.Entry<PrimaryKey, Object> entry = keys.lastEntry();
         return entry == null ? null : entry.getKey();
     }
 
@@ -147,6 +157,8 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
     public Iterator<MemoryIndex.PkWithFrequency> iterator()
     {
         return Iterators.transform(keys.entrySet().iterator(),
-                                   entry -> new MemoryIndex.PkWithFrequency(entry.getKey(), entry.getValue()));
+                                   entry -> entry.getValue() instanceof int[]
+                                            ? new MemoryIndex.PkWithFrequency(entry.getKey(), (int[]) entry.getValue())
+                                            : new MemoryIndex.PkWithFrequency(entry.getKey(), (Integer) entry.getValue()));
     }
 }

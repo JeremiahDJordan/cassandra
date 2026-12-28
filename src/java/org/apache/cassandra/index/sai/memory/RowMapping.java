@@ -98,10 +98,17 @@ public class RowMapping
     public static class RowIdWithFrequency {
         public final int rowId;
         public final int frequency;
+        public final int[] positions;
 
         public RowIdWithFrequency(int rowId, int frequency) {
+            this(rowId, frequency, null);
+        }
+
+        RowIdWithFrequency(int rowId, int frequency, int[] positions)
+        {
             this.rowId = rowId;
             this.frequency = frequency;
+            this.positions = positions;
         }
     }
 
@@ -137,7 +144,7 @@ public class RowMapping
                         if (segmentRowId != null)
                         {
                             postings = postings == null ? new ArrayList<>() : postings;
-                            postings.add(new RowIdWithFrequency(segmentRowId, pkWithFreq.frequency));
+                            postings.add(new RowIdWithFrequency(segmentRowId, pkWithFreq.frequency, pkWithFreq.positions));
                         }
                     }
                     if (postings != null && !postings.isEmpty())

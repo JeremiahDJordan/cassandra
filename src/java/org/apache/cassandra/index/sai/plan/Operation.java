@@ -39,6 +39,7 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -93,6 +94,15 @@ public class Operation
                 || (e.operator() == Operator.NEQ && e.analyzer() != null))
             {
                 perColumn.add(Expression.unindexed(indexContext, e));
+                continue;
+            }
+
+            if (e.operator() == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
+            {
+                PhraseQuery phrase = e.analyzer() instanceof PhraseQuery
+                                     ? (PhraseQuery) e.analyzer() : new PhraseQuery(indexContext, e.getIndexValue());
+                perColumn.add(Expression.phrase(indexContext, phrase));
+                columnIsMultiExpression.put(e.column(), true);
                 continue;
             }
 

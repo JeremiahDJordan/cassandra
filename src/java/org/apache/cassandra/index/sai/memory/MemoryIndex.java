@@ -30,6 +30,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -96,6 +97,11 @@ public abstract class MemoryIndex
 
     public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange);
 
+    public KeyRangeIterator search(@Nullable QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        return search(expression, keyRange);
+    }
+
     public abstract long estimateMatchingRowsCount(Expression expression);
 
     public abstract ByteBuffer getMinTerm();
@@ -117,11 +123,20 @@ public abstract class MemoryIndex
     {
         public final PrimaryKey pk;
         public final int frequency;
+        public final int[] positions;
+
+        public PkWithFrequency(PrimaryKey pk, int[] positions)
+        {
+            this.pk = pk;
+            this.frequency = positions.length;
+            this.positions = positions;
+        }
 
         public PkWithFrequency(PrimaryKey pk, int frequency)
         {
             this.pk = pk;
             this.frequency = frequency;
+            this.positions = null;
         }
     }
 }

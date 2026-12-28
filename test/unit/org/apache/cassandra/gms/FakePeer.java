@@ -18,6 +18,7 @@ package org.apache.cassandra.gms;
 import java.net.UnknownHostException;
 import java.util.UUID;
 
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
@@ -60,6 +61,13 @@ public class FakePeer implements AutoCloseable
             state().markAlive();
         else
             state().markDead();
+        return this;
+    }
+
+    public FakePeer saiPositions(boolean enabled)
+    {
+        state().addApplicationState(StorageAttachedIndex.POSITIONS_STATE,
+                                    StorageService.instance.valueFactory.saiPositions(enabled));
         return this;
     }
 

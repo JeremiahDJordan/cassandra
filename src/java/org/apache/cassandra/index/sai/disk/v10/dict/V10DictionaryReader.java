@@ -234,6 +234,13 @@ public final class V10DictionaryReader implements Closeable
                                   boolean readFrequencies,
                                   @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
+        return exactMatch(term, termOff, termLen, readFrequencies, false, listener);
+    }
+
+    @Nullable
+    public PostingList exactMatch(byte[] term, int termOff, int termLen, boolean readFrequencies, boolean readPositions,
+                                  @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
         boolean checkFilter = !meta.isNumeric && meta.hasFilter();
         long termHash = checkFilter ? V10SegmentFilter.hash64(term, termOff, termLen) : 0L;
 
@@ -257,7 +264,7 @@ public final class V10DictionaryReader implements Closeable
                 bStart = meta.blocksStart + state.loc.relOffset;
             }
 
-            return exactMatchInBlock(cursor, view, bStart, term, termOff, termLen, readFrequencies, listener);
+            return exactMatchInBlock(cursor, view, bStart, term, termOff, termLen, readFrequencies, readPositions, listener);
         }
         finally
         {
@@ -276,6 +283,7 @@ public final class V10DictionaryReader implements Closeable
                                           int termOff,
                                           int termLen,
                                           boolean readFrequencies,
+                                          boolean readPositions,
                                           @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
         V10BlockCodec.readBlock(cursor, bStart, meta.blocksEnd, meta.compression, view);
@@ -288,7 +296,7 @@ public final class V10DictionaryReader implements Closeable
             return null;
 
         PostingList postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                         entryIdx, readFrequencies, postingsFile, listener, termsPath);
+                                                         entryIdx, readFrequencies, readPositions, postingsFile, listener, termsPath);
         // an external posting list reports what it has decoded when it is closed
         if (listener != null && !(postings instanceof V10PostingList))
             listener.postingDecoded(postings.size());
@@ -1338,7 +1346,7 @@ public final class V10DictionaryReader implements Closeable
             currentTerm = ByteComparable.preencoded(encodingVersion, termBytes);
             currentPostings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen,
                                                         view.entryCount, view.flags, entryIdx,
-                                                        false, postingsFile, null, termsPath);
+                                                        false, false, postingsFile, null, termsPath);
         }
 
         private boolean loadNextBlock() throws IOException

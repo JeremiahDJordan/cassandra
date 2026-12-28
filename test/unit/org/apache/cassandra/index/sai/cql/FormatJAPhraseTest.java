@@ -1,0 +1,466 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.cql;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.cache.ChunksInUse;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.gms.FakePeer;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.junit.Assert.assertTrue;
+
+public class FormatJAPhraseTest extends SAITester
+{
+    private static final String CREATE_INDEX = "CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = ";
+    private static final String OPTIONS = "{'index_analyzer': 'standard', 'positions': 'true'}";
+    private static final String SELECT = "SELECT id FROM %s WHERE body : ?";
+    private StorageCompatibilityMode savedMode;
+
+    @Before
+    public void setUp()
+    {
+        savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+    }
+
+    @After
+    public void tearDown()
+    {
+        SAIUtil.resetCurrentVersion();
+        DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        ChunksInUse.assertNone();
+    }
+
+    @Test
+    public void testPhraseAndProximity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (bucket int, id int, body text, PRIMARY KEY (bucket, id))");
+        disableCompaction();
+        createIndex(CREATE_INDEX + "{'index_analyzer': 'standard', 'positions': 'true', 'compression': '{\"class\":\"LZ4Compressor\"}'}");
+
+        Random random = new Random(712391);
+        String[] words = { "red", "shoe", "blue", "sand", "tree" };
+        String[] bodies = new String[640];
+        for (int i = 0; i < bodies.length; i++)
+        {
+            StringBuilder text = new StringBuilder();
+            for (int j = 0; j < 14; j++)
+                text.append(words[random.nextInt(words.length)]).append(' ');
+            if (i < 96)
+                text.append("rare rare rare ");
+            if (i == 150)
+                text.append("unique suffix");
+            bodies[i] = text.toString();
+            execute("INSERT INTO %s (bucket, id, body) VALUES (0, ?, ?)", i, bodies[i]);
+        }
+        assertPhrases(bodies);
+        flush();
+        assertPhrases(bodies);
+
+        for (int i = 0; i < 40; i++)
+        {
+            bodies[i] = i % 2 == 0 ? "red shoe" : "shoe red";
+            execute("UPDATE %s SET body = ? WHERE bucket = 0 AND id = ?", bodies[i], i);
+        }
+        execute("DELETE FROM %s WHERE bucket = 0 AND id >= 41 AND id <= 55");
+        for (int i = 41; i <= 55; i++)
+            bodies[i] = null;
+        execute("DELETE body FROM %s WHERE bucket = 0 AND id = 80");
+        bodies[80] = null;
+        execute("DELETE FROM %s WHERE bucket = 0 AND id = 150");
+        bodies[150] = null;
+        assertPhrases(bodies);
+        flush();
+        assertPhrases(bodies);
+        FormatJAParityTest.compactWithMode(this, savedMode);
+        assertPhrases(bodies);
+    }
+
+    private void assertPhrases(String[] bodies)
+    {
+        for (String phrase : new String[]{ "red shoe", "red red shoe", "rare rare", "unique suffix" })
+        {
+            String[] terms = phrase.split(" ");
+            for (int slop : new int[]{ 0, 1, 2, 5 })
+            {
+                List<Object[]> expected = new ArrayList<>();
+                for (int i = 0; i < bodies.length; i++)
+                {
+                    if (bodies[i] != null && contains(bodies[i].split(" "), terms, 0, 0, slop))
+                        expected.add(row(i));
+                }
+                String query = "\"" + phrase + "\"~" + slop;
+                assertRowsIgnoringOrder(execute(SELECT, query), expected.toArray(new Object[0][]));
+                assertRows(execute("SELECT COUNT(*) FROM %s WHERE body : ?", query), row((long) expected.size()));
+            }
+        }
+    }
+
+    // Enumerate ordered subsequences of the original words, charging one for each skipped word inside the match.
+    private static boolean contains(String[] words, String[] terms, int from, int term, int budget)
+    {
+        if (term == terms.length)
+            return true;
+        for (int i = from; i < words.length; i++)
+        {
+            int cost = term == 0 ? 0 : i - from;
+            if (cost > budget)
+                break;
+            if (words[i].equals(terms[term]) && contains(words, terms, i + 1, term + 1, budget - cost))
+                return true;
+        }
+        return false;
+    }
+
+    @Test
+    public void testSameMemtableUpdatesAndRanking()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text, tag int)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (id, body, tag) VALUES (1, 'red shoe', 1)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (2, 'red leather shoe', 2)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (3, 'RED shoe in a shop', 2)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (4, 'shoe red', 1)");
+        assertRowsIgnoringOrder(execute(SELECT, "\"red shoe\""), row(1), row(3));
+        execute("UPDATE %s SET body = 'shoe red' WHERE id = 1");
+        execute("UPDATE %s SET body = 'red shoe' WHERE id = 4");
+        execute("INSERT INTO %s (id, body, tag) VALUES (5, 'to be or not to be', 3)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (6, 'to be or not', 3)");
+
+        for (int i = 0; i < 2; i++)
+        {
+            if (i == 1)
+                flush();
+            assertRowsIgnoringOrder(execute(SELECT, "red shoe"), row(1), row(2), row(3), row(4));
+            assertRows(execute(SELECT, "\"to be or not to be\""), row(5));
+            assertRows(execute("SELECT id FROM %s WHERE body : '\"red shoe\"' AND tag = 2"), row(3));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body : '\"red shoe\"' OR tag = 1"), row(1), row(3), row(4));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body : '\"red shoe\"' OR body : '\"red leather\"'"), row(2), row(3), row(4));
+            String ordered = "SELECT id FROM %s WHERE body : '\"red shoe\"' ORDER BY body BM25 OF 'red' LIMIT 2";
+            assertRows(execute(ordered), row(4), row(3));
+            assertRows(execute(ordered + FILTER_THEN_SORT), row(4), row(3));
+            assertRows(execute(ordered + SORT_THEN_FILTER), row(4), row(3));
+        }
+    }
+
+    @Test
+    public void testStopWordGaps()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body varchar)");
+        createIndex(CREATE_INDEX + "{'index_analyzer': 'english', 'positions': 'true'}");
+        execute("INSERT INTO %s (id, body) VALUES (1, 'red the shoe')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'red shoe')");
+        execute("INSERT INTO %s (id, body) VALUES (3, 'red leather shoe')");
+        for (int i = 0; i < 2; i++)
+        {
+            if (i == 1)
+                flush();
+            assertRows(execute(SELECT, "\"red shoe\""), row(2));
+            assertRowsIgnoringOrder(execute(SELECT, "\"red the shoe\""), row(1), row(3));
+            assertRowsIgnoringOrder(execute(SELECT, "\"red shoe\"~1"), row(1), row(2), row(3));
+            assertRows(execute(SELECT, "\"the\""));
+        }
+    }
+
+    @Test
+    public void testSeparateQueryAnalyzer()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        execute("INSERT INTO %s (id, body) VALUES (1, 'RED, shoe')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'RED leather shoe')");
+        flush();
+        createIndex(CREATE_INDEX + "{'index_analyzer': 'standard', 'query_analyzer': 'whitespace', 'positions': 'true'}");
+        assertRows(execute(SELECT, "\"red shoe\""), row(1));
+        assertRows(execute(SELECT, "\"RED shoe\""));
+        assertRowsIgnoringOrder(execute(SELECT, "\"red shoe\"~1"), row(1), row(2));
+    }
+
+    @Test
+    public void testExistingOlderComponents()
+    {
+        SAIUtil.setCurrentVersion(Version.GA);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text, tag int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (id, body, tag) VALUES (0, 'red shoe', 1)");
+        flush();
+        SAIUtil.setCurrentVersion(Version.JA);
+        assertInvalidMessage("Rewrite existing SAI indexes", CREATE_INDEX + OPTIONS);
+    }
+
+    @Test
+    public void testInvalidOptionsAndQueries()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text, number int, tags list<text>, vec vector<float, 3>)");
+        assertInvalidMessage("true or false", CREATE_INDEX + "{'positions': 'yes'}");
+        assertInvalidMessage("analyzed text", CREATE_INDEX + "{'positions': 'true'}");
+        for (String column : new String[]{ "number", "tags", "vec" })
+            assertInvalidMessage("analyzed text", CREATE_INDEX.replace("(body)", "(" + column + ")") + OPTIONS);
+
+        SAIUtil.setCurrentVersion(Version.GA);
+        assertInvalidMessage("format JA", CREATE_INDEX + OPTIONS);
+        createIndex(CREATE_INDEX + "{'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (id, body) VALUES (0, 'shoe red')");
+        flush();
+        assertRows(execute(SELECT, "\"red shoe\""), row(0));
+        assertRows(execute(SELECT, "red shoe"), row(0));
+
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        for (String slop : new String[]{ "-1", "65536", "99999999999999", "1.2", "x", "" })
+            assertInvalidMessage("slop", SELECT, "\"red shoe\"~" + slop);
+        assertInvalidMessage("Missing closing quote", SELECT, "\"red shoe");
+        assertInvalidMessage("Unexpected text after the closing quote", SELECT, "\"red shoe\" sale");
+    }
+
+    @Test
+    public void testQuotesOnAnalyzedIndexWithoutPositions() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            for (String options : new String[]{ "{'index_analyzer': 'standard'}",
+                                                "{'index_analyzer': 'standard', 'positions': 'false'}",
+                                                "{'index_analyzer': 'standard', 'equals_behaviour_when_analyzed': 'match'}" })
+            {
+                createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+                createIndex(CREATE_INDEX + options);
+                execute("INSERT INTO %s (id, body) VALUES (1, 'red shoe')");
+                execute("INSERT INTO %s (id, body) VALUES (2, 'shoe red')");
+                execute("INSERT INTO %s (id, body) VALUES (3, 'red leather')");
+                beforeAndAfterFlush(() -> {
+                    for (String value : new String[]{ "\"red shoe\"", "\"red shoe", "\"red\" shoe" })
+                    {
+                        assertRowsIgnoringOrder(execute(SELECT, value), row(1), row(2));
+                        assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body = ?", value), row(1), row(2));
+                        assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body IN (?, 'blue')", value), row(1), row(2));
+                        assertRows(execute("SELECT id FROM %s WHERE body != ? ALLOW FILTERING", value), row(3));
+                    }
+                });
+            }
+
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+            createIndex(CREATE_INDEX + "{'case_sensitive': 'false'}");
+            execute("INSERT INTO %s (id, body) VALUES (1, '\"Bob\"')");
+            execute("INSERT INTO %s (id, body) VALUES (2, '\"BOB\"')");
+            execute("INSERT INTO %s (id, body) VALUES (3, 'Bob')");
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(execute(SELECT, "\"Bob\""), row(1), row(2));
+                assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body = '\"Bob\"'"), row(1), row(2));
+                assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body IN ('\"Bob\"', 'red')"), row(1), row(2));
+                assertRows(execute("SELECT id FROM %s WHERE body != '\"Bob\"' ALLOW FILTERING"), row(3));
+            });
+        }
+    }
+
+    @Test
+    public void testEqualityOnPhrases() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text, tag int)");
+        createIndex(CREATE_INDEX + "{'index_analyzer': 'standard', 'positions': 'true', 'equals_behaviour_when_analyzed': 'match'}");
+        execute("INSERT INTO %s (id, body, tag) VALUES (1, 'red shoe', 1)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (2, 'shoe red', 2)");
+        execute("INSERT INTO %s (id, body, tag) VALUES (3, 'red leather shoe', 3)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT id FROM %s WHERE body = '\"red shoe\"'"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body = '\"red shoe\"~1'"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body = 'red shoe'"), row(1), row(2), row(3));
+
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body IN ('\"red shoe\"', '\"shoe red\"')"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body IN ('\"red shoe\"', 'blue') OR tag = 2 ALLOW FILTERING"), row(1), row(2));
+
+            assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE body != '\"red shoe\"' ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(executeInternal("SELECT id FROM %s WHERE body != '\"red shoe\"' ALLOW FILTERING"), row(2), row(3));
+            assertRows(execute("SELECT id FROM %s WHERE body != '\"red shoe\"~1' ALLOW FILTERING"), row(2));
+            assertEmpty(execute("SELECT id FROM %s WHERE body != 'red shoe' ALLOW FILTERING"));
+            assertRows(execute("SELECT id FROM %s WHERE body NOT IN ('\"red shoe\"', '\"red leather\"') ALLOW FILTERING"), row(2));
+        });
+    }
+
+    @Test
+    public void testPrimaryKeyColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (body text, k int, c text, PRIMARY KEY ((body, k), c))");
+        createIndex(CREATE_INDEX + OPTIONS);
+        createIndex(CREATE_INDEX.replace("(body)", "(c)") + OPTIONS);
+        for (String value : new String[]{ "red shoe", "shoe red", "\"red shoe\"" })
+            execute("INSERT INTO %s (body, k, c) VALUES (?, 0, ?)", value, value);
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT body FROM %s WHERE body : '\"red shoe\"'"), row("red shoe"), row("\"red shoe\""));
+            assertRows(execute("SELECT body FROM %s WHERE body = '\"red shoe\"' AND k = 0"), row("\"red shoe\""));
+            assertRowsIgnoringOrder(execute("SELECT body FROM %s WHERE body = '\"red shoe\"'"),
+                                    row("red shoe"), row("shoe red"), row("\"red shoe\""));
+            assertInvalidMessage("because it is a clustering column", "SELECT body FROM %s WHERE c : '\"red shoe\"'");
+            assertRows(execute("SELECT body FROM %s WHERE c = '\"red shoe\"'"), row("\"red shoe\""));
+        });
+    }
+
+    @Test
+    public void testPostingListsLargerThanInlineLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        // more occurrences in a row than an inline list has bytes
+        execute("INSERT INTO %s (id, body) VALUES (0, ?)", "blue ".repeat(V10PostingsWriter.MAX_INLINE_BYTES + 1) + "sand");
+        // fewer occurrences, whose position deltas take two bytes each
+        int rows = V10PostingsWriter.MAX_INLINE_BYTES / 2 + 1;
+        Object[][] expected = new Object[rows][];
+        for (int i = 0; i < rows; i++)
+        {
+            execute("INSERT INTO %s (id, body) VALUES (?, ?)", i + 1, "filler ".repeat(200) + "red shoe");
+            expected[i] = row(i + 1);
+        }
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(SELECT, "\"blue blue sand\""), row(0));
+            assertEmpty(execute(SELECT, "\"sand blue\""));
+            assertRowsIgnoringOrder(execute(SELECT, "\"red shoe\""), expected);
+            assertRowsIgnoringOrder(execute(SELECT, "\"filler red shoe\""), expected);
+            assertEmpty(execute(SELECT, "\"shoe red\""));
+        });
+    }
+
+    @Test
+    public void testRankingBySingleRowTerms() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        disableCompaction();
+        createIndex(CREATE_INDEX + OPTIONS);
+        execute("INSERT INTO %s (id, body) VALUES (1, 'red shoe blue sand')");
+        flush();
+        execute("INSERT INTO %s (id, body) VALUES (2, 'red red red sand')");
+        flush();
+        execute("INSERT INTO %s (id, body) VALUES (3, 'red red shoe sand')");
+        flush();
+        assertRows(execute("SELECT id FROM %s ORDER BY body BM25 OF 'red' LIMIT 3"), row(2), row(3), row(1));
+    }
+
+    @Test
+    public void testSearchDuringOverwrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        String phrase = "one two three four five six seven eight nine ten eleven twelve";
+        execute("INSERT INTO %s (id, body) VALUES (1, ?)", phrase);
+
+        // both values hold the phrase, at different positions
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            Future<?> writes = executor.submit(() -> {
+                for (int i = 0; i < 10000; i++)
+                    execute("INSERT INTO %s (id, body) VALUES (1, ?)", i % 2 == 0 ? "zero " + phrase : phrase);
+            });
+            while (!writes.isDone())
+                assertRows(execute(SELECT, '"' + phrase + '"'), row(1));
+            writes.get();
+        }
+        finally
+        {
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(1, TimeUnit.MINUTES));
+        }
+    }
+
+    /**
+     * BM25 searches the terms of a quoted value, and the facets of its rows would search the phrase.
+     */
+    @Test
+    public void testFacetsOfBM25() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        createIndex(CREATE_INDEX + OPTIONS);
+        execute("INSERT INTO %s (id, body) VALUES (1, 'red shoe')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'shoe red')");
+
+        String query = "SELECT id FROM %s ORDER BY body BM25 OF '\"red shoe\"' LIMIT 5";
+        assertRowCount(execute(query), 2);
+        assertInvalidMessage(SelectStatement.FACET_BY_BM25_PHRASE_ERROR, query + " FACET BY id");
+        assertRowCount(execute(query.replace("\"", "") + " FACET BY id"), 2);
+    }
+
+    @Test
+    public void testCompatibilityModesAndPeers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        String withPositions = CREATE_INDEX.replace("INDEX ON", "INDEX body_idx ON") + OPTIONS;
+        String withoutPositions = withPositions.replace("true", "false");
+
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.CASSANDRA_5 })
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            String message = String.format(StorageAttachedIndex.POSITIONS_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE, mode);
+            assertInvalidMessage(message, withPositions);
+            assertInvalidMessage(message, withoutPositions);
+        }
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        createAndDrop(withPositions);
+        createAndDrop(withoutPositions);
+
+        try (FakePeer peer = new FakePeer("127.0.0.2"))
+        {
+            Set<InetAddressAndPort> peers = Collections.singleton(peer.address);
+            String positionsMessage = String.format(StorageAttachedIndex.POSITIONS_UNSUPPORTED_BY_NODES_MESSAGE, "body", peers);
+            String optionMessage = String.format(StorageAttachedIndex.POSITIONS_OPTION_UNSUPPORTED_BY_NODES_MESSAGE, "body", peers);
+
+            // unknown to gossip, then on a release without the option
+            assertInvalidMessage(positionsMessage, withPositions);
+            assertInvalidMessage(optionMessage, withoutPositions);
+            peer.alive(true);
+            assertInvalidMessage(positionsMessage, withPositions);
+            assertInvalidMessage(optionMessage, withoutPositions);
+
+            // a release with the option that writes an older format
+            peer.saiPositions(false);
+            assertInvalidMessage(positionsMessage, withPositions);
+            createAndDrop(withoutPositions);
+
+            peer.saiPositions(true);
+            createAndDrop(withPositions);
+            createAndDrop(withoutPositions);
+        }
+    }
+
+    private void createAndDrop(String createIndex)
+    {
+        createIndex(createIndex);
+        dropIndex("DROP INDEX %s.body_idx");
+    }
+}

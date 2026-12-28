@@ -55,6 +55,10 @@ public final class V10PostingsWriter implements Closeable
     public static final int DIR_FLAG_WIDE_OFFSETS = 1 << 0;
     public static final int DIR_FLAG_HAS_IMPACTS = 1 << 1;
     public static final int DIR_FLAG_HAS_MULTI_LEVEL = 1 << 2;
+    public static final int DIR_FLAG_HAS_POSITIONS = 1 << 3;
+
+    // Also marks inline and single-block lists, which have no directory.
+    static final int FREQ_HAS_POSITIONS = 0x80;
 
     // External frequency modes (immediately after row payload when payloadLen > 0)
     public static final int FREQ_MODE_ALL_ONE = 0;
@@ -80,6 +84,7 @@ public final class V10PostingsWriter implements Closeable
     @Nullable
     private final int[] blockFreqs;
     private int stagedLen = 0;
+    private final int[][] blockPositions;
 
     private final int[] deltaScratch = new int[BP128_SIZE];
     private final int[] lowScratch = new int[BP128_SIZE];
@@ -133,6 +138,12 @@ public final class V10PostingsWriter implements Closeable
 
     public V10PostingsWriter(IndexComponents.ForWrite components, boolean writeFrequencies) throws IOException
     {
+        this(components, writeFrequencies, false);
+    }
+
+    public V10PostingsWriter(IndexComponents.ForWrite components, boolean writeFrequencies, boolean writePositions) throws IOException
+    {
+        this.blockPositions = writePositions ? new int[BP128_SIZE][] : null;
         this.output = components.addOrGet(IndexComponentType.POSTING_LISTS).openOutput(true);
         try
         {
@@ -294,6 +305,17 @@ public final class V10PostingsWriter implements Closeable
 
     public void addRow(int rowId, int freq) throws IOException
     {
+        addRow(rowId, freq, null);
+    }
+
+    public void addRow(int rowId, int freq, @Nullable int[] positions) throws IOException
+    {
+        if (blockPositions != null)
+        {
+            if (!writeFrequencies || positions == null || freq != positions.length)
+                throw new IllegalArgumentException("Expected one position per occurrence");
+            blockPositions[stagedLen] = positions;
+        }
         if (rowId < 0)
             throw new IllegalArgumentException("Negative rowId: " + rowId);
         if (rowId <= prevRowId)
@@ -352,7 +374,8 @@ public final class V10PostingsWriter implements Closeable
 
             int dirFlags = (wideOffsets ? DIR_FLAG_WIDE_OFFSETS : 0)
                            | (writeImpacts ? DIR_FLAG_HAS_IMPACTS : 0)
-                           | (coarseLevels > 0 ? DIR_FLAG_HAS_MULTI_LEVEL : 0);
+                           | (coarseLevels > 0 ? DIR_FLAG_HAS_MULTI_LEVEL : 0)
+                           | (blockPositions != null ? DIR_FLAG_HAS_POSITIONS : 0);
             out.writeByte(dirFlags);
             out.alignInPage(Integer.BYTES);
 
@@ -423,11 +446,16 @@ public final class V10PostingsWriter implements Closeable
      */
     public boolean write(int[] rowIds, @Nullable int[] freqs, int count) throws IOException
     {
+        return write(rowIds, freqs, count, null);
+    }
+
+    public boolean write(int[] rowIds, @Nullable int[] freqs, int count, @Nullable int[][] positions) throws IOException
+    {
         if (count == 0)
             return false;
         startList();
         for (int i = 0; i < count; i++)
-            addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1);
+            addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1, positions == null ? null : positions[i]);
         return finishList();
     }
 
@@ -601,13 +629,18 @@ public final class V10PostingsWriter implements Closeable
 
         if (minFreq == maxFreq)
         {
-            if (minFreq == 1)
+            if (minFreq == 1 && blockPositions == null)
             {
                 blockBuf.writeByte(0);
                 return;
             }
-            freqBuf.writeByte(FREQ_MODE_CONSTANT);
-            VIntCoding.writeUnsignedVInt32(minFreq, freqBuf);
+            if (minFreq == 1)
+                freqBuf.writeByte(FREQ_MODE_ALL_ONE);
+            else
+            {
+                freqBuf.writeByte(FREQ_MODE_CONSTANT);
+                VIntCoding.writeUnsignedVInt32(minFreq, freqBuf);
+            }
         }
         else if (fullBlock)
         {
@@ -632,9 +665,32 @@ public final class V10PostingsWriter implements Closeable
                 VIntCoding.writeUnsignedVInt32(freqs[i], freqBuf);
         }
 
+        // The frequency payload length covers both parts so row-only readers skip both in one seek.
+        if (blockPositions != null)
+        {
+            freqBuf.getData()[0] |= FREQ_HAS_POSITIONS;
+            writePositions(freqBuf, blockPositions, count, Integer.MAX_VALUE);
+            Arrays.fill(blockPositions, 0, count, null);
+        }
         int payloadLen = freqBuf.getLength();
         VIntCoding.writeUnsignedVInt32(payloadLen, blockBuf);
         blockBuf.write(freqBuf.getData(), 0, payloadLen);
+    }
+
+    private static boolean writePositions(DataOutputBuffer out, int[][] positions, int count, int maxBytes) throws IOException
+    {
+        for (int i = 0; i < count; i++)
+        {
+            int previous = 0;
+            for (int position : positions[i])
+            {
+                VIntCoding.writeUnsignedVInt32(position - previous, out);
+                if (out.getLength() > maxBytes)
+                    return false;
+                previous = position;
+            }
+        }
+        return true;
     }
 
     public void complete() throws IOException
@@ -668,6 +724,14 @@ public final class V10PostingsWriter implements Closeable
                                               boolean writeFrequencies,
                                               int maxBytes) throws IOException
     {
+        return tryEncodeInlineList(out, rows, freqs, count, writeFrequencies, maxBytes, null);
+    }
+
+    public static boolean tryEncodeInlineList(DataOutputBuffer out, int[] rows, @Nullable int[] freqs, int count,
+                                              boolean writeFrequencies, int maxBytes, @Nullable int[][] positions) throws IOException
+    {
+        if (positions != null && !writeFrequencies)
+            throw new IllegalArgumentException("Token positions require term frequencies");
         if (count < 1 || count > MAX_INLINE_ROWS)
             return false;
 
@@ -690,7 +754,7 @@ public final class V10PostingsWriter implements Closeable
             }
         }
 
-        int headerCount = writeFrequencies ? ((count << 1) | (allOne ? 0 : 1)) : count;
+        int headerCount = writeFrequencies ? ((count << 1) | (allOne && positions == null ? 0 : 1)) : count;
         VIntCoding.writeUnsignedVInt32(headerCount, out);
         VIntCoding.writeUnsignedVInt32(rows[0], out);
         if (out.getLength() > maxBytes)
@@ -703,6 +767,9 @@ public final class V10PostingsWriter implements Closeable
                 return false;
         }
 
+        int modeOffset = out.getLength();
+        if (positions != null && allOne)
+            out.writeByte(INLINE_FREQ_ALL_ONE);
         if (writeFrequencies && !allOne)
         {
             if (count > 1 && gt1Count > 0 && 1 + gt1Count * 2 < count)
@@ -739,6 +806,11 @@ public final class V10PostingsWriter implements Closeable
                         return false;
                 }
             }
+        }
+        if (positions != null)
+        {
+            out.getData()[modeOffset] |= FREQ_HAS_POSITIONS;
+            return writePositions(out, positions, count, maxBytes);
         }
         return out.getLength() <= maxBytes;
     }

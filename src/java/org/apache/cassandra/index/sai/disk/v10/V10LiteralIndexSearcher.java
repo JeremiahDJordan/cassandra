@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -34,6 +35,7 @@ import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -64,6 +66,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.util.SparseFixedBitSet;
@@ -174,7 +177,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         long startNanos = Clock.Global.nanoTime();
 
         PostingList result;
-        if (exp.getOp().isEquality() || exp.getOp() == Expression.Op.MATCH)
+        if (exp.phrase() != null)
+        {
+            result = phraseMatch(exp.phrase(), context, listener.postingListEventListener());
+        }
+        else if (exp.getOp().isEquality() || exp.getOp() == Expression.Op.MATCH)
         {
             result = exactMatchEncoded(exp.lower.value.encoded, false, listener.postingListEventListener());
         }
@@ -224,6 +231,108 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
 
         listener.onTraversalComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
         return result;
+    }
+
+    private PostingList phraseMatch(PhraseQuery phrase, QueryContext context,
+                                    QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        PostingList[] lists = new PostingList[phrase.terms().size()];
+        try
+        {
+            int smallest = Integer.MAX_VALUE;
+            for (int i = 0; i < lists.length; i++)
+            {
+                context.checkpoint();
+                byte[] term = ByteBufferUtil.getArray(phrase.terms().get(i));
+                lists[i] = reader.exactMatch(term, 0, term.length, true, true, listener);
+                if (lists[i] == null)
+                {
+                    FileUtils.closeQuietly(lists);
+                    return null;
+                }
+                smallest = Math.min(smallest, lists[i].size());
+            }
+            return new PhrasePostingList(phrase, context, lists, smallest);
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, lists);
+            throw t;
+        }
+    }
+
+    /** Intersect row IDs before reading any external position deltas. */
+    private static final class PhrasePostingList implements PostingList
+    {
+        private final PhraseQuery phrase;
+        private final QueryContext context;
+        private final PostingList[] lists;
+        private final int size;
+        private final int[] rows;
+        private final int[][] positions;
+
+        PhrasePostingList(PhraseQuery phrase, QueryContext context, PostingList[] lists, int size)
+        {
+            this.phrase = phrase;
+            this.context = context;
+            this.lists = lists;
+            this.size = size;
+            this.rows = new int[lists.length];
+            Arrays.fill(rows, -1);
+            this.positions = new int[lists.length][];
+        }
+
+        @Override
+        public int nextPosting() throws IOException
+        {
+            return findMatch(lists[0].nextPosting());
+        }
+
+        @Override
+        public int advance(int targetRowID) throws IOException
+        {
+            return findMatch(lists[0].advance(targetRowID));
+        }
+
+        private int findMatch(int row) throws IOException
+        {
+            outer:
+            while (row != END_OF_STREAM)
+            {
+                context.checkpoint();
+                for (int i = 1; i < lists.length; i++)
+                {
+                    if (rows[i] < row)
+                        rows[i] = lists[i].advance(row);
+                    if (rows[i] == END_OF_STREAM)
+                        return END_OF_STREAM;
+                    if (rows[i] > row)
+                    {
+                        row = lists[0].advance(rows[i]);
+                        continue outer;
+                    }
+                }
+
+                for (int i = 0; i < lists.length; i++)
+                    positions[i] = lists[i].positions();
+                if (phrase.matches(positions))
+                    return row;
+                row = lists[0].nextPosting();
+            }
+            return END_OF_STREAM;
+        }
+
+        @Override
+        public int size()
+        {
+            return size;
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            Throwables.maybeFail(Throwables.close(null, lists), IOException.class);
+        }
     }
 
     private PostingList exactMatchEncoded(ByteBuffer encoded,

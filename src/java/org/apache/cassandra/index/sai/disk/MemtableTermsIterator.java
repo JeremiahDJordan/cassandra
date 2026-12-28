@@ -86,6 +86,13 @@ public class MemtableTermsIterator implements TermsIterator
         return new PostingList()
         {
             int frequency;
+            int[] positions;
+
+            @Override
+            public int[] positions()
+            {
+                return positions;
+            }
 
             @Override
             public int nextPosting()
@@ -97,6 +104,7 @@ public class MemtableTermsIterator implements TermsIterator
 
                 var rowIdWithFrequency = it.next();
                 frequency = rowIdWithFrequency.frequency;
+                positions = rowIdWithFrequency.positions;
                 return rowIdWithFrequency.rowId;
             }
 

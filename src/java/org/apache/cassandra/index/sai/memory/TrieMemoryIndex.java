@@ -50,6 +50,7 @@ import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
@@ -64,8 +65,11 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -273,7 +277,8 @@ public class TrieMemoryIndex extends MemoryIndex
         // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
         // in memtables and sstables.
         value = indexContext.asIndexTerm(value, indexContext.version());
-        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey);
+        Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && transformer == primaryKeysAccumulator ? new HashMap<>() : null;
+        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
         boolean warn = row != null && transformer == primaryKeysAccumulator;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
@@ -292,6 +297,13 @@ public class TrieMemoryIndex extends MemoryIndex
             }
 
             tokenCount++;
+            IntArrayList occurrences = null;
+            if (positions != null)
+            {
+                occurrences = positions.remove(term);
+                if (occurrences == null)
+                    continue;
+            }
 
             // Note that this term is already encoded once by the TypeUtil.encode call above.
             setMinMaxTerm(term.duplicate());
@@ -300,11 +312,17 @@ public class TrieMemoryIndex extends MemoryIndex
 
             try
             {
+                if (occurrences != null)
+                    primaryKeysAccumulator.positions = occurrences.toIntArray();
                 data.putSingleton(encodedTerm, primaryKey, transformer);
             }
             catch (TrieSpaceExhaustedException e)
             {
                 Throwables.throwAsUncheckedException(e);
+            }
+            finally
+            {
+                primaryKeysAccumulator.positions = null;
             }
         }
 
@@ -365,6 +383,12 @@ public class TrieMemoryIndex extends MemoryIndex
     @Override
     public KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
+        return search(null, expression, keyRange);
+    }
+
+    @Override
+    public KeyRangeIterator search(@Nullable QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
         if (logger.isTraceEnabled())
             logger.trace("Searching memtable index on expression '{}'...", expression);
 
@@ -374,7 +398,7 @@ public class TrieMemoryIndex extends MemoryIndex
             case EQ:
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
-                return exactMatch(expression, keyRange);
+                return exactMatch(queryContext, expression, keyRange);
             case RANGE:
             case PREFIX:
                 return rangeMatch(expression, keyRange);
@@ -447,13 +471,43 @@ public class TrieMemoryIndex extends MemoryIndex
 
     public KeyRangeIterator exactMatch(Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
-        final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
-        final PrimaryKeys primaryKeys = data.get(prefix);
-        if (primaryKeys == null)
-            return KeyRangeIterator.empty();
+        return exactMatch(null, expression, keyRange);
+    }
 
-        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), keyFactory);
+    private KeyRangeIterator exactMatch(@Nullable QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        PhraseQuery phrase = expression.phrase();
+        if (phrase != null)
+            return phraseCandidates(queryContext, phrase, keyRange);
+
+        final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
+        SortedSetKeyRangeIterator keys = keysOf(prefix);
         return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+    }
+
+    /**
+     * Returns the keys holding all the terms of the phrase. An update replaces the positions of a row term by term, so
+     * a concurrent search could combine those of two values; the filter on the rows checks the phrase.
+     */
+    private KeyRangeIterator phraseCandidates(@Nullable QueryContext queryContext, PhraseQuery phrase, AbstractBounds<PartitionPosition> keyRange)
+    {
+        KeyRangeIntersectionIterator.Builder builder = KeyRangeIntersectionIterator.builder(phrase.terms().size());
+        if (queryContext != null)
+            builder.withTimeoutChecks(queryContext);
+        for (ByteBuffer term : phrase.terms())
+        {
+            SortedSetKeyRangeIterator keys = keysOf(asByteComparable(term));
+            if (keys == null)
+                return KeyRangeIterator.empty();
+            builder.add(keys);
+        }
+        return new FilteringKeyRangeIterator(builder.build(), keyRange);
+    }
+
+    private @Nullable SortedSetKeyRangeIterator keysOf(ByteComparable term)
+    {
+        PrimaryKeys primaryKeys = data.get(term);
+        return primaryKeys == null ? null : SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), keyFactory);
     }
 
     // Only an index on a static or partition key column of a table with static columns holds static row keys; checked
@@ -470,6 +524,7 @@ public class TrieMemoryIndex extends MemoryIndex
     static class PrimaryKeysAccumulator implements InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey>
     {
         private final LongAdder heapAllocations;
+        private int[] positions;
         // the terms of the new single value seen so far during an update (under the lock of the TrieMemoryIndex)
         private SeenPrimaryKeys seenPrimaryKeys;
 
@@ -488,7 +543,10 @@ public class TrieMemoryIndex extends MemoryIndex
             }
 
             boolean reset = seenPrimaryKeys != null && seenPrimaryKeys.add(existing);
-            heapAllocations.add(reset ? existing.addAndResetFrequency(neww) : existing.addAndIncrementFrequency(neww));
+            if (positions != null)
+                heapAllocations.add(existing.putPositions(neww, positions));
+            else
+                heapAllocations.add(reset ? existing.addAndResetFrequency(neww) : existing.addAndIncrementFrequency(neww));
             return existing;
         }
     }
