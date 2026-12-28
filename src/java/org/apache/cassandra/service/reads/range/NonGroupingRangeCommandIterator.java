@@ -51,22 +51,22 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
 
     protected PartitionIterator sendNextRequests()
     {
-        return sendNextRangeRequests(replicaPlans);
+        return sendNextRangeRequests(replicaPlans, maxConcurrentRequests(ClusterMetadata.current()));
     }
 
     /**
-     * Sends the requests for the next ranges of the given replica plans, as many as the concurrency factor allows, with
-     * one request per range and replica.
+     * Sends the requests for the next ranges of the given replica plans, as many as the concurrency factor and the given
+     * limit allow, with one request per range and replica.
      */
-    PartitionIterator sendNextRangeRequests(Iterator<ReplicaPlan.ForRangeRead> plans)
+    PartitionIterator sendNextRangeRequests(Iterator<ReplicaPlan.ForRangeRead> plans, int maxConcurrentRequests)
     {
-        List<PartitionIterator> concurrentQueries = new ArrayList<>(concurrencyFactor);
-        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(concurrencyFactor);
+        List<PartitionIterator> concurrentQueries = new ArrayList<>(Math.min(concurrencyFactor, maxConcurrentRequests));
+        List<ReadRepair<?, ?>> readRepairs = new ArrayList<>(Math.min(concurrencyFactor, maxConcurrentRequests));
 
         ClusterMetadata cm = ClusterMetadata.current();
         try
         {
-            for (int i = 0; i < concurrencyFactor() && plans.hasNext(); )
+            for (int i = 0; i < concurrencyFactor() && plans.hasNext() && concurrentQueries.size() < maxConcurrentRequests; )
             {
                 ReplicaPlan.ForRangeRead replicaPlan = plans.next();
                 readTracker.onReplicaPlan(replicaPlan);

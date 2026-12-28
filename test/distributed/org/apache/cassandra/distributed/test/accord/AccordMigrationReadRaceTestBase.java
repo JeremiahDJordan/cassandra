@@ -59,6 +59,7 @@ import accord.utils.TinyEnumSet;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config.PaxosVariant;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -98,6 +99,7 @@ import org.apache.cassandra.utils.Throwables.ThrowingRunnable;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.lang.String.format;
 import static org.apache.cassandra.Util.spinAssertEquals;
+import static org.apache.cassandra.concurrent.SharedExecutorPool.SHARED;
 import static org.apache.cassandra.dht.Murmur3Partitioner.LongToken.keyForToken;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getNextEpoch;
@@ -182,6 +184,9 @@ public abstract class AccordMigrationReadRaceTestBase extends AccordTestBase
                                                                                     .set("range_request_timeout", "10s")
                                                                                     .set("write_request_timeout", "10s")
                                                                                     .set("accord.range_migration", "explicit")), 3);
+        // node 3 is kept behind, and each of its reads that is rejected holds a thread until it has caught up. The others need one to get
+        // to a range that is rejected.
+        SHARED_CLUSTER.get(3).runOnInstance(() -> Stage.REQUEST_RESPONSE.unsafeSetExecutor(SHARED.newExecutor(3 * TEST_BOUNDS_CONCURRENCY, "request", "TestRequestResponseStage")));
         partitioner = FBUtilities.newPartitioner(SHARED_CLUSTER.get(1).callsOnInstance(() -> DatabaseDescriptor.getPartitioner().getClass().getSimpleName()).call());
         StorageService.instance.setPartitionerUnsafe(partitioner);
         ServerTestUtils.prepareServerNoRegister();

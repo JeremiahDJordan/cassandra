@@ -56,7 +56,6 @@ import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.IAccordService;
@@ -73,9 +72,12 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
+import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.mayReadRangeThroughAccord;
+import static org.apache.cassandra.service.reads.range.RangeCommands.MAX_CONCURRENT_RANGE_REQUESTS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 @VisibleForTesting
@@ -209,6 +211,15 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     {
         liveReturned += counter.counted();
 
+        // neither the estimate nor the rows returned so far say what a transaction costs, so only increase their number step by step
+        if (mayReadRangeThroughAccord(ClusterMetadata.current(), command, readCoordinator))
+        {
+            concurrencyFactor = Math.min(maxConcurrencyFactor, 2 * concurrencyFactor);
+            return;
+        }
+
+        // the table can have stopped using Accord since maxConcurrencyFactor was set
+        int maxConcurrencyFactor = Math.min(this.maxConcurrencyFactor, MAX_CONCURRENT_RANGE_REQUESTS);
         concurrencyFactor = computeConcurrencyFactor(totalRangeCount, rangesQueried, maxConcurrencyFactor, command.limits().count(), liveReturned);
     }
 
@@ -227,12 +238,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         // Endpoint grouping doesn't split the ranges read through Accord from the others, so it's only used when no
         // range of the table can be read through Accord. A range whose consensus system changed since is read again
         // without grouping, see EndpointGroupingRangeCommandIterator.
-        if (!readCoordinator.isEventuallyConsistent())
-            return false;
-        TableMetadata table = ConsensusRequestRouter.getTableMetadata(ClusterMetadata.current(), command.metadata().id);
-        if (table != null
-            && (table.params.transactionalMode.nonSerialReadsThroughAccord
-                || table.params.transactionalMigrationFrom.nonSerialReadsThroughAccord()))
+        if (!readCoordinator.isEventuallyConsistent() || mayReadRangeThroughAccord(ClusterMetadata.current(), command, readCoordinator))
             return false;
 
         // A single partition is in a single range, so grouping ranges by endpoint has nothing to gain. Moreover,
@@ -245,6 +251,16 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         // Endpoint grouping is currently only supported by SAI
         Index.QueryPlan queryPlan = command.indexQueryPlan();
         return queryPlan != null && queryPlan.supportsMultiRangeReadCommand();
+    }
+
+    /**
+     * Each request through Accord is a transaction, so send at most one per processor at a time. During a migration, a request can
+     * be split into several.
+     */
+    int maxConcurrentRequests(ClusterMetadata cm)
+    {
+        return mayReadRangeThroughAccord(cm, command, readCoordinator) ? Math.min(FBUtilities.getAvailableProcessors(), MAX_CONCURRENT_RANGE_REQUESTS)
+                                                                       : Integer.MAX_VALUE;
     }
 
     @VisibleForTesting

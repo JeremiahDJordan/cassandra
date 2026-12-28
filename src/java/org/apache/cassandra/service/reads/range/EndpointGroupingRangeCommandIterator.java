@@ -20,6 +20,7 @@ package org.apache.cassandra.service.reads.range;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -95,7 +96,11 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
         if (!grouping)
         {
             Tracing.trace("Not grouping range requests by endpoint, as a replica may be on a messaging version without multi-range reads");
-            return sendNextRangeRequests(plans.iterator());
+            // these plans have been taken from replicaPlans, so all of them have to be sent
+            Iterator<ReplicaPlan.ForRangeRead> remaining = plans.iterator();
+            PartitionIterator partitions = sendNextRangeRequests(remaining, Integer.MAX_VALUE);
+            assert !remaining.hasNext() : "Ranges were left out of a range read";
+            return partitions;
         }
 
         counter = command.createUnlimitedCounter(true);
