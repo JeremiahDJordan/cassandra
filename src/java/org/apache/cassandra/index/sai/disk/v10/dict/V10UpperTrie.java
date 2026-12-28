@@ -1,0 +1,1152 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.v10.dict;
+
+import java.io.IOException;
+import java.lang.ref.SoftReference;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.List;
+import javax.annotation.Nullable;
+
+import io.netty.util.concurrent.FastThreadLocal;
+import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.io.tries.IncrementalTrieWriter;
+import org.apache.cassandra.io.tries.SerializationNode;
+import org.apache.cassandra.io.tries.TrieNode;
+import org.apache.cassandra.io.tries.TrieSerializer;
+import org.apache.cassandra.io.tries.Walker;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.ReadPattern;
+import org.apache.cassandra.io.util.Rebufferer;
+import org.apache.cassandra.io.util.SizedInts;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.vint.VIntCoding;
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
+
+/**
+ * Page-aligned shortest-prefix separator upper trie for SAI format JA, delegating serialization
+ * and page-aware layout to Cassandra's {@link IncrementalTrieWriter} and floor lookups to {@link Walker}.
+ * <p>
+ * Literal and non-aux numeric segments store only the leaf block's relative file offset ({@link SizedInts}).
+ * Numeric segments with an auxiliary range pyramid also store the leaf block ordinal as an unsigned VInt
+ * immediately following the relative offset.
+ */
+public final class V10UpperTrie
+{
+    private V10UpperTrie()
+    {
+    }
+
+    public static final class BlockLocation
+    {
+        public int blockIdx;
+        public long relOffset;
+
+        public void set(int blockIdx, long relOffset)
+        {
+            this.blockIdx = blockIdx;
+            this.relOffset = relOffset;
+        }
+    }
+
+    private static final class BlockPayload
+    {
+        final long relOffset;
+        final int blockIdx;
+
+        BlockPayload(long relOffset, int blockIdx)
+        {
+            this.relOffset = relOffset;
+            this.blockIdx = blockIdx;
+        }
+    }
+
+    private static final TrieSerializer<BlockPayload, DataOutputPlus> REL_OFFSET_SERIALIZER = new TrieSerializer<BlockPayload, DataOutputPlus>()
+    {
+        @Override
+        public int sizeofNode(SerializationNode<BlockPayload> node, long nodePosition)
+        {
+            BlockPayload p = node.payload();
+            return TrieNode.typeFor(node, nodePosition).sizeofNode(node)
+                   + (p == null ? 0 : SizedInts.nonZeroSize(p.relOffset));
+        }
+
+        @Override
+        public void write(DataOutputPlus dest, SerializationNode<BlockPayload> node, long nodePosition) throws IOException
+        {
+            TrieNode type = TrieNode.typeFor(node, nodePosition);
+            BlockPayload p = node.payload();
+            if (p != null)
+            {
+                int bits = SizedInts.nonZeroSize(p.relOffset);
+                type.serialize(dest, node, bits, nodePosition);
+                SizedInts.write(dest, p.relOffset, bits);
+            }
+            else
+            {
+                type.serialize(dest, node, 0, nodePosition);
+            }
+        }
+    };
+
+    private static final TrieSerializer<BlockPayload, DataOutputPlus> AUX_PAYLOAD_SERIALIZER = new TrieSerializer<BlockPayload, DataOutputPlus>()
+    {
+        @Override
+        public int sizeofNode(SerializationNode<BlockPayload> node, long nodePosition)
+        {
+            BlockPayload p = node.payload();
+            if (p == null)
+                return TrieNode.typeFor(node, nodePosition).sizeofNode(node);
+            return TrieNode.typeFor(node, nodePosition).sizeofNode(node)
+                   + SizedInts.nonZeroSize(p.relOffset)
+                   + VIntCoding.computeUnsignedVIntSize(p.blockIdx);
+        }
+
+        @Override
+        public void write(DataOutputPlus dest, SerializationNode<BlockPayload> node, long nodePosition) throws IOException
+        {
+            TrieNode type = TrieNode.typeFor(node, nodePosition);
+            BlockPayload p = node.payload();
+            if (p != null)
+            {
+                int bits = SizedInts.nonZeroSize(p.relOffset);
+                type.serialize(dest, node, bits, nodePosition);
+                SizedInts.write(dest, p.relOffset, bits);
+                VIntCoding.writeUnsignedVInt32(p.blockIdx, dest);
+            }
+            else
+            {
+                type.serialize(dest, node, 0, nodePosition);
+            }
+        }
+    };
+
+    /**
+     * Writes the page-aligned shortest-prefix separator trie into {@code out} and returns the root file offset.
+     */
+    public static long write(V10PageChecksums.Writer out,
+                             List<byte[]> separators,
+                             long[] blockStartRelOffsets,
+                             int numBlocks,
+                             boolean includeBlockIdx) throws IOException
+    {
+        TrieSerializer<BlockPayload, DataOutputPlus> serializer = includeBlockIdx ? AUX_PAYLOAD_SERIALIZER : REL_OFFSET_SERIALIZER;
+        try (IncrementalTrieWriter<BlockPayload> writer = IncrementalTrieWriter.open(serializer, out, ByteComparable.Version.OSS50))
+        {
+            for (int i = 0; i < numBlocks; i++)
+                writer.add(ByteComparable.preencoded(ByteComparable.Version.OSS50, separators.get(i)),
+                           new BlockPayload(blockStartRelOffsets[i], i));
+            return writer.complete();
+        }
+    }
+
+    private static final int NODE_TYPE_MASK = 0xF0;
+    private static final int SINGLE_NOPAYLOAD_4_TYPE = 0x10;
+    private static final long FOUR_UNARY_DELTA2_HDRS = 0x1200_1200_1200_1200L;
+
+    /**
+     * Finds the greatest leaf separator {@code <= key[off .. off + len)} and populates {@code out}, without allocations
+     * on the caller's attached {@link V10RebuffererCursor}.
+     * Specializes contiguous 2-byte {@code SingleNoPayload4} unary runs (header {@code 0x12}, backward delta -2)
+     * 4 bytes at a time within the current page and returns immediately at {@code PayloadOnly} leaf nodes.
+     */
+    public static void floor(V10RebuffererCursor cursor,
+                             long trieRoot,
+                             boolean includeBlockIdx,
+                             byte[] key,
+                             int off,
+                             int len,
+                             BlockLocation out) throws IOException
+    {
+        String filePath = cursor.filePath();
+        long pos = trieRoot;
+        long lesserNode = TrieNode.NONE;
+        long prefixNodePos = TrieNode.NONE;
+
+        cursor.ensureLoaded(pos);
+        ByteBuffer buf = cursor.currentBuffer();
+        long bufStart = cursor.currentBufferStart();
+        long bufEnd = cursor.currentBufferEnd();
+        int bufLimit = buf.limit();
+        int p = (int) (pos - bufStart);
+        boolean bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
+
+        int i = off;
+        int end = off + len;
+        while (i < end)
+        {
+            if (bigEndian
+                && i + 4 <= end
+                && p >= 8
+                && (pos & V10PageChecksums.PAGE_MASK) >= 8L
+                && p + 2 <= bufLimit)
+            {
+                long word = buf.getLong(p - 6);
+                long expected = FOUR_UNARY_DELTA2_HDRS
+                                | ((long) (key[i + 3] & 0xFF) << 48)
+                                | ((long) (key[i + 2] & 0xFF) << 32)
+                                | ((long) (key[i + 1] & 0xFF) << 16)
+                                | (key[i] & 0xFFL);
+                if (word == expected)
+                {
+                    pos -= 8L;
+                    p -= 8;
+                    i += 4;
+                    continue;
+                }
+            }
+
+            int header = buf.get(p) & 0xFF;
+            int typeNibble = header & NODE_TYPE_MASK;
+            if (typeNibble == 0)
+            {
+                int flags = header & 0x0F;
+                if (flags != 0)
+                {
+                    readPayloadAt(buf, p + 1, flags, pos, includeBlockIdx, filePath, out);
+                    return;
+                }
+                resolveFloorTarget(cursor, buf, bufStart, bufEnd, lesserNode, prefixNodePos, includeBlockIdx, filePath, out);
+                return;
+            }
+            if (typeNibble == SINGLE_NOPAYLOAD_4_TYPE)
+            {
+                if (p + 1 >= bufLimit)
+                    throw new CorruptIndexException("Truncated upper trie node at " + pos, filePath);
+                int c = buf.get(p + 1) & 0xFF;
+                int b = key[i] & 0xFF;
+                long childPos = pos - (header & 0x0F);
+                if (childPos < 0L || childPos >= pos)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + childPos + " from " + pos, filePath);
+                if (b == c)
+                {
+                    pos = childPos;
+                    if (pos < bufStart || pos >= bufEnd)
+                    {
+                        cursor.ensureLoaded(pos);
+                        buf = cursor.currentBuffer();
+                        bufStart = cursor.currentBufferStart();
+                        bufEnd = cursor.currentBufferEnd();
+                        bufLimit = buf.limit();
+                        bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
+                    }
+                    p = (int) (pos - bufStart);
+                    i++;
+                    continue;
+                }
+                if (b > c)
+                    lesserNode = childPos;
+                resolveFloorTarget(cursor, buf, bufStart, bufEnd, lesserNode, prefixNodePos, includeBlockIdx, filePath, out);
+                return;
+            }
+
+            TrieNode node = TrieNode.at(buf, p);
+            if (node.payloadFlags(buf, p) != 0)
+            {
+                prefixNodePos = pos;
+                lesserNode = TrieNode.NONE;
+            }
+            int b = key[i] & 0xFF;
+            int s = node.search(buf, p, b);
+            long lt = node.lesserTransition(buf, p, pos, s, TrieNode.NONE);
+            if (lt != TrieNode.NONE)
+            {
+                if (lt < 0L || lt >= pos)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + lt + " from " + pos, filePath);
+                lesserNode = lt;
+            }
+            if (s < 0)
+            {
+                resolveFloorTarget(cursor, buf, bufStart, bufEnd, lesserNode, prefixNodePos, includeBlockIdx, filePath, out);
+                return;
+            }
+            long nextPos = node.transition(buf, p, pos, s);
+            if (nextPos < 0L || nextPos >= pos)
+                throw new CorruptIndexException("Invalid upper trie child pointer " + nextPos + " from " + pos, filePath);
+            pos = nextPos;
+            if (pos < bufStart || pos >= bufEnd)
+            {
+                cursor.ensureLoaded(pos);
+                buf = cursor.currentBuffer();
+                bufStart = cursor.currentBufferStart();
+                bufEnd = cursor.currentBufferEnd();
+                bufLimit = buf.limit();
+                bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
+            }
+            p = (int) (pos - bufStart);
+            i++;
+        }
+
+        int header = buf.get(p) & 0xFF;
+        if ((header & NODE_TYPE_MASK) == 0)
+        {
+            int flags = header & 0x0F;
+            if (flags != 0)
+            {
+                readPayloadAt(buf, p + 1, flags, pos, includeBlockIdx, filePath, out);
+                return;
+            }
+        }
+        else
+        {
+            TrieNode node = TrieNode.at(buf, p);
+            int flags = node.payloadFlags(buf, p);
+            if (flags != 0)
+            {
+                readPayloadAt(buf, node.payloadPosition(buf, p), flags, pos, includeBlockIdx, filePath, out);
+                return;
+            }
+        }
+        resolveFloorTarget(cursor, buf, bufStart, bufEnd, lesserNode, prefixNodePos, includeBlockIdx, filePath, out);
+    }
+
+    private static void resolveFloorTarget(V10RebuffererCursor cursor,
+                                           ByteBuffer buf,
+                                           long bufStart,
+                                           long bufEnd,
+                                           long lesserNode,
+                                           long prefixNodePos,
+                                           boolean includeBlockIdx,
+                                           String filePath,
+                                           BlockLocation out) throws IOException
+    {
+        if (lesserNode != TrieNode.NONE)
+        {
+            long pos = lesserNode;
+            while (true)
+            {
+                if (pos < bufStart || pos >= bufEnd)
+                {
+                    cursor.ensureLoaded(pos);
+                    buf = cursor.currentBuffer();
+                    bufStart = cursor.currentBufferStart();
+                    bufEnd = cursor.currentBufferEnd();
+                }
+                int p = (int) (pos - bufStart);
+                int header = buf.get(p) & 0xFF;
+                if ((header & NODE_TYPE_MASK) == 0)
+                {
+                    readPayloadAt(buf, p + 1, header & 0x0F, pos, includeBlockIdx, filePath, out);
+                    return;
+                }
+                TrieNode node = TrieNode.at(buf, p);
+                long last = node.lastTransition(buf, p, pos);
+                if (last == TrieNode.NONE)
+                {
+                    readPayloadAt(buf, node.payloadPosition(buf, p), node.payloadFlags(buf, p), pos, includeBlockIdx, filePath, out);
+                    return;
+                }
+                if (last < 0L || last >= pos)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + last + " from " + pos, filePath);
+                pos = last;
+            }
+        }
+        if (prefixNodePos == TrieNode.NONE)
+            throw new CorruptIndexException("Upper trie floor walk reached node without predecessor payload", filePath);
+        if (prefixNodePos < bufStart || prefixNodePos >= bufEnd)
+        {
+            cursor.ensureLoaded(prefixNodePos);
+            buf = cursor.currentBuffer();
+            bufStart = cursor.currentBufferStart();
+        }
+        int p = (int) (prefixNodePos - bufStart);
+        TrieNode node = TrieNode.at(buf, p);
+        readPayloadAt(buf, node.payloadPosition(buf, p), node.payloadFlags(buf, p), prefixNodePos, includeBlockIdx, filePath, out);
+    }
+
+    private static void readPayloadAt(ByteBuffer buf,
+                                      int pPos,
+                                      int flags,
+                                      long nodePos,
+                                      boolean includeBlockIdx,
+                                      String filePath,
+                                      BlockLocation out) throws CorruptIndexException
+    {
+        if (flags <= 0 || flags > Long.BYTES)
+            throw new CorruptIndexException("Invalid upper trie payload flags " + flags, filePath);
+        if (pPos < 0 || pPos + flags > buf.limit())
+            throw new CorruptIndexException("Truncated upper trie payload at " + nodePos, filePath);
+        long relOffset = SizedInts.read(buf, pPos, flags);
+        int blockIdx = 0;
+        if (includeBlockIdx)
+            blockIdx = V10RebuffererCursor.readVInt(buf, pPos + flags, buf.limit(), filePath);
+        out.set(blockIdx, relOffset);
+    }
+
+    /**
+     * Reusable primitive collector for sorted leaf block relative offsets returned by {@link #collectAutomatonBlocks}.
+     */
+    static final class BlockOffsetCollector
+    {
+        long[] offsets = new long[64];
+        int count = 0;
+        long startRel;
+        long endRel;
+
+        // Reusable DFS frame stacks for direct trie traversal
+        int[] frameBytes = new int[512];
+        long[] frameChildren = new long[512];
+        int[] stackState = new int[64];
+        int[] stackDepth = new int[64];
+        byte[] stackBounds = new byte[64];
+        int[] stackFrameBase = new int[64];
+        int[] stackChildCount = new int[64];
+        int[] stackChildIdx = new int[64];
+        byte[] stackPhase = new byte[64];
+
+        void reset()
+        {
+            count = 0;
+        }
+
+        void add(long relOffset)
+        {
+            if (count == offsets.length)
+                offsets = Arrays.copyOf(offsets, offsets.length * 2);
+            offsets[count++] = relOffset;
+        }
+
+        void ensureFrameCapacity(int needed)
+        {
+            if (frameBytes.length < needed)
+            {
+                int next = Math.max(needed, frameBytes.length * 2);
+                frameBytes = Arrays.copyOf(frameBytes, next);
+                frameChildren = Arrays.copyOf(frameChildren, next);
+            }
+        }
+
+        void ensureStackCapacity(int needed)
+        {
+            if (stackState.length < needed)
+            {
+                int next = Math.max(needed, stackState.length * 2);
+                stackState = Arrays.copyOf(stackState, next);
+                stackDepth = Arrays.copyOf(stackDepth, next);
+                stackBounds = Arrays.copyOf(stackBounds, next);
+                stackFrameBase = Arrays.copyOf(stackFrameBase, next);
+                stackChildCount = Arrays.copyOf(stackChildCount, next);
+                stackChildIdx = Arrays.copyOf(stackChildIdx, next);
+                stackPhase = Arrays.copyOf(stackPhase, next);
+            }
+        }
+
+        void trimIfOversized(int maxRetainedBytes)
+        {
+            if ((long) offsets.length * Long.BYTES > maxRetainedBytes)
+                offsets = new long[64];
+            if ((long) frameChildren.length * (Long.BYTES + Integer.BYTES) > maxRetainedBytes)
+            {
+                frameBytes = new int[512];
+                frameChildren = new long[512];
+            }
+            if ((long) stackState.length * (Integer.BYTES * 5L + Byte.BYTES * 2L) > maxRetainedBytes)
+            {
+                stackState = new int[64];
+                stackDepth = new int[64];
+                stackBounds = new byte[64];
+                stackFrameBase = new int[64];
+                stackChildCount = new int[64];
+                stackChildIdx = new int[64];
+                stackPhase = new byte[64];
+            }
+        }
+    }
+
+    /**
+     * Precomputed 256-bit live transition masks for a {@link ByteRunAutomaton}, cached per thread
+     * by {@link CompiledAutomaton} identity so multi-segment queries pay construction once.
+     */
+    static final class DfaLiveTable
+    {
+        private static final int MAX_CACHED_STATES = 16_384;
+        private static final int CACHE_CAPACITY = 2;
+
+        private static final FastThreadLocal<DfaCache> THREAD_CACHE = new FastThreadLocal<DfaCache>()
+        {
+            @Override
+            protected DfaCache initialValue()
+            {
+                return new DfaCache();
+            }
+        };
+
+        private static final class DfaCache
+        {
+            @SuppressWarnings("unchecked")
+            final WeakReference<CompiledAutomaton>[] keys = new WeakReference[CACHE_CAPACITY];
+            @SuppressWarnings("unchecked")
+            final SoftReference<DfaLiveTable>[] tables = new SoftReference[CACHE_CAPACITY];
+            int lastHit = 0;
+
+            @Nullable
+            DfaLiveTable get(CompiledAutomaton compiled)
+            {
+                DfaLiveTable found = null;
+                for (int i = 0; i < CACHE_CAPACITY; i++)
+                {
+                    WeakReference<CompiledAutomaton> keyRef = keys[i];
+                    if (keyRef == null)
+                        continue;
+                    CompiledAutomaton key = keyRef.get();
+                    SoftReference<DfaLiveTable> tableRef = tables[i];
+                    DfaLiveTable table = tableRef == null ? null : tableRef.get();
+                    if (key == null || table == null)
+                    {
+                        keys[i] = null;
+                        tables[i] = null;
+                        continue;
+                    }
+                    if (key == compiled)
+                    {
+                        lastHit = i;
+                        found = table;
+                    }
+                }
+                return found;
+            }
+
+            void put(CompiledAutomaton compiled, DfaLiveTable table)
+            {
+                int slot = -1;
+                for (int i = 0; i < CACHE_CAPACITY; i++)
+                {
+                    WeakReference<CompiledAutomaton> keyRef = keys[i];
+                    SoftReference<DfaLiveTable> tableRef = tables[i];
+                    if (keyRef == null || keyRef.get() == null || tableRef == null || tableRef.get() == null)
+                    {
+                        keys[i] = null;
+                        tables[i] = null;
+                        if (slot < 0)
+                            slot = i;
+                    }
+                }
+                if (slot < 0)
+                    slot = lastHit ^ 1;
+                keys[slot] = new WeakReference<>(compiled);
+                tables[slot] = new SoftReference<>(table);
+                lastHit = slot;
+            }
+        }
+
+        private static final int MAX_ASCII_TABLE_STATES = 2048;
+        private static final byte NEXT_LIVE_NON_ASCII = -2;
+
+        final ByteRunAutomaton dfa;
+        final boolean[] accept;
+        final boolean[] live;
+        final long[] liveBits;
+        @Nullable
+        final short[] asciiTrans;
+        @Nullable
+        final byte[] asciiNextLive;
+
+        @Nullable
+        static DfaLiveTable forAutomaton(CompiledAutomaton compiled)
+        {
+            if (compiled.type != CompiledAutomaton.AUTOMATON_TYPE.NORMAL || compiled.runAutomaton == null)
+                return null;
+            int n = compiled.runAutomaton.getSize();
+            if (n <= 0 || n > MAX_CACHED_STATES)
+                return null;
+            DfaCache cache = THREAD_CACHE.get();
+            DfaLiveTable cached = cache.get(compiled);
+            if (cached != null)
+                return cached;
+            DfaLiveTable created = new DfaLiveTable(compiled.runAutomaton);
+            cache.put(compiled, created);
+            return created;
+        }
+
+        private DfaLiveTable(ByteRunAutomaton dfa)
+        {
+            this.dfa = dfa;
+            int n = dfa.getSize();
+            this.accept = new boolean[n];
+            this.live = new boolean[n];
+            this.liveBits = new long[n << 2];
+
+            int[] points = dfa.getCharIntervals();
+            int numPts = points.length;
+            int[] revCounts = new int[n];
+            int totalEdges = 0;
+            for (int s = 0; s < n; s++)
+            {
+                for (int j = 0; j < numPts; j++)
+                {
+                    int p = points[j];
+                    if (p > 255)
+                        break;
+                    int dest = dfa.step(s, p);
+                    if (dest >= 0)
+                    {
+                        revCounts[dest]++;
+                        totalEdges++;
+                    }
+                }
+            }
+            // Flat CSR reverse-adjacency arrays avoid per-state int[] allocations on cold builds.
+            int[] revOffsets = new int[n + 1];
+            int[] revWritePos = new int[n];
+            int sum = 0;
+            for (int s = 0; s < n; s++)
+            {
+                revOffsets[s] = sum;
+                revWritePos[s] = sum;
+                sum += revCounts[s];
+            }
+            revOffsets[n] = sum;
+            int[] revEdges = new int[totalEdges];
+            for (int s = 0; s < n; s++)
+            {
+                for (int j = 0; j < numPts; j++)
+                {
+                    int p = points[j];
+                    if (p > 255)
+                        break;
+                    int dest = dfa.step(s, p);
+                    if (dest >= 0)
+                        revEdges[revWritePos[dest]++] = s;
+                }
+            }
+
+            int[] queue = new int[n];
+            int head = 0;
+            int tail = 0;
+            for (int s = 0; s < n; s++)
+            {
+                if (dfa.isAccept(s))
+                {
+                    accept[s] = true;
+                    live[s] = true;
+                    queue[tail++] = s;
+                }
+            }
+            while (head < tail)
+            {
+                int cur = queue[head++];
+                int start = revOffsets[cur];
+                int end = revOffsets[cur + 1];
+                for (int i = start; i < end; i++)
+                {
+                    int p = revEdges[i];
+                    if (!live[p])
+                    {
+                        live[p] = true;
+                        queue[tail++] = p;
+                    }
+                }
+            }
+
+            short[] ascii = n <= MAX_ASCII_TABLE_STATES ? new short[n << 7] : null;
+            byte[] nextLive = n <= MAX_ASCII_TABLE_STATES ? new byte[n << 7] : null;
+            if (ascii != null)
+            {
+                Arrays.fill(ascii, (short) -1);
+                Arrays.fill(nextLive, (byte) -1);
+            }
+
+            for (int s = 0; s < n; s++)
+            {
+                if (!live[s])
+                    continue;
+                int base = s << 2;
+                int aBase = s << 7;
+                for (int j = 0; j < numPts; j++)
+                {
+                    int pLo = points[j];
+                    if (pLo > 255)
+                        break;
+                    int dest = dfa.step(s, pLo);
+                    if (dest < 0 || !live[dest])
+                        continue;
+                    int pHi = (j + 1 < numPts) ? Math.min(points[j + 1] - 1, 255) : 255;
+                    int wLo = pLo >>> 6;
+                    int wHi = pHi >>> 6;
+                    if (wLo == wHi)
+                    {
+                        liveBits[base + wLo] |= (-1L << (pLo & 63)) & (-1L >>> (63 - (pHi & 63)));
+                    }
+                    else
+                    {
+                        liveBits[base + wLo] |= (-1L << (pLo & 63));
+                        for (int w = wLo + 1; w < wHi; w++)
+                            liveBits[base + w] = -1L;
+                        liveBits[base + wHi] |= (-1L >>> (63 - (pHi & 63)));
+                    }
+                    if (ascii != null && pLo < 128)
+                    {
+                        int aEnd = Math.min(pHi, 127);
+                        short dShort = (short) dest;
+                        for (int b = pLo; b <= aEnd; b++)
+                            ascii[aBase | b] = dShort;
+                    }
+                }
+                if (nextLive != null)
+                {
+                    int nonAscii = nextLiveByteAfter(s, 127);
+                    byte curNext = nonAscii >= 0 ? NEXT_LIVE_NON_ASCII : (byte) -1;
+                    for (int b = 127; b >= 0; b--)
+                    {
+                        nextLive[aBase | b] = curNext;
+                        if (ascii[aBase | b] >= 0)
+                            curNext = (byte) b;
+                    }
+                }
+            }
+            this.asciiTrans = ascii;
+            this.asciiNextLive = nextLive;
+        }
+
+        boolean isStartLive()
+        {
+            return live.length > 0 && live[0];
+        }
+
+        int stepLive(int state, int b)
+        {
+            if (asciiTrans != null && b < 128)
+                return asciiTrans[(state << 7) | b];
+            if ((liveBits[(state << 2) | (b >>> 6)] & (1L << (b & 63))) == 0L)
+                return -1;
+            return dfa.step(state, b);
+        }
+
+        boolean hasLiveByte(int state, int lo, int hi)
+        {
+            if (lo > hi)
+                return false;
+            int base = state << 2;
+            int wLo = lo >>> 6;
+            int wHi = hi >>> 6;
+            if (wLo == wHi)
+            {
+                long mask = (-1L << (lo & 63)) & (-1L >>> (63 - (hi & 63)));
+                return (liveBits[base + wLo] & mask) != 0L;
+            }
+            if ((liveBits[base + wLo] & (-1L << (lo & 63))) != 0L)
+                return true;
+            for (int w = wLo + 1; w < wHi; w++)
+            {
+                if (liveBits[base + w] != 0L)
+                    return true;
+            }
+            return (liveBits[base + wHi] & (-1L >>> (63 - (hi & 63)))) != 0L;
+        }
+
+        int nextLiveByteAfterFast(int state, int b)
+        {
+            if (asciiNextLive != null && b < 128)
+            {
+                byte v = asciiNextLive[(state << 7) | b];
+                if (v != NEXT_LIVE_NON_ASCII)
+                    return v;
+            }
+            return nextLiveByteAfter(state, b);
+        }
+
+        int nextLiveByteAfter(int state, int b)
+        {
+            int start = b + 1;
+            if (start > 255)
+                return -1;
+            int base = state << 2;
+            int w = start >>> 6;
+            long word = liveBits[base + w] & (-1L << (start & 63));
+            if (word != 0L)
+                return (w << 6) + Long.numberOfTrailingZeros(word);
+            for (w = w + 1; w < 4; w++)
+            {
+                word = liveBits[base + w];
+                if (word != 0L)
+                    return (w << 6) + Long.numberOfTrailingZeros(word);
+            }
+            return -1;
+        }
+    }
+
+    /**
+     * Walks the upper separator trie guided directly by {@code table}, pruning dead subtrees at the
+     * trie node level and collecting every leaf block relative offset in {@code [lower, upper]}
+     * that can contain an accepted term in ascending offset order. Also writes the resolved
+     * {@code startRel} and {@code endRel} boundary offsets into {@code out.startRel} and {@code out.endRel}.
+     */
+    static void collectAutomatonBlocks(FileHandle termsFile,
+                                       long trieRoot,
+                                       long lastBlockRel,
+                                       long blocksSpan,
+                                       @Nullable byte[] lower,
+                                       @Nullable byte[] upper,
+                                       DfaLiveTable table,
+                                       @Nullable QueryContext context,
+                                       BlockOffsetCollector out) throws IOException
+    {
+        out.reset();
+        if (!table.isStartLive())
+            return;
+        try (AutomatonWalker walker = new AutomatonWalker(termsFile.instantiateRebufferer(null, ReadPattern.RANDOM),
+                                                          trieRoot, lastBlockRel, blocksSpan,
+                                                          lower, upper, table, context, out, termsFile.path()))
+        {
+            walker.collect();
+        }
+    }
+
+    private static final class AutomatonWalker extends Walker<AutomatonWalker>
+    {
+        private final long lastBlockRel;
+        private final long blocksSpan;
+        @Nullable
+        private final byte[] lower;
+        @Nullable
+        private final byte[] upper;
+        private final DfaLiveTable table;
+        @Nullable
+        private final QueryContext context;
+        private final BlockOffsetCollector out;
+        private final String filePath;
+
+        private long minRel;
+        private long maxRel;
+        private long lastEmitted = -1L;
+        private boolean stopped = false;
+
+        AutomatonWalker(Rebufferer source,
+                        long root,
+                        long lastBlockRel,
+                        long blocksSpan,
+                        @Nullable byte[] lower,
+                        @Nullable byte[] upper,
+                        DfaLiveTable table,
+                        @Nullable QueryContext context,
+                        BlockOffsetCollector out,
+                        String filePath)
+        {
+            super(source, root, ByteComparable.Version.OSS50);
+            this.lastBlockRel = lastBlockRel;
+            this.blocksSpan = blocksSpan;
+            this.lower = lower;
+            this.upper = upper;
+            this.table = table;
+            this.context = context;
+            this.out = out;
+            this.filePath = filePath;
+        }
+
+        void collect() throws CorruptIndexException
+        {
+            this.minRel = lower == null ? 0L : floorRel(lower);
+            this.maxRel = upper == null ? lastBlockRel : floorRel(upper);
+            out.startRel = minRel;
+            out.endRel = maxRel;
+            if (minRel > maxRel)
+                return;
+            if (minRel == maxRel)
+            {
+                out.add(minRel);
+                return;
+            }
+            walkIterative();
+        }
+
+        private long floorRel(byte[] key) throws CorruptIndexException
+        {
+            long lesserNode = NONE;
+            long prefixNodePos = NONE;
+            go(root);
+
+            for (int i = 0, len = key.length; i < len; i++)
+            {
+                if (hasPayload())
+                {
+                    prefixNodePos = position;
+                    lesserNode = NONE;
+                }
+                int b = key[i] & 0xFF;
+                int s = search(b);
+                long lt = lesserTransition(s, NONE);
+                if (lt != NONE)
+                {
+                    if (lt < 0L || lt >= position)
+                        throw new CorruptIndexException("Invalid upper trie child pointer " + lt + " from " + position, filePath);
+                    lesserNode = lt;
+                }
+                if (s < 0)
+                    return resolveFloorRel(lesserNode, prefixNodePos);
+                long next = transition(s);
+                if (next < 0L || next >= position)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + next + " from " + position, filePath);
+                go(next);
+            }
+
+            if (hasPayload())
+                return readCurrentRelOffset();
+            return resolveFloorRel(lesserNode, prefixNodePos);
+        }
+
+        private long resolveFloorRel(long lesserNode, long prefixNodePos) throws CorruptIndexException
+        {
+            if (lesserNode != NONE)
+            {
+                go(lesserNode);
+                while (true)
+                {
+                    long cur = position;
+                    long last = lastTransition();
+                    if (last == NONE)
+                        return readCurrentRelOffset();
+                    if (last < 0L || last >= cur)
+                        throw new CorruptIndexException("Invalid upper trie child pointer " + last + " from " + cur, filePath);
+                    go(last);
+                }
+            }
+            if (prefixNodePos == NONE)
+                throw new CorruptIndexException("Upper trie floor walk reached node without predecessor payload", filePath);
+            go(prefixNodePos);
+            return readCurrentRelOffset();
+        }
+
+        private void walkIterative() throws CorruptIndexException
+        {
+            int top = pushNode(root, 0, 0, lower != null, upper != null, 0, -1);
+            int steps = 0;
+            while (top >= 0 && !stopped)
+            {
+                if (context != null)
+                    context.checkpointPeriodically(++steps);
+                int state = out.stackState[top];
+                int depth = out.stackDepth[top];
+                byte bounds = out.stackBounds[top];
+                boolean onLower = (bounds & 1) != 0;
+                boolean onUpper = (bounds & 2) != 0;
+                int frameBase = out.stackFrameBase[top];
+                int k = out.stackChildCount[top];
+                int i = out.stackChildIdx[top];
+                int lb = (onLower && depth < lower.length) ? (lower[depth] & 0xFF) : 0;
+                int ub = (onUpper && depth < upper.length) ? (upper[depth] & 0xFF) : 255;
+
+                if (out.stackPhase[top] == 0)
+                {
+                    if (i >= k)
+                    {
+                        top--;
+                        continue;
+                    }
+                    int c = out.frameBytes[frameBase + i];
+                    if (c > ub)
+                    {
+                        top--;
+                        continue;
+                    }
+                    out.stackPhase[top] = 1;
+                    // Descend into the child subtree when byte c is in bounds and DFA-live.
+                    if (c >= lb)
+                    {
+                        int ns = table.stepLive(state, c);
+                        if (ns >= 0)
+                        {
+                            top = pushNode(out.frameChildren[frameBase + i], ns, depth + 1,
+                                           onLower && c == lb, onUpper && c == ub,
+                                           frameBase + k, top);
+                        }
+                    }
+                }
+                else
+                {
+                    int c = out.frameBytes[frameBase + i];
+                    long childPos = out.frameChildren[frameBase + i];
+                    boolean hasNext = i + 1 < k;
+                    int nextC = hasNext ? out.frameBytes[frameBase + i + 1] : 255;
+
+                    // The rightmost leaf of childPos can spill strictly between c and nextC, or into nextC below S_first(nextChild).
+                    int gapLo = Math.max(c + 1, lb);
+                    int strictHi = hasNext ? Math.min(nextC - 1, ub) : Math.min(255, ub);
+                    boolean needSpill = gapLo <= strictHi && table.hasLiveByte(state, gapLo, strictHi);
+                    if (!needSpill && hasNext && nextC >= lb && nextC <= ub)
+                        needSpill = canSpillIntoChild(state, nextC, out.frameChildren[frameBase + i + 1]);
+                    if (needSpill)
+                    {
+                        emitMaxLeaf(childPos);
+                        if (stopped)
+                            return;
+                    }
+
+                    if (i + 1 < k)
+                    {
+                        out.stackChildIdx[top] = i + 1;
+                        out.stackPhase[top] = 0;
+                    }
+                    else
+                    {
+                        top--;
+                    }
+                }
+            }
+        }
+
+        private int pushNode(long nodePos, int state, int depth, boolean onLower, boolean onUpper, int frameBase, int top) throws CorruptIndexException
+        {
+            go(nodePos);
+
+            boolean hasPay = hasPayload();
+            long payRel = hasPay ? readCurrentRelOffset() : -1L;
+
+            int range = transitionRange();
+            int k = 0;
+            if (range > 0)
+            {
+                out.ensureFrameCapacity(frameBase + range);
+                int[] fBytes = out.frameBytes;
+                long[] fChildren = out.frameChildren;
+                for (int i = 0; i < range; i++)
+                {
+                    long child = transition(i);
+                    if (child == NONE)
+                        continue;
+                    if (child < 0L || child >= nodePos)
+                        throw new CorruptIndexException("Invalid upper trie child pointer " + child + " from " + nodePos, filePath);
+                    fBytes[frameBase + k] = transitionByte(i);
+                    fChildren[frameBase + k] = child;
+                    k++;
+                }
+            }
+
+            if (hasPay)
+            {
+                if (k == 0 || table.accept[state]
+                    || (out.frameBytes[frameBase] > 0 && table.hasLiveByte(state, 0, out.frameBytes[frameBase] - 1))
+                    || canSpillIntoChild(state, out.frameBytes[frameBase], out.frameChildren[frameBase]))
+                {
+                    emitRel(payRel);
+                    if (stopped)
+                        return top;
+                }
+            }
+
+            if (k == 0 || (onUpper && depth >= upper.length))
+                return top;
+
+            int nextTop = top + 1;
+            out.ensureStackCapacity(nextTop + 1);
+            out.stackState[nextTop] = state;
+            out.stackDepth[nextTop] = depth;
+            out.stackBounds[nextTop] = (byte) ((onLower ? 1 : 0) | (onUpper ? 2 : 0));
+            out.stackFrameBase[nextTop] = frameBase;
+            out.stackChildCount[nextTop] = k;
+            out.stackChildIdx[nextTop] = 0;
+            out.stackPhase[nextTop] = 0;
+            return nextTop;
+        }
+
+        /**
+         * Returns {@code true} iff there can exist an accepted string {@code T} starting with
+         * {@code prefix || childByte} that is strictly less than {@code S_first(childPos)}.
+         */
+        private boolean canSpillIntoChild(int state, int childByte, long childPos) throws CorruptIndexException
+        {
+            int ns = table.stepLive(state, childByte);
+            if (ns < 0)
+                return false;
+            go(childPos);
+            while (true)
+            {
+                if (hasPayload())
+                    return false;
+                if (table.accept[ns])
+                    return true;
+                int range = transitionRange();
+                int firstByte = -1;
+                long firstChild = NONE;
+                for (int i = 0; i < range; i++)
+                {
+                    long ch = transition(i);
+                    if (ch != NONE)
+                    {
+                        firstByte = transitionByte(i);
+                        firstChild = ch;
+                        break;
+                    }
+                }
+                if (firstChild == NONE)
+                    return false;
+                if (firstByte > 0 && table.hasLiveByte(ns, 0, firstByte - 1))
+                    return true;
+                ns = table.stepLive(ns, firstByte);
+                if (ns < 0)
+                    return false;
+                if (firstChild < 0L || firstChild >= position)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + firstChild + " from " + position, filePath);
+                go(firstChild);
+            }
+        }
+
+        private void emitMaxLeaf(long startPos) throws CorruptIndexException
+        {
+            go(startPos);
+            while (true)
+            {
+                long cur = position;
+                long last = lastTransition();
+                if (last == NONE)
+                {
+                    emitRel(readCurrentRelOffset());
+                    return;
+                }
+                if (last < 0L || last >= cur)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + last + " from " + cur, filePath);
+                go(last);
+            }
+        }
+
+        private void emitRel(long rel) throws CorruptIndexException
+        {
+            if (rel < 0L || rel >= blocksSpan)
+                throw new CorruptIndexException("Invalid upper trie block relOffset " + rel, filePath);
+            if (rel > maxRel)
+            {
+                stopped = true;
+                return;
+            }
+            if (rel < minRel || rel <= lastEmitted)
+                return;
+            lastEmitted = rel;
+            out.add(rel);
+        }
+
+        private long readCurrentRelOffset() throws CorruptIndexException
+        {
+            int flags = payloadFlags();
+            if (flags <= 0 || flags > Long.BYTES)
+                throw new CorruptIndexException("Invalid upper trie payload flags " + flags, filePath);
+            int pPos = payloadPosition();
+            if (pPos < 0 || pPos + flags > buf.limit())
+                throw new CorruptIndexException("Truncated upper trie payload at " + position, filePath);
+            long rel = SizedInts.read(buf, pPos, flags);
+            if (rel < 0L || rel >= blocksSpan)
+                throw new CorruptIndexException("Invalid upper trie block relOffset " + rel, filePath);
+            return rel;
+        }
+    }
+}

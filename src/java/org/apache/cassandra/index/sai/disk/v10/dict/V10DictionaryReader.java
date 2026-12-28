@@ -1,0 +1,1371 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.v10.dict;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.annotation.Nullable;
+
+import io.netty.util.concurrent.FastThreadLocal;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v1.TermsReader;
+import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
+import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
+import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.AbstractIterator;
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
+
+/**
+ * Unified SAI format JA dictionary reader serving both literal (string/composite) and 1D numeric segments.
+ * Reads self-framing leaf blocks, upper trie, and segment filter through {@link FileHandle}'s checked
+ * {@link org.apache.cassandra.io.util.Rebufferer} ({@link org.apache.cassandra.io.util.InlinePageCheck}).
+ */
+public final class V10DictionaryReader implements Closeable
+{
+    private static final int MAX_RETAINED_BLOCK_VIEW_BYTES = 65536;
+    private static final int MAX_RETAINED_SCAN_ARRAY_BYTES = 16384;
+    private static final int BITSET_SPILL_THRESHOLD = 65_536;
+    private static final int MAX_SPILL_BITSET_BYTES = 4 * 1024 * 1024;
+
+    private static final class ExactMatchState
+    {
+        final V10RebuffererCursor cursor = new V10RebuffererCursor();
+        final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+        final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+    }
+
+    private static final FastThreadLocal<ExactMatchState> EXACT_MATCH_STATE = new FastThreadLocal<ExactMatchState>()
+    {
+        @Override
+        protected ExactMatchState initialValue()
+        {
+            return new ExactMatchState();
+        }
+    };
+
+    private final FileHandle termsFile;
+    private final FileHandle postingsFile;
+    private final String termsPath;
+    private final V10SegmentMeta meta;
+    private final ByteComparable.Version encodingVersion;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    // Compact aux pyramid directory loaded only when numeric segment has reachable aux groups
+    private final int auxBaseGroup;
+    private final int auxFanout;
+    @Nullable
+    private final long[] auxGroupEndOffsets;
+    @Nullable
+    private final long[][] auxLevelStarts;
+    @Nullable
+    private final long[][] auxLevelFooters;
+    @Nullable
+    private final int[][] auxLevelCounts;
+
+    public V10DictionaryReader(IndexContext indexContext,
+                               FileHandle termsFile,
+                               FileHandle postingsFile,
+                               SegmentMetadata.ComponentMetadata termsMeta,
+                               ByteComparable.Version encodingVersion) throws IOException
+    {
+        this.termsFile = termsFile;
+        this.postingsFile = postingsFile;
+        this.termsPath = termsFile.path();
+        this.encodingVersion = encodingVersion;
+
+        try
+        {
+            long fileLen = termsFile.dataLength();
+            this.meta = V10SegmentMeta.fromComponentMetadata(termsMeta, indexContext.getKeyspace(), indexContext.getTable(), fileLen, termsPath);
+
+            try (IndexInput termsInput = IndexFileUtils.instance().openInput(termsFile))
+            {
+                SAICodecUtils.validate(termsInput, meta.dataEnd);
+            }
+            try (IndexInput postingsInput = IndexFileUtils.instance().openInput(postingsFile))
+            {
+                SAICodecUtils.validate(postingsInput);
+            }
+
+            if (meta.hasAuxPyramid())
+            {
+                try (V10RebuffererCursor cursor = new V10RebuffererCursor(termsFile))
+                {
+                    if (V10PageChecksums.advancePayloadPos(meta.auxDirStart, 8L) > meta.dataEnd)
+                        throw new CorruptIndexException("Invalid aux pyramid directory offset " + meta.auxDirStart, termsPath);
+                    cursor.seek(meta.auxDirStart);
+                    int levelCount = cursor.readUnsignedByte();
+                    this.auxBaseGroup = cursor.readUnsignedShort();
+                    this.auxFanout = cursor.readUnsignedByte();
+                    int groupEndCount = cursor.readInt();
+                    if (levelCount <= 0 || levelCount > 32 || auxBaseGroup <= 0 || auxFanout < 2
+                        || groupEndCount < 0 || (long) groupEndCount * Long.BYTES > meta.dataEnd - cursor.position())
+                    {
+                        throw new CorruptIndexException("Invalid aux pyramid header: levels=" + levelCount
+                                                        + ", baseGroup=" + auxBaseGroup + ", fanout=" + auxFanout, termsPath);
+                    }
+                    cursor.alignInPage(Long.BYTES);
+                    this.auxGroupEndOffsets = new long[groupEndCount];
+                    for (int i = 0; i < groupEndCount; i++)
+                    {
+                        cursor.alignForEntryInPage(Long.BYTES);
+                        long endOff = cursor.readLong();
+                        if (endOff < meta.blocksStart || endOff > meta.blocksEnd)
+                            throw new CorruptIndexException("Invalid aux group end offset " + endOff, termsPath);
+                        this.auxGroupEndOffsets[i] = endOff;
+                    }
+                    this.auxLevelStarts = new long[levelCount][];
+                    this.auxLevelFooters = new long[levelCount][];
+                    this.auxLevelCounts = new int[levelCount][];
+                    for (int l = 0; l < levelCount; l++)
+                    {
+                        cursor.alignInPage(Integer.BYTES);
+                        int nodeCount = cursor.readInt();
+                        if (nodeCount < 0 || (long) nodeCount * V10SectionB.EXT_ENTRY_BYTES > meta.dataEnd - cursor.position())
+                            throw new CorruptIndexException("Invalid aux pyramid level " + l + " nodeCount=" + nodeCount, termsPath);
+                        long[] starts = new long[nodeCount];
+                        long[] footers = new long[nodeCount];
+                        int[] counts = new int[nodeCount];
+                        for (int i = 0; i < nodeCount; i++)
+                        {
+                            cursor.alignForEntryInPage(V10SectionB.EXT_ENTRY_BYTES);
+                            starts[i] = cursor.readLong();
+                            footers[i] = cursor.readLong();
+                            counts[i] = cursor.readInt();
+                        }
+                        this.auxLevelStarts[l] = starts;
+                        this.auxLevelFooters[l] = footers;
+                        this.auxLevelCounts[l] = counts;
+                    }
+                }
+            }
+            else
+            {
+                this.auxBaseGroup = 0;
+                this.auxFanout = 0;
+                this.auxGroupEndOffsets = null;
+                this.auxLevelStarts = null;
+                this.auxLevelFooters = null;
+                this.auxLevelCounts = null;
+            }
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(termsFile, postingsFile);
+            throw t;
+        }
+    }
+
+    public V10SegmentMeta meta()
+    {
+        return meta;
+    }
+
+    public long memoryUsage()
+    {
+        long bytes = auxGroupEndOffsets == null ? 0L : (long) auxGroupEndOffsets.length * Long.BYTES;
+        if (auxLevelStarts != null)
+        {
+            for (int i = 0; i < auxLevelStarts.length; i++)
+                bytes += (long) auxLevelStarts[i].length * V10SectionB.EXT_ENTRY_BYTES;
+        }
+        return bytes;
+    }
+
+    private void floorBlock(V10RebuffererCursor cursor, byte[] key, int off, int len, V10UpperTrie.BlockLocation loc) throws IOException
+    {
+        if (meta.numBlocks == 1)
+        {
+            loc.set(0, 0L);
+            return;
+        }
+        boolean hasAux = auxLevelStarts != null;
+        V10UpperTrie.floor(cursor, meta.trieRoot, hasAux, key, off, len, loc);
+        if (loc.relOffset < 0L || loc.relOffset >= meta.blocksEnd - meta.blocksStart
+            || (hasAux && (loc.blockIdx < 0 || loc.blockIdx >= meta.numBlocks)))
+        {
+            throw new CorruptIndexException("Invalid trie block payload: idx=" + loc.blockIdx
+                                            + ", relOffset=" + loc.relOffset, termsPath);
+        }
+    }
+
+    /**
+     * Exact point lookup returning a {@link PostingList}, or {@code null} if the term is absent.
+     */
+    @Nullable
+    public PostingList exactMatch(byte[] term,
+                                  int termOff,
+                                  int termLen,
+                                  boolean readFrequencies,
+                                  @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        boolean checkFilter = !meta.isNumeric && meta.hasFilter();
+        long termHash = checkFilter ? V10SegmentFilter.hash64(term, termOff, termLen) : 0L;
+
+        ExactMatchState state = EXACT_MATCH_STATE.get();
+        V10RebuffererCursor cursor = state.cursor;
+        V10BlockCodec.BlockView view = state.view;
+        cursor.attach(termsFile);
+        try
+        {
+            if (checkFilter && !V10SegmentFilter.mightContain(cursor, meta.filterStart, meta.filterBlockCount, termHash))
+                return null;
+
+            long bStart;
+            if (meta.numBlocks == 1)
+            {
+                bStart = meta.blocksStart;
+            }
+            else
+            {
+                floorBlock(cursor, term, termOff, termLen, state.loc);
+                bStart = meta.blocksStart + state.loc.relOffset;
+            }
+
+            return exactMatchInBlock(cursor, view, bStart, term, termOff, termLen, readFrequencies, listener);
+        }
+        finally
+        {
+            view.clearBuffers();
+            view.releaseDirectDecomp();
+            view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
+            cursor.detach();
+        }
+    }
+
+    @Nullable
+    private PostingList exactMatchInBlock(V10RebuffererCursor cursor,
+                                          V10BlockCodec.BlockView view,
+                                          long bStart,
+                                          byte[] term,
+                                          int termOff,
+                                          int termLen,
+                                          boolean readFrequencies,
+                                          @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        V10BlockCodec.readBlock(cursor, bStart, meta.blocksEnd, meta.compression, view);
+        int entryIdx = meta.isNumeric
+                       ? V10NumericLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                       meta.fixedValueLength, term, termOff, termsPath)
+                       : V10StringLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                      term, termOff, termLen, termsPath);
+        if (entryIdx < 0)
+            return null;
+
+        PostingList postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                         entryIdx, readFrequencies, postingsFile, listener, termsPath);
+        // an external posting list reports what it has decoded when it is closed
+        if (listener != null && !(postings instanceof V10PostingList))
+            listener.postingDecoded(postings.size());
+        return postings;
+    }
+
+    private static final class PooledLeafVisitor implements V10StringLeafBlock.EntryIndexVisitor
+    {
+        private V10RebuffererCursor cursor;
+        private V10BlockCodec.BlockView view;
+        private V10SectionB.BlockCursor secBCursor;
+        private V10SectionB.EntryDescriptor entry;
+        private V10SectionB.RowCollector collector;
+        private String termsPath;
+        private long curBlockPos;
+        private boolean secBReady;
+
+        void init(V10RebuffererCursor cursor,
+                  V10BlockCodec.BlockView view,
+                  V10SectionB.BlockCursor secBCursor,
+                  V10SectionB.EntryDescriptor entry,
+                  V10SectionB.RowCollector collector,
+                  String termsPath)
+        {
+            this.cursor = cursor;
+            this.view = view;
+            this.secBCursor = secBCursor;
+            this.entry = entry;
+            this.collector = collector;
+            this.termsPath = termsPath;
+        }
+
+        void beginBlock(long blockPos)
+        {
+            this.curBlockPos = blockPos;
+            this.secBReady = false;
+        }
+
+        void clear()
+        {
+            this.cursor = null;
+            this.view = null;
+            this.secBCursor = null;
+            this.entry = null;
+            this.collector = null;
+            this.termsPath = null;
+        }
+
+        @Override
+        public void visit(int entryIdx) throws IOException
+        {
+            if (!secBReady)
+            {
+                V10BlockCodec.ensureSectionBLoaded(cursor, curBlockPos, view);
+                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                secBReady = true;
+            }
+            secBCursor.readEntry(entryIdx, entry);
+            entry.collectInto(collector);
+        }
+    }
+
+    private static final class AutomatonScanPool
+    {
+        final V10StringLeafBlock.ScanState scanState = new V10StringLeafBlock.ScanState();
+        final V10SectionB.BlockCursor secBCursor = new V10SectionB.BlockCursor();
+        final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+        final V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
+        final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+        final V10RebuffererCursor cursor = new V10RebuffererCursor();
+        final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        final PooledLeafVisitor leafVisitor = new PooledLeafVisitor();
+        boolean inUse;
+
+        void release()
+        {
+            leafVisitor.clear();
+            secBCursor.clear();
+            entry.clear();
+            view.clearBuffers();
+            view.releaseDirectDecomp();
+            view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
+            scanState.trimIfOversized(MAX_RETAINED_SCAN_ARRAY_BYTES, MAX_RETAINED_BLOCK_VIEW_BYTES);
+            collector.reset();
+            collector.trimIfOversized(MAX_RETAINED_SCAN_ARRAY_BYTES);
+            cursor.detach();
+        }
+    }
+
+    private static final FastThreadLocal<AutomatonScanPool> AUTOMATON_SCAN_POOL = new FastThreadLocal<AutomatonScanPool>()
+    {
+        @Override
+        protected AutomatonScanPool initialValue()
+        {
+            return new AutomatonScanPool();
+        }
+    };
+
+    /**
+     * Collects the postings of every string term in {@code [lower, upper]} accepted by {@code automaton}.
+     */
+    private void collectAutomaton(@Nullable byte[] lower,
+                                  boolean lowerInclusive,
+                                  @Nullable byte[] upper,
+                                  boolean upperInclusive,
+                                  CompiledAutomaton automaton,
+                                  QueryContext context,
+                                  V10SectionB.RowCollector collector) throws IOException
+    {
+        V10UpperTrie.DfaLiveTable dfaTable = meta.numBlocks > 1 ? V10UpperTrie.DfaLiveTable.forAutomaton(automaton) : null;
+        if (dfaTable != null && !dfaTable.isStartLive())
+            return;
+
+        AutomatonScanPool pooled = AUTOMATON_SCAN_POOL.get();
+        boolean acquiredPool = !pooled.inUse;
+        AutomatonScanPool state = acquiredPool ? pooled : new AutomatonScanPool();
+        if (acquiredPool)
+            pooled.inUse = true;
+
+        state.leafVisitor.init(state.cursor, state.view, state.secBCursor, state.entry, collector, termsPath);
+        try
+        {
+            if (dfaTable != null)
+                collectAutomatonDfa(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, state);
+            else
+                collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, context, state);
+        }
+        finally
+        {
+            state.release();
+            if (acquiredPool)
+                pooled.inUse = false;
+            else
+                FileUtils.closeQuietly(state.view, state.cursor);
+        }
+    }
+
+    private void collectAutomatonDfa(@Nullable byte[] lower,
+                                     boolean lowerInclusive,
+                                     @Nullable byte[] upper,
+                                     boolean upperInclusive,
+                                     CompiledAutomaton automaton,
+                                     V10UpperTrie.DfaLiveTable dfaTable,
+                                     QueryContext context,
+                                     AutomatonScanPool state) throws IOException
+    {
+        context.checkpoint();
+        V10UpperTrie.BlockOffsetCollector collector = state.collector;
+        V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
+                                            meta.lastBlockStart - meta.blocksStart,
+                                            meta.blocksEnd - meta.blocksStart,
+                                            lower, upper, dfaTable, context, collector);
+        int count = collector.count;
+        if (count == 0)
+            return;
+
+        long startPos = meta.blocksStart + collector.startRel;
+        long endPos = meta.blocksStart + collector.endRel;
+        long[] rels = collector.offsets;
+        V10RebuffererCursor cursor = state.cursor;
+        V10BlockCodec.BlockView view = state.view;
+        V10StringLeafBlock.ScanState scanState = state.scanState;
+        PooledLeafVisitor leafVisitor = state.leafVisitor;
+
+        cursor.attach(termsFile);
+        for (int i = 0; i < count; i++)
+        {
+            context.checkpoint();
+            long curPos = meta.blocksStart + rels[i];
+            V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+            int fromIdx = (curPos == startPos && lower != null)
+                          ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                              lower, 0, lower.length, lowerInclusive, termsPath)
+                          : 0;
+            int toIdx = (curPos == endPos && upper != null)
+                        ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                            upper, 0, upper.length, upperInclusive, termsPath)
+                        : view.entryCount;
+            if (fromIdx < toIdx)
+            {
+                leafVisitor.beginBlock(curPos);
+                V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
+                                                      view.entryCount, view.flags,
+                                                      fromIdx, toIdx, automaton, dfaTable,
+                                                      scanState, leafVisitor, termsPath);
+            }
+        }
+    }
+
+    private void collectAutomatonSequential(@Nullable byte[] lower,
+                                            boolean lowerInclusive,
+                                            @Nullable byte[] upper,
+                                            boolean upperInclusive,
+                                            CompiledAutomaton automaton,
+                                            QueryContext context,
+                                            AutomatonScanPool state) throws IOException
+    {
+        V10UpperTrie.BlockLocation loc = state.loc;
+        V10RebuffererCursor cursor = state.cursor;
+        V10BlockCodec.BlockView view = state.view;
+        V10StringLeafBlock.ScanState scanState = state.scanState;
+        PooledLeafVisitor leafVisitor = state.leafVisitor;
+
+        cursor.attach(termsFile);
+        long startRel;
+        if (lower == null)
+        {
+            startRel = 0L;
+        }
+        else
+        {
+            floorBlock(cursor, lower, 0, lower.length, loc);
+            startRel = loc.relOffset;
+        }
+
+        long endRel;
+        if (upper == null)
+        {
+            endRel = meta.lastBlockStart - meta.blocksStart;
+        }
+        else
+        {
+            floorBlock(cursor, upper, 0, upper.length, loc);
+            endRel = loc.relOffset;
+        }
+        if (startRel > endRel)
+            return;
+
+        long startPos = meta.blocksStart + startRel;
+        long endPos = meta.blocksStart + endRel;
+
+        long curPos = startPos;
+        while (curPos <= endPos && curPos < meta.blocksEnd)
+        {
+            context.checkpoint();
+            V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+            int fromIdx = (curPos == startPos && lower != null)
+                          ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                              lower, 0, lower.length, lowerInclusive, termsPath)
+                          : 0;
+            int toIdx = (curPos == endPos && upper != null)
+                        ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                            upper, 0, upper.length, upperInclusive, termsPath)
+                        : view.entryCount;
+            if (fromIdx < toIdx)
+            {
+                leafVisitor.beginBlock(curPos);
+                V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
+                                                      view.entryCount, view.flags,
+                                                      fromIdx, toIdx, automaton,
+                                                      scanState, leafVisitor, termsPath);
+            }
+            if (curPos == endPos || view.nextBlockStart >= meta.blocksEnd)
+                break;
+            curPos = view.nextBlockStart;
+        }
+    }
+
+    /**
+     * Range / prefix / automaton query returning a merged {@link PostingList} of all matching segment row IDs,
+     * evaluating {@code rows} only on bitset spill or when a lazy merge runs.
+     */
+    public PostingList rangeMatch(@Nullable byte[] lower,
+                                  boolean lowerInclusive,
+                                  @Nullable byte[] upper,
+                                  boolean upperInclusive,
+                                  @Nullable CompiledAutomaton automaton,
+                                  QueryContext context,
+                                  LazyMergePostingList.Rows rows,
+                                  @Nullable QueryEventListener.TrieIndexEventListener trieListener,
+                                  @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
+    {
+        if (isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
+            return PostingList.EMPTY;
+
+        if (automaton != null && !meta.isNumeric)
+        {
+            if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+                return PostingList.EMPTY;
+            if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.SINGLE)
+                return singleAutomatonMatch(lower, lowerInclusive, upper, upperInclusive, automaton, postingListener);
+            if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NORMAL)
+            {
+                RangeCollector collector = new RangeCollector(rows);
+                collectAutomaton(lower, lowerInclusive, upper, upperInclusive, automaton, context, collector);
+                return collector.buildPostingList(postingsFile, context, trieListener, postingListener);
+            }
+        }
+
+        RangeCollector collector = new RangeCollector(rows);
+        collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
+        return collector.buildPostingList(postingsFile, context, trieListener, postingListener);
+    }
+
+    /**
+     * Range query on a numeric segment, see {@link #rangeMatch}.
+     */
+    public PostingList numericRangeMatch(@Nullable byte[] lower,
+                                         boolean lowerInclusive,
+                                         @Nullable byte[] upper,
+                                         boolean upperInclusive,
+                                         QueryContext context,
+                                         LazyMergePostingList.Rows rows,
+                                         QueryEventListener.BKDIndexEventListener listener) throws IOException
+    {
+        RangeCollector collector = new RangeCollector(rows);
+        if (!isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
+            collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
+        listener.postingListsHit(collector.postingListCount());
+        return collector.buildPostingList(postingsFile, context, null, listener.postingListEventListener());
+    }
+
+    private static boolean isEmptyRange(@Nullable byte[] lower, boolean lowerInclusive, @Nullable byte[] upper, boolean upperInclusive)
+    {
+        if (lower == null || upper == null)
+            return false;
+        int cmp = FastByteOperations.compareUnsigned(lower, 0, lower.length, upper, 0, upper.length);
+        return cmp > 0 || (cmp == 0 && (!lowerInclusive || !upperInclusive));
+    }
+
+    private void collectRange(@Nullable byte[] lower,
+                              boolean lowerInclusive,
+                              @Nullable byte[] upper,
+                              boolean upperInclusive,
+                              QueryContext context,
+                              RangeCollector collector) throws IOException
+    {
+        try (V10RebuffererCursor cursor = new V10RebuffererCursor(termsFile);
+             V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+            int startBlock;
+            long startPos;
+            if (lower == null)
+            {
+                startBlock = 0;
+                startPos = meta.blocksStart;
+            }
+            else
+            {
+                floorBlock(cursor, lower, 0, lower.length, loc);
+                startBlock = loc.blockIdx;
+                startPos = meta.blocksStart + loc.relOffset;
+            }
+
+            int endBlock;
+            long endPos;
+            if (upper == null)
+            {
+                endBlock = meta.numBlocks - 1;
+                endPos = meta.lastBlockStart;
+            }
+            else
+            {
+                floorBlock(cursor, upper, 0, upper.length, loc);
+                endBlock = loc.blockIdx;
+                endPos = meta.blocksStart + loc.relOffset;
+            }
+
+            if (startPos > endPos)
+                return;
+
+            if (startPos == endPos)
+            {
+                context.checkpoint();
+                collectBoundedBlock(cursor, startPos, lower, lowerInclusive, upper, upperInclusive, view, collector);
+            }
+            else
+            {
+                context.checkpoint();
+                collectBoundedBlock(cursor, startPos, lower, lowerInclusive, null, true, view, collector);
+                long curPos = view.nextBlockStart;
+
+                if (curPos < endPos)
+                {
+                    if (auxLevelStarts != null)
+                    {
+                        collectInteriorWithAuxPyramid(cursor, startBlock + 1, endBlock, curPos, view, context, collector);
+                    }
+                    else
+                    {
+                        while (curPos < endPos)
+                        {
+                            context.checkpoint();
+                            V10BlockCodec.readSectionBOnly(cursor, curPos, meta.blocksEnd, view);
+                            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                     0, view.entryCount, collector, termsPath);
+                            curPos = view.nextBlockStart;
+                        }
+                    }
+                }
+
+                context.checkpoint();
+                collectBoundedBlock(cursor, endPos, null, true, upper, upperInclusive, view, collector);
+            }
+        }
+    }
+
+    private PostingList singleAutomatonMatch(@Nullable byte[] lower,
+                                             boolean lowerInclusive,
+                                             @Nullable byte[] upper,
+                                             boolean upperInclusive,
+                                             CompiledAutomaton automaton,
+                                             @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
+    {
+        byte[] single = automaton.term.bytes;
+        int off = automaton.term.offset;
+        int len = automaton.term.length;
+        if (lower != null)
+        {
+            int cmp = FastByteOperations.compareUnsigned(single, off, len, lower, 0, lower.length);
+            if (cmp < 0 || (cmp == 0 && !lowerInclusive))
+                return PostingList.EMPTY;
+        }
+        if (upper != null)
+        {
+            int cmp = FastByteOperations.compareUnsigned(single, off, len, upper, 0, upper.length);
+            if (cmp > 0 || (cmp == 0 && !upperInclusive))
+                return PostingList.EMPTY;
+        }
+        PostingList result = exactMatch(single, off, len, false, postingListener);
+        return result == null ? PostingList.EMPTY : result;
+    }
+
+    private void collectInteriorWithAuxPyramid(V10RebuffererCursor cursor,
+                                               int fromBlock,
+                                               int toBlockExclusive,
+                                               long curPos,
+                                               V10BlockCodec.BlockView view,
+                                               QueryContext context,
+                                               RangeCollector collector) throws IOException
+    {
+        int cur = fromBlock;
+        int end = toBlockExclusive;
+
+        while (cur < end)
+        {
+            context.checkpoint();
+            boolean matchedPyramid = false;
+            long span = auxBaseGroup;
+            for (int l = 1; l < auxLevelStarts.length; l++)
+                span *= auxFanout;
+
+            for (int l = auxLevelStarts.length - 1; l >= 0; l--)
+            {
+                if (cur >= span && cur % span == 0 && cur + span <= end)
+                {
+                    int nodeIdx = (int) (cur / span) - 1;
+                    if (nodeIdx >= 0 && nodeIdx < auxLevelStarts[l].length)
+                    {
+                        long start = auxLevelStarts[l][nodeIdx];
+                        if (start >= 0L)
+                            collector.addExternalList(start, auxLevelFooters[l][nodeIdx], auxLevelCounts[l][nodeIdx], false);
+                        cur += (int) span;
+                        if (cur < end)
+                        {
+                            int endGroupIdx = (cur / auxBaseGroup) - 1;
+                            if (endGroupIdx < 0 || endGroupIdx >= auxGroupEndOffsets.length)
+                                throw new CorruptIndexException("Missing aux group end offset for block " + cur, termsPath);
+                            curPos = auxGroupEndOffsets[endGroupIdx];
+                        }
+                        matchedPyramid = true;
+                        break;
+                    }
+                }
+                span /= auxFanout;
+            }
+
+            if (!matchedPyramid)
+            {
+                V10BlockCodec.readSectionBOnly(cursor, curPos, meta.blocksEnd, view);
+                V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                         0, view.entryCount, collector, termsPath);
+                curPos = view.nextBlockStart;
+                cur++;
+            }
+        }
+    }
+
+    private void collectBoundedBlock(V10RebuffererCursor cursor,
+                                     long blockPos,
+                                     @Nullable byte[] lower,
+                                     boolean lowerInclusive,
+                                     @Nullable byte[] upper,
+                                     boolean upperInclusive,
+                                     V10BlockCodec.BlockView view,
+                                     RangeCollector collector) throws IOException
+    {
+        V10BlockCodec.readBlock(cursor, blockPos, meta.blocksEnd, meta.compression, view);
+
+        int fromIdx;
+        int toIdx;
+        if (meta.isNumeric)
+        {
+            fromIdx = lower == null
+                      ? 0
+                      : V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                           meta.fixedValueLength, lower, 0, lowerInclusive, termsPath);
+            toIdx = upper == null
+                    ? view.entryCount
+                    : V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                         meta.fixedValueLength, upper, 0, upperInclusive, termsPath);
+        }
+        else
+        {
+            fromIdx = lower == null
+                      ? 0
+                      : V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                          lower, 0, lower.length, lowerInclusive, termsPath);
+            toIdx = upper == null
+                    ? view.entryCount
+                    : V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                        upper, 0, upper.length, upperInclusive, termsPath);
+        }
+
+        if (fromIdx >= toIdx)
+            return;
+
+        V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                 fromIdx, toIdx, collector, termsPath);
+    }
+
+    /**
+     * Returns an ordered stream of {@link RowIdWithByteComparable} over {@code [lower, upper]} (ASC or DESC),
+     * walking self-framing leaf blocks directly with a single {@link V10BlockCodec.BlockView}.
+     */
+    public CloseableIterator<RowIdWithByteComparable> orderedPostings(@Nullable byte[] lower,
+                                                                      boolean lowerInclusive,
+                                                                      @Nullable byte[] upper,
+                                                                      boolean upperInclusive,
+                                                                      @Nullable CompiledAutomaton automaton,
+                                                                      boolean ascending,
+                                                                      @Nullable QueryContext context) throws IOException
+    {
+        return new OrderedPostingsIterator(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context);
+    }
+
+    @Override
+    public void close()
+    {
+        if (!closed.compareAndSet(false, true))
+            return;
+        try
+        {
+            termsFile.close();
+        }
+        finally
+        {
+            postingsFile.close();
+        }
+    }
+
+    /**
+     * Range collector that accumulates inline rows in {@link V10RowIdSet} and external descriptors in
+     * primitive arrays, freezing directly as the {@link LazyMergePostingList.Source} when a lazy merge runs.
+     */
+    private static final class RangeCollector implements V10SectionB.RowCollector, LazyMergePostingList.Source
+    {
+        private final LazyMergePostingList.Rows rows;
+        private final V10RowIdSet inlineSet = new V10RowIdSet(false);
+        private boolean hasFrequenciesOnDisk;
+
+        private long[] extStarts;
+        private long[] extFooters;
+        private int[] extCounts;
+        private int extCount = 0;
+        private long inlineRowCount;
+
+        // Bound only when passed to LazyMergePostingList.merge
+        private FileHandle postingsFile;
+        private QueryContext context;
+        @Nullable
+        private QueryEventListener.TrieIndexEventListener trieListener;
+        @Nullable
+        private QueryEventListener.PostingListEventListener postingListener;
+        private boolean emitInline;
+        private int nextExtIdx;
+        private int opened;
+
+        RangeCollector(LazyMergePostingList.Rows rows)
+        {
+            this.rows = rows;
+        }
+
+        @Override
+        public void addRowId(int rowId)
+        {
+            inlineRowCount++;
+            inlineSet.addForRange(rowId, rows, BITSET_SPILL_THRESHOLD, MAX_SPILL_BITSET_BYTES);
+        }
+
+        @Override
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        {
+            if (hasFrequencies)
+                hasFrequenciesOnDisk = true;
+            if (extStarts == null)
+            {
+                extStarts = new long[16];
+                extFooters = new long[16];
+                extCounts = new int[16];
+            }
+            else if (extCount == extStarts.length)
+            {
+                int next = extStarts.length * 2;
+                extStarts = Arrays.copyOf(extStarts, next);
+                extFooters = Arrays.copyOf(extFooters, next);
+                extCounts = Arrays.copyOf(extCounts, next);
+            }
+            extStarts[extCount] = blocksStart;
+            extFooters[extCount] = footerOffset;
+            extCounts[extCount] = totalCount;
+            extCount++;
+        }
+
+        /**
+         * @return how many posting lists are merged, with the inline ones as a single list
+         */
+        int postingListCount()
+        {
+            return extCount + (inlineSet.isEmpty() ? 0 : 1);
+        }
+
+        PostingList buildPostingList(FileHandle postingsFile,
+                                     QueryContext context,
+                                     @Nullable QueryEventListener.TrieIndexEventListener trieListener,
+                                     @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
+        {
+            if (postingListener != null && inlineRowCount > 0)
+                postingListener.postingDecoded(inlineRowCount);
+            boolean hasInline = !inlineSet.isEmpty();
+            if (!hasInline && extCount == 0)
+                return PostingList.EMPTY;
+
+            if (hasInline)
+                inlineSet.compactSparse();
+
+            if (extCount == 0)
+                return inlineSet.openPostingList();
+
+            int maxLazy = TermsReader.getMaxLazyPostingLists();
+            int totalLists = postingListCount();
+            if (totalLists > maxLazy)
+            {
+                this.postingsFile = postingsFile;
+                this.context = context;
+                this.trieListener = trieListener;
+                this.postingListener = postingListener;
+                this.emitInline = hasInline;
+                this.nextExtIdx = 0;
+                this.opened = 0;
+                return LazyMergePostingList.merge(this, maxLazy);
+            }
+
+            List<PostingList> lists = new ArrayList<>(totalLists);
+            if (hasInline)
+                lists.add(inlineSet.openPostingList());
+            try
+            {
+                for (int i = 0; i < extCount; i++)
+                {
+                    context.checkpointPeriodically(i);
+                    lists.add(V10PostingList.openExternal(postingsFile, extStarts[i], extFooters[i], extCounts[i],
+                                                          hasFrequenciesOnDisk, false, postingListener));
+                }
+                if (trieListener != null)
+                    trieListener.onPostingListsMerged(lists.size());
+                return lists.size() == 1 ? lists.get(0) : MergePostingList.merge(lists);
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(lists);
+                throw t;
+            }
+        }
+
+        @Override
+        public long nextPostingListId()
+        {
+            context.checkpoint();
+            if (emitInline)
+            {
+                emitInline = false;
+                return 0L;
+            }
+            if (nextExtIdx < extCount)
+                return 1L + (nextExtIdx++);
+            return -1L;
+        }
+
+        @Override
+        public PostingList open(long id) throws IOException
+        {
+            context.checkpoint();
+            opened++;
+            if (id == 0L)
+                return inlineSet.openPostingList();
+            int idx = (int) (id - 1L);
+            return V10PostingList.openExternal(postingsFile, extStarts[idx], extFooters[idx], extCounts[idx],
+                                               hasFrequenciesOnDisk, false, postingListener);
+        }
+
+        @Override
+        public int firstRow()
+        {
+            return rows.firstRow();
+        }
+
+        @Override
+        public int lastRow()
+        {
+            return rows.lastRow();
+        }
+
+        @Override
+        public int lastSegmentRow()
+        {
+            return rows.lastSegmentRow();
+        }
+
+        @Override
+        public void checkpoint()
+        {
+            context.checkpoint();
+        }
+
+        @Override
+        public void close()
+        {
+            if (trieListener != null)
+                trieListener.onPostingListsMerged(opened);
+        }
+    }
+
+    private final class OrderedPostingsIterator extends AbstractIterator<RowIdWithByteComparable>
+    {
+        @Nullable
+        private final byte[] lower;
+        private final boolean lowerInclusive;
+        @Nullable
+        private final byte[] upper;
+        private final boolean upperInclusive;
+        @Nullable
+        private final CompiledAutomaton automaton;
+        private final boolean ascending;
+        @Nullable
+        private final QueryContext context;
+
+        @Nullable
+        private final V10RebuffererCursor termsCursor;
+        private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        @Nullable
+        private final V10StringLeafBlock.TermCursor stringCursor;
+        @Nullable
+        private final V10NumericLeafBlock.TermCursor numericCursor;
+
+        private final long firstBlockPos;
+        private final long lastBlockPos;
+        @Nullable
+        private final long[] candidateOffsets;
+        private int candidateIdx;
+        private long nextBlockPos;
+        private long currentBlockPos = -1L;
+        private boolean blockLoaded = false;
+        private boolean exhausted;
+        private boolean iterClosed;
+
+        private int numCursorIdx;
+        private int numEndIdx;
+
+        private ByteComparable currentTerm;
+        private PostingList currentPostings = PostingList.EMPTY;
+
+        OrderedPostingsIterator(@Nullable byte[] lower,
+                                boolean lowerInclusive,
+                                @Nullable byte[] upper,
+                                boolean upperInclusive,
+                                @Nullable CompiledAutomaton automaton,
+                                boolean ascending,
+                                @Nullable QueryContext context) throws IOException
+        {
+            this.lower = lower;
+            this.lowerInclusive = lowerInclusive;
+            this.upper = upper;
+            this.upperInclusive = upperInclusive;
+            CompiledAutomaton effectiveAutomaton = (!meta.isNumeric && automaton != null && automaton.type == CompiledAutomaton.AUTOMATON_TYPE.ALL)
+                                                   ? null
+                                                   : automaton;
+            this.automaton = effectiveAutomaton;
+            this.ascending = ascending;
+            this.context = context;
+            this.stringCursor = meta.isNumeric ? null : new V10StringLeafBlock.TermCursor();
+            this.numericCursor = meta.isNumeric ? new V10NumericLeafBlock.TermCursor() : null;
+
+            if (!meta.isNumeric && effectiveAutomaton != null && effectiveAutomaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+            {
+                this.firstBlockPos = -1L;
+                this.lastBlockPos = -1L;
+                this.candidateOffsets = null;
+                this.nextBlockPos = -1L;
+                this.exhausted = true;
+                this.termsCursor = null;
+                return;
+            }
+
+            if (lower != null && upper != null)
+            {
+                int cmp = FastByteOperations.compareUnsigned(lower, 0, lower.length, upper, 0, upper.length);
+                if (cmp > 0 || (cmp == 0 && (!lowerInclusive || !upperInclusive)))
+                {
+                    this.firstBlockPos = -1L;
+                    this.lastBlockPos = -1L;
+                    this.candidateOffsets = null;
+                    this.nextBlockPos = -1L;
+                    this.exhausted = true;
+                    this.termsCursor = null;
+                    return;
+                }
+            }
+
+            if (!meta.isNumeric && effectiveAutomaton != null && meta.numBlocks > 1)
+            {
+                V10UpperTrie.DfaLiveTable dfaTable = V10UpperTrie.DfaLiveTable.forAutomaton(effectiveAutomaton);
+                if (dfaTable != null)
+                {
+                    if (!dfaTable.isStartLive())
+                    {
+                        this.firstBlockPos = -1L;
+                        this.lastBlockPos = -1L;
+                        this.candidateOffsets = null;
+                        this.nextBlockPos = -1L;
+                        this.exhausted = true;
+                        this.termsCursor = null;
+                        return;
+                    }
+                    V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
+                    V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
+                                                        meta.lastBlockStart - meta.blocksStart,
+                                                        meta.blocksEnd - meta.blocksStart,
+                                                        lower, upper, dfaTable, context, collector);
+                    if (collector.count == 0)
+                    {
+                        this.firstBlockPos = -1L;
+                        this.lastBlockPos = -1L;
+                        this.candidateOffsets = null;
+                        this.nextBlockPos = -1L;
+                        this.exhausted = true;
+                        this.termsCursor = null;
+                        return;
+                    }
+                    this.firstBlockPos = meta.blocksStart + collector.startRel;
+                    this.lastBlockPos = meta.blocksStart + collector.endRel;
+                    this.candidateOffsets = Arrays.copyOf(collector.offsets, collector.count);
+                    this.candidateIdx = ascending ? 0 : collector.count - 1;
+                    this.nextBlockPos = -1L;
+                    this.exhausted = false;
+                    this.termsCursor = new V10RebuffererCursor(termsFile);
+                    return;
+                }
+            }
+
+            this.candidateOffsets = null;
+            V10RebuffererCursor initCursor = new V10RebuffererCursor(termsFile);
+            long fPos;
+            long lPos;
+            try
+            {
+                V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+                if (lower == null)
+                {
+                    fPos = meta.blocksStart;
+                }
+                else
+                {
+                    floorBlock(initCursor, lower, 0, lower.length, loc);
+                    fPos = meta.blocksStart + loc.relOffset;
+                }
+
+                if (upper == null)
+                {
+                    lPos = meta.lastBlockStart;
+                }
+                else
+                {
+                    floorBlock(initCursor, upper, 0, upper.length, loc);
+                    lPos = meta.blocksStart + loc.relOffset;
+                }
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(initCursor);
+                throw t;
+            }
+
+            this.firstBlockPos = fPos;
+            this.lastBlockPos = lPos;
+            this.exhausted = fPos > lPos;
+            if (exhausted)
+            {
+                initCursor.close();
+                this.nextBlockPos = -1L;
+                this.termsCursor = null;
+            }
+            else
+            {
+                this.nextBlockPos = ascending ? fPos : lPos;
+                this.termsCursor = initCursor;
+            }
+        }
+
+        @Override
+        protected RowIdWithByteComparable computeNext()
+        {
+            try
+            {
+                while (true)
+                {
+                    int rowId = currentPostings.nextPosting();
+                    if (rowId != PostingList.END_OF_STREAM)
+                        return new RowIdWithByteComparable(rowId, currentTerm);
+
+                    if (exhausted)
+                        return endOfData();
+
+                    if (!advanceToNextTerm())
+                    {
+                        exhausted = true;
+                        FileUtils.closeQuietly(currentPostings);
+                        currentPostings = PostingList.EMPTY;
+                        return endOfData();
+                    }
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private boolean advanceToNextTerm() throws IOException
+        {
+            while (true)
+            {
+                if (blockLoaded)
+                {
+                    if (meta.isNumeric)
+                    {
+                        if (ascending ? numCursorIdx < numEndIdx : numCursorIdx >= numEndIdx)
+                        {
+                            int idx = numCursorIdx;
+                            numCursorIdx = ascending ? numCursorIdx + 1 : numCursorIdx - 1;
+                            byte[] term = new byte[meta.fixedValueLength];
+                            numericCursor.decodeAt(idx, term);
+                            openTermPostings(term, idx);
+                            return true;
+                        }
+                    }
+                    else if (stringCursor.next(automaton))
+                    {
+                        openTermPostings(stringCursor.currentTerm(), stringCursor.currentEntryIdx());
+                        return true;
+                    }
+                    blockLoaded = false;
+                }
+                if (!loadNextBlock())
+                    return false;
+            }
+        }
+
+        private void openTermPostings(byte[] termBytes, int entryIdx) throws IOException
+        {
+            FileUtils.closeQuietly(currentPostings);
+            currentPostings = PostingList.EMPTY;
+            V10BlockCodec.ensureSectionBLoaded(termsCursor, currentBlockPos, view);
+            currentTerm = ByteComparable.preencoded(encodingVersion, termBytes);
+            currentPostings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen,
+                                                        view.entryCount, view.flags, entryIdx,
+                                                        false, postingsFile, null, termsPath);
+        }
+
+        private boolean loadNextBlock() throws IOException
+        {
+            while (candidateOffsets != null
+                   ? (ascending ? candidateIdx < candidateOffsets.length : candidateIdx >= 0)
+                   : (nextBlockPos >= 0L && (ascending ? nextBlockPos <= lastBlockPos : nextBlockPos >= firstBlockPos)))
+            {
+                if (context != null)
+                    context.checkpoint();
+                long blkPos;
+                if (candidateOffsets != null)
+                {
+                    blkPos = meta.blocksStart + candidateOffsets[candidateIdx];
+                    candidateIdx = ascending ? candidateIdx + 1 : candidateIdx - 1;
+                }
+                else
+                {
+                    blkPos = nextBlockPos;
+                }
+                currentBlockPos = blkPos;
+                if (!meta.isNumeric && automaton != null)
+                    V10BlockCodec.readSectionAOnly(termsCursor, blkPos, meta.blocksEnd, meta.compression, view);
+                else
+                    V10BlockCodec.readBlock(termsCursor, blkPos, meta.blocksEnd, meta.compression, view);
+
+                if (candidateOffsets == null)
+                {
+                    if (ascending)
+                    {
+                        nextBlockPos = blkPos == lastBlockPos ? -1L : view.nextBlockStart;
+                    }
+                    else
+                    {
+                        if (blkPos == firstBlockPos)
+                        {
+                            nextBlockPos = -1L;
+                        }
+                        else
+                        {
+                            if (view.prevBlockDelta <= 0 || blkPos - view.prevBlockDelta < meta.blocksStart)
+                                throw new CorruptIndexException("Invalid prevBlockDelta " + view.prevBlockDelta + " at " + blkPos, termsPath);
+                            nextBlockPos = blkPos - view.prevBlockDelta;
+                        }
+                    }
+                }
+
+                int fromIdx;
+                int toIdx;
+                if (meta.isNumeric)
+                {
+                    fromIdx = (blkPos == firstBlockPos && lower != null)
+                              ? V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                   meta.fixedValueLength, lower, 0, lowerInclusive, termsPath)
+                              : 0;
+                    toIdx = (blkPos == lastBlockPos && upper != null)
+                            ? V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                 meta.fixedValueLength, upper, 0, upperInclusive, termsPath)
+                            : view.entryCount;
+                }
+                else
+                {
+                    fromIdx = (blkPos == firstBlockPos && lower != null)
+                              ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                  lower, 0, lower.length, lowerInclusive, termsPath)
+                              : 0;
+                    toIdx = (blkPos == lastBlockPos && upper != null)
+                            ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                upper, 0, upper.length, upperInclusive, termsPath)
+                            : view.entryCount;
+                }
+
+                if (fromIdx >= toIdx)
+                    continue;
+
+                if (meta.isNumeric)
+                {
+                    numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                    numCursorIdx = ascending ? fromIdx : toIdx - 1;
+                    numEndIdx = ascending ? toIdx : fromIdx;
+                }
+                else
+                {
+                    stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                       view.flags, fromIdx, toIdx, ascending, termsPath);
+                }
+                blockLoaded = true;
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void close()
+        {
+            if (iterClosed)
+                return;
+            iterClosed = true;
+            FileUtils.closeQuietly(currentPostings, view, termsCursor);
+        }
+    }
+}
