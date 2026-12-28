@@ -625,6 +625,19 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
             return this;
         }
 
+        public Builder withoutColumns(Set<ColumnMetadata> columns)
+        {
+            tree = BTree.<Row, Row>transformAndFilter(tree, row -> withoutColumns(row, columns));
+            Row filtered = withoutColumns(staticRow, columns);
+            staticRow = filtered == null ? Rows.EMPTY_STATIC_ROW : filtered;
+            return this;
+        }
+
+        private static Row withoutColumns(Row row, Set<ColumnMetadata> columns)
+        {
+            return BTreeRow.asBTreeRow(row).transformAndFilterColumns(row.primaryKeyLivenessInfo(), row.deletion(), cd -> columns.contains(cd.column()) ? null : cd);
+        }
+
         @Override
         public String toString()
         {

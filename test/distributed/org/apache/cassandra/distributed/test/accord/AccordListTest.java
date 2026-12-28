@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -32,10 +33,13 @@ import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 @RequiresClusterMetadataService
 public class AccordListTest extends TestBaseImpl
@@ -109,6 +113,74 @@ public class AccordListTest extends TestBaseImpl
                                                                    "APPLY BATCH"), ConsistencyLevel.QUORUM), row(true));
         }
         assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT l FROM %s.tbl WHERE k = " + key), ConsistencyLevel.SERIAL), row(Arrays.asList(1, 2, 3, 4, 5)));
+    }
+
+    @Test
+    public void testOrderOfPlainWrites() throws Throwable
+    {
+        try (Cluster cluster = createCluster())
+        {
+            moveAccordClockAhead(cluster);
+            for (TransactionalMode mode : new TransactionalMode[]{ TransactionalMode.full, TransactionalMode.mixed_reads })
+            {
+                String table = KEYSPACE + ".order_" + mode;
+                cluster.schemaChange("CREATE TABLE " + table + " (k int PRIMARY KEY, l list<int>) WITH default_time_to_live = 10000 AND " + mode.asCqlParam());
+                String select = "SELECT l FROM " + table + " WHERE k = 0";
+                update(cluster, "BEGIN TRANSACTION UPDATE " + table + " SET l = l + [3] WHERE k = 0; COMMIT TRANSACTION");
+                update(cluster, "UPDATE " + table + " SET l = l + [4] WHERE k = 0");
+                update(cluster, "UPDATE " + table + " SET l = [2] + l WHERE k = 0");
+                update(cluster, "BEGIN TRANSACTION UPDATE " + table + " SET l = l + [5] WHERE k = 0; COMMIT TRANSACTION");
+                update(cluster, "BEGIN TRANSACTION UPDATE " + table + " SET l = [1] + l WHERE k = 0; COMMIT TRANSACTION");
+                update(cluster, "UPDATE " + table + " SET l = [0] + l WHERE k = 0");
+                assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.SERIAL), row(Arrays.asList(0, 1, 2, 3, 4, 5)));
+
+                update(cluster, "INSERT INTO " + table + " JSON '{\"k\": 0, \"l\": [2, 3]}'");
+                update(cluster, "UPDATE " + table + " SET l = l + [4] WHERE k = 0 IF EXISTS");
+                update(cluster, "UPDATE " + table + " USING TTL 0 SET l = l + [5] WHERE k = 0");
+                assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.SERIAL), row(Arrays.asList(2, 3, 4, 5)));
+                List<Integer> ttls = (List<Integer>) cluster.coordinator(1).execute("SELECT ttl(l) FROM " + table + " WHERE k = 0", ConsistencyLevel.SERIAL)[0][0];
+                assertTrue(ttls.get(2) > 0);
+                assertNull(ttls.get(3));
+
+                update(cluster, "UPDATE " + table + " SET l = [] WHERE k = 0");
+                update(cluster, "BEGIN TRANSACTION UPDATE " + table + " SET l = l + [1] WHERE k = 0; COMMIT TRANSACTION");
+                update(cluster, "UPDATE " + table + " SET l = l + [2] WHERE k = 0");
+                assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.SERIAL), row(Arrays.asList(1, 2)));
+            }
+        }
+    }
+
+    @Test
+    public void testPlainWritesWithOtherColumns() throws Throwable
+    {
+        try (Cluster cluster = createCluster())
+        {
+            moveAccordClockAhead(cluster);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int, c uuid, s list<int> static, l list<int>, v int, PRIMARY KEY (k, c)) WITH " + TransactionalMode.full.asCqlParam()));
+            update(cluster, withKeyspace("BEGIN TRANSACTION UPDATE %s.other SET s = s + [1] WHERE k = 0; COMMIT TRANSACTION"));
+            update(cluster, withKeyspace("UPDATE %s.other SET s = s + [2], l = l + [3], v = 4 WHERE k = 0 AND c = uuid()"));
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT s, l, v FROM %s.other WHERE k = 0"), ConsistencyLevel.SERIAL),
+                       row(Arrays.asList(1, 2), Arrays.asList(3), 4));
+
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.several (k int, c int, l list<int>, v int, PRIMARY KEY (k, c)) WITH " + TransactionalMode.full.asCqlParam()));
+            update(cluster, withKeyspace("BEGIN TRANSACTION UPDATE %s.several SET l = l + [1] WHERE k = 1 AND c = 1; COMMIT TRANSACTION"));
+            update(cluster, withKeyspace("UPDATE %s.several SET l = l + [2], v = 3 WHERE k IN (0, 1) AND c IN (0, 1)"));
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT k, c, l, v FROM %s.several WHERE k IN (0, 1)"), ConsistencyLevel.SERIAL),
+                       row(0, 0, Arrays.asList(2), 3),
+                       row(0, 1, Arrays.asList(2), 3),
+                       row(1, 0, Arrays.asList(2), 3),
+                       row(1, 1, Arrays.asList(1, 2), 3));
+        }
+    }
+
+    private static void moveAccordClockAhead(Cluster cluster)
+    {
+        cluster.forEach(node -> node.runOnInstance(() -> AccordService.unsafeInstance().node().uniqueNow(TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()) + TimeUnit.MINUTES.toMicros(1))));
+    }
+
+    private static void update(Cluster cluster, String update)
+    {
+        cluster.coordinator(1).execute(update, ConsistencyLevel.QUORUM);
     }
 
     private static Cluster createCluster() throws Throwable

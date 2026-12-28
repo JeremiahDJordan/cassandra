@@ -104,7 +104,7 @@ public class AccordUpdateParameters
         // This is currently only used by Guardrails, but this logically have issues with Accord as drifts in config
         // values could cause unexpected issues in Accord. (ex. some nodes reject writes while others accept)
         // For the time being, guardrails are disabled for Accord queries.
-        ClientState disabledGuardrails = null;
+        ClientState disabledGuardrails = ClientState.forInternalCalls();
 
         return new AccordUpdateBuilder(timestamp,
                                        rowIndex,

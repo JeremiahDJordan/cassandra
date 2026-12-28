@@ -135,7 +135,7 @@ public class ConsensusMigrationMutationHelperTest extends CQLTester
     public void testCommitConsistencyLevelPreventsReplicaExecution()
     {
         Mutation mutation = mutation(); // creates the table, so must precede ClusterMetadata.current()
-        Txn txn = ConsensusMigrationMutationHelper.toAccordTxn(ClusterMetadata.current(), Collections.singletonList(mutation), ConsistencyLevel.QUORUM, AccordTimestamps.OVERWRITE);
+        Txn txn = ConsensusMigrationMutationHelper.toAccordTxn(ClusterMetadata.current(), Collections.singletonList(mutation), ConsistencyLevel.QUORUM, AccordTimestamps.OVERWRITE, null);
         TxnUpdate update = (TxnUpdate) txn.update();
         assertThat(update.hasNormalisedTimes()).isTrue();
         assertThat(update.permitsReplicaExecution()).isFalse();
@@ -161,7 +161,7 @@ public class ConsensusMigrationMutationHelperTest extends CQLTester
 
     private static TxnUpdate toTxnUpdate(Mutation mutation, AccordTimestamps timestamps)
     {
-        Txn txn = ConsensusMigrationMutationHelper.toAccordTxn(ClusterMetadata.current(), Collections.singletonList(mutation), null, timestamps);
+        Txn txn = ConsensusMigrationMutationHelper.toAccordTxn(ClusterMetadata.current(), Collections.singletonList(mutation), null, timestamps, null);
         return (TxnUpdate) txn.update();
     }
 

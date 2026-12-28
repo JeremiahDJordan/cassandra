@@ -774,7 +774,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             );
         if (!mutations.isEmpty())
         {
-            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, attrs.isTimestampSet() ? AccordTimestamps.DECLARED : AccordTimestamps.OVERWRITE, queryState.getClientState());
+            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, attrs.isTimestampSet() ? AccordTimestamps.DECLARED : AccordTimestamps.OVERWRITE, queryState.getClientState(), listFragmentFactory(options));
 
             if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
                 ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
@@ -1084,6 +1084,34 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             return new ArrayList<>(restrictions.getClusteringColumns(options, state));
         // Range/Partition delete, static only
         return Collections.emptyList();
+    }
+
+    /**
+     * The elements of lists get the time of the coordinator if the statement needs a read or has its own timestamp, if functions
+     * would be evaluated again, and if elements are added to a static list once for each row.
+     *
+     * @return a factory for the fragments of an Accord transaction if this statement adds elements to lists that get the execution
+     * time, otherwise null
+     */
+    @Nullable
+    private TxnWrite.FragmentFactory listFragmentFactory(QueryOptions options)
+    {
+        if (!metadata.requiresAccordSupport() || attrs.isTimestampSet() || operations.isTxnCompatible() || operations.requiresRead())
+            return null;
+
+        List<Function> operationFunctions = new ArrayList<>();
+        operations.addFunctionsTo(operationFunctions);
+        if (!operationFunctions.isEmpty())
+            return null;
+
+        Operations txnOperations = operations.asTxnCompatible(metadata);
+        List<TxnReferenceOperation> regulars = getTxnReferenceOps(txnOperations.regularRefOps(), options);
+        List<TxnReferenceOperation> statics = getTxnReferenceOps(txnOperations.staticRefOps(), options);
+        if ((regulars.isEmpty() && statics.isEmpty()) || (!statics.isEmpty() && restrictions.clusteringKeyRestrictionsHasIN()))
+            return null;
+
+        int ttl = getTimeToLive(options);
+        return (key, index, update) -> TxnWrite.Fragment.withListOperations(key, index, update, regulars, statics, ttl);
     }
 
     /**
