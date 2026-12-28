@@ -114,6 +114,13 @@ public class V2RowAwarePrimaryKeyFactory implements PrimaryKey.Factory
         }
 
         @Override
+        public boolean hasClustering()
+        {
+            // a key of a table without clustering columns needs no loading to tell
+            return hasClustering && PrimaryKey.super.hasClustering();
+        }
+
+        @Override
         public PrimaryKey loadDeferred()
         {
             if (primaryKeySupplier != null)

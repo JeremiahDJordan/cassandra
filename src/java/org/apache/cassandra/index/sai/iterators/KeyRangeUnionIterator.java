@@ -24,7 +24,6 @@ import java.util.List;
 
 import com.google.common.collect.Iterables;
 
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.util.FileUtils;
 
@@ -39,7 +38,7 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
     public final List<KeyRangeIterator> ranges;
 
     // If set, we must first skip this partition.
-    private DecoratedKey partitionToSkip = null;
+    private PrimaryKey partitionToSkip = null;
 
     private KeyRangeUnionIterator(Builder.Statistics statistics, List<KeyRangeIterator> ranges)
     {
@@ -105,8 +104,8 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
         // advance all other ranges to the end of this partition to avoid duplicates.
         // We delay that to the next call to computeNext() though, because if we have a wide partition, it's better
         // to first let the caller consume all the rows from this partition - maybe they won't call again.
-        if (!result.hasClustering())
-            partitionToSkip = result.partitionKey();
+        if (!result.isTokenOnly() && !result.hasClustering())
+            partitionToSkip = result;
 
         return result;
     }
@@ -122,11 +121,18 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
         }
     }
 
-    private void skipPartition(KeyRangeIterator iterator, DecoratedKey partitionKey)
+    private void skipPartition(KeyRangeIterator iterator, PrimaryKey partition)
     {
         // TODO: Push this logic down to the iterator where it can be more efficient
-        while (iterator.hasNext() && !iterator.peek().isTokenOnly() && iterator.peek().partitionKey().compareTo(partitionKey) <= 0)
+        while (iterator.hasNext() && !iterator.peek().isTokenOnly() && isInOrBefore(iterator.peek(), partition))
             iterator.next();
+    }
+
+    private static boolean isInOrBefore(PrimaryKey key, PrimaryKey partition)
+    {
+        // Compare the tokens first, because the partition keys may have to be loaded
+        int cmp = key.token().compareTo(partition.token());
+        return cmp < 0 || cmp == 0 && key.partitionKey().compareTo(partition.partitionKey()) <= 0;
     }
 
     protected void performSkipTo(PrimaryKey nextKey)

@@ -93,6 +93,12 @@ public class PrimaryKeyWithSource implements PrimaryKey
     }
 
     @Override
+    public boolean hasClustering()
+    {
+        return primaryKey().hasClustering();
+    }
+
+    @Override
     public PrimaryKey loadDeferred()
     {
         primaryKey().loadDeferred();
