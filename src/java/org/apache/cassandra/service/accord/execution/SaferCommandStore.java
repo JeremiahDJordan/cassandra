@@ -242,7 +242,14 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
                         return f.test(safeCfk.current());
                     }, this, forEach, Boolean.TRUE, cont -> !cont);
                 }
-                // fall-through for unrestricted key visit
+                // the task can have references to many more keys, that later batches visit
+                for (int i = 0; i < keys.size(); ++i)
+                {
+                    SafeCommandsForKey safeCfk = (SafeCommandsForKey) task.refs.get(keys.get(i));
+                    if (safeCfk != null && safeCfk.isSafe() && !forEach.test(safeCfk.current()))
+                        return false;
+                }
+                return true;
 
             case Range:
                 Unseekables<?> skip = keysOrRanges == null ? null : context.keys().without(keysOrRanges);
