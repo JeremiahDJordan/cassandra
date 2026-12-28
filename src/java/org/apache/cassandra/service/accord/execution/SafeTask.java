@@ -54,6 +54,7 @@ import accord.local.CommandSummaries;
 import accord.local.CommandSummaries.Summary;
 import accord.local.ExecutionContext;
 import accord.local.LoadKeys;
+import accord.local.LogFaultException;
 import accord.local.SafeCommandStore;
 import accord.local.SafeState;
 import accord.local.cfk.CommandsForKey;
@@ -1569,6 +1570,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
     @Override
     public boolean runMayThrow()
     {
+        boolean isPersisting = false;
         try
         {
             SaferCommandStore safeStore = new SaferCommandStore(this, isSync() ? context : nonSync());
@@ -1598,6 +1600,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                         setRunState(RUN_PERSISTING);
                     }
 
+                    isPersisting = true;
                     safeStore.persistFieldUpdatesInternal(updates == null ? run : null);
                     if (updates != null)
                         save(updates, run);
@@ -1628,6 +1631,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         }
         catch (Throwable t)
         {
+            logFailedUpdate(isPersisting, t);
             discardUpdatesExclusive();
             throw t;
         }
@@ -1682,6 +1686,25 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             updates.add(safeCommand.update());
             maybeSanityCheck(safeCommand);
         }
+    }
+
+    /**
+     * The callback can ignore the exception, or send it to another node
+     */
+    private void logFailedUpdate(boolean isPersisting, Throwable fail)
+    {
+        if (fail instanceof LogFaultException)
+            return; // how we refuse a request while we rebootstrap
+
+        Object changed = isPersisting ? "the journal" : null;
+        for (SafeState<?> safeState : refs.values())
+        {
+            if (changed == null && safeState instanceof SaferCommand && ((SaferCommand) safeState).hasUpdate())
+                changed = ((SaferCommand) safeState).txnId();
+        }
+
+        if (changed != null)
+            noSpamLogger.error("Accord task '{}' of table " + commandStore.tableId() + " failed with " + fail.getClass().getName() + " after it had changed {}", context.reason(), changed, fail);
     }
 
     // TODO (required): this rollback isn't entirely consistent, e.g. progress log can be left with modifications
