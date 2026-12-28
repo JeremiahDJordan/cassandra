@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -44,6 +45,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.CMSOperations;
@@ -59,6 +61,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.start;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -223,7 +226,8 @@ public class BootWithMetadataTest extends TestBaseImpl
                                              .start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
-            String filename = dump(cluster.get(2));
+            // a node that keeps its state asks for each epoch between its own and those of the file, and logs each failure
+            String filename = dump(cluster.get(2), 10);
             int nodeId = cluster.get(2).callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
             String resetFilename = filename + ".reset";
             ToolRunner.invoke("tools/bin/cmsofflinetool", "resetcms", "-f", filename, "-id", String.valueOf(nodeId), "-o", resetFilename)
@@ -243,11 +247,25 @@ public class BootWithMetadataTest extends TestBaseImpl
             for (int i = 1; i <= 3; i++)
                 restartUntilCaughtUp(cluster.get(i));
 
+            long mark = cluster.get(3).logs().mark();
             for (int i = 1; i <= 3; i++)
                 cluster.get(i).shutdown().get();
-            for (int i = 1; i <= 3; i++)
+            for (int i = 1; i <= 2; i++)
                 removeAccordState(cluster.get(i));
-            startAll(cluster, null, 1, 3);
+            startAll(cluster, null, 1);
+            // A node that kept its state says so. It has other epochs than the other nodes, so requests between them would fail.
+            int[] requests = Arrays.stream(Verb.values())
+                                   .filter(verb -> verb.name().startsWith("ACCORD_") && !verb.name().startsWith("ACCORD_FETCH_TOPOLOGY"))
+                                   .mapToInt(verb -> verb.id)
+                                   .toArray();
+            cluster.filters().verbs(requests).from(3).drop();
+            cluster.filters().verbs(requests).to(3).drop();
+            cluster.get(3).startup();
+            assertFalse(cluster.get(3).logs().grep(mark, "If it was removed on all other nodes, it has to be removed on this one too").getResult().isEmpty());
+            cluster.get(3).shutdown().get();
+            cluster.filters().reset();
+            removeAccordState(cluster.get(3));
+            cluster.get(3).startup();
 
             for (int k = 0; k < 20; k++)
                 assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
@@ -259,6 +277,69 @@ public class BootWithMetadataTest extends TestBaseImpl
                 long epoch = ClusterMetadata.current().epoch.getEpoch();
                 await().atMost(1, TimeUnit.MINUTES).until(() -> AccordService.instance().currentEpoch() >= epoch);
             }));
+        }
+    }
+
+    @Test
+    public void bootWithDumpThatLacksAccordTableTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                               .set("accord.enabled", true)
+                                                               .set("accord.catchup_on_start_fail_latency", "5s"))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            cluster.get(1).shutdown().get();
+
+            // without the state of Accord nothing needs the table
+            removeAccordState(cluster.get(1));
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename));
+
+            String later = dump(cluster.get(1));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t2 (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later)))
+            .hasStackTraceContaining("lacks the Accord tables [" + withKeyspace("%s.t2 ("));
+        }
+    }
+
+    @Test
+    public void bootTwiceWithSameDumpTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP).set("accord.enabled", false))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1));
+            cluster.get(1).shutdown().get();
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename));
+
+            // a second recovery needs a new dump, which can be at the epoch of the node
+            String later = dump(cluster.get(1), 0);
+            cluster.get(1).shutdown().get();
+            start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, later)))
+            .hasStackTraceContaining("is earlier than the epoch");
+        }
+    }
+
+    @Test
+    public void bootWithDumpOneEpochBehindTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP).set("accord.enabled", false))
+                                             .start()))
+        {
+            String filename = dump(cluster.get(1), 0);
+            long epoch = cluster.get(1).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY)"));
+            cluster.get(1).runOnInstance(() -> assertEquals(epoch + 1, ClusterMetadata.current().epoch.getEpoch()));
+            cluster.get(1).shutdown().get();
+            assertThatThrownBy(() -> start(cluster.get(1), props -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename)))
+            .hasStackTraceContaining("is earlier than the epoch");
         }
     }
 
@@ -338,6 +419,21 @@ public class BootWithMetadataTest extends TestBaseImpl
             try
             {
                 return CMSOperations.instance.dumpClusterMetadata();
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
+    private static String dump(IInvokableInstance instance, int epochsAhead)
+    {
+        return instance.callOnInstance(() -> {
+            try
+            {
+                long epoch = ClusterMetadata.current().epoch.getEpoch();
+                return CMSOperations.instance.dumpClusterMetadata(epoch, epoch + epochsAhead, NodeVersion.CURRENT_METADATA_VERSION.toString());
             }
             catch (IOException e)
             {
