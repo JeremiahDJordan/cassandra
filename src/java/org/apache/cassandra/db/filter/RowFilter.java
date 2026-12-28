@@ -2663,6 +2663,10 @@ public class RowFilter
             if (!OPERATORS.contains(expression.operator))
                 return null;
 
+            // An analyzed != can match its own value, for example if the analyzer makes no terms of it.
+            if (expression.operator == Operator.NEQ && expression.analyzer() != null)
+                return null;
+
             ColumnMetadata column = expression.column;
             AbstractType<?> valueType;
 

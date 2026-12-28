@@ -88,7 +88,7 @@ public class Operation
             List<Expression> perColumn = analyzed.get(e.column());
 
             // filtered as it is (see FilterTree), without the CompositeType terms of an entries index, or with the
-            // analyzer of the = it negates for a != that no index serves
+            // analyzer of the = it negates for a !=
             if ((e instanceof RowFilter.MapComparisonExpression && !controller.isIndexScanned(indexContext))
                 || (e.operator() == Operator.NEQ && e.analyzer() != null))
             {

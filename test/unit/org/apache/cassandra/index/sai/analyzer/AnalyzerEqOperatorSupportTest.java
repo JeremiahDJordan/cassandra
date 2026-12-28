@@ -602,6 +602,40 @@ public class AnalyzerEqOperatorSupportTest extends SAITester
     }
 
     @Test
+    public void testNotEqualsWithHintedAnalyzedIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, i int)");
+        createIndex("CREATE CUSTOM INDEX v_raw ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX v_analyzed ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, v, i) VALUES (1, 'Quick', 1)");
+        execute("INSERT INTO %s (k, v, i) VALUES (2, 'quick', 1)");
+        execute("INSERT INTO %s (k, v, i) VALUES (3, 'dog', 1)");
+        execute("INSERT INTO %s (k, v, i) VALUES (4, '', 1)");
+        execute("INSERT INTO %s (k, i) VALUES (5, 1)");
+
+        // the != uses the analyzer of the hinted index, also where the index without analyzer serves it
+        String hint = " WITH included_indexes = {v_analyzed}";
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v = 'QUICK' OR v != 'dog'" + hint), row(1), row(2), row(4));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE i = 1 AND (v = 'cat' OR v != 'quick')" + hint), row(3), row(4));
+            assertEmpty(execute("SELECT k FROM %s WHERE v = 'QUICK' AND (v = 'cat' OR v NOT IN ('quick', 'dog'))" + hint));
+        });
+    }
+
+    @Test
+    public void testNotEqualsInRangeOfOneValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (k, v) VALUES (1, ',')");
+
+        // the analyzer makes no terms of the value, so = doesn't match it and != does
+        beforeAndAfterFlush(() ->
+            assertRows(execute("SELECT k FROM %s WHERE v >= ',' AND v <= ',' AND v != ',' ALLOW FILTERING"), row(1)));
+    }
+
+    @Test
     public void testNotEqualsOnStaticColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, s text STATIC, i int, PRIMARY KEY (k, c))");

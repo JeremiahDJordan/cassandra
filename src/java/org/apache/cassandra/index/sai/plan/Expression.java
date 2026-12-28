@@ -235,7 +235,7 @@ public class Expression
     }
 
     /**
-     * @return an expression that filters the rows with the given row filter expression, which no index scan serves
+     * @return an expression that filters the rows with the given row filter expression, whose value no index searches
      */
     static Expression unindexed(IndexContext indexContext, RowFilter.Expression unindexed)
     {

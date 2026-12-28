@@ -402,7 +402,7 @@ public interface IndexRegistry extends Iterable<Index>
 
     default Optional<Index.Analyzer> getAnalyzerFor(ColumnMetadata column, Operator operator, ByteBuffer value, IndexHints hints)
     {
-        // != is the negation of =: although no index serves it on an analyzed column, it uses the analyzer of the
+        // != is the negation of =. Although no analyzed index serves it, it uses the analyzer of the
         // indexes that serve = as a match (see getEqBehavior), and compares raw values otherwise, also where = is
         // ambiguous, and on primary key columns, as = does where it restricts the key
         if (operator == Operator.NEQ)

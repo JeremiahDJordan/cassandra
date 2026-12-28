@@ -375,4 +375,48 @@ public class GeoDistanceRestrictionTest extends VectorTester
         });
 
     }
+
+    @Test
+    public void testLargeDistancesAwayFromTheEquator() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, coords vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(coords) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, coords) VALUES (0, [60, 0])");
+        execute("INSERT INTO %s (pk, coords) VALUES (1, [65.5, 38])"); // distance is 1994 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (2, [65.5, -38])"); // distance is 1994 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (3, [65.5, 39])"); // distance is 2040 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (4, [-86.9, 60])"); // distance is 486 km from [-85, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (5, [85, -175])"); // distance is 2222 km from [75, 10]
+        execute("INSERT INTO %s (pk, coords) VALUES (7, [85, -170])"); // distance is 2224 km from [75, 10]
+        execute("INSERT INTO %s (pk, coords) VALUES (6, [65.5, -179.5])"); // distance is 1994 km from [60, 142.5]
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [60, 0]) < 2000000"),
+                                    row(0), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [-85, 0]) < 500000"),
+                                    row(4));
+            // The search area contains the pole
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [75, 10]) < 2230000"),
+                                    row(0), row(1), row(2), row(3), row(5), row(7));
+            // The search area only crosses the antimeridian nearer to the pole
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [60, 142.5]) < 2000000"),
+                                    row(6));
+        });
+    }
+
+    @Test
+    public void testPointsCloseToTheSearchRadius() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, coords vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(coords) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, coords) VALUES (0, [0, 0.00025])"); // distance is 27.8 m from [0, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (1, [89.916, -150])"); // distance is 9451 m from [89.999, 30]
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [0, 0]) < 28"), row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [89.999, 30]) < 9500"), row(1));
+        });
+    }
 }

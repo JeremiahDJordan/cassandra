@@ -1637,6 +1637,10 @@ Upgrading
       the coordinator filters the reconciled rows. Other partition-restricted queries are single-partition reads, with
       digest reads and speculative retry, which run Paxos at SERIAL and LOCAL_SERIAL. Queries of full primary keys of
       that kind use the index instead of skipping it.
+    - != and NOT IN on a regular or static column with an analyzed storage-attached index (SAI) that = uses as a match
+      (equals_behaviour_when_analyzed: match, the default) compare analyzed values, as = does. They compared raw
+      values. With a case-insensitive index, v != 'quick fox' no longer returns a row with 'Quick fox'. Until every
+      node runs this release, nodes of an earlier release still compare raw values.
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left
@@ -1798,6 +1802,9 @@ Upgrading
       their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
       addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
       release, the replicas of an earlier release still select rows as before.
+    - GEO_DISTANCE queries return matching rows that they used to miss if the radius is large and the point is away from
+      the equator, or if the radius is some tens of metres. Queries whose area contains a pole read more of the index.
+      Until every node runs this release, such rows can still be missed.
     - Vector indexes take the options `quantization` ('pq', the only value and the default) and `quantized_bytes`,
       the PQ code size in bytes, from 1 to the vector's dimension, which needs `quantization` 'pq'. Nodes of earlier
       releases refuse these options: create or alter indexes with them only once every node, and every other writer of
