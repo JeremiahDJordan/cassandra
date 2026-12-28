@@ -213,6 +213,30 @@ public class StaticColumnDisjunctionTest extends SAITester
         });
     }
 
+    /**
+     * The static row matches with every row of its partition, also if the regular column matches in another row.
+     */
+    @Test
+    public void testStaticOrRegularColumnInIntersections() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, w1 int, w2 int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "v"));
+        createIndex(String.format(SAI, "w1"));
+        createIndex(String.format(SAI, "w2"));
+
+        execute("INSERT INTO %s (pk, ck, s, w1) VALUES (1, 0, 0, 1)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 0)");
+        execute("INSERT INTO %s (pk, ck, w2) VALUES (1, 2, 1)");
+        execute("INSERT INTO %s (pk, ck, w2) VALUES (1, 3, 1)");
+        execute("INSERT INTO %s (pk, ck, w2) VALUES (1, 4, 1)");
+
+        // the optimizer could leave out some of the indexes
+        String query = "SELECT ck FROM %s WHERE pk = 1 AND (((s = 0 OR v = 0) AND w1 = 1) OR ((s = 0 OR v = 0) AND w2 = 1)) " +
+                       "ALLOW FILTERING WITH optimizer_options = {'query_optimization_level': '0'}";
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute(query), row(0), row(2), row(3), row(4)));
+    }
+
     @Test
     public void testLimitWithPartitionsWithoutRows() throws Throwable
     {
