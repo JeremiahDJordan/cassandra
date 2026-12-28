@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -1583,6 +1584,8 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 R result = function.apply(safeStore);
 
                 boolean finished = true;
+                NonSyncState<R> finishing = null;
+                SavedTask saved = null;
                 List<Journal.CommandUpdate> updates = txnIdUpdates();
                 if (updates != null || safeStore.fieldUpdates() != null)
                 {
@@ -1601,9 +1604,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     }
 
                     isPersisting = true;
-                    safeStore.persistFieldUpdatesInternal(updates == null ? run : null);
+                    saved = new SavedTask(run);
+                    // commands first, so that the journal never has bounds that are ahead of them
                     if (updates != null)
-                        save(updates, run);
+                        save(updates, safeStore.fieldUpdates() == null ? saved : null);
+                    safeStore.persistFieldUpdatesInternal(saved);
                 }
 
                 if (isIncremental())
@@ -1612,14 +1617,20 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                     if (isIncrementalFinishing())
                     {
                         setRunState(RUN_PERSISTING);
-                        NonSyncState nonSync = nonSync();
-                        nonSync.pendingResult = result;
-                        nonSync.run();
+                        finishing = nonSync();
+                        finishing.pendingResult = result;
                     }
                     else setRunState(RUN_INCOMPLETE);
                 }
 
                 safeStore.postExecute(); // TODO (desired): do not notify callback until cfk are updated; must mark continuation tasks
+                Runnable afterSuccess = safeStore.afterSuccess();
+                if (saved != null)
+                    saved.succeeded(afterSuccess);
+                else if (afterSuccess != null)
+                    submitAfterSuccess(afterSuccess);
+                if (finishing != null)
+                    finishing.run();
                 if (finished)
                     finish(result);
                 return finished;
@@ -1635,6 +1646,44 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             discardUpdatesExclusive();
             throw t;
         }
+    }
+
+    /**
+     * Runs what waits for a task once its changes are in the journal and it has succeeded, whichever is last. The journal can
+     * call us from its flusher, so that others are told in a task of their own.
+     */
+    private class SavedTask extends AtomicBoolean implements Runnable
+    {
+        private final Runnable onDone;
+        private Runnable afterSuccess;
+
+        private SavedTask(Runnable onDone)
+        {
+            this.onDone = onDone;
+        }
+
+        private void succeeded(@Nullable Runnable afterSuccess)
+        {
+            this.afterSuccess = afterSuccess;
+            run();
+        }
+
+        @Override
+        public void run()
+        {
+            if (compareAndSet(false, true))
+                return;
+
+            if (afterSuccess != null)
+                submitAfterSuccess(afterSuccess);
+            onDone.run();
+        }
+    }
+
+    private void submitAfterSuccess(Runnable afterSuccess)
+    {
+        try { executor().execute(afterSuccess); }
+        catch (Throwable t) { commandStore.agent().onException(t); }
     }
 
     private List<Journal.CommandUpdate> txnIdUpdates()
@@ -1672,6 +1721,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         if (updates.isEmpty())
             return null;
 
+        // a sync point after those that it waited for, as the journal can end between them
+        if (updates.size() > 1)
+            updates.sort((a, b) -> a.txnId.compareTo(b.txnId));
         return updates;
     }
 
