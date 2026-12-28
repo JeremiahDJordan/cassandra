@@ -115,6 +115,11 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
         PrimaryKey minKeyBound = pkFactory.createTokenOnly(minToken);
         PrimaryKey sstableMinKey = keys.primaryKeyFromRowId(0);
         PrimaryKey sstableMaxKey = keys.primaryKeyFromRowId(count - 1);
+        if (filter == KeyFilter.STATIC_KEYS)
+        {
+            sstableMinKey = sstableMinKey.forStaticRow();
+            sstableMaxKey = sstableMaxKey.forStaticRow();
+        }
         PrimaryKey start = minKeyBound.compareTo(sstableMinKey) > 0 ? minKeyBound : null;
         return new PrimaryKeyMapIterator(keys, sstableMinKey, sstableMaxKey, start, filter);
     }
