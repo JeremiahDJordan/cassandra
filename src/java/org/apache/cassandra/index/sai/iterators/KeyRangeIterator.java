@@ -130,7 +130,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         return cmp > 0 || (cmp == 0 && specificity(key) > specificity(previousTarget));
     }
 
-    private static int specificity(PrimaryKey key)
+    protected static int specificity(PrimaryKey key)
     {
         return key.isTokenOnly() ? 0 : key.hasClustering() ? 2 : 1;
     }
