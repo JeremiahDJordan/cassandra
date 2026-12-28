@@ -20,7 +20,9 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -1061,6 +1063,17 @@ public abstract class ReadCommand extends AbstractReadQuery
                                     this,
                                     requestTime,
                                     flags);
+    }
+
+    protected static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
+    {
+        Map<String, byte[]> existing = message.header.customParams();
+        if (existing == null || existing.isEmpty())
+            return message.withParam(ParamType.CUSTOM_MAP, params);
+
+        Map<String, byte[]> customParams = new HashMap<>(existing);
+        customParams.putAll(params);
+        return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 
     protected abstract boolean intersects(SSTableReader sstable);
