@@ -100,6 +100,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -1603,6 +1604,11 @@ public class RowFilter
             }
         }
 
+        public void addGeoExpression(ColumnMetadata def, GeoPredicate predicate)
+        {
+            add(new GeoExpression(def, predicate));
+        }
+
         public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
             add(CustomExpression.build(metadata, targetIndex, value));
@@ -2446,7 +2452,7 @@ public class RowFilter
         // VECTOR
         protected enum Kind
         {
-            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100);
+            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), GEO(101);
             private final int val;
             Kind(int v) { val = v; }
             public int getVal() { return val; }
@@ -2460,6 +2466,7 @@ public class RowFilter
                     case 3: return CUSTOM;
                     case 4: return USER;
                     case 100: return VECTOR_RADIUS;
+                    case 101: return GEO;
                     default: throw new IllegalArgumentException("Unknown index expression kind: " + val);
                 }
             }
@@ -2529,6 +2536,9 @@ public class RowFilter
 
             if (!expression.tieBreakers().isEmpty())
                 return "ORDER BY on several columns";
+
+            if (expression.kind() == Kind.GEO)
+                return ((GeoExpression) expression).predicate.function() + " on a point column";
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -2943,6 +2953,9 @@ public class RowFilter
                         ByteBufferUtil.writeWithShortLength(gexpr.distance, out);
                         ByteBufferUtil.writeWithShortLength(gexpr.value, out);
                         break;
+                    case GEO:
+                        ByteBufferUtil.writeWithVIntLength(expression.value, out);
+                        break;
                 }
             }
 
@@ -2997,6 +3010,10 @@ public class RowFilter
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer searchVector = ByteBufferUtil.readWithShortLength(in);
                         return new GeoDistanceExpression(column, searchVector, boundaryOperator, distance);
+                    case GEO:
+                        if (operator != Operator.GEO)
+                            throw new IOException("Unexpected operator of a geo function: " + operator);
+                        return new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)));
                 }
                 throw new AssertionError();
             }
@@ -3035,6 +3052,9 @@ public class RowFilter
                         size += ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.distance)
                                 + ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.value)
                                 + geoDistanceRelation.distanceOperator.serializedSize();
+                        break;
+                    case GEO:
+                        size += ByteBufferUtil.serializedSizeWithVIntLength(expression.value);
                         break;
                 }
                 return size;
@@ -3798,6 +3818,44 @@ public class RowFilter
         protected Kind kind()
         {
             return Kind.VECTOR_RADIUS;
+        }
+    }
+
+    /**
+     * A function of the place in a point column, such as GEO_WITHIN.
+     */
+    public static final class GeoExpression extends Expression
+    {
+        private final GeoPredicate predicate;
+
+        private GeoExpression(ColumnMetadata column, GeoPredicate predicate)
+        {
+            super(column, Operator.GEO, predicate.serialized());
+            this.predicate = predicate;
+        }
+
+        public GeoPredicate predicate()
+        {
+            return predicate;
+        }
+
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
+            return foundValue != null && foundValue.hasRemaining() && predicate.matches(foundValue);
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            return predicate.toCQLString(column.name, redaction);
+        }
+
+        @Override
+        protected Kind kind()
+        {
+            return Kind.GEO;
         }
     }
 

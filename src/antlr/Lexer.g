@@ -185,6 +185,8 @@ K_MAXWRITETIME:M A X W R I T E T I M E;
 K_DATE:        D A T E;
 K_TIME:        T I M E;
 K_GEO_DISTANCE:G E O '_' D I S T A N C E;
+K_GEO_WITHIN:  G E O '_' W I T H I N;
+K_GEO_WITHIN_BOX: G E O '_' W I T H I N '_' B O X;
 
 K_NULLS:       N U L L S;
 K_FIRST:       F I R S T;

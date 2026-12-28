@@ -1721,7 +1721,7 @@ allowedFunctionName returns [String s]
     | f=QUOTED_NAME                 { $s = $f.text; }
     | u=unreserved_function_keyword { $s = u; }
     | K_TOKEN                       { $s = "token"; }
-    | K_GEO_DISTANCE                { $s = "GEO_DISTANCE"; }
+    | K_GEO_DISTANCE                { $s = "geo_distance"; }
     | K_COUNT                       { $s = "count"; }
     ;
 
@@ -1913,6 +1913,10 @@ relation[WhereClause.Builder clauses]
         { $clauses.add(new TokenRelation(l, type, t)); }
     | K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
         { $clauses.add(new GeoDistanceRelation(name, point, type, distance)); }
+    | K_GEO_WITHIN '(' name=cident ',' polygon=term ')'
+        { $clauses.add(GeoWithinRelation.polygon(name, polygon)); }
+    | K_GEO_WITHIN_BOX '(' name=cident ',' southwest=term ',' northeast=term ')'
+        { $clauses.add(GeoWithinRelation.box(name, southwest, northeast)); }
     | name=cident K_IN marker=inMarker
         { $clauses.add(new SingleColumnRelation(name, Operator.IN, marker)); }
     | name=cident K_NOT K_IN marker=inMarker
@@ -2234,5 +2238,7 @@ name_keyword returns [String str]
         | K_REGEX
         | K_RLIKE
         | K_FUZZY
-        ) { $str = $k.text.toLowerCase(); }
+        | K_GEO_WITHIN
+        | K_GEO_WITHIN_BOX
+        ) { $str = $k.text.toLowerCase(Locale.US); }
     ;

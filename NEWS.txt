@@ -520,6 +520,20 @@ New features
       It can be combined with AND, OR, ORDER BY and the QUERIES of a facet. It isn't supported on primary key columns,
       even where the pattern is, nor on collections. Like REGEX and FUZZY, it requires messaging version DS 23 in the
       5.0 family on all nodes the query can contact.
+    - Queries can filter a point column ('PointType') by place, with ALLOW FILTERING: GEO_DISTANCE(col, point) < meters,
+      GEO_WITHIN(col, polygon) and GEO_WITHIN_BOX(col, southwest, northeast), alone, together, or with other
+      restrictions. A place on an edge is inside. Distances are those on a sphere, which differ from the real ones by up
+      to 0.6%. Edges of polygons are straight lines in longitude and latitude. An edge can't span more than 180 degrees
+      of longitude, except for one from -180 to 180, so an area across the date line needs two polygons and OR, or a box
+      whose west is greater than its east. Longitudes 180 and -180 are the same place for a distance, but not for a
+      polygon or a box. The function geo_distance(point, point) returns the distance in meters, and
+      geo_point(longitude, latitude) makes a point. A polygon can have up to 65535 bytes, about 4000 corners
+      (cassandra.sai.geo.max_polygon_bytes). A user-defined function that was created with the unquoted name geo_distance
+      is named "GEO_DISTANCE" and needs these quotes now. A value of a point column that isn't a place on the earth
+      matches nothing. Materialized views can't use these functions. These queries need every node they can contact on
+      DataStax 5.0 messaging version DS 23. DataStax 6.0 nodes don't support them. With
+      new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query. GEO_DISTANCE on
+      vector<float, 2> columns is unchanged.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

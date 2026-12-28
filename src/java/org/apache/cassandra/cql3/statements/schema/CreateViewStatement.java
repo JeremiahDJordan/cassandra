@@ -34,9 +34,13 @@ import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.GeoRelation;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.functions.GeoFcts;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
@@ -336,6 +340,11 @@ public final class CreateViewStatement extends AlterSchemaStatement
                                                                           true,
                                                                           true);
 
+        List<Function> functions = new ArrayList<>();
+        restrictions.addFunctionsTo(functions);
+        if (GeoFcts.isAnyIn(functions) || hasRestrictedPoint(whereClause.root(), table))
+            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of points", viewName);
+
         List<ColumnIdentifier> nonRestrictedPrimaryKeyColumns =
             Lists.newArrayList(filter(primaryKeyColumns, name -> !restrictions.isRestricted(table.getColumn(name))));
 
@@ -352,6 +361,21 @@ public final class CreateViewStatement extends AlterSchemaStatement
             throw ire("Non-primary key columns can only be restricted with 'IS NOT NULL' (got: %s restricted illegally)",
                       join(",", transform(restrictedNonPrimaryKeyColumns, ColumnMetadata::toString)));
         }
+    }
+
+    private static boolean hasRestrictedPoint(WhereClause.ExpressionElement expression, TableMetadata table)
+    {
+        for (Relation relation : expression.relations())
+        {
+            if (relation instanceof GeoRelation && ((GeoRelation) relation).isOnPoint(table))
+                return true;
+        }
+        for (WhereClause.ExpressionElement child : expression.operations())
+        {
+            if (hasRestrictedPoint(child, table))
+                return true;
+        }
+        return false;
     }
 
     /*

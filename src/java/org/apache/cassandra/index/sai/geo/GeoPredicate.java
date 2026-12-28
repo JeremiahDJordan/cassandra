@@ -1,0 +1,322 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.geo;
+
+import java.nio.ByteBuffer;
+
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.PolygonType;
+import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.serializers.MarshalException;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_GEO_MAX_POLYGON_BYTES;
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
+
+/**
+ * A condition on the place of a {@link PointType} column. The same code decides with and without an index.
+ * <p>
+ * Its {@link #serialized} form is sent to replicas: the code of the function and the arguments, numbers in big-endian
+ * order and points as longitude and latitude.
+ */
+public abstract class GeoPredicate
+{
+    public static final String GEO_DISTANCE = "GEO_DISTANCE";
+    public static final String GEO_WITHIN = "GEO_WITHIN";
+    public static final String GEO_WITHIN_BOX = "GEO_WITHIN_BOX";
+
+    // Codes 5 to 7 are reserved for GEO_INTERSECTS, GEO_CONTAINS and ORDER BY GEO_DISTANCE.
+    private static final byte DISTANCE_LT = 1;
+    private static final byte DISTANCE_LTE = 2;
+    private static final byte WITHIN_POLYGON = 3;
+    private static final byte WITHIN_BOX = 4;
+
+    private final ByteBuffer serialized;
+
+    private GeoPredicate(ByteBuffer serialized)
+    {
+        this.serialized = serialized;
+    }
+
+    /**
+     * @param point the center, a {@link PointType} value
+     * @param radius the radius in meters, a {@link DoubleType} value
+     */
+    public static GeoPredicate distance(ByteBuffer point, ByteBuffer radius, boolean inclusive)
+    {
+        double meters = DoubleType.instance.compose(radius);
+        if (!(meters >= 0) || Double.isInfinite(meters))
+            throw invalidRequest("The radius of %s must be a finite number that isn't negative, got %s", GEO_DISTANCE, meters);
+        ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + 3 * Double.BYTES);
+        serialized.put(inclusive ? DISTANCE_LTE : DISTANCE_LT);
+        putPoint(serialized, point, GEO_DISTANCE);
+        serialized.putDouble(meters).flip();
+        return deserialize(serialized);
+    }
+
+    /**
+     * @param polygon a {@link PolygonType} value
+     */
+    public static GeoPredicate withinPolygon(ByteBuffer polygon)
+    {
+        int maxBytes = SAI_GEO_MAX_POLYGON_BYTES.getInt();
+        if (polygon.remaining() > maxBytes)
+            throw invalidRequest("The polygon of %s is too large: %d bytes, the maximum is %d", GEO_WITHIN, polygon.remaining(), maxBytes);
+        GeoPolygon rings;
+        try
+        {
+            rings = GeoPolygon.parse(polygon);
+        }
+        catch (MarshalException e)
+        {
+            throw invalidRequest("Invalid polygon of %s: %s", GEO_WITHIN, e.getMessage());
+        }
+        if (rings.isEmpty())
+            throw invalidRequest("The polygon of %s must not be empty", GEO_WITHIN);
+        if (!rings.isValid())
+            throw invalidRequest("The polygon of %s must have longitudes between -180 and 180 degrees and latitudes between -90 and 90", GEO_WITHIN);
+        if (rings.hasEdgeOverHalfTheEarth())
+            throw invalidRequest("The polygon of %s has an edge that spans more than 180 degrees of longitude. For an area " +
+                                 "across the date line use two polygons, one on each side, with OR. For a wider area add " +
+                                 "a point in the middle of the edge", GEO_WITHIN);
+        ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + polygon.remaining());
+        serialized.put(WITHIN_POLYGON).put(polygon.duplicate()).flip();
+        return new Polygon(serialized, rings);
+    }
+
+    /**
+     * @param southwest a {@link PointType} value
+     * @param northeast a {@link PointType} value; the box crosses the date line if it is west of the other corner
+     */
+    public static GeoPredicate withinBox(ByteBuffer southwest, ByteBuffer northeast)
+    {
+        ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + 4 * Double.BYTES);
+        serialized.put(WITHIN_BOX);
+        putPoint(serialized, southwest, GEO_WITHIN_BOX);
+        putPoint(serialized, northeast, GEO_WITHIN_BOX);
+        serialized.flip();
+        if (GeoUtils.latitude(southwest) > GeoUtils.latitude(northeast))
+            throw invalidRequest("The first corner of %s must be the southwest one and the second one the northeast one, " +
+                                 "got latitudes %s and %s", GEO_WITHIN_BOX, GeoUtils.latitude(southwest), GeoUtils.latitude(northeast));
+        return deserialize(serialized);
+    }
+
+    private static void putPoint(ByteBuffer out, ByteBuffer point, String function) throws InvalidRequestException
+    {
+        double longitude = GeoUtils.longitude(point);
+        double latitude = GeoUtils.latitude(point);
+        if (!GeoUtils.isValid(longitude, latitude))
+            throw invalidRequest("The points of %s must have a longitude between -180 and 180 degrees and a latitude " +
+                                 "between -90 and 90, got longitude %s and latitude %s", function, longitude, latitude);
+        out.putDouble(longitude).putDouble(latitude);
+    }
+
+    /**
+     * @throws MarshalException if the arguments aren't ones that this class accepts
+     */
+    public static GeoPredicate deserialize(ByteBuffer serialized)
+    {
+        ByteBuffer in = serialized.duplicate();
+        byte code = in.hasRemaining() ? in.get() : 0;
+        switch (code)
+        {
+            case DISTANCE_LT:
+            case DISTANCE_LTE:
+                checkArguments(in.remaining() == 3 * Double.BYTES);
+                Circle circle = new Circle(serialized, in.getDouble(), in.getDouble(), in.getDouble(), code == DISTANCE_LTE);
+                checkArguments(GeoUtils.isValid(circle.longitude, circle.latitude) && circle.radius >= 0 && circle.radius <= Double.MAX_VALUE);
+                return circle;
+            case WITHIN_POLYGON:
+                GeoPolygon rings = GeoPolygon.parse(in);
+                checkArguments(!rings.isEmpty() && rings.isValid());
+                return new Polygon(serialized, rings);
+            case WITHIN_BOX:
+                checkArguments(in.remaining() == 4 * Double.BYTES);
+                Box box = new Box(serialized, in.getDouble(), in.getDouble(), in.getDouble(), in.getDouble());
+                checkArguments(GeoUtils.isValid(box.west, box.south) && GeoUtils.isValid(box.east, box.north) && box.south <= box.north);
+                return box;
+            default:
+                throw new MarshalException("Unknown geo function: " + code);
+        }
+    }
+
+    private static void checkArguments(boolean valid)
+    {
+        if (!valid)
+            throw new MarshalException("Invalid arguments of a geo function");
+    }
+
+    public ByteBuffer serialized()
+    {
+        return serialized.duplicate();
+    }
+
+    /**
+     * Whether the given {@link PointType} value matches. A place that isn't on the earth never does.
+     */
+    public boolean matches(ByteBuffer point)
+    {
+        double longitude = GeoUtils.longitude(point);
+        double latitude = GeoUtils.latitude(point);
+        return GeoUtils.isValid(longitude, latitude) && matches(longitude, latitude);
+    }
+
+    /**
+     * Whether the given place on the earth matches.
+     */
+    public abstract boolean matches(double longitude, double latitude);
+
+    /**
+     * @return the CQL function
+     */
+    public abstract String function();
+
+    public abstract String toCQLString(ColumnIdentifier column, Redaction redaction);
+
+    private static String valueToCQLString(AbstractType<?> type, ByteBuffer value, Redaction redaction)
+    {
+        // as text, not as the hexadecimal literal of a custom type
+        return redaction.shouldRedact() ? type.toCQLString(value, redaction) : '\'' + type.getString(value) + '\'';
+    }
+
+    private static String pointToCQLString(double longitude, double latitude, Redaction redaction)
+    {
+        return valueToCQLString(PointType.instance, GeoUtils.toPoint(longitude, latitude), redaction);
+    }
+
+    @Override
+    public boolean equals(Object o)
+    {
+        return o instanceof GeoPredicate && serialized.equals(((GeoPredicate) o).serialized);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return serialized.hashCode();
+    }
+
+    private static final class Circle extends GeoPredicate
+    {
+        private final double longitude;
+        private final double latitude;
+        private final double radius;
+        private final boolean inclusive;
+
+        private Circle(ByteBuffer serialized, double longitude, double latitude, double radius, boolean inclusive)
+        {
+            super(serialized);
+            this.longitude = longitude;
+            this.latitude = latitude;
+            this.radius = radius;
+            this.inclusive = inclusive;
+        }
+
+        @Override
+        public boolean matches(double longitude, double latitude)
+        {
+            double distance = GeoUtils.distance(this.longitude, this.latitude, longitude, latitude);
+            return inclusive ? distance <= radius : distance < radius;
+        }
+
+        @Override
+        public String function()
+        {
+            return GEO_DISTANCE;
+        }
+
+        @Override
+        public String toCQLString(ColumnIdentifier column, Redaction redaction)
+        {
+            return String.format("%s(%s, %s) %s %s", GEO_DISTANCE, column.toCQLString(),
+                                 pointToCQLString(longitude, latitude, redaction), inclusive ? "<=" : "<",
+                                 DoubleType.instance.toCQLString(DoubleType.instance.decompose(radius), redaction));
+        }
+    }
+
+    private static final class Polygon extends GeoPredicate
+    {
+        private final GeoPolygon rings;
+
+        private Polygon(ByteBuffer serialized, GeoPolygon rings)
+        {
+            super(serialized);
+            this.rings = rings;
+        }
+
+        @Override
+        public boolean matches(double longitude, double latitude)
+        {
+            return rings.contains(longitude, latitude);
+        }
+
+        @Override
+        public String function()
+        {
+            return GEO_WITHIN;
+        }
+
+        @Override
+        public String toCQLString(ColumnIdentifier column, Redaction redaction)
+        {
+            ByteBuffer polygon = serialized();
+            polygon.get();
+            return String.format("%s(%s, %s)", GEO_WITHIN, column.toCQLString(), valueToCQLString(PolygonType.instance, polygon, redaction));
+        }
+    }
+
+    private static final class Box extends GeoPredicate
+    {
+        private final double west;
+        private final double south;
+        private final double east;
+        private final double north;
+
+        private Box(ByteBuffer serialized, double west, double south, double east, double north)
+        {
+            super(serialized);
+            this.west = west;
+            this.south = south;
+            this.east = east;
+            this.north = north;
+        }
+
+        @Override
+        public boolean matches(double longitude, double latitude)
+        {
+            boolean between = west <= east ? longitude >= west && longitude <= east
+                                           : longitude >= west || longitude <= east;
+            return between && latitude >= south && latitude <= north;
+        }
+
+        @Override
+        public String function()
+        {
+            return GEO_WITHIN_BOX;
+        }
+
+        @Override
+        public String toCQLString(ColumnIdentifier column, Redaction redaction)
+        {
+            return String.format("%s(%s, %s, %s)", GEO_WITHIN_BOX, column.toCQLString(),
+                                 pointToCQLString(west, south, redaction), pointToCQLString(east, north, redaction));
+        }
+    }
+}

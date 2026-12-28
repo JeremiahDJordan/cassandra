@@ -251,6 +251,8 @@ public abstract class Relation
             case NOT_ANALYZER_MATCHES:
             case ANALYZER_MATCHES:
                 return newAnalyzerMatchesRestriction(table, boundNames);
+            case GEO:
+                return newGeoRestriction(table, boundNames);
             default: throw invalidRequest("Unsupported \"!=\" relation: %s", this);
         }
     }
@@ -368,6 +370,11 @@ public abstract class Relation
      * Creates a new Analyzer Matches restriction instance.
      */
     protected abstract Restriction newAnalyzerMatchesRestriction(TableMetadata table, VariableSpecifications boundNames);
+
+    protected Restriction newGeoRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        throw invalidRequest("Unsupported relation: %s", this);
+    }
 
     /**
      * Converts the specified <code>Raw</code> into a <code>Term</code>.

@@ -1649,10 +1649,10 @@ def permission_completer(ctxt, _):
 # keywords of the CQL grammar that cassandra.metadata.cql_keywords doesn't list
 cql_keywords_unlisted = set((
     'access', 'aggregates', 'ann', 'between', 'bm25', 'cast', 'cidrs', 'column', 'columnfamilies', 'datacenters',
-    'dropped', 'duration', 'edge', 'escape', 'facet', 'false', 'first', 'fuzzy', 'geo_distance', 'group', 'hashed',
-    'identity', 'internals', 'label', 'last', 'like', 'masked', 'maxwritetime', 'normalized', 'nulls', 'offset', 'only',
-    'partition', 'per', 'queries', 'ranges', 'record', 'regex', 'rlike', 'select_masked', 'tables', 'token_like', 'top',
-    'true', 'types', 'unmask', 'vector', 'vertex'
+    'dropped', 'duration', 'edge', 'escape', 'facet', 'false', 'first', 'fuzzy', 'geo_distance', 'geo_within',
+    'geo_within_box', 'group', 'hashed', 'identity', 'internals', 'label', 'last', 'like', 'masked', 'maxwritetime',
+    'normalized', 'nulls', 'offset', 'only', 'partition', 'per', 'queries', 'ranges', 'record', 'regex', 'rlike',
+    'select_masked', 'tables', 'token_like', 'top', 'true', 'types', 'unmask', 'vector', 'vertex'
 ))
 
 

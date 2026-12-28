@@ -154,7 +154,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     public void testFilters() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, n int, t text, a text, b text, u text, " +
-                    "m map<text, int>, s set<int>, vec vector<float, 2>, PRIMARY KEY (k, c))");
+                    "m map<text, int>, s set<int>, vec vector<float, 2>, loc 'PointType', PRIMARY KEY (k, c))");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
@@ -212,6 +212,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
         queries.put("SELECT * FROM %s WHERE t NOT LIKE 'abc%%'", "The NOT LIKE operator");
         queries.put("SELECT * FROM %s WHERE NOT (b FUZZY 'abc'~1)", "The NOT FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(loc, 'POINT(1 1)') < 1000 ALLOW FILTERING", "GEO_DISTANCE");
+        queries.put("SELECT * FROM %s WHERE GEO_WITHIN_BOX(loc, 'POINT(1 1)', 'POINT(2 2)') ALLOW FILTERING", "GEO_WITHIN_BOX");
 
         // check every query before failing, to report all of them
         List<String> failures = new ArrayList<>();

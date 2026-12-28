@@ -51,13 +51,13 @@ public class GeoDistanceInvalidQueryTest extends VectorTester
         // Even though the search vector size is 2, the index vector size is not 2, so the query is not valid.
         assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE GEO_DISTANCE(v, [1, 1]) < 1000"))
         .isInstanceOf(InvalidRequestException.class)
-        .hasMessage("GEO_DISTANCE is only supported against vector<float, 2> columns");
+        .hasMessage("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns");
 
         // Even though the search vector matches the index vector size, the index vector size is not 2, so the query is
         // not valid.
         assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE GEO_DISTANCE(v, [1, 1, 1]) < 1000"))
         .isInstanceOf(InvalidRequestException.class)
-        .hasMessage("GEO_DISTANCE is only supported against vector<float, 2> columns");
+        .hasMessage("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns");
     }
 
     @Test
