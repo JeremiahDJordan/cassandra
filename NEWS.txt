@@ -330,6 +330,14 @@ Upgrading
     - nodetool import refuses a source directory that is the data directory of a table or an index of the node, because it
       would take the live SSTables of that table. Import from a copy of a snapshot or a backup instead. To load new
       SSTables from the data directory of the table itself, use nodetool refresh.
+    - A node that is started with cassandra.replace_address or cassandra.replace_address_first_boot is refused if it is
+      in another datacenter or rack than the node that it replaces. Such a replacement can make other nodes replicas of
+      ranges whose data they don't get. To allow it, set -Dcassandra.allow_unsafe_replace=true, and run a full repair of
+      the datacenters of both nodes after the replacement. Give the new node another address than the replaced one, as
+      with the same address data can go missing that a repair doesn't bring back. The property also allows a replacement
+      without bootstrap, so make sure that the new node isn't one of its seeds and that auto_bootstrap isn't false. To
+      start a refused node with a corrected datacenter or rack, clear its data and metadata directories first. An
+      unknown datacenter or rack of the replaced node isn't compared and only leads to a warning.
 
 4.0.20
 ======
