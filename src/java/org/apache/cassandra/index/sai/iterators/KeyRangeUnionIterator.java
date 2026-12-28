@@ -223,7 +223,7 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
                     return rangeIterators.get(0);
 
                 default:
-                    rangeIterators.sort((a, b) -> a.getMinimum().compareTo(b.getMinimum()));
+                    rangeIterators.sort(Builder::compareMinimums);
                     boolean isDisjoint = true;
                     for (int i = 0; i < rangeIterators.size() - 1; i++)
                     {
@@ -240,6 +240,16 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
                     return isDisjoint ? new KeyRangeConcatIterator(statistics, rangeIterators)
                                       : new KeyRangeUnionIterator(statistics, rangeIterators);
             }
+        }
+
+        // A key without a clustering equals all rows of its partition, so without the second comparison the order isn't
+        // transitive
+        private static int compareMinimums(KeyRangeIterator a, KeyRangeIterator b)
+        {
+            PrimaryKey minA = a.getMinimum();
+            PrimaryKey minB = b.getMinimum();
+            int cmp = minA.compareTo(minB);
+            return cmp != 0 ? cmp : Integer.compare(specificity(minA), specificity(minB));
         }
     }
 }
