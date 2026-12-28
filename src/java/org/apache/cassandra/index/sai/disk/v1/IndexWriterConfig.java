@@ -57,6 +57,7 @@ public class IndexWriterConfig
     public static final String SIMILARITY_FUNCTION = "similarity_function";
     public static final String SOURCE_MODEL = "source_model";
     public static final String OPTIMIZE_FOR = "optimize_for"; // unused, retained for compatibility w/ old schemas
+    public static final String POSITIONS = "positions";
     public static final String COMPRESSION = IndexCompressionOptions.OPTION;
 
     public static final int MAXIMUM_MAXIMUM_NODE_CONNECTIONS = 512;
@@ -110,6 +111,7 @@ public class IndexWriterConfig
     private final Integer quantizedBytes; // PQ code bytes; see getPreferredCompression
     @Nullable
     private final CompressionParams compression;
+    public final boolean positions;
 
     /** How an index quantizes its vectors on disk, set with the {@code quantization} index option. */
     public enum Quantization
@@ -190,6 +192,26 @@ public class IndexWriterConfig
                              Integer quantizedBytes,
                              @Nullable CompressionParams compression)
     {
+        this(indexName, bkdPostingsSkip, bkdPostingsMinLeaves, maximumNodeConnections, constructionBeamWidth,
+             similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes,
+             compression, false);
+    }
+
+    private IndexWriterConfig(String indexName,
+                              int bkdPostingsSkip,
+                              int bkdPostingsMinLeaves,
+                              int maximumNodeConnections,
+                              int constructionBeamWidth,
+                              VectorSimilarityFunction similarityFunction,
+                              VectorSourceModel sourceModel,
+                              Float neighborhoodOverflow,
+                              Float alpha,
+                              boolean enableHierarchy,
+                              Quantization quantization,
+                              Integer quantizedBytes,
+                              @Nullable CompressionParams compression,
+                              boolean positions)
+    {
         this.indexName = indexName;
         this.bkdPostingsSkip = bkdPostingsSkip;
         this.bkdPostingsMinLeaves = bkdPostingsMinLeaves;
@@ -203,6 +225,7 @@ public class IndexWriterConfig
         this.quantizationType = quantization;
         this.quantizedBytes = quantizedBytes;
         this.compression = compression;
+        this.positions = positions;
     }
 
     public String getIndexName()
@@ -317,6 +340,9 @@ public class IndexWriterConfig
         boolean enableHierarchy = DEFAULT_ENABLE_HIERARCHY;
         Quantization quantization = DEFAULT_QUANTIZATION;
         Integer quantizedBytes = null;
+        String positions = options.getOrDefault(POSITIONS, "false");
+        if (!"false".equalsIgnoreCase(positions) && !"true".equalsIgnoreCase(positions))
+            throw new InvalidRequestException("The positions option must be true or false" + forIndex(indexName));
         CompressionParams compression = parseCompression(options, type, indexName);
 
         // the BKD options below skip the vector option checks
@@ -482,7 +508,9 @@ public class IndexWriterConfig
             quantizedBytes = quantizationOption(options, QUANTIZED_BYTES, Quantization.PQ, quantization, 1, ((VectorType<?>) type).dimension, indexName);
         }
 
-        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes, compression);
+        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction,
+                                     sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization,
+                                     quantizedBytes, compression, Boolean.parseBoolean(positions));
     }
 
     @Nullable

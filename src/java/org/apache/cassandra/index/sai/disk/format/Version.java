@@ -172,6 +172,17 @@ public class Version implements Comparable<Version>
     }
 
     /**
+     * Whether the version of new components can be the given one or later. A custom selector decides it per keyspace.
+     * Callers use this rather than {@link Selector#DEFAULT_VERSION} because {@link #SELECTOR} stays null if
+     * {@link Selector} is initialized before this class.
+     */
+    public static boolean canSelect(Version version)
+    {
+        return !CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS.getString().isEmpty()
+               || Selector.DEFAULT_VERSION.onOrAfter(version);
+    }
+
+    /**
      * @param table the table of the SSTables to write, assumed to belong to an existing keyspace.
      * @param indexes the indexes written, which the table's metadata may not list yet or any more.
      * @param existingVersions the versions of the complete SAI components of the SSTables of the table, only read if

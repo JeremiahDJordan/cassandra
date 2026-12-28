@@ -289,7 +289,7 @@ public class V10Bm25WandTest
         }
 
         // Corrupt flags: unknown bit
-        raw[(int) smallFooter] = (byte) (V10PostingsWriter.DIR_FLAG_HAS_IMPACTS | 1 << 3);
+        raw[(int) smallFooter] = (byte) (V10PostingsWriter.DIR_FLAG_HAS_IMPACTS | 1 << 4);
         Path unknownFlagPath = tempFolder.newFile("unknown_flag.db").toPath();
         Files.write(unknownFlagPath, raw);
         try (FileHandle fh = new FileHandle.Builder(new File(unknownFlagPath)).order(ByteOrder.BIG_ENDIAN).mmapped(true).complete();

@@ -555,9 +555,24 @@ public interface Index
     }
 
     /**
+     * Returns the {@link Analyzer} for this index and a restriction with the given operator, if any. An index can read
+     * the queried value of a match differently from that of other operators. By default the operator is ignored.
+     *
+     * @param operator the operator of the restriction, {@link Operator#ANALYZER_MATCHES} for one evaluated as a match
+     * @param queriedValue the value of the restriction
+     * @return the transforming column value analyzer for the index, if any
+     * @see #getAnalyzer(ByteBuffer)
+     */
+    default Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        return getAnalyzer(queriedValue);
+    }
+
+    /**
      * Returns the {@link Analyzer} for this index, if any. If the index doesn't transform the column values,
      * this method will return an empty optional.
      *
+     * @param queriedValue the value of the restriction
      * @return the transforming column value analyzer for the index, if any
      */
     default Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
@@ -577,6 +592,11 @@ public interface Index
         List<ByteBuffer> indexedTokens(ByteBuffer indexedValue);
 
         List<ByteBuffer> queriedTokens();
+
+        default boolean isSatisfiedBy(Operator operator, AbstractType<?> type, ByteBuffer value)
+        {
+            return operator.isSatisfiedByAnalyzed(type, indexedTokens(value), queriedTokens());
+        }
     }
 
     /**

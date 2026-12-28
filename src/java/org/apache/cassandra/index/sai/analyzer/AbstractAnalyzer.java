@@ -60,6 +60,11 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
      */
     public abstract boolean transformValue();
 
+    public int positionIncrement()
+    {
+        return 1;
+    }
+
     /**
      * Call when tokenization is finished.  Used by the LuceneAnalyzer.
      */

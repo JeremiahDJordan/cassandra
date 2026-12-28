@@ -1449,7 +1449,7 @@ public class RowFilter
                     notEqualsIndex = indexRegistry.getNotEqualsAnalyzerIndex(def, indexHints);
                     notEqualsColumn = def;
                 }
-                return notEqualsIndex.flatMap(i -> i.getAnalyzer(value)).orElse(null);
+                return notEqualsIndex.flatMap(i -> i.getAnalyzer(Operator.ANALYZER_MATCHES, value)).orElse(null);
             }
 
             return indexRegistry.getAnalyzerFor(def, op, value, indexHints).orElse(null);
@@ -2454,7 +2454,7 @@ public class RowFilter
             if (analyzer == null)
                 return operator.isSatisfiedBy(type, foundValue, value);
 
-            return operator.isSatisfiedByAnalyzed(type, analyzer.indexedTokens(foundValue), analyzer.queriedTokens());
+            return analyzer.isSatisfiedBy(operator, type, foundValue);
         }
 
         @Nullable

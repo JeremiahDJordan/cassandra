@@ -22,11 +22,13 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.utils.FBUtilities;
@@ -76,18 +78,30 @@ public class ByteLimitedMaterializer
      */
     public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext, PrimaryKey primaryKey)
     {
+        return materializeTokens(analyzer, term, indexContext, primaryKey, null);
+    }
+
+    public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext,
+                                                      PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions)
+    {
         try
         {
             analyzer.reset(term);
-            if (!analyzer.transformValue())
+            if (positions == null && !analyzer.transformValue())
                 return analyzer.hasNext() ? List.of(analyzer.next()) : List.of();
 
             List<ByteBuffer> tokens = new ArrayList<>();
+            int position = 0;
             int bytesCount = 0;
             while (analyzer.hasNext())
             {
                 final ByteBuffer token = analyzer.next();
                 tokens.add(token);
+                if (positions != null)
+                {
+                    position += analyzer.positionIncrement();
+                    positions.computeIfAbsent(token, ignored -> new IntArrayList()).addInt(position);
+                }
                 bytesCount += token.remaining();
                 if (exceedsMaxAnalyzedSize(tokens.size(), bytesCount))
                 {

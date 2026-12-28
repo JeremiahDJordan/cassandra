@@ -38,6 +38,7 @@ import org.apache.lucene.analysis.custom.CustomAnalyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.analysis.standard.StandardTokenizerFactory;
+import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
@@ -55,6 +56,7 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     private TokenStream tokenStream;
     private final CharsRefBuilder charsBuilder = new CharsRefBuilder();
     private TermToBytesRefAttribute termAttr;
+    private PositionIncrementAttribute posIncAttr;
     private final BytesRefBuilder bytesBuilder = new BytesRefBuilder();
     private final Map<String, String> options;
 
@@ -125,6 +127,12 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     }
 
     @Override
+    public int positionIncrement()
+    {
+        return posIncAttr == null ? 1 : posIncAttr.getPositionIncrement();
+    }
+
+    @Override
     public boolean transformValue()
     {
         return true;
@@ -146,6 +154,7 @@ public class LuceneAnalyzer extends AbstractAnalyzer
             tokenStream = analyzer.tokenStream("field", new CharArrayReader(charsRef.chars, charsRef.offset, charsRef.length));
             tokenStream.reset();
             termAttr = tokenStream.getAttribute(TermToBytesRefAttribute.class);
+            posIncAttr = tokenStream.getAttribute(PositionIncrementAttribute.class);
 
             this.hasNext = true;
         }

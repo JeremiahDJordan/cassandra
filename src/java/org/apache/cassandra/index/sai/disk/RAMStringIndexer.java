@@ -66,8 +66,18 @@ public class RAMStringIndexer
         this(writeFrequencies, MAX_DOCS_SIZE);
     }
 
+    public RAMStringIndexer(boolean writeFrequencies, boolean positions)
+    {
+        this(writeFrequencies, MAX_DOCS_SIZE, positions);
+    }
+
     @VisibleForTesting
     RAMStringIndexer(boolean writeFrequencies, int maxDocSize)
+    {
+        this(writeFrequencies, maxDocSize, false);
+    }
+
+    private RAMStringIndexer(boolean writeFrequencies, int maxDocSize, boolean positions)
     {
         this.writeFrequencies = writeFrequencies;
         this.maxDocSize = maxDocSize;
@@ -78,7 +88,7 @@ public class RAMStringIndexer
 
         termsHash = new BytesRefHash(termsPool);
 
-        slices = new RAMPostingSlices(slicesBytesUsed, writeFrequencies);
+        slices = new RAMPostingSlices(slicesBytesUsed, writeFrequencies, positions);
     }
 
     public long estimatedBytesUsed()
@@ -200,6 +210,31 @@ public class RAMStringIndexer
         };
     }
 
+    /** Each distinct term of the row is supplied once, with all of its occurrences. */
+    public long addWithPositions(BytesRef term, int segmentRowId, int[] positions)
+    {
+        long startBytes = estimatedBytesUsed();
+        int termID = addTerm(term);
+        if (termID < 0)
+            termID = -termID - 1;
+        slices.writePosting(termID, segmentRowId - lastSegmentRowID[termID], positions.length, positions);
+        lastSegmentRowID[termID] = segmentRowId;
+        docLengths.put(segmentRowId, docLengths.getOrDefault(segmentRowId, 0) + positions.length);
+        return estimatedBytesUsed() - startBytes;
+    }
+
+    private int addTerm(BytesRef term)
+    {
+        int termID = termsHash.add(term);
+        if (termID >= 0)
+        {
+            slices.createNewSlice(termID);
+            if (termID >= lastSegmentRowID.length - 1)
+                lastSegmentRowID = ArrayUtil.grow(lastSegmentRowID, termID + 1);
+        }
+        return termID;
+    }
+
     /**
      * @return bytes allocated.  may be zero if the (term, row) pair is a duplicate
      */
@@ -211,16 +246,11 @@ public class RAMStringIndexer
 
         for (BytesRef term : terms)
         {
-            int termID = termsHash.add(term);
+            int termID = addTerm(term);
             boolean firstOccurrence = termID >= 0;
 
             if (firstOccurrence)
             {
-                // first time seeing this term in any row, create the term's first slice !
-                slices.createNewSlice(termID);
-                // grow the termID -> last segment array if necessary
-                if (termID >= lastSegmentRowID.length - 1)
-                    lastSegmentRowID = ArrayUtil.grow(lastSegmentRowID, termID + 1);
                 if (writeFrequencies)
                     frequencies.put(termID, 1);
             }
