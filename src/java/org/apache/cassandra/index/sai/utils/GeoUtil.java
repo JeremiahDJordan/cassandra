@@ -20,26 +20,28 @@ package org.apache.cassandra.index.sai.utils;
 
 public class GeoUtil
 {
-    // The distance in meters between two lines of longitude at the equator. We round down slightly to be more conservative
-    // and therefore include more results.
-    private static final double DISTANCE_PER_DEGREE_LONGITUDE_AT_EQUATOR = 110_000;
+    // The distance in meters between two lines of latitude, or two lines of longitude at the equator. We round down
+    // slightly to be more conservative and therefore include more results.
+    private static final double METERS_PER_DEGREE = 110_000;
 
     /**
-     * Determines the worst ratio for meters to degrees for a given latitude. The worst ratio will be the distance in
-     * meters of 1 degree longitude.
      * @param lat the search latitude
-     * @return
+     * @param degrees the search radius in degrees of a great circle
+     * @return the largest difference in longitude between the search point and any point within the search radius
      */
-    private static double metersToDegreesRatioForLatitude(float lat)
+    private static double maxLongitudeDifference(float lat, double degrees)
     {
-        // Got this formula from https://sciencing.com/what-parallels-maps-4689046.html. It seems
-        // to produce accurate results, but it'd be good to find additional support for its correctness.
-        return Math.cos(Math.toRadians(lat)) * DISTANCE_PER_DEGREE_LONGITUDE_AT_EQUATOR;
+        // The search area contains a pole, and with it points of every longitude.
+        if (Math.abs(lat) + degrees >= 90)
+            return 180;
+
+        double sine = Math.sin(Math.toRadians(degrees)) / Math.cos(Math.toRadians(lat));
+        return Math.toDegrees(Math.asin(Math.min(sine, 1)));
     }
 
     /**
      * Calculate the maximum bound for a squared distance between lat/long points on the earth. The result is
-     * increased proportionally to the latitude of the search vector because the distance between two lines of
+     * increased with the latitudes of the search area because the distance between two lines of
      * longitude decreases as you move away from the equator.
      * @param vector search vector
      * @param distanceInMeters the search radius
@@ -47,14 +49,19 @@ public class GeoUtil
      */
     public static float amplifiedEuclideanSimilarityThreshold(float[] vector, float distanceInMeters)
     {
-        // Get the conversion ratio for meters to degrees at the given latitude.
-        double distanceBetweenDegreeLatitude = metersToDegreesRatioForLatitude(vector[0]);
+        double radius = distanceInMeters / METERS_PER_DEGREE;
 
-        // Calculate the number of degrees that the search radius represents because we're finding the distance between
-        // two points that are also using degrees as their units.
-        double degrees = distanceInMeters / distanceBetweenDegreeLatitude;
+        // The points of the search area differ from the search point by at most these latitudes and longitudes.
+        double degrees = Math.hypot(radius, maxLongitudeDifference(vector[0], radius));
 
-        return (float) (1.0 / (1 + Math.pow((float) degrees, 2)));
+        // A degree of longitude is shortest at the latitude of the search area that is closest to a pole. This is the
+        // smaller bound for small search areas.
+        double maxLatitude = Math.abs(vector[0]) + radius;
+        if (maxLatitude < 90)
+            degrees = Math.min(degrees, radius / Math.cos(Math.toRadians(maxLatitude)));
+
+        // The same float arithmetic as in the index, so that rounding doesn't exclude a point at this distance
+        return 1f / (1f + (float) (degrees * degrees));
     }
 
     /**
@@ -66,14 +73,6 @@ public class GeoUtil
      */
     public static boolean crossesAntimeridian(float lat, float lon, float distanceInMeters)
     {
-        // Get the conversion ratio for meters to degrees at the given latitude.
-        // Result is always non-negative.
-        double distanceBetweenDegreeLatitude = metersToDegreesRatioForLatitude(lat);
-
-        // Calculate the number of degrees that the search radius represents because we're finding the distance between
-        // two points that are also using degrees as their units.
-        double degrees = distanceInMeters / distanceBetweenDegreeLatitude;
-
-        return Math.abs(lon) + degrees > 180;
+        return maxLongitudeDifference(lat, distanceInMeters / METERS_PER_DEGREE) > 180.0 - Math.abs(lon);
     }
 }
