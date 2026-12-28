@@ -25,6 +25,8 @@ import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.json.search.TooManySearchesException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -57,7 +59,9 @@ public enum RequestFailureReason
      * The problematic old index version can be being used by either the entire index or only some sstables.
      * Enabling the feature requires setting the right index version and running a sstable upgrade.
      */
-    FEATURE_NEEDS_INDEX_REBUILD(504);
+    FEATURE_NEEDS_INDEX_REBUILD(504),
+    INDEX_SEARCH_TOO_EXPENSIVE(505),
+    INDEX_TOO_MANY_SEARCHES(506);
 
     public static final Serializer serializer = new Serializer();
 
@@ -97,6 +101,8 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(IndexBuildInProgressException.class, INDEX_BUILD_IN_PROGRESS);
         exceptionToReasonMap.put(FeatureNeedsIndexRebuildException.class, FEATURE_NEEDS_INDEX_REBUILD);
         exceptionToReasonMap.put(TruncateException.class, TRUNCATE_FAILED);
+        exceptionToReasonMap.put(SearchTooExpensiveException.class, INDEX_SEARCH_TOO_EXPENSIVE);
+        exceptionToReasonMap.put(TooManySearchesException.class, INDEX_TOO_MANY_SEARCHES);
 
         if (exceptionToReasonMap.size() != reasons.length-5)
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");

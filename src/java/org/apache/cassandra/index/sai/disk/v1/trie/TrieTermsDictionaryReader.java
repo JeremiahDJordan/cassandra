@@ -22,8 +22,6 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import javax.annotation.concurrent.NotThreadSafe;
 
-import org.apache.cassandra.io.tries.SerializationNode;
-import org.apache.cassandra.io.tries.TrieNode;
 import org.apache.cassandra.io.tries.TrieSerializer;
 import org.apache.cassandra.io.tries.ValueIterator;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -83,40 +81,7 @@ public class TrieTermsDictionaryReader extends ValueIterator<TrieTermsDictionary
               version);
     }
 
-    public static final TrieSerializer<Long, DataOutputPlus> trieSerializer = new TrieSerializer<>()
-    {
-        @Override
-        public int sizeofNode(SerializationNode<Long> node, long nodePosition)
-        {
-            return TrieNode.typeFor(node, nodePosition).sizeofNode(node) + sizeof(node.payload());
-        }
-
-        @Override
-        public void write(DataOutputPlus dest, SerializationNode<Long> node, long nodePosition) throws IOException
-        {
-            final TrieNode type = TrieNode.typeFor(node, nodePosition);
-            final Long payload = node.payload();
-            if (payload != null)
-            {
-                final int payloadBits = SizedInts.nonZeroSize(payload);
-                type.serialize(dest, node, payloadBits, nodePosition);
-                SizedInts.write(dest, payload, payloadBits);
-            }
-            else
-            {
-                type.serialize(dest, node, 0, nodePosition);
-            }
-        }
-
-        private int sizeof(Long payload)
-        {
-            if (payload != null)
-            {
-                return SizedInts.nonZeroSize(payload);
-            }
-            return 0;
-        }
-    };
+    public static final TrieSerializer<Long, DataOutputPlus> trieSerializer = TrieSerializer.LONG_SERIALIZER;
 
     public long exactMatch(ByteComparable key)
     {
