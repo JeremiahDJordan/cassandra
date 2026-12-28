@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.io.util.FileUtils;
 
 public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 {
@@ -236,7 +237,20 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             return partitions -> partitions;
 
         // in case of top-k query, filter out rows that are not actually global top-K
-        return partitions -> new TopKProcessor(command).reorder(partitions);
+        return partitions -> {
+            TopKProcessor topKProcessor;
+            try
+            {
+                topKProcessor = new TopKProcessor(command);
+            }
+            catch (Throwable t)
+            {
+                // the index may have been dropped since the rows were read
+                FileUtils.closeQuietly(partitions);
+                throw t;
+            }
+            return topKProcessor.reorder(partitions);
+        };
     }
 
     /**
