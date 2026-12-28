@@ -210,6 +210,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
         queries.put("SELECT * FROM %s WHERE n IS NOT NULL", "IS NOT NULL");
         queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
+        queries.put("SELECT * FROM %s WHERE t NOT LIKE 'abc%%'", "The NOT LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b FUZZY 'abc'~1)", "The NOT FUZZY operator");
 
         // check every query before failing, to report all of them
         List<String> failures = new ArrayList<>();
@@ -480,6 +482,12 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE t RLIKE 'ab.*'", "The REGEX operator");
         queries.put("SELECT * FROM %s WHERE t FUZZY 'abc'~0", "The FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR b FUZZY 'ABC'~1", "The FUZZY operator");
+        for (String pattern : new String[]{ "ab%%", "%%ab", "%%ab%%", "ab", "a_b!%%' ESCAPE '!" })
+            queries.put("SELECT * FROM %s WHERE t NOT LIKE '" + pattern + "'", "The NOT LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_LIKE '_%%')", "The NOT TOKEN_LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (t REGEX 'ab.*')", "The NOT REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (t FUZZY 'abc'~0)", "The NOT FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR NOT (b FUZZY 'ABC'~1)", "The NOT FUZZY operator");
         for (String query : new String[]{ "SELECT * FROM %s WHERE k = 1 OR n = 2 ALLOW FILTERING",
                                           "SELECT * FROM %s WHERE n = 2 OR (k = 1 AND n = 3) ALLOW FILTERING",
                                           "SELECT * FROM %s WHERE n = 2 AND (k > 1 OR n = 3) ALLOW FILTERING" })

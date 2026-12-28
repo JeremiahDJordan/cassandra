@@ -585,6 +585,54 @@ public enum Operator
             }
             return false;
         }
+    },
+    NOT_TOKEN_LIKE(128)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_LIKE";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_LIKE.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
+    NOT_REGEX(129)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT REGEX";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !REGEX.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_FUZZY(130)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT FUZZY";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !FUZZY.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !FUZZY.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     };
 
     /**
@@ -645,6 +693,52 @@ public enum Operator
             case GTE: return NORMALIZED_GTE;
             default: throw new IllegalArgumentException("Expected a slice, got " + this);
         }
+    }
+
+    /**
+     * Returns the operator that this one negates if it is the negation of a pattern operator, or this one otherwise.
+     */
+    public Operator withoutNegation()
+    {
+        switch (this)
+        {
+            case NOT_LIKE: return LIKE;
+            case NOT_LIKE_PREFIX: return LIKE_PREFIX;
+            case NOT_LIKE_SUFFIX: return LIKE_SUFFIX;
+            case NOT_LIKE_CONTAINS: return LIKE_CONTAINS;
+            case NOT_LIKE_MATCHES: return LIKE_MATCHES;
+            case NOT_TOKEN_LIKE: return TOKEN_LIKE;
+            case NOT_REGEX: return REGEX;
+            case NOT_FUZZY: return FUZZY;
+            default: return this;
+        }
+    }
+
+    /**
+     * Returns the negation of this pattern operator.
+     */
+    public Operator negatedPattern()
+    {
+        switch (this)
+        {
+            case LIKE: return NOT_LIKE;
+            case LIKE_PREFIX: return NOT_LIKE_PREFIX;
+            case LIKE_SUFFIX: return NOT_LIKE_SUFFIX;
+            case LIKE_CONTAINS: return NOT_LIKE_CONTAINS;
+            case LIKE_MATCHES: return NOT_LIKE_MATCHES;
+            case TOKEN_LIKE: return NOT_TOKEN_LIKE;
+            case REGEX: return NOT_REGEX;
+            case FUZZY: return NOT_FUZZY;
+            default: throw new IllegalArgumentException("Expected a pattern operator, got " + this);
+        }
+    }
+
+    /**
+     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX} or {@code FUZZY}.
+     */
+    public boolean isNegatedPattern()
+    {
+        return withoutNegation() != this;
     }
 
     /**
@@ -773,7 +867,7 @@ public enum Operator
 
     public boolean prefersUnanalyzedIndex()
     {
-        return isAnyContains() || this == FUZZY;
+        return isAnyContains() || withoutNegation() == FUZZY;
     }
 
     /**
@@ -872,7 +966,7 @@ public enum Operator
      */
     public boolean requiresIndex()
     {
-        return isOrderBy() || isAnalyzerMatch() || this == TOKEN_LIKE || isNormalized();
+        return isOrderBy() || isAnalyzerMatch() || withoutNegation() == TOKEN_LIKE || isNormalized();
     }
 
     public boolean isNullPredicate()
@@ -885,7 +979,7 @@ public enum Operator
      */
     public boolean selectsNulls()
     {
-        return this == IS_NULL || this == NOT_ANALYZER_MATCHES;
+        return this == IS_NULL || this == NOT_ANALYZER_MATCHES || isNegatedPattern();
     }
 
     /**

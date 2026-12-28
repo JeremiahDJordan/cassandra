@@ -8,6 +8,12 @@ in the order of their bytes, `LIKE` with the `%` and `_` wildcards (for example 
 given one (for example `FUZZY 'teh'~1`)
 * Strings with the `case_sensitive`, `normalize`, `ascii` or `index_analyzer` options: also `:`, which matches any
 term the analyzer makes of a value, and `ORDER BY ... BM25 OF`
+* `text` with these options: `TOKEN_LIKE`, which matches the values with a term that matches a `LIKE` pattern
+* Strings outside of the primary key: `NOT (column LIKE 'ab%')`, also written `column NOT LIKE 'ab%'`, and `NOT (...)`
+with `TOKEN_LIKE`, `REGEX`, `RLIKE`, `FUZZY` or `:`, each where the restriction without `NOT` is supported. They match the
+rows that it doesn't match, including those without a value for the column. `NOT (column TOKEN_LIKE '_%')` matches the
+rows whose stored value produces no tokens (values omitted from the index because they exceed indexing size limits still
+produce tokens when reanalyzed during filtering, so they are not matched)
 * `boolean` and `uuid`: `=`, `!=`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`
 * `blob`: `=`, `IN`
 * Frozen collections indexed with `FULL`: `=`

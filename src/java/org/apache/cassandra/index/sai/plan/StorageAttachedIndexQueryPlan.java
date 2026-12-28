@@ -691,7 +691,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
         for (RowFilter.Expression expression : element.expressions())
         {
-            if (expression.operator() != Operator.LIKE_SUFFIX && expression.operator() != Operator.LIKE_CONTAINS)
+            Operator operator = expression.operator() == null ? null : expression.operator().withoutNegation();
+            if (operator != Operator.LIKE_SUFFIX && operator != Operator.LIKE_CONTAINS)
                 continue;
 
             Optional<StorageAttachedIndex> index = cfs.indexManager.getBestIndexFor(expression, hints, StorageAttachedIndex.class);
@@ -700,7 +701,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
             ByteBuffer literal = Operation.analyzeLiteral(index.get().getIndexContext().getQueryAnalyzerFactory(), expression.getIndexValue());
             if (literal != null)
-                LikePatterns.forPatternOperator(expression.operator(), literal, expression.column().name);
+                LikePatterns.forPatternOperator(operator, literal, expression.column().name);
         }
         for (RowFilter.FilterElement child : element.children())
             validatePatterns(child, hints);

@@ -1823,6 +1823,7 @@ public class StorageAttachedIndex implements Index
         if (!indexContext.isAnalyzed())
             return Optional.empty();
 
+        operator = operator.withoutNegation();
         if (operator == Operator.TOKEN_LIKE)
         {
             AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();

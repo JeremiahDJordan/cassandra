@@ -154,7 +154,9 @@ public abstract class Relation
 
     public final boolean isNotLIKE()
     {
-        return relationType == Operator.NOT_LIKE_PREFIX
+        return relationType == Operator.NOT_REGEX
+               || relationType == Operator.NOT_FUZZY
+               || relationType == Operator.NOT_LIKE_PREFIX
                || relationType == Operator.NOT_LIKE_SUFFIX
                || relationType == Operator.NOT_LIKE_CONTAINS
                || relationType == Operator.NOT_LIKE_MATCHES
@@ -237,6 +239,10 @@ public abstract class Relation
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
             case LIKE:
+            case NOT_TOKEN_LIKE:
+            case NOT_REGEX:
+            case NOT_FUZZY:
+            case NOT_LIKE:
                 return newLikeRestriction(table, boundNames, relationType);
             case ANN:
                 return newAnnRestriction(table, boundNames);

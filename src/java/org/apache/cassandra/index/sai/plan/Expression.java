@@ -237,6 +237,21 @@ public class Expression
         return result;
     }
 
+    // The pattern that a NOT_MATCH of LIKE, TOKEN_LIKE, REGEX or FUZZY negates
+    private Expression negatedPattern;
+
+    /**
+     * @return the negation of the given expression of a pattern, which matches the rows that the pattern doesn't
+     * match, including those without a value
+     */
+    static Expression notMatching(Expression pattern)
+    {
+        Expression result = new Expression(pattern.context);
+        result.operation = Op.NOT_MATCH;
+        result.negatedPattern = pattern;
+        return result;
+    }
+
     // Whether the query analyzer makes no terms of the value of this expression (see #withoutTerms)
     private boolean withoutTerms;
 
@@ -512,6 +527,9 @@ public class Expression
 
         if (phrase != null)
             return phrase.matches(columnValue) == (operation == Op.MATCH);
+
+        if (negatedPattern != null)
+            return !negatedPattern.isSatisfiedBy(columnValue);
 
         if (operation == Op.BOUNDED_ANN)
         {
@@ -917,6 +935,10 @@ public class Expression
 
     public String toString(boolean redact)
     {
+        if (negatedPattern != null)
+            return String.format("Expression{name: %s, op: %s, pattern: %s}",
+                                 context.getColumnName(), operation, negatedPattern.toString(redact));
+
         return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s%s}",
                              context.getColumnName(),
                              patternOperator == null ? operation : operation + " " + patternOperator,
@@ -944,6 +966,7 @@ public class Expression
                                     .append(exclusions)
                                     .append(allTerms)
                                     .append(phrase)
+                                    .append(negatedPattern)
                                     .append(withoutTerms)
                                     .append(unindexed).build();
     }
@@ -967,6 +990,7 @@ public class Expression
                 && exclusions.equals(o.exclusions)
                 && Objects.equals(allTerms, o.allTerms)
                 && Objects.equals(phrase, o.phrase)
+                && Objects.equals(negatedPattern, o.negatedPattern)
                 && withoutTerms == o.withoutTerms
                 && Objects.equals(unindexed, o.unindexed);
     }
@@ -1181,6 +1205,8 @@ public class Expression
     public List<Expression> negatedMatches()
     {
         assert operation == Op.NOT_MATCH;
+        if (negatedPattern != null)
+            return Collections.singletonList(negatedPattern);
         if (phrase != null)
             return Collections.singletonList(phrase(context, phrase, Operator.ANALYZER_MATCHES));
 

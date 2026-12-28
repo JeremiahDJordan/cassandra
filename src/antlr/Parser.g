@@ -1894,17 +1894,19 @@ relation[WhereClause.Builder clauses]
     @init { boolean isKey = false; }
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
     | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
-    | name=cident K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createTokenLikeRelation(name, t, e)); }
     | name=cident K_BETWEEN lo=term K_AND hi=term
         {
             $clauses.add(SingleColumnRelation.createBetweenStart(name, lo));
             $clauses.setCurrentOperator("AND");
             $clauses.add(new SingleColumnRelation(name, Operator.LTE, hi));
         }
-    | name=cident (K_REGEX | K_RLIKE) t=term { $clauses.add(new SingleColumnRelation(name, Operator.REGEX, t)); }
-    | name=cident K_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(SingleColumnRelation.createFuzzyRelation(name, t, edits)); }
-    | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
-    | K_NOT '(' name=cident ':' t=term ')' { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+    | name=cident p=patternRelation[name] { if (p != null) $clauses.add(p); }
+    | name=cident K_NOT K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e).negatedPattern()); }
+    | K_NOT '(' name=cident
+        ( ':' t=term { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+        | p=patternRelation[name] { if (p != null) $clauses.add(p.negatedPattern()); }
+        )
+      ')'
     | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
@@ -1958,6 +1960,13 @@ relation[WhereClause.Builder clauses]
       | type=relationType tupleMarker=markerForTuple /* (a, b, c) >= ? */
           { $clauses.add(MultiColumnRelation.createNonInRelation(ids, type, tupleMarker)); }
       )
+    ;
+
+patternRelation[ColumnIdentifier name] returns [SingleColumnRelation r]
+    : K_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createLikeRelation(name, t, e); }
+    | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createTokenLikeRelation(name, t, e); }
+    | (K_REGEX | K_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.REGEX, t); }
+    | K_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createFuzzyRelation(name, t, edits); }
     ;
 
 containsOperator returns [Operator o]

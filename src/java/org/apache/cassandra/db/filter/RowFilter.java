@@ -2538,6 +2538,9 @@ public class RowFilter
                        : null;
             }
 
+            if (operator.isNegatedPattern())
+                return String.format("The NOT %s operator", operator.withoutNegation().isLike() ? "LIKE" : operator.withoutNegation());
+
             if (operator == Operator.TOKEN_LIKE || operator == Operator.REGEX || operator == Operator.FUZZY || operator.isContainsElement())
                 return String.format("The %s operator", operator);
 
@@ -2688,7 +2691,7 @@ public class RowFilter
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
         {
             if (foundValue == null)
-                return operator == Operator.NOT_ANALYZER_MATCHES;
+                return operator.selectsNulls();
 
             try
             {
@@ -3149,6 +3152,13 @@ public class RowFilter
                 case LIKE_MATCHES:
                 case REGEX:
                 case FUZZY:
+                case NOT_TOKEN_LIKE:
+                case NOT_LIKE_PREFIX:
+                case NOT_LIKE_SUFFIX:
+                case NOT_LIKE_CONTAINS:
+                case NOT_LIKE_MATCHES:
+                case NOT_REGEX:
+                case NOT_FUZZY:
                 case ANALYZER_MATCHES:
                 case NOT_ANALYZER_MATCHES:
                 case ANN:
@@ -3310,6 +3320,9 @@ public class RowFilter
         @Override
         public String toCQLString(Redaction redaction)
         {
+            if (operator.isNegatedPattern())
+                return String.format("NOT (%s)", new SimpleExpression(column, operator.withoutNegation(), value, analyzer, annOptions).toCQLString(redaction));
+
             AbstractType<?> type = column.type;
             switch (operator)
             {

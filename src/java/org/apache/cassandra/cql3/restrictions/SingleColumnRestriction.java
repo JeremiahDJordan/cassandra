@@ -1262,7 +1262,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean isLIKE()
         {
-            return operator != Operator.TOKEN_LIKE;
+            return operator.withoutNegation() != Operator.TOKEN_LIKE;
+        }
+
+        boolean isNegated()
+        {
+            return operator.isNegatedPattern();
         }
 
         @Override
@@ -1284,44 +1289,49 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            if (operator == Operator.TOKEN_LIKE)
+            Operator patternOperator = operator.withoutNegation();
+            if (patternOperator == Operator.TOKEN_LIKE)
             {
                 RowFilter.SimpleExpression expression = filter.add(columnDef, operator, bindPattern(columnDef, operator, value, modifier, options));
-                checkTrue(expression.analyzer() != null, "TOKEN_LIKE requires an analyzed index on %s", columnDef.name);
+                checkTrue(expression.analyzer() != null, "%s requires an analyzed index on %s", operator, columnDef.name);
                 ByteBuffer normalized = expression.analyzer().queriedTokens().get(0);
                 checkNotAnyString(operator, normalized);
-                LikePatterns.forPatternOperator(operator, normalized, columnDef.name);
+                LikePatterns.forPatternOperator(patternOperator, normalized, columnDef.name);
                 return;
             }
 
-            if (operator == Operator.REGEX || operator == Operator.FUZZY)
+            if (patternOperator == Operator.REGEX || patternOperator == Operator.FUZZY)
             {
                 if (!indexRegistry.getBestIndexFor(columnDef, operator, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
                     throw invalidRequest("%s is not supported on column %s", operator, columnDef);
 
                 ByteBuffer pattern = bindValue(columnDef, operator, value, options);
-                if (operator == Operator.FUZZY)
+                if (patternOperator == Operator.FUZZY)
                     pattern = LikePatterns.fuzzyValue(pattern, bindMaxEdits(options), columnDef.name);
 
                 RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
                 if (expression.analyzer() != null)
                     pattern = expression.analyzer().queriedTokens().get(0);
-                LikePatterns.forPatternOperator(operator, pattern, columnDef.name);
+                LikePatterns.forPatternOperator(patternOperator, pattern, columnDef.name);
                 return;
             }
 
             Pair<Operator, ByteBuffer> operation = makeSpecific(bindValue(columnDef, operator, value, options),
                                                                 bindEscape(columnDef, operator, modifier, options));
 
-            RowFilter.SimpleExpression expression = filter.add(columnDef, operation.left, operation.right);
+            RowFilter.SimpleExpression expression = filter.add(columnDef,
+                                                               isNegated() ? operation.left.negatedPattern() : operation.left,
+                                                               operation.right);
 
             // Without a suitable index, the rows are filtered with the pattern (CASSANDRA-17198). StatementRestrictions
             // only lets that happen with ALLOW FILTERING, on string columns.
             if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent())
                 checkTrue(supportsFiltering(columnDef, indexRegistry), "%s is only supported on properly indexed columns", expression);
 
-            // whether an index serves it or not, the replicas filter the rows with the pattern
-            checkReplicasSupportLike(columnDef, options.getConsistency());
+            // whether an index serves it or not, the replicas filter the rows with the pattern; the nodes that don't
+            // support a negation are checked with the whole filter (see RowFilter#validateForPeers)
+            if (!isNegated())
+                checkReplicasSupportLike(columnDef, options.getConsistency());
 
             // the rows are filtered with the automaton of a LIKE_MATCHES pattern: reject one that can't be compiled here
             // rather than on the replicas (an index searching with the automaton of a suffix or contains literal is

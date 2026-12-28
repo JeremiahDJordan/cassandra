@@ -508,6 +508,18 @@ New features
       If both kinds of index exist, FUZZY prefers the unanalyzed index unless an index hint selects the other.
       Several FUZZY restrictions, TOKEN_LIKE and matches (:) can restrict the same column, also with ORDER BY BM25 OF.
       They can hold for different tokens.
+    - SELECT accepts the negation of a pattern, as in NOT (c LIKE 'ab%'), NOT (c TOKEN_LIKE 'ab%'),
+      NOT (c REGEX 'ab.*'), NOT (c RLIKE 'ab.*') and NOT (c FUZZY 'abc'~1). ESCAPE is accepted after the pattern of
+      LIKE and TOKEN_LIKE, and c NOT LIKE 'ab%' is the same as NOT (c LIKE 'ab%').
+      The negation matches every live row that the pattern doesn't match. Unlike in SQL, that includes the rows
+      without a value for the column, as with NOT (c : 'term'). Add AND c IS NOT NULL to leave them out. For example,
+      NOT (body TOKEN_LIKE '_%') matches the rows whose stored body produces no tokens, because it is missing, empty
+      or only has characters that the analyzer drops, such as '!!!'. Values omitted from the index because they exceed
+      indexing size limits still produce tokens when reanalyzed during filtering, so they are not matched.
+      A negation needs the same column type and index as its pattern, or ALLOW FILTERING where the pattern accepts it.
+      It can be combined with AND, OR, ORDER BY and the QUERIES of a facet. It isn't supported on primary key columns,
+      even where the pattern is, nor on collections. Like REGEX and FUZZY, it requires messaging version DS 23 in the
+      5.0 family on all nodes the query can contact.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a
