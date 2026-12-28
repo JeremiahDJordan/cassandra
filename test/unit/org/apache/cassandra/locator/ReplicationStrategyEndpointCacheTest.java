@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.locator;
 
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.apache.commons.lang3.StringUtils;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -28,6 +31,9 @@ import org.apache.cassandra.dht.RandomPartitioner.BigIntegerToken;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.KeyspaceParams;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class ReplicationStrategyEndpointCacheTest
 {
@@ -92,6 +98,50 @@ public class ReplicationStrategyEndpointCacheTest
         replicas = strategy.getNaturalReplicasForToken(searchToken);
         assert replicas.size() == 5 : StringUtils.join(replicas, ",");
         Util.assertNotRCEquals(replicas, initial);
+    }
+
+    /**
+     * A node leaves while a request looks for the replicas, and the cache still has those of the old ring.
+     */
+    @Test
+    public void testLookupWithConcurrentTokenChange() throws Exception
+    {
+        InetAddressAndPort removed = InetAddressAndPort.getByName("127.0.0.2");
+        AtomicBoolean change = new AtomicBoolean();
+        tmd = new TokenMetadata()
+        {
+            @Override
+            public ArrayList<Token> sortedTokens()
+            {
+                changeRing();
+                return super.sortedTokens();
+            }
+
+            @Override
+            public TokenMetadata cachedOnlyTokenMap()
+            {
+                TokenMetadata copy = super.cachedOnlyTokenMap();
+                changeRing();
+                return copy;
+            }
+
+            private void changeRing()
+            {
+                if (change.compareAndSet(true, false))
+                    removeEndpoint(removed);
+            }
+        };
+        strategy = getStrategyWithNewTokenMetadata(Keyspace.open(KEYSPACE).getReplicationStrategy(), tmd);
+        for (int i = 1; i <= 8; i++)
+            tmd.updateNormalToken(new BigIntegerToken(String.valueOf(i * 10)), InetAddressAndPort.getByName("127.0.0." + i));
+        searchToken = new BigIntegerToken("15");
+        // the range after that of the removed node
+        strategy.getNaturalReplicasForToken(new BigIntegerToken("25"));
+
+        change.set(true);
+        assertTrue(strategy.getNaturalReplicas(searchToken).range().contains(searchToken));
+        assertFalse(change.get());
+        assertFalse(strategy.getNaturalReplicasForToken(searchToken).endpoints().contains(removed));
     }
 
     private AbstractReplicationStrategy getStrategyWithNewTokenMetadata(AbstractReplicationStrategy strategy, TokenMetadata newTmd) throws ConfigurationException
