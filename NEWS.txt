@@ -672,6 +672,9 @@ Upgrading
       their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
       addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
       release, the replicas of an earlier release still select rows as before.
+    - GEO_DISTANCE queries return matching rows that they used to miss if the radius is large and the point is away from
+      the equator, or if the radius is some tens of metres. Queries whose area contains a pole read more of the index.
+      Until every node runs this release, such rows can still be missed.
     - Storage-attached indexes (SAI) of new SSTables are written at the on-disk version "ga" instead of "ec" in
       storage_compatibility_mode UPGRADING and NONE, by nodes and by the tools and clients that write for these modes
       (see the entry about what they write). HCD_1 and CASSANDRA_4 still write "ec", which every HCD 1.2 release reads,
