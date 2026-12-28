@@ -35,6 +35,7 @@ class RAMPostingSlices
     private final ByteBlockPool postingsPool;
     /** true if we're also writing term frequencies for an analyzed index */
     private final boolean includeFrequencies;
+    private final boolean includePositions;
 
     /** The starting positions of postings for each term.  Term id = index in array. */
     private int[] postingStarts = new int[DEFAULT_TERM_DICT_SIZE];
@@ -45,6 +46,12 @@ class RAMPostingSlices
 
     RAMPostingSlices(Counter memoryUsage, boolean includeFrequencies)
     {
+        this(memoryUsage, includeFrequencies, false);
+    }
+
+    RAMPostingSlices(Counter memoryUsage, boolean includeFrequencies, boolean includePositions)
+    {
+        this.includePositions = includePositions;
         postingsPool = new ByteBlockPool(new ByteBlockPool.DirectTrackingAllocator(memoryUsage));
         this.includeFrequencies = includeFrequencies;
     }
@@ -66,6 +73,13 @@ class RAMPostingSlices
         return new PostingList()
         {
             int frequency = Integer.MIN_VALUE;
+            int[] positions;
+
+            @Override
+            public int[] positions()
+            {
+                return positions;
+            }
 
             @Override
             public int nextPosting() throws IOException
@@ -80,6 +94,13 @@ class RAMPostingSlices
                     lastSegmentRowId.value += reader.readVInt();
                     if (includeFrequencies)
                         frequency = reader.readVInt();
+                    if (includePositions)
+                    {
+                        positions = new int[frequency];
+                        int position = 0;
+                        for (int i = 0; i < frequency; i++)
+                            positions[i] = position += reader.readVInt();
+                    }
                     return lastSegmentRowId.value;
                 }
             }
@@ -144,6 +165,11 @@ class RAMPostingSlices
 
     void writePosting(int termID, int deltaRowId, int frequency)
     {
+        writePosting(termID, deltaRowId, frequency, null);
+    }
+
+    void writePosting(int termID, int deltaRowId, int frequency, int[] positions)
+    {
         assert termID >= 0 : termID;
         assert deltaRowId >= 0 : deltaRowId;
         writeVInt(termID, deltaRowId);
@@ -154,6 +180,15 @@ class RAMPostingSlices
             writeVInt(termID, frequency);
         }
 
+        if (includePositions)
+        {
+            int previous = 0;
+            for (int position : positions)
+            {
+                writeVInt(termID, position - previous);
+                previous = position;
+            }
+        }
         sizes[termID]++;
     }
 

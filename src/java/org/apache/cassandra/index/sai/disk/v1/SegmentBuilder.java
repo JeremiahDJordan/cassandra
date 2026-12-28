@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -38,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.quantization.VectorCompressor;
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
@@ -50,7 +53,6 @@ import org.apache.cassandra.index.sai.disk.apache.ApacheNumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
-import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.BKDTreeRamBuffer;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.MutableOneDimPointValues;
@@ -109,6 +111,7 @@ public abstract class SegmentBuilder
     // orders the terms for the segment's bounds: Apache Cassandra doesn't reverse inet, varint, decimal and bigint
     private final AbstractType<?> boundsComparator;
     final AbstractAnalyzer analyzer;
+    final Map<ByteBuffer, IntArrayList> positions;
 
     // track memory usage for this segment so we can flush when it gets too big
     private final NamedMemoryLimiter limiter;
@@ -215,7 +218,7 @@ public abstract class SegmentBuilder
             super(components, rowIdOffset, limiter);
             this.byteComparableVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
             this.isFlush = isFlush;
-            ramIndexer = new RAMStringIndexer(writeFrequencies());
+            ramIndexer = new RAMStringIndexer(writeFrequencies(), positions != null);
             totalBytesAllocated = ramIndexer.estimatedBytesUsed();
             totalBytesAllocatedConcurrent.add(totalBytesAllocated);
         }
@@ -235,16 +238,28 @@ public abstract class SegmentBuilder
         @Override
         protected long addInternal(List<ByteBuffer> terms, int segmentRowId)
         {
-            OnDiskFormat onDiskFormat = components.onDiskFormat();
+            if (positions != null)
+            {
+                long allocated = 0;
+                for (ByteBuffer term : terms)
+                {
+                    IntArrayList occurrences = positions.remove(term);
+                    if (occurrences != null)
+                        allocated += ramIndexer.addWithPositions(encode(term), segmentRowId, occurrences.toIntArray());
+                }
+                return allocated;
+            }
+
             List<BytesRef> bytesRefs = new ArrayList<>(terms.size());
             for (ByteBuffer term : terms)
-            {
-                ByteComparable encodedTerm = onDiskFormat.encodeForTrie(term, termComparator);
-                byte[] bytes = ByteSourceInverse.readBytes(encodedTerm.asComparableBytes(byteComparableVersion));
-                bytesRefs.add(new BytesRef(bytes));
-            }
-            // ramIndexer is responsible for merging duplicate (term, row) pairs
+                bytesRefs.add(encode(term));
             return ramIndexer.addAll(bytesRefs, segmentRowId);
+        }
+
+        private BytesRef encode(ByteBuffer term)
+        {
+            ByteComparable encodedTerm = components.onDiskFormat().encodeForTrie(term, termComparator);
+            return new BytesRef(ByteSourceInverse.readBytes(encodedTerm.asComparableBytes(byteComparableVersion)));
         }
 
         @Override
@@ -528,6 +543,7 @@ public abstract class SegmentBuilder
         this.termComparator = context.getValidator();
         this.boundsComparator = components.version().isApache() && !ApacheTermType.of(termComparator).isReversed() ? termComparator.unwrap() : termComparator;
         this.analyzer = context.getAnalyzerFactory().create();
+        this.positions = context.hasPositions() ? new HashMap<>() : null;
         this.limiter = limiter;
         this.segmentRowIdOffset = rowIdOffset;
         this.lastValidSegmentRowID = testLastValidSegmentRowId >= 0 ? testLastValidSegmentRowId : LAST_VALID_SEGMENT_ROW_ID;
@@ -577,7 +593,9 @@ public abstract class SegmentBuilder
             // Like the memtable index (see TrieMemoryIndex#applyTransformer), index the analyzed terms within the max
             // term size, so that a value is indexed the same way in memtables and sstables.
             IndexContext context = components.context();
-            List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key));
+            if (positions != null)
+                positions.clear();
+            List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key, positions));
             terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term, components.version()));
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();

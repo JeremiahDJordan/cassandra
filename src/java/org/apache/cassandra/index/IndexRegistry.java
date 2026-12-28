@@ -371,7 +371,7 @@ public interface IndexRegistry
         {
             if (index.supportsExpression(column, operator))
             {
-                Optional<Index.Analyzer> analyzer = index.getAnalyzer(value);
+                Optional<Index.Analyzer> analyzer = index.getAnalyzer(operator, value);
                 if (analyzer.isPresent())
                     return analyzer;
             }
@@ -385,9 +385,9 @@ public interface IndexRegistry
         // indexes that serve = as a match (see getEqBehavior), and compares raw values otherwise, also where = is
         // ambiguous, and on primary key columns, as = does where it restricts the key
         if (operator == Operator.NEQ)
-            return getNotEqualsAnalyzerIndex(column, hints).flatMap(i -> i.getAnalyzer(value));
+            return getNotEqualsAnalyzerIndex(column, hints).flatMap(i -> i.getAnalyzer(Operator.ANALYZER_MATCHES, value));
 
-        return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(value));
+        return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(operator, value));
     }
 
     /**

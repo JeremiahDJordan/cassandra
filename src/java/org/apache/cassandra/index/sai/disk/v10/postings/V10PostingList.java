@@ -40,7 +40,9 @@ import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.BP128_SIZE;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_HAS_IMPACTS;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_HAS_MULTI_LEVEL;
+import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_HAS_POSITIONS;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_WIDE_OFFSETS;
+import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_HAS_POSITIONS;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_ALL_ONE;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_CONSTANT;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_PFOR128;
@@ -139,6 +141,9 @@ public final class V10PostingList implements PostingList
     // Lazily decoded per-block frequencies (scratch array retained across constant/all-one blocks)
     private long pendingFreqPos = -1L;
     private int pendingFreqCount = 0;
+    private boolean hasPositions;
+    private int positionRow;
+    private int[] currentPositions;
     private int freqState = FREQ_STATE_CONSTANT;
     private int constantFreq = 1;
     private int[] freqs;
@@ -224,6 +229,14 @@ public final class V10PostingList implements PostingList
                                                @Nullable QueryEventListener.PostingListEventListener listener,
                                                String filePath) throws IOException
     {
+        return decodeInlineList(data, off, limit, hasFrequencies, readFrequencies, false, listener, filePath);
+    }
+
+    public static PostingList decodeInlineList(ByteBuffer data, int off, int limit, boolean hasFrequencies,
+                                               boolean readFrequencies, boolean readPositions,
+                                               @Nullable QueryEventListener.PostingListEventListener listener,
+                                               String filePath) throws IOException
+    {
         if (off < 0 || off >= limit || limit > data.limit())
             throw new CorruptIndexException("Invalid inline posting offset " + off + " for limit " + limit, filePath);
 
@@ -238,14 +251,14 @@ public final class V10PostingList implements PostingList
         int firstRow = V10RebuffererCursor.readVInt(data, p, limit, filePath);
         p += V10RebuffererCursor.unsignedVIntSize(data, p);
 
-        if (count == 1)
+        if (count == 1 && !readPositions)
         {
             int freq = 1;
             if (hasFreqPayload && readFrequencies)
             {
                 if (p >= limit)
                     throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
-                int fMode = data.get(p++) & 0xFF;
+                int fMode = data.get(p++) & 0x7F;
                 if (fMode == INLINE_FREQ_RAW_BYTE)
                 {
                     if (p >= limit)
@@ -276,11 +289,14 @@ public final class V10PostingList implements PostingList
         }
 
         int[] freqs = null;
+        boolean hasPositions = false;
         if (hasFreqPayload && readFrequencies)
         {
             if (p >= limit)
                 throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
             int fMode = data.get(p++) & 0xFF;
+            hasPositions = (fMode & FREQ_HAS_POSITIONS) != 0;
+            fMode &= ~FREQ_HAS_POSITIONS;
             if (fMode == INLINE_FREQ_SPARSE)
             {
                 if (p >= limit)
@@ -324,7 +340,31 @@ public final class V10PostingList implements PostingList
                 throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
             }
         }
-        return new InlineArrayPostingList(rows, freqs, count, listener);
+        InlineArrayPostingList result = new InlineArrayPostingList(rows, freqs, count, listener);
+        if (readPositions)
+        {
+            if (!hasPositions)
+                throw new CorruptIndexException("Missing inline token positions", filePath);
+            // The dictionary releases its leaf buffer when the lookup returns.
+            result.positions = new int[count][];
+            for (int i = 0; i < count; i++)
+            {
+                int frequency = result.freqAt(i);
+                if (frequency <= 0 || frequency > limit - p)
+                    throw new CorruptIndexException("Invalid inline position count " + frequency, filePath);
+                int[] occurrences = result.positions[i] = new int[frequency];
+                int position = 0;
+                for (int j = 0; j < frequency; j++)
+                {
+                    position += V10RebuffererCursor.readVInt(data, p, limit, filePath);
+                    if (position < 0)
+                        throw new CorruptIndexException("Invalid inline token position", filePath);
+                    p += V10RebuffererCursor.unsignedVIntSize(data, p);
+                    occurrences[j] = position;
+                }
+            }
+        }
+        return result;
     }
 
     @Override
@@ -838,6 +878,9 @@ public final class V10PostingList implements PostingList
         pendingFreqCount = 0;
         freqState = FREQ_STATE_CONSTANT;
         constantFreq = 1;
+        hasPositions = false;
+        positionRow = 0;
+        currentPositions = null;
     }
 
     public void releaseBuffers()
@@ -856,9 +899,11 @@ public final class V10PostingList implements PostingList
         String path = dirCursor.filePath();
         dirCursor.seek(footerOffset);
         int flags = dirCursor.readUnsignedByte();
-        int knownFlags = DIR_FLAG_WIDE_OFFSETS | DIR_FLAG_HAS_IMPACTS | DIR_FLAG_HAS_MULTI_LEVEL;
+        int knownFlags = DIR_FLAG_WIDE_OFFSETS | DIR_FLAG_HAS_IMPACTS | DIR_FLAG_HAS_MULTI_LEVEL | DIR_FLAG_HAS_POSITIONS;
         if ((flags & ~knownFlags) != 0)
             throw new CorruptIndexException("Unknown posting directory flags 0x" + Integer.toHexString(flags), path);
+        if ((flags & DIR_FLAG_HAS_POSITIONS) != 0 && !hasFrequenciesOnDisk)
+            throw new CorruptIndexException("Posting positions require term frequencies", path);
         this.wideDirOffsets = (flags & DIR_FLAG_WIDE_OFFSETS) != 0;
         this.hasImpacts = (flags & DIR_FLAG_HAS_IMPACTS) != 0;
         boolean hasMultiLevel = (flags & DIR_FLAG_HAS_MULTI_LEVEL) != 0;
@@ -1270,6 +1315,8 @@ public final class V10PostingList implements PostingList
         rowPos = 0;
         rowLimit = count;
         currentBlockIdx = blockIdx;
+        hasPositions = false;
+        positionRow = 0;
         postingsDecoded += count;
     }
 
@@ -1295,6 +1342,8 @@ public final class V10PostingList implements PostingList
             if (cursor.position() != pendingFreqPos)
                 cursor.seek(pendingFreqPos);
             int fMode = cursor.readUnsignedByte();
+            hasPositions = (fMode & FREQ_HAS_POSITIONS) != 0;
+            fMode &= ~FREQ_HAS_POSITIONS;
             if (fMode == FREQ_MODE_ALL_ONE)
             {
                 constantFreq = 1;
@@ -1339,6 +1388,36 @@ public final class V10PostingList implements PostingList
         {
             throw new UncheckedIOException("Failed decoding posting frequencies from " + cursor.filePath(), e);
         }
+    }
+
+    @Override
+    public int[] positions() throws IOException
+    {
+        if (freqState == FREQ_STATE_UNLOADED)
+            loadPendingFrequencies();
+        if (!hasPositions)
+            throw new CorruptIndexException("Missing token positions", cursor.filePath());
+
+        // Loading frequencies leaves the cursor at the first position delta. A block jump resets positionRow.
+        while (positionRow < rowPos)
+        {
+            int count = freqState == FREQ_STATE_CONSTANT ? constantFreq : freqs[positionRow];
+            if (count <= 0 || count > nextBlockPos - cursor.position())
+                throw new CorruptIndexException("Invalid position count " + count, cursor.filePath());
+            boolean keep = ++positionRow == rowPos;
+            if (keep)
+                currentPositions = new int[count];
+            int position = 0;
+            for (int i = 0; i < count; i++)
+            {
+                position += cursor.readUnsignedVInt32();
+                if (cursor.position() > nextBlockPos || position < 0)
+                    throw new CorruptIndexException("Invalid token position", cursor.filePath());
+                if (keep)
+                    currentPositions[i] = position;
+            }
+        }
+        return currentPositions;
     }
 
     private void ensureWordScratch()
@@ -1459,6 +1538,13 @@ public final class V10PostingList implements PostingList
         @Nullable
         private final QueryEventListener.PostingListEventListener listener;
         private int pos;
+        private int[][] positions;
+
+        @Override
+        public int[] positions()
+        {
+            return positions[pos - 1];
+        }
 
         InlineArrayPostingList(int[] rows, @Nullable int[] freqs, int count, @Nullable QueryEventListener.PostingListEventListener listener)
         {

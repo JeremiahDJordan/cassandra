@@ -50,6 +50,12 @@ public interface PostingList extends Closeable
         return 1;
     }
 
+    /** Token positions in the current row, when requested by a phrase query or index writer. */
+    default int[] positions() throws IOException
+    {
+        throw new IllegalStateException("Posting list has no token positions");
+    }
+
     int size();
 
     /**

@@ -94,6 +94,7 @@ public final class V10DictionaryWriter implements Closeable
     private final int[] inlineRowBuf = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     @Nullable
     private final int[] inlineFreqBuf;
+    private final int[][] inlinePositions;
 
     // Block starts & shortest-prefix separators for the upper page-aligned trie
     private long[] blockStartRelOffsets = new long[64];
@@ -169,6 +170,8 @@ public final class V10DictionaryWriter implements Closeable
             this.maxEntriesPerBlock = V10BlockCodec.MAX_ENTRIES_PER_BLOCK;
         }
         this.inlineFreqBuf = this.writeFrequencies ? new int[V10PostingsWriter.MAX_INLINE_ROWS + 1] : null;
+        this.inlinePositions = this.writeFrequencies && components.context() != null && components.context().hasPositions()
+                               ? new int[V10PostingsWriter.MAX_INLINE_ROWS + 1][] : null;
         this.maxAuxMemoryBytes = Math.max(0L, maxAuxMemoryBytes);
         this.auxEnabled = isNumeric && auxMinBlocks != Integer.MAX_VALUE && this.maxAuxMemoryBytes > 0L;
         this.auxBaseGroup = this.auxEnabled ? Math.min(DEFAULT_AUX_BASE_GROUP, Math.max(8, auxMinBlocks)) : 0;
@@ -187,7 +190,7 @@ public final class V10DictionaryWriter implements Closeable
             this.blocksStart = termsWriter.position();
             this.lastBlockStart = this.blocksStart;
 
-            pw = new V10PostingsWriter(components, this.writeFrequencies);
+            pw = new V10PostingsWriter(components, this.writeFrequencies, inlinePositions != null);
             this.postingsStartOffset = pw.getStartOffset();
 
             this.stringBlock = isNumeric ? null : new V10StringLeafBlock.Builder();
@@ -239,6 +242,7 @@ public final class V10DictionaryWriter implements Closeable
     public void add(byte[] termBytes, int termOff, int termLen, PostingList postings) throws IOException
     {
         int buffered = 0;
+        int positionCount = 0;
         int rowId;
         while (buffered <= V10PostingsWriter.MAX_INLINE_ROWS
                && (rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
@@ -246,12 +250,19 @@ public final class V10DictionaryWriter implements Closeable
             inlineRowBuf[buffered] = rowId;
             if (writeFrequencies)
                 inlineFreqBuf[buffered] = postings.frequency();
+            if (inlinePositions != null)
+            {
+                inlinePositions[buffered] = postings.positions();
+                positionCount += inlinePositions[buffered].length;
+            }
             buffered++;
+            if (positionCount > V10PostingsWriter.MAX_INLINE_BYTES)
+                break;
         }
         if (buffered == 0)
             return;
 
-        if (buffered <= V10PostingsWriter.MAX_INLINE_ROWS)
+        if (buffered <= V10PostingsWriter.MAX_INLINE_ROWS && positionCount <= V10PostingsWriter.MAX_INLINE_BYTES)
         {
             addRaw(termBytes, termOff, termLen, inlineRowBuf, inlineFreqBuf, buffered);
             return;
@@ -267,14 +278,14 @@ public final class V10DictionaryWriter implements Closeable
         for (int i = 0; i < buffered; i++)
         {
             int r = inlineRowBuf[i];
-            postingsWriter.addRow(r, writeFrequencies ? inlineFreqBuf[i] : 1);
+            postingsWriter.addRow(r, writeFrequencies ? inlineFreqBuf[i] : 1, inlinePositions == null ? null : inlinePositions[i]);
             if (auxEnabled)
                 setAuxRow(r);
             totalRows++;
         }
         while ((rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
         {
-            postingsWriter.addRow(rowId, writeFrequencies ? postings.frequency() : 1);
+            postingsWriter.addRow(rowId, writeFrequencies ? postings.frequency() : 1, inlinePositions == null ? null : postings.positions());
             if (auxEnabled)
                 setAuxRow(rowId);
             totalRows++;
@@ -339,17 +350,17 @@ public final class V10DictionaryWriter implements Closeable
                 setAuxRow(rowIds[i]);
         }
 
-        if (count == 1)
+        if (count == 1 && inlinePositions == null)
         {
             int f = (writeFrequencies && freqs != null) ? freqs[0] : 1;
             sectionB.addSingleton(rowIds[0], f);
         }
         else if (count <= V10PostingsWriter.MAX_INLINE_ROWS
-                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count, writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES))
+                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count, writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES, inlinePositions))
         {
             sectionB.addInlineList(inlineScratch.getData(), inlineScratch.getLength());
         }
-        else if (postingsWriter.write(rowIds, freqs, count))
+        else if (postingsWriter.write(rowIds, freqs, count, inlinePositions))
         {
             sectionB.addExternalList(postingsWriter.lastBlocksStart(), postingsWriter.lastFooterOffset(), postingsWriter.lastRowCount());
         }
@@ -376,7 +387,7 @@ public final class V10DictionaryWriter implements Closeable
         int entries = sectionB.count();
         int curEst = sectionB.estimatedBytes();
         int curWidth = sectionB.currentSlotWidth();
-        if (count == 1 && !singletonFreqGt1)
+        if (count == 1 && !singletonFreqGt1 && inlinePositions == null)
         {
             if (sectionB.isAllSingletons())
             {
@@ -399,9 +410,8 @@ public final class V10DictionaryWriter implements Closeable
         int nextSlotVal = maybeInline ? sectionB.inlinePoolLength() : sectionB.extCount();
         int nextWidth = Math.max(curWidth, V10SectionB.rowIdWidth(nextSlotVal));
         int nextExtCount = sectionB.extCount() + (maybeInline ? 0 : 1);
-        int payloadCost = maybeInline
-                          ? Math.min(V10PostingsWriter.MAX_INLINE_BYTES, count * (writeFrequencies ? 10 : 5) + 4)
-                          : 0;
+        int inlineBytes = inlinePositions == null ? count * (writeFrequencies ? 10 : 5) + 4 : V10PostingsWriter.MAX_INLINE_BYTES;
+        int payloadCost = maybeInline ? Math.min(V10PostingsWriter.MAX_INLINE_BYTES, inlineBytes) : 0;
         int nextEst = V10SectionB.packedTagBytes(entries + 1) + (entries + 1) * nextWidth
                       + Integer.BYTES + nextExtCount * V10SectionB.EXT_ENTRY_BYTES
                       + sectionB.inlinePoolLength() + payloadCost;

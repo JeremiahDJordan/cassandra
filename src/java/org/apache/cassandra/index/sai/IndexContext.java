@@ -1160,6 +1160,11 @@ public class IndexContext
         this.usesApacheComponents = usesApacheComponents;
     }
 
+    public boolean hasPositions()
+    {
+        return indexWriterConfig.positions;
+    }
+
     /**
      * @return whether the column is analyzed, meaning it uses an analyzer that isn't no-op.
      */
