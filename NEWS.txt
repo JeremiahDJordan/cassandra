@@ -60,6 +60,9 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - SAI GEO_DISTANCE restrictions compare the exact distance instead of that of the compressed vectors, and no longer
+      share the ANN candidate cutoff of the query. Queries with a GEO_DISTANCE restriction can return rows within the
+      distance that they missed, and those that also order by ANN can return better-ranked rows.
 
 Deprecation
 ---------
