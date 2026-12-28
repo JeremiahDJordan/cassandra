@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
@@ -63,6 +64,10 @@ public abstract class AbstractReplicationStrategy
     protected final String keyspaceName;
     private final TokenMetadata tokenMetadata;
     private final ReplicaCache<Token, EndpointsForRange> replicas = new ReplicaCache<>();
+
+    private volatile RingReplicas ringReplicas;
+    /** The last version of the ring for which {@link #ringReplicas} was created, or is being created. */
+    private long ringReplicasVersion = -1; // guarded by this
     public IEndpointSnitch snitch;
 
     protected AbstractReplicationStrategy(String keyspaceName, TokenMetadata tokenMetadata, IEndpointSnitch snitch, Map<String, String> configOptions)
@@ -118,6 +123,67 @@ public abstract class AbstractReplicationStrategy
         }
 
         return endpoints;
+    }
+
+    /**
+     * Creating them takes about as long as finding the natural replicas of each token once. One caller does it for each
+     * version of the ring, and the others don't wait for it.
+     *
+     * @return the natural replicas of all ranges for the current version of the ring, or null if there are none (yet)
+     */
+    @Nullable
+    public RingReplicas getRingReplicas()
+    {
+        // the same copy that natural replicas are calculated with
+        TokenMetadata copy = tokenMetadata.cachedOnlyTokenMap();
+        long ringVersion = copy.getRingVersion();
+        RingReplicas current = ringReplicas;
+        if (current != null && current.ringVersion == ringVersion)
+            return current;
+
+        if (!canHaveRingReplicas() || !claimRingReplicas(ringVersion))
+            return null;
+
+        RingReplicas created = RingReplicas.create(this, copy);
+        keepRingReplicas(created, ringVersion);
+        return created;
+    }
+
+    private synchronized boolean claimRingReplicas(long ringVersion)
+    {
+        if (ringReplicasVersion >= ringVersion)
+            return false;
+        ringReplicasVersion = ringVersion;
+        return true;
+    }
+
+    private synchronized void keepRingReplicas(@Nullable RingReplicas created, long ringVersion)
+    {
+        // a newer version can have been claimed, and be ready already
+        if (ringReplicasVersion == ringVersion)
+            ringReplicas = created;
+    }
+
+    /**
+     * Also caches them, for the queries that look for them at the same time.
+     *
+     * @param token of a node
+     * @param tokenMetadata a copy that doesn't change
+     */
+    EndpointsForRange getNaturalReplicas(Token token, TokenMetadata tokenMetadata)
+    {
+        EndpointsForRange endpoints = getCachedReplicas(tokenMetadata.getRingVersion(), token);
+        if (endpoints == null)
+        {
+            endpoints = calculateNaturalReplicas(token, tokenMetadata);
+            replicas.put(tokenMetadata.getRingVersion(), token, endpoints);
+        }
+        return endpoints;
+    }
+
+    private boolean canHaveRingReplicas()
+    {
+        return (getClass() == NetworkTopologyStrategy.class || getClass() == SimpleStrategy.class) && !hasTransientReplicas();
     }
 
     /**
