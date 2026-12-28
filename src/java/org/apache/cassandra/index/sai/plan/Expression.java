@@ -51,6 +51,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -245,7 +246,7 @@ public class Expression
 
     // The row filter expression this expression filters with, without bounds, when no index scan serves it: a map
     // entry comparison, whose key or value can be too large for a CompositeType component, or an analyzed != (see
-    // Operation#analyzeGroup)
+    // Operation#analyzeGroup). Also the function of a place, which an index scan can serve.
     RowFilter.Expression unindexed;
 
     public Expression(IndexContext indexContext)
@@ -267,7 +268,8 @@ public class Expression
     }
 
     /**
-     * @return an expression that filters the rows with the given row filter expression, which no index scan serves
+     * @return an expression that filters the rows with the given row filter expression, which no index scan serves unless
+     * it is a function of a place
      */
     static Expression unindexed(IndexContext indexContext, RowFilter.Expression unindexed)
     {
@@ -275,6 +277,15 @@ public class Expression
         expression.operation = Op.valueOf(unindexed.operator());
         expression.unindexed = unindexed;
         return expression;
+    }
+
+    /**
+     * For {@link Op#GEO} expressions, returns the condition on the place.
+     */
+    public GeoPredicate getGeoPredicate()
+    {
+        assert operation == Op.GEO : "Geo predicate requested for operation " + operation;
+        return ((RowFilter.GeoExpression) unindexed).predicate();
     }
 
     public boolean isLiteral()
@@ -920,6 +931,9 @@ public class Expression
 
     public String toString(boolean redact)
     {
+        if (operation == Op.GEO)
+            return String.format("Expression{%s}", unindexed.toCQLString(redact ? Redaction.REDACT : Redaction.NONE));
+
         return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s%s}",
                              context.getColumnName(),
                              patternOperator == null ? operation : operation + " " + patternOperator,

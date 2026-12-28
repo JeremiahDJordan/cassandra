@@ -20,6 +20,9 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.lucene.geo.Component2D;
+import org.apache.lucene.geo.LatLonGeometry;
+import org.apache.lucene.geo.Polygon;
 
 /**
  * The rings of a {@link org.apache.cassandra.db.marshal.PolygonType} value. Edges are straight lines in longitude and
@@ -34,6 +37,9 @@ public final class GeoPolygon
     // the longitudes and latitudes of the points of each ring, whose last point is its first one
     private final double[][] longitudes;
     private final double[][] latitudes;
+
+    // for the search in an index, made when it is first used
+    private volatile Component2D component;
 
     private GeoPolygon(double[][] longitudes, double[][] latitudes)
     {
@@ -111,6 +117,24 @@ public final class GeoPolygon
             }
         }
         return false;
+    }
+
+    /**
+     * The polygon as Lucene's tree of edges, whose relations to boxes are cheap for many corners. It treats the edges of
+     * holes differently from {@link #contains}.
+     */
+    Component2D component()
+    {
+        Component2D result = component;
+        if (result == null)
+        {
+            Polygon[] holes = new Polygon[longitudes.length - 1];
+            for (int i = 0; i < holes.length; i++)
+                holes[i] = new Polygon(latitudes[i + 1], longitudes[i + 1]);
+            result = LatLonGeometry.create(new Polygon(latitudes[0], longitudes[0], holes));
+            component = result;
+        }
+        return result;
     }
 
     /**

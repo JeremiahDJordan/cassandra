@@ -40,6 +40,7 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -77,6 +78,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 
 //TODO This test needs rethinking because we always now end up with a single segment after a flush
 // and we are not restricted to Integer.MAX_VALUE in the segments
@@ -188,6 +190,44 @@ public class SegmentFlushTest
         assertEquals(3, segmentMetadatas.size());
         for (SegmentMetadata segmentMetadata : segmentMetadatas)
             assertEquals(1, segmentMetadata.numRows);
+    }
+
+    @Test
+    public void testSegmentStartsAtFirstPlaceOnTheEarth() throws Exception
+    {
+        assumeTrue(version.onOrAfter(Version.JA));
+        File tmpDir = new File(Files.createTempDirectory("SegmentFlushTest"));
+        try
+        {
+            IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(tmpDir, "ks", "cf", new SequenceBasedSSTableId(1)));
+            ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", PointType.instance);
+            IndexContext indexContext = new IndexContext("ks",
+                                                         "cf",
+                                                         TableId.generate(),
+                                                         UTF8Type.instance,
+                                                         new ClusteringComparator(),
+                                                         column,
+                                                         IndexTarget.Type.SIMPLE,
+                                                         IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null),
+                                                         MockSchema.newCFS("ks"));
+            IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+            SSTableIndexWriter writer = new SSTableIndexWriter(components, V1OnDiskFormat.SEGMENT_BUILD_MEMORY_LIMITER, () -> false, () -> false, 2);
+
+            List<DecoratedKey> keys = Arrays.asList(dk("1"), dk("2"));
+            Collections.sort(keys);
+            writer.addRow(SAITester.TEST_FACTORY.create(keys.get(0), Clustering.EMPTY), createRow(column, PointType.instance.fromString("POINT(0 95)")), 0);
+            writer.addRow(SAITester.TEST_FACTORY.create(keys.get(1), Clustering.EMPTY), createRow(column, PointType.instance.fromString("POINT(1 2)")), Integer.MAX_VALUE);
+            writer.complete(Stopwatch.createStarted());
+
+            List<SegmentMetadata> segments = SegmentMetadata.loadForTesting(MetadataSource.loadMetadata(components), indexContext);
+            assertEquals(1, segments.size());
+            assertEquals(Integer.MAX_VALUE, segments.get(0).segmentRowIdOffset);
+            assertEquals(1, segments.get(0).numRows);
+        }
+        finally
+        {
+            tmpDir.deleteRecursive();
+        }
     }
 
     private void testFlushBetweenRowIds(long sstableRowId1, long sstableRowId2, int segments) throws Exception

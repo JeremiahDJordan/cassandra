@@ -27,6 +27,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileHandle;
 
 /**
@@ -66,6 +67,7 @@ public final class V10PresentRows implements Closeable
     {
         return components.version() == Version.JA && components.context().getDefinition().isRegular()
                && !components.context().isVector() && !components.context().isNonFrozenCollection()
+               && !TypeUtil.isPoint(components.context().getValidator())
                ? new BitSet() : null;
     }
 

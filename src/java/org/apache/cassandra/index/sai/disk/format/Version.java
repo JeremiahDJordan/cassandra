@@ -118,6 +118,7 @@ public class Version implements Comparable<Version>
     // Indexes before this version map terms to partitions rather than rows (see IndexFeatureSet#isRowAware)
     public static final Version ROW_AWARE_EARLIEST = BA;
     public static final Version JVECTOR_EARLIEST = CA;
+    public static final Version GEO_EARLIEST = JA;
     public static final Version BM25_EARLIEST = EC;
     // GA stays the default and fallback version while JA is opt-in.
     public static final Version LATEST = GA;
@@ -189,7 +190,7 @@ public class Version implements Comparable<Version>
      *                         this version can't write the indexes.
      * @return the version to use on new SSTables of the provided table when this version is selected for its keyspace:
      * this version if it can write every SAI index of the table, otherwise the newest of the existing versions if it can,
-     * otherwise {@link #LATEST}.
+     * otherwise {@link #LATEST} if it can, otherwise {@link #JA}.
      */
     public Version forTable(TableMetadata table, Collection<StorageAttachedIndex> indexes, Supplier<List<Version>> existingVersions)
     {
@@ -202,7 +203,9 @@ public class Version implements Comparable<Version>
             if (newest == null || existing.compareTo(newest) > 0)
                 newest = existing;
         }
-        return newest != null && newest.firstUnwritableIndex(table, indexes) == null ? newest : LATEST;
+        if (newest != null && newest.firstUnwritableIndex(table, indexes) == null)
+            return newest;
+        return LATEST.firstUnwritableIndex(table, indexes) == null ? LATEST : JA;
     }
 
     /**
@@ -218,13 +221,14 @@ public class Version implements Comparable<Version>
                 continue;
 
             Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-            if (!canWrite(TypeUtil.cellValueType(target.left, target.right)))
-                return "vector index " + index.name;
+            AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+            if (!canWrite(type))
+                return (type.isVector() ? "vector index " : "geo index ") + index.name;
         }
         for (StorageAttachedIndex index : indexes)
         {
             if (!canWrite(index.getIndexContext()))
-                return "vector index " + index.getIndexMetadata().name;
+                return (index.getIndexContext().isVector() ? "vector index " : "geo index ") + index.getIndexMetadata().name;
         }
         return null;
     }
@@ -242,7 +246,27 @@ public class Version implements Comparable<Version>
      */
     private boolean canWrite(AbstractType<?> indexedType)
     {
-        return !indexedType.isVector() || onOrAfter(JVECTOR_EARLIEST);
+        Version earliest = earliestFor(indexedType);
+        return earliest == null || onOrAfter(earliest);
+    }
+
+    /**
+     * @return the first version that can write an index of values of the provided type, or {@code null} if all can
+     */
+    @Nullable
+    public static Version earliestFor(AbstractType<?> indexedType)
+    {
+        if (indexedType.isVector())
+            return JVECTOR_EARLIEST;
+        return TypeUtil.isPoint(indexedType) ? GEO_EARLIEST : null;
+    }
+
+    /**
+     * @return {@link #LATEST}, or a later version if it can't write an index of values of the provided type
+     */
+    public static Version latestFor(AbstractType<?> indexedType)
+    {
+        return LATEST.canWrite(indexedType) ? LATEST : JA;
     }
 
     /**

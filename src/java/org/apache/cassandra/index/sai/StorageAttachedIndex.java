@@ -211,6 +211,15 @@ public class StorageAttachedIndex implements Index
     public static final String MAP_ENTRIES_ANALYZER_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index with an analyzer on the entries of map %s while there are nodes on a " +
     "messaging version without it, because nodes %s do not support it";
+    public static final String GEO_COLUMN_ERROR =
+    "A storage-attached index on points needs a regular or static column of type 'PointType', and %s is not one";
+    public static final String GEO_OPTION_ERROR = "A storage-attached index on points doesn't support the option %s";
+    public static final String GEO_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index on the point column %s while there are nodes on a messaging version " +
+    "without it, because nodes %s do not support it";
+    public static final String GEO_INDEX_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
+    "Cannot create a storage-attached index on the point column %s while storage_compatibility_mode is %s; " +
+    "set storage_compatibility_mode to UPGRADING or NONE";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -450,6 +459,10 @@ public class StorageAttachedIndex implements Index
                                                                      LuceneAnalyzer.QUERY_ANALYZER,
                                                                      AnalyzerEqOperatorSupport.OPTION);
 
+    private static final Set<String> GEO_OPTIONS = ImmutableSet.of(IndexTarget.TARGET_OPTION_NAME,
+                                                                   IndexTarget.CUSTOM_INDEX_OPTION_NAME,
+                                                                   IndexWriterConfig.COMPRESSION);
+
     // this does not include vectors because each Vector declaration is a separate type instance
     public static final Set<CQL3Type> SUPPORTED_TYPES = ImmutableSet.of(CQL3Type.Native.ASCII, CQL3Type.Native.BIGINT, CQL3Type.Native.DATE,
                                                                         CQL3Type.Native.DOUBLE, CQL3Type.Native.FLOAT, CQL3Type.Native.INT,
@@ -565,10 +578,10 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects an index on blob values (CASSANDRA-20012), with an analyzer on the entries of a map or with the
+     * Rejects an index on blob values (CASSANDRA-20012), on points, with an analyzer on the entries of a map or with the
      * compression or positions option while some node of the cluster may not be able to build it (see
-     * {@link DataStaxFeatureSupport}), or when creating an index with compression or positions in a compatibility mode
-     * that still allows rolling back to an earlier release.
+     * {@link DataStaxFeatureSupport}), or when creating an index on points or with compression or positions in a
+     * compatibility mode that still allows rolling back to an earlier release.
      * Frozen ({@code FULL}) indexes of blobs are not affected by the blob check. Only checked when the index is
      * created, so an existing index does not block other schema changes.
      */
@@ -583,7 +596,8 @@ public class StorageAttachedIndex implements Index
         boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
         boolean hasPositionsOption = index.options.containsKey(IndexWriterConfig.POSITIONS);
         boolean isAnalyzedMapEntries = IndexContext.isAnalyzedMapEntries(type, index.options);
-        if (!hasBlobTerms && !hasCompression && !hasPositionsOption && !isAnalyzedMapEntries)
+        boolean isGeo = TypeUtil.isPoint(target.left.type);
+        if (!hasBlobTerms && !hasCompression && !hasPositionsOption && !isAnalyzedMapEntries && !isGeo)
             return;
 
         boolean positions = Boolean.parseBoolean(index.options.get(IndexWriterConfig.POSITIONS));
@@ -603,6 +617,13 @@ public class StorageAttachedIndex implements Index
             Version minVersion = group == null ? null : group.getMinVersion();
             if (minVersion != null && !minVersion.onOrAfter(Version.JA))
                 throw new InvalidRequestException("Rewrite existing SAI indexes in format JA before enabling positions");
+        }
+
+        if (isGeo)
+        {
+            StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+            if (mode.isBefore(5) || mode == StorageCompatibilityMode.CASSANDRA_5)
+                throw new InvalidRequestException(String.format(GEO_INDEX_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE, target.left.name, mode));
         }
 
         if (hasCompression)
@@ -665,6 +686,14 @@ public class StorageAttachedIndex implements Index
             if (!unsupported.isEmpty())
                 throw new InvalidRequestException(String.format(MAP_ENTRIES_ANALYZER_UNSUPPORTED_BY_NODES_MESSAGE,
                                                                 target.left.name, unsupported));
+        }
+
+        if (isGeo)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::supportsDataStax23Features);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(GEO_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
         }
     }
 
@@ -780,6 +809,15 @@ public class StorageAttachedIndex implements Index
             && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
             throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
 
+        if (TypeUtil.isPoint(type))
+        {
+            for (String option : options.keySet())
+            {
+                if (!GEO_OPTIONS.contains(option))
+                    throw new InvalidRequestException(String.format(GEO_OPTION_ERROR, option));
+            }
+        }
+
         // Validate analyzers by building them
         try
         {
@@ -808,7 +846,7 @@ public class StorageAttachedIndex implements Index
         }
         else if (type.isVector())
         {
-            validateVersionsForVectorIndex(target.left, metadata);
+            validateExistingVersions(target.left, type, metadata);
 
             if (type.valueLengthIfFixed() == 4 && config.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
                 throw new InvalidRequestException("Cosine similarity is not supported for single-dimension vectors");
@@ -832,6 +870,12 @@ public class StorageAttachedIndex implements Index
                 logger.warn(error);
             }
         }
+        else if (TypeUtil.isPoint(type))
+        {
+            if (target.left.isPrimaryKeyColumn() || !TypeUtil.isPoint(target.left.type))
+                throw new InvalidRequestException(String.format(GEO_COLUMN_ERROR, target.left.name));
+            validateExistingVersions(target.left, type, metadata);
+        }
         else if (!SUPPORTED_TYPES.contains(type.asCQL3Type()) && !TypeUtil.isFrozen(type))
         {
             throw new InvalidRequestException("Unsupported type for SAI: " + type.asCQL3Type());
@@ -841,27 +885,27 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * A table with a vector index writes in a version that supports vectors (see {@link Version#forTable}), but any
-     * pre-existing indexes must be in a version compatible with vectors.
+     * A table with a vector or geo index writes in a version that supports it (see {@link Version#forTable}), but any
+     * pre-existing indexes must be in such a version too.
      */
-    private static void validateVersionsForVectorIndex(ColumnMetadata column, TableMetadata metadata)
+    private static void validateExistingVersions(ColumnMetadata column, AbstractType<?> type, TableMetadata metadata)
     {
         ColumnFamilyStore baseCfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
         StorageAttachedIndexGroup indexGroup = baseCfs == null ? null : StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         if (indexGroup == null)
             return;
 
-        // An existing vector index is validated again by other schema changes of the table, which it must not refuse.
+        // An existing index is validated again by other schema changes of the table, which it must not refuse.
         for (StorageAttachedIndex index : indexGroup.getIndexes())
         {
             IndexContext context = index.getIndexContext();
-            if (context.isVector() && context.getDefinition().name.equals(column.name))
+            if (context.getDefinition().name.equals(column.name))
                 return;
         }
 
         Version version = indexGroup.getMinVersion();
-        if (version != null && !version.onOrAfter(Version.JVECTOR_EARLIEST))
-            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(version));
+        if (version != null && !version.onOrAfter(Version.earliestFor(type)))
+            throw new InvalidRequestException(unsupportedByExistingVersionError(version, type));
     }
 
     @Override
@@ -1279,7 +1323,7 @@ public class StorageAttachedIndex implements Index
         assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
         // Leave version incompatibilities to the initial build, which fails the index with a clear error.
-        if (vectorVersionIncompatibility(indexGroup) != null)
+        if (versionIncompatibility(indexGroup) != null)
             return false;
 
         // If SSTables are being added without this index's components (streamed or imported), leave it to the initial
@@ -1325,17 +1369,18 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * @return the error message if this is a vector index and the version of other indexes on the existing SSTables
-     * doesn't support vectors, or {@code null} otherwise
+     * @return the error message if this is a vector or geo index and the version of other indexes on the existing
+     * SSTables doesn't support it, or {@code null} otherwise
      */
-    private String vectorVersionIncompatibility(StorageAttachedIndexGroup indexGroup)
+    private String versionIncompatibility(StorageAttachedIndexGroup indexGroup)
     {
-        if (!indexContext.isVector())
+        Version earliest = Version.earliestFor(indexContext.getValidator());
+        if (earliest == null)
             return null;
 
         Version minVersion = indexGroup.getMinVersion();
-        return minVersion != null && minVersion.compareTo(Version.JVECTOR_EARLIEST) < 0
-               ? vectorUnsupportedByExistingVersionError(minVersion)
+        return minVersion != null && minVersion.compareTo(earliest) < 0
+               ? unsupportedByExistingVersionError(minVersion, indexContext.getValidator())
                : null;
     }
 
@@ -1445,9 +1490,9 @@ public class StorageAttachedIndex implements Index
         assert indexGroup != null;
 
         // Any pre-existing indexes must be in a version compatible with the vector index
-        String vectorVersionError = vectorVersionIncompatibility(indexGroup);
-        if (vectorVersionError != null)
-            throw new FeatureNeedsIndexRebuildException(vectorVersionError);
+        String versionError = versionIncompatibility(indexGroup);
+        if (versionError != null)
+            throw new FeatureNeedsIndexRebuildException(versionError);
 
         // Stop in-progress compaction tasks, and wait for them to stop, to prevent compacted sstables not being indexed:
         // their writers were created without this index, and their results could be added after the sstables to build
@@ -1493,37 +1538,44 @@ public class StorageAttachedIndex implements Index
         return FutureCombiner.allOf(futures);
     }
 
-    public static String vectorUnsupportedByExistingVersionError(Version existingVersion)
+    /**
+     * @param type the type of the indexed values, one that not all versions support (see {@link Version#earliestFor})
+     */
+    public static String unsupportedByExistingVersionError(Version existingVersion, AbstractType<?> type)
     {
         return String.format("The sstables of the table have SAI components in the on-disk format version %s, " +
-                             "which does not support vector indexes. " +
-                             "The minimum version that supports vectors is %s. %s " +
+                             "which does not support %s indexes. " +
+                             "The minimum version that supports %s is %s. %s " +
                              "Then run nodetool upgradesstables -a to upgrade the existing indexes, " +
                              "and create this index again or, if it exists, rebuild it. The version can be " +
                              "restored afterwards.",
                              existingVersion,
-                             Version.JVECTOR_EARLIEST,
-                             selectVectorVersion());
+                             type.isVector() ? "vector" : "geo",
+                             type.isVector() ? "vectors" : "them",
+                             Version.earliestFor(type),
+                             selectEarliestVersion(type));
     }
 
-    public static String vectorUnsupportedByComponentsVersionError(Version componentsVersion)
+    public static String unsupportedByComponentsVersionError(Version componentsVersion, AbstractType<?> type)
     {
         return String.format("The SAI components written for the sstable use the on-disk format version %s, " +
-                             "which does not support vector indexes. " +
-                             "The minimum version that supports vectors is %s. %s " +
+                             "which does not support %s indexes. " +
+                             "The minimum version that supports %s is %s. %s " +
                              "Sstables whose SAI components are older than %s need nodetool upgradesstables -a, " +
                              "then a rebuild of the index.",
                              componentsVersion,
-                             Version.JVECTOR_EARLIEST,
-                             selectVectorVersion(),
-                             Version.JVECTOR_EARLIEST);
+                             type.isVector() ? "vector" : "geo",
+                             type.isVector() ? "vectors" : "them",
+                             Version.earliestFor(type),
+                             selectEarliestVersion(type),
+                             Version.earliestFor(type));
     }
 
-    private static String selectVectorVersion()
+    private static String selectEarliestVersion(AbstractType<?> type)
     {
         return String.format("Select version %s or later for the keyspace in the configured SAI version selector, " +
                              "or with the -D%s system property under the default selector.",
-                             Version.JVECTOR_EARLIEST,
+                             Version.earliestFor(type),
                              CassandraRelevantProperties.SAI_CURRENT_VERSION.getKey());
     }
 
