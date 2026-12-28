@@ -212,13 +212,14 @@ public class StorageAttachedIndex implements Index
     "Cannot create a storage-attached index with an analyzer on the entries of map %s while there are nodes on a " +
     "messaging version without it, because nodes %s do not support it";
     public static final String GEO_COLUMN_ERROR =
-    "A storage-attached index on points needs a regular or static column of type 'PointType', and %s is not one";
-    public static final String GEO_OPTION_ERROR = "A storage-attached index on points doesn't support the option %s";
+    "A storage-attached index on a geometric type needs a regular or static column of type 'PointType', " +
+    "'LineStringType' or 'PolygonType', and %s is not one";
+    public static final String GEO_OPTION_ERROR = "A storage-attached index on a geometric type doesn't support the option %s";
     public static final String GEO_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
-    "Cannot create a storage-attached index on the point column %s while there are nodes on a messaging version " +
+    "Cannot create a storage-attached index on the geometric column %s while there are nodes on a messaging version " +
     "without it, because nodes %s do not support it";
     public static final String GEO_INDEX_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
-    "Cannot create a storage-attached index on the point column %s while storage_compatibility_mode is %s; " +
+    "Cannot create a storage-attached index on the geometric column %s while storage_compatibility_mode is %s; " +
     "set storage_compatibility_mode to UPGRADING or NONE";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
@@ -578,9 +579,9 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects an index on blob values (CASSANDRA-20012), on points, with an analyzer on the entries of a map or with the
-     * compression or positions option while some node of the cluster may not be able to build it (see
-     * {@link DataStaxFeatureSupport}), or when creating an index on points or with compression or positions in a
+     * Rejects an index on blob values (CASSANDRA-20012), on geometric types, with an analyzer on the entries of a map or
+     * with the compression or positions option while some node of the cluster may not be able to build it (see
+     * {@link DataStaxFeatureSupport}), or when creating an index on geometric types or with compression or positions in a
      * compatibility mode that still allows rolling back to an earlier release.
      * Frozen ({@code FULL}) indexes of blobs are not affected by the blob check. Only checked when the index is
      * created, so an existing index does not block other schema changes.
@@ -596,7 +597,7 @@ public class StorageAttachedIndex implements Index
         boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
         boolean hasPositionsOption = index.options.containsKey(IndexWriterConfig.POSITIONS);
         boolean isAnalyzedMapEntries = IndexContext.isAnalyzedMapEntries(type, index.options);
-        boolean isGeo = TypeUtil.isPoint(target.left.type);
+        boolean isGeo = TypeUtil.isGeo(target.left.type);
         if (!hasBlobTerms && !hasCompression && !hasPositionsOption && !isAnalyzedMapEntries && !isGeo)
             return;
 
@@ -809,7 +810,7 @@ public class StorageAttachedIndex implements Index
             && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
             throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
 
-        if (TypeUtil.isPoint(type))
+        if (TypeUtil.isGeo(type))
         {
             for (String option : options.keySet())
             {
@@ -870,9 +871,9 @@ public class StorageAttachedIndex implements Index
                 logger.warn(error);
             }
         }
-        else if (TypeUtil.isPoint(type))
+        else if (TypeUtil.isGeo(type))
         {
-            if (target.left.isPrimaryKeyColumn() || !TypeUtil.isPoint(target.left.type))
+            if (target.left.isPrimaryKeyColumn() || !TypeUtil.isGeo(target.left.type))
                 throw new InvalidRequestException(String.format(GEO_COLUMN_ERROR, target.left.name));
             validateExistingVersions(target.left, type, metadata);
         }

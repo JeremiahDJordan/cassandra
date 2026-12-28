@@ -258,7 +258,7 @@ public class Version implements Comparable<Version>
     {
         if (indexedType.isVector())
             return JVECTOR_EARLIEST;
-        return TypeUtil.isPoint(indexedType) ? GEO_EARLIEST : null;
+        return TypeUtil.isGeo(indexedType) ? GEO_EARLIEST : null;
     }
 
     /**

@@ -28,6 +28,7 @@ import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadataBuilder;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.CompressionParams;
@@ -48,6 +49,7 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
 
     private final int fixedLen;
     private final int maxBufferPoints;
+    private final int maxTermsPerRow;
     private final IndexWriterConfig writerConfig;
     private final boolean isFlush;
     private final long maxAuxMemoryBytes;
@@ -68,6 +70,7 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
         super(components, rowIdOffset, limiter);
         this.fixedLen = TypeUtil.fixedSizeOf(components.context().getValidator());
         this.maxBufferPoints = Math.min(MAX_BUFFER_POINTS, (Integer.MAX_VALUE - 8) / fixedLen);
+        this.maxTermsPerRow = TypeUtil.isLineOrPolygon(components.context().getValidator()) ? GeoBoxes.MAX_BOXES_OF_SHAPE : 1;
         this.writerConfig = writerConfig;
         this.isFlush = isFlush;
         this.maxAuxMemoryBytes = Math.min(V10DictionaryWriter.DEFAULT_MAX_AUX_MEMORY_BYTES,
@@ -103,18 +106,24 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
     @Override
     public boolean requiresFlush()
     {
-        return count >= maxBufferPoints;
+        return count > maxBufferPoints - maxTermsPerRow;
     }
 
     @Override
     protected long addInternal(List<ByteBuffer> terms, int segmentRowId)
     {
-        assert terms.size() == 1;
         long before = currentArrayBytes();
+        for (ByteBuffer term : terms)
+            add(term, segmentRowId);
+        return currentArrayBytes() - before;
+    }
+
+    private void add(ByteBuffer term, int segmentRowId)
+    {
         if (count == rowIds.length)
             grow();
 
-        TypeUtil.toComparableBytes(terms.get(0), components.context().getValidator(), scratchKey);
+        TypeUtil.toComparableBytes(term, components.context().getValidator(), scratchKey);
         if (keys32 != null)
             keys32[count] = ByteArrayUtil.getInt(scratchKey, 0);
         else if (keys64 != null)
@@ -123,8 +132,6 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
             System.arraycopy(scratchKey, 0, keysFixed, count * fixedLen, fixedLen);
         rowIds[count] = segmentRowId;
         count++;
-
-        return currentArrayBytes() - before;
     }
 
     private void grow()

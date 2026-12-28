@@ -332,6 +332,31 @@ public class GeoIndexTest extends SAITester
         assertThat(estimateFailures(getCurrentColumnFamilyStore())).isZero();
     }
 
+    /**
+     * A narrow box over many index pages, near a place with very many rows.
+     */
+    @Test
+    public void testPlannedWithFrequentPlace() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType')");
+        disableCompaction();
+        createGeoIndex("");
+        Random random = new Random(144);
+        int frequent = 10_000;
+        for (int i = 0; i < 42_000 + frequent; i++)
+        {
+            ByteBuffer place = i < frequent
+                               ? GeoUtils.toPoint(83, 25.1)
+                               : GeoUtils.toPoint(1 + 83 * random.nextDouble(), 20 + 10 * random.nextDouble());
+            execute("INSERT INTO %s (k, loc) VALUES (?, ?)", i, place);
+        }
+        flush();
+        String narrow = "SELECT k FROM %s WHERE GEO_WITHIN_BOX(loc, 'POINT(0 25.09)', 'POINT(85 25.11)')";
+        int found = execute(narrow).size();
+        assertThat(found).isBetween(frequent, frequent + 200);
+        assertThatPlanFor(narrow, found).hasEstimatedRowsCountBetween(0.5 * found, 1.5 * found);
+    }
+
     @Test
     public void testPlacesThatAreNotOnTheEarth() throws Throwable
     {
@@ -375,11 +400,9 @@ public class GeoIndexTest extends SAITester
     public void testUnsupportedColumns()
     {
         createTable("CREATE TABLE %s (k int, loc 'PointType', PRIMARY KEY (k, loc))");
-        assertInvalidIndex(StorageCompatibilityMode.NONE, "needs a regular or static column of type 'PointType', and loc is not one");
+        assertInvalidIndex(StorageCompatibilityMode.NONE, "needs a regular or static column of type 'PointType', 'LineStringType' or 'PolygonType', and loc is not one");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, loc set<'PointType'>)");
-        assertInvalidIndex(StorageCompatibilityMode.NONE, "needs a regular or static column of type 'PointType', and loc is not one");
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PolygonType')");
-        assertInvalidIndex(StorageCompatibilityMode.NONE, "Unsupported type for SAI");
+        assertInvalidIndex(StorageCompatibilityMode.NONE, "needs a regular or static column of type 'PointType', 'LineStringType' or 'PolygonType', and loc is not one");
     }
 
     @Test
@@ -387,7 +410,7 @@ public class GeoIndexTest extends SAITester
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType')");
         assertInvalidIndex(StorageCompatibilityMode.HCD_1,
-                           "Cannot create a storage-attached index on the point column loc while storage_compatibility_mode is HCD_1");
+                           "Cannot create a storage-attached index on the geometric column loc while storage_compatibility_mode is HCD_1");
     }
 
     @Test

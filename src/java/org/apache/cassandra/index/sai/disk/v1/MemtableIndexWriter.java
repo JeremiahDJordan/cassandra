@@ -259,7 +259,8 @@ public class MemtableIndexWriter implements PerIndexWriter
                 writer.setPresentRows(presentRows);
                 indexMetas = writer.writeAll(metadataBuilder.intercept(terms));
                 numPostings = writer.getPointCount();
-                numRows = numPostings;
+                // a line or polygon has several terms
+                numRows = TypeUtil.isLineOrPolygon(termComparator) ? countRows() : numPostings;
                 totalTermCount = numPostings;
             }
         }
@@ -305,6 +306,20 @@ public class MemtableIndexWriter implements PerIndexWriter
         }
 
         return numPostings;
+    }
+
+    private long countRows()
+    {
+        long rows = 0;
+        for (MemoryIndex rangeIndex : ((TrieMemtableIndex) memtableIndex).getRangeIndexes())
+        {
+            for (PrimaryKey key : ((TrieMemoryIndex) rangeIndex).getDocLengths().keySet())
+            {
+                if (rowMapping.get(key) >= 0)
+                    rows++;
+            }
+        }
+        return rows;
     }
 
     private boolean writeFrequencies()

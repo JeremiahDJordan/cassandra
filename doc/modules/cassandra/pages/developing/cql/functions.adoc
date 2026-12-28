@@ -303,6 +303,13 @@ SELECT name, geo_distance(loc, geo_point(4.9, 52.37)) FROM places
 ORDER BY GEO_DISTANCE(loc, geo_point(4.9, 52.37)) LIMIT 10;
 ----
 
+And this one returns the delivery areas that a point is in, from a column of type `'PolygonType'`:
+
+[source,cql]
+----
+SELECT name FROM areas WHERE GEO_CONTAINS(area, geo_point(4.9, 52.37));
+----
+
 [[data-masking-functions]]
 ==== Data masking functions
 

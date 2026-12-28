@@ -67,7 +67,7 @@ public final class V10PresentRows implements Closeable
     {
         return components.version() == Version.JA && components.context().getDefinition().isRegular()
                && !components.context().isVector() && !components.context().isNonFrozenCollection()
-               && !TypeUtil.isPoint(components.context().getValidator())
+               && !TypeUtil.isGeo(components.context().getValidator())
                ? new BitSet() : null;
     }
 
