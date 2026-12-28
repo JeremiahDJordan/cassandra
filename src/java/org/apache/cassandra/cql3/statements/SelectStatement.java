@@ -487,7 +487,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
             checkOrderingWithoutIndex(query);
-            query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
+            query.validateSelectOptions(selectOptions.bind(options), state.getClientState(), options.getConsistency());
             checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
@@ -658,7 +658,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               AggregationSpecification aggregationSpec)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        SelectOptions boundOptions = selectOptions.bind(options);
+        RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
@@ -734,7 +735,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         guardIntersectFiltering(rowFilter, state);
 
-        query.validateSelectOptions(selectOptions, state, options.getConsistency());
+        query.validateSelectOptions(boundOptions, state, options.getConsistency());
         checkGroupByFunctionPeers(query, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
@@ -1588,7 +1589,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options));
         guardIntersectFiltering(filter, state);
         return filter;
     }
@@ -1950,7 +1951,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        prepareLimit(bindVariables, limit, ks, limitReceiver()),
                                        prepareLimit(bindVariables, perPartitionLimit, ks, perPartitionLimitReceiver()),
                                        prepareLimit(bindVariables, offset, ks, offsetReceiver()),
-                                       options);
+                                       options.prepare(table, bindVariables));
         }
 
         private Map<ColumnMetadata, Ordering> getScoreOrdering(List<Ordering> orderings)
