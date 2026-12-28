@@ -669,6 +669,10 @@ Upgrading
     - GEO_DISTANCE queries return matching rows that they used to miss if the radius is large and the point is away from
       the equator, or if the radius is some tens of metres. Queries whose area contains a pole read more of the index.
       Until every node runs this release, such rows can still be missed.
+    - GEO_DISTANCE queries return matching rows of SSTables that they used to miss if the radius is small compared with
+      the area of the points. With a small radius they read about three times as many graph nodes from the index files.
+      The restriction no longer makes ORDER BY ... ANN OF in the same query skip the best rows. No index rebuild is
+      needed.
     - Storage-attached indexes (SAI) of new SSTables are written at the on-disk version "ga" instead of "ec" in
       storage_compatibility_mode UPGRADING and NONE, by nodes and by the tools and clients that write for these modes
       (see the entry about what they write). HCD_1 and CASSANDRA_4 still write "ec", which every HCD 1.2 release reads,
