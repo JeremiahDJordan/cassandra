@@ -329,7 +329,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         {
             scoreFunction.release();
         }
-        var reranker = new CloseableReranker(similarityFunction, queryVector, graph.getView());
+        var reranker = new CloseableReranker(similarityFunction, queryVector, graph);
         return new BruteForceRowIdIterator(approximateScores, segmentOrdinalPairs, reranker, limit, rerankK, graph.usesNVQ(), columnQueryMetrics, context);
     }
 
@@ -345,6 +345,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         {
             var similarityFunction = indexContext.getIndexWriterConfig().getSimilarityFunction();
             var esf = vectorsView.rerankerFor(queryVector, similarityFunction);
+            graph.askForVectors(segmentOrdinalPairs, context);
             // Because the scores are exact, we only store the rowid, score pair.
             var iter = segmentOrdinalPairs.mapToSegmentRowIdScoreIterator(esf, context);
             scoredRowIds.pushMany(iter, segmentOrdinalPairs.size());

@@ -19,6 +19,7 @@
 package org.apache.cassandra.index.sai.disk.vector;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Set;
 import java.util.function.IntConsumer;
@@ -28,8 +29,10 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.github.jbellis.jvector.disk.ByteBufferReader;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
@@ -42,6 +45,8 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
+import org.agrona.collections.IntArrayList;
+import org.agrona.collections.IntHashSet;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -53,9 +58,11 @@ import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter.Structure;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph.PQVersion;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
+import org.apache.cassandra.index.sai.utils.SegmentRowIdOrdinalPairs;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
 
@@ -73,6 +80,9 @@ public class CassandraDiskAnn
 
     private final SSTableId<?> source;
     private final FileHandle graphHandle;
+    /** {@code null} if the file doesn't go through the chunk cache, or the vectors aren't beside the edges at a fixed distance. */
+    @Nullable
+    final VectorReads vectorReads;
     private final OnDiskOrdinalsMap ordinalsMap;
     private final Set<FeatureId> features;
     private final ImmutableGraphIndex graph;
@@ -109,6 +119,10 @@ public class CassandraDiskAnn
         features = rawGraph.getFeatureSet();
         graph = rawGraph;
         usesNVQ = features.contains(FeatureId.NVQ_VECTORS);
+        FeatureId vector = usesNVQ ? FeatureId.NVQ_VECTORS : FeatureId.INLINE_VECTORS;
+        vectorReads = graphHandle.rebuffererFactory().chunkSize() > 0 && rawGraph.getIdUpperBound() > 1 &&
+                      features.contains(vector) && !features.contains(FeatureId.PAGE_ALIGNMENT)
+                      ? new VectorReads(graphHandle, rawGraph, vector) : null;
 
         // This is helpful for understanding what features are enabled for a given index. Features is an EnumSet
         // so the toString() method will print all the enabled features.
@@ -170,7 +184,7 @@ public class CassandraDiskAnn
             logger.warn("Index {} has structure ZERO_OR_ONE_TO_MANY, which requires on reading the on disk row id" +
                         " to ordinal mapping for each search. This will be slower.", source);
 
-        searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new GraphSearcher(graph)));
+        searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new DiskGraphSearcher(graph)));
 
         // Record metrics for this graph
         metricsQuantizationBytes = compressedVectors == null ? 0 : compressedVectors.ramBytesUsed();
@@ -224,7 +238,7 @@ public class CassandraDiskAnn
      * @param threshold the minimum similarity score to accept
      * @param usePruning whether to use pruning to speed up the search
      * @param acceptBits a Bits indicating which row IDs are acceptable, or null if no constraints
-     * @param context the query context, checked for the timeout before the search
+     * @param context has the timeout and the rerank floors of the query, and counts the time of the search
      * @param nodesVisitedConsumer a consumer that will be called with the number of nodes visited during the search
      * @return Iterator of Row IDs associated with the vectors near the query. If a threshold is specified, only vectors
      * with a similarity score >= threshold will be returned.
@@ -246,7 +260,7 @@ public class CassandraDiskAnn
             rerankK = limit;
 
         var graphAccessManager = searchers.get();
-        var searcher = graphAccessManager.get();
+        DiskGraphSearcher searcher = (DiskGraphSearcher) graphAccessManager.get();
         // This searcher is reused across searches. We set here every time to ensure it is configured correctly
         // for this search. Note that resume search in AutoResumingNodeScoreIterator will continue to use this setting.
         searcher.usePruning(usePruning);
@@ -254,11 +268,16 @@ public class CassandraDiskAnn
         try
         {
             ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless);
+            // Threshold searches don't resume, so they rerank every candidate, and they score against the geo point
+            // instead of the query's ANN target, so they don't share its rerank floor.
+            boolean isThresholdSearch = threshold > 0;
+            // With fused PQ the floor would keep too many of the nearest rows from being reranked.
+            RerankFloor floor = V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch && !isRerankless && compressedVectors != null
+                                ? context.getAnnRerankFloor(compression, approximateSimilarityFunction() != similarityFunction)
+                                : null;
             long start = nanoTime();
-            var result = searcher.search(ssp, limit, rerankK, threshold, context.getAnnRerankFloor(), ordinalsMap.ignoringDeleted(acceptBits));
+            SearchResult result = searcher.search(ssp, limit, rerankK, threshold, floor, context, context.limitAnnSearch(ordinalsMap.ignoringDeleted(acceptBits)));
             long elapsed = nanoTime() - start;
-            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR)
-                context.updateAnnRerankFloor(result.getWorstApproximateScoreInTopK());
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
             columnQueryMetrics.onSearchResult(result, elapsed, false);
@@ -309,21 +328,150 @@ public class CassandraDiskAnn
         }
         else
         {
-            // unit vectors defined with dot product should switch to cosine similarity for compressed
-            // comparisons, since the compression does not maintain unit length
-            var sf = pqUnitVectors && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT
-                     ? VectorSimilarityFunction.COSINE
-                     : similarityFunction;
             var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
-            var asf = compressedVectors.precomputedScoreFunctionFor(queryVector, sf);
+            var asf = compressedVectors.precomputedScoreFunctionFor(queryVector, approximateSimilarityFunction());
             ssp = new DefaultSearchScoreProvider(asf, rr);
         }
         return ssp;
     }
 
+    private VectorSimilarityFunction approximateSimilarityFunction()
+    {
+        // unit vectors defined with dot product should switch to cosine similarity for compressed
+        // comparisons, since the compression does not maintain unit length
+        return pqUnitVectors && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT
+               ? VectorSimilarityFunction.COSINE
+               : similarityFunction;
+    }
+
     public VectorCompression getCompression()
     {
         return compression;
+    }
+
+    /** The part of each graph record that the final comparison reads. */
+    static final class VectorReads
+    {
+        private final FileHandle file;
+        private final long first;
+        private final long stride;
+        private final int size;
+
+        VectorReads(FileHandle file, OnDiskGraphIndex graph, FeatureId feature) throws IOException
+        {
+            this.file = file;
+            size = graph.getFeatures().get(feature).featureSize();
+            // Let jvector locate the feature without seeking a file reader, which would read the chunk.
+            long[] offset = new long[1];
+            ByteBufferReader position = new ByteBufferReader(ByteBuffer.allocate(0))
+            {
+                @Override
+                public void seek(long position)
+                {
+                    offset[0] = position;
+                }
+            };
+            try (OnDiskGraphIndex.View view = graph.new View(position))
+            {
+                view.featureReaderForNode(0, feature);
+                first = offset[0];
+                view.featureReaderForNode(1, feature);
+                stride = offset[0] - first;
+            }
+        }
+
+        void ask(int[] ordinals, QueryContext context)
+        {
+            if (ordinals.length < 2)
+                return;
+            Arrays.sort(ordinals);
+            Prefetches prefetches = context.vectorPrefetches();
+            for (int ordinal : ordinals)
+            {
+                long from = first + stride * ordinal;
+                if (prefetches.ask(file, from, from + size) < from + size)
+                    break;
+            }
+            prefetches.start();
+        }
+    }
+
+    public void askForVectors(SegmentRowIdOrdinalPairs pairs, QueryContext context)
+    {
+        if (vectorReads == null)
+            return;
+        int[] ordinals = new int[pairs.size()];
+        for (int i = 0; i < ordinals.length; i++)
+            ordinals[i] = pairs.getOrdinal(i);
+        vectorReads.ask(ordinals, context);
+    }
+
+    private class DiskGraphSearcher extends GraphSearcher
+    {
+        /** Of the search that runs or can be resumed. */
+        @Nullable
+        private QueryContext context;
+        @Nullable
+        private IntHashSet reranked;
+        @Nullable
+        private RerankFloor floor;
+
+        private DiskGraphSearcher(ImmutableGraphIndex graph)
+        {
+            super(graph);
+        }
+
+        private SearchResult search(SearchScoreProvider scores, int limit, int rerankK, float threshold,
+                                    @Nullable RerankFloor floor, QueryContext context, Bits acceptBits)
+        {
+            this.context = context;
+            this.floor = floor;
+            try
+            {
+                return super.search(scores, limit, rerankK, threshold, floor == null ? Float.NEGATIVE_INFINITY : floor.get(), acceptBits);
+            }
+            finally
+            {
+                this.floor = null;
+            }
+        }
+
+        @Override
+        public void endSearch()
+        {
+            context = null;
+            reranked = null;
+            super.endSearch();
+        }
+
+        @Override
+        public void searchOneLayer(SearchScoreProvider scores, int rerankK, float threshold, int level, Bits acceptBits)
+        {
+            super.searchOneLayer(scores, rerankK, threshold, level, acceptBits);
+            if (level != 0 || vectorReads == null || scores.reranker() == null)
+                return;
+            float cutoff = floor == null ? Float.NEGATIVE_INFINITY : floor.get();
+            // On resume jvector keeps the scores even if the chunks have been evicted.
+            if (reranked == null)
+                reranked = new IntHashSet(approximateResults().size());
+            IntArrayList ordinals = new IntArrayList(approximateResults().size(), -1);
+            approximateResults().foreach((node, score) -> {
+                if (score >= cutoff && reranked.add(node))
+                    ordinals.addInt(node);
+            });
+            vectorReads.ask(ordinals.toIntArray(), context);
+        }
+
+        @Override
+        protected void internalSearch(SearchScoreProvider scores, ImmutableGraphIndex.NodeAtLevel entry,
+                                      int limit, int rerankK, float threshold, Bits acceptBits)
+        {
+            super.internalSearch(scores, entry, limit, rerankK, threshold, acceptBits);
+            // JVector already has the cutoff for this search and clears the queue after reranking.
+            // Resumes don't go through internalSearch.
+            if (floor != null)
+                floor.add(approximateResults());
+        }
     }
 
     public CompressedVectors getCompressedVectors()

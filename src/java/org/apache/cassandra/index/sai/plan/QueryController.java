@@ -1109,6 +1109,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, predicate, mergeRange, softLimit);
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, predicate, mergeRange, queryContext, softLimit, totalRows);
+        startAnnSearch(softLimit);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
@@ -1403,6 +1404,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                                      orderer,
                                                                                      softLimit,
                                                                                      totalRows);
+        startAnnSearch(softLimit);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
@@ -1427,6 +1429,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
         }
         return staticKeys;
+    }
+
+    private void startAnnSearch(int softLimit)
+    {
+        // the soft limit is an estimate, which can be lower than the limit of the query
+        if (orderer.isANN())
+            queryContext.startAnnSearch(orderer, Math.max(softLimit, command.limits().count()));
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)
@@ -1655,6 +1664,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private void closeQueryViews()
     {
+        queryContext.closeVectorPrefetches();
         Iterator<Map.Entry<IndexContext, QueryView>> entries = queryViews.entrySet().iterator();
         while (entries.hasNext())
         {

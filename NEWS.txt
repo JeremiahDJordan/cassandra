@@ -1085,6 +1085,13 @@ Upgrading
       before the view was flushed for another reason. This is one more flush for each view and one of system.batches
       for each stream session and table, so a repair with many sessions can leave more small sstables in the views and
       in system.batches.
+    - ANN queries on SAI vector indexes with several segments can return more of the nearest rows, above all with
+      strongly compressed vectors, and compare more full vectors for it. The candidate cutoff that spares a segment
+      from comparing the others comes from more rows, the best of all segments with the same compression that were
+      searched before. It is still an approximation, which deleted, replaced or filtered rows can raise too far. The
+      system property cassandra.sai.rerank_floor=false turns it off. A query then compares up to rerank_k rows of each
+      segment at first, and more if it needs more rows. Segments with fused PQ graphs (index version fa, and fb or
+      later with cassandra.sai.vector.enable_fused=true) have no cutoff any more, so they compare that many in any case.
 
 5.0.8
 ======

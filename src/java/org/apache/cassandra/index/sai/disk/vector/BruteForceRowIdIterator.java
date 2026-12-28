@@ -103,10 +103,23 @@ public class BruteForceRowIdIterator extends AbstractIterator<RowIdWithScore>
     protected RowIdWithScore computeNext() {
         int consumed = rerankedCount - exactScoreQueue.size();
         if (consumed >= limit) {
+            int count = Math.min(approximateScoreQueue.size(), topK - exactScoreQueue.size());
+            int[] indexes = null;
+            if (reranker.reads != null && count > 1)
+            {
+                indexes = new int[count];
+                int[] ordinals = new int[count];
+                for (int i = 0; i < count; i++)
+                {
+                    indexes[i] = approximateScoreQueue.pop();
+                    ordinals[i] = segmentOrdinalPairs.getOrdinal(indexes[i]);
+                }
+                reranker.reads.ask(ordinals, context);
+            }
             int exactComparisons = 0;
             // Refill the exactScoreQueue until it reaches topK exact scores, or the approximate score queue is empty
-            while (approximateScoreQueue.size() > 0 && exactScoreQueue.size() < topK) {
-                int segmentOrdinalIndex = approximateScoreQueue.pop();
+            while (exactComparisons < count) {
+                int segmentOrdinalIndex = indexes == null ? approximateScoreQueue.pop() : indexes[exactComparisons];
                 int rowId = segmentOrdinalPairs.getSegmentRowId(segmentOrdinalIndex);
                 int ordinal = segmentOrdinalPairs.getOrdinal(segmentOrdinalIndex);
                 context.checkpoint();

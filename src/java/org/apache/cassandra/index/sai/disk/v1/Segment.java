@@ -221,10 +221,8 @@ public class Segment implements Closeable
             return limit;
 
         // Note: it is tempting to think that we should max out results for the first segment
-        // since that's where we're establishing our rerank floor.  This *does* reduce the number
+        // since its rows count for the rerank floor of the next ones.  This *does* reduce the number
         // of calls to resume, but it's 10-15% slower overall, so don't do it.
-        // if (context.getAnnRerankFloor() == 0 && V3OnDiskFormat.ENABLE_RERANK_FLOOR)
-        //    return limit;
 
         // We expect the number of top results found in each segment to be proportional to its number of rows.
         // (We don't pad this number more because resuming a search if we guess too low is very very inexpensive.)
