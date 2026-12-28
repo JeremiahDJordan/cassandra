@@ -23,7 +23,9 @@ import java.util.List;
 
 import org.junit.Ignore;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
+import accord.local.CheckedCommands;
 import accord.primitives.PartialDeps;
 import accord.primitives.Range;
 import accord.primitives.Routable;
@@ -33,7 +35,13 @@ import accord.primitives.TxnId;
 
 import org.apache.cassandra.service.accord.AccordTestUtils;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -123,6 +131,32 @@ public class AccordCommandStageFailureTest extends AccordCommandFailureTestBase
                 return null;
             return "the progress log was told " + told + " but the command is " + after;
         });
+    }
+
+    /** The exception is logged where the task failed, although its caller is told as well */
+    @Test
+    public void failedUpdateIsLoggedTest()
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(SafeTask.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try (Harness harness = new Harness("ks", "tbl"))
+        {
+            Fixture fixture = newTxn(harness, nextKey++);
+            // each kind of exception is logged once a minute, and no other test uses this one
+            assertNotNull(runTask(harness, fixture.context(), safeStore -> {
+                CheckedCommands.preaccept(safeStore, fixture.txnId, fixture.partialTxn, fixture.route);
+                throw new UnsupportedOperationException("Test");
+            }));
+            assertTrue(appender.list.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+                                                                && event.getFormattedMessage().contains(fixture.txnId.toString())
+                                                                && event.getThrowableProxy().getClassName().equals(UnsupportedOperationException.class.getName())));
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
     }
 
     /** the injected fault, and cancellations caused by it, must be the only exceptions reported */
