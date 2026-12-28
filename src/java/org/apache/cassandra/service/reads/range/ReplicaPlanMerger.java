@@ -37,9 +37,19 @@ class ReplicaPlanMerger extends AbstractIterator<ReplicaPlan.ForRangeRead>
     private final ConsistencyLevel consistency;
     private final TableId tableId;
     private final PeekingIterator<ReplicaPlan.ForRangeRead> ranges;
+    private int maxRanges;
 
     ReplicaPlanMerger(Iterator<ReplicaPlan.ForRangeRead> iterator, Keyspace keyspace, TableId tableId, ConsistencyLevel consistency)
     {
+        this(iterator, keyspace, tableId, consistency, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Merges at most {@code maxRanges} ranges into the first plan, and twice as many into each plan that follows
+     */
+    ReplicaPlanMerger(Iterator<ReplicaPlan.ForRangeRead> iterator, Keyspace keyspace, TableId tableId, ConsistencyLevel consistency, int maxRanges)
+    {
+        this.maxRanges = maxRanges;
         this.keyspace = keyspace;
         this.tableId = tableId;
         this.consistency = consistency;
@@ -58,7 +68,7 @@ class ReplicaPlanMerger extends AbstractIterator<ReplicaPlan.ForRangeRead>
         // getRestrictedRange has broken the queried range into per-[vnode] token ranges, but this doesn't take
         // the replication factor into account. If the intersection of live endpoints for 2 consecutive ranges
         // still meets the CL requirements, then we can merge both ranges into the same RangeSliceCommand.
-        while (ranges.hasNext())
+        while (ranges.hasNext() && current.vnodeCount() < maxRanges)
         {
             // If the current range right is the min token, we should stop merging because CFS.getRangeSlice
             // don't know how to deal with a wrapping range.
@@ -76,6 +86,7 @@ class ReplicaPlanMerger extends AbstractIterator<ReplicaPlan.ForRangeRead>
             current = merged;
             ranges.next(); // consume the range we just merged since we've only peeked so far
         }
+        maxRanges = (int) Math.min(2L * maxRanges, Integer.MAX_VALUE);
         return current;
     }
 }
