@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -26,8 +27,10 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.utils.Pair;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertTrue;
 
 public class GeoDistanceAccuracyTest extends VectorTester
@@ -95,6 +98,71 @@ public class GeoDistanceAccuracyTest extends VectorTester
                    observedRecall > MIN_EXPECTED_RECALL);
         assertTrue("False positive rate should be less than " + MAX_EXPECTED_FALSE_POSITIVE_RATE + " but found " + observedFalsePositiveAccuracy,
                    observedFalsePositiveAccuracy < MAX_EXPECTED_FALSE_POSITIVE_RATE);
+    }
+
+    @Test
+    public void testSmallDistancesAfterFlush()
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        setMaxBruteForceRows(0);
+
+        List<float[]> vectors = IntStream.range(0, 5000).mapToObj(i -> createRandomNYCVector()).collect(Collectors.toList());
+        insertVectors(vectors);
+        flush();
+
+        assertThat(recallAroundVectors(vectors, 150, 200)).isGreaterThan(0.95);
+    }
+
+    @Test
+    public void testDenseAreasAfterCompaction()
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 2>, PRIMARY KEY(pk))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        setMaxBruteForceRows(0);
+
+        // Most points are in three cities, the others anywhere
+        List<float[]> vectors = IntStream.range(0, 40000).mapToObj(i -> {
+            if (i % 10 == 0)
+                return new float[]{ getRandom().nextFloatBetween(-60, 60), getRandom().nextFloatBetween(-150, 150) };
+            return new float[]{ 40 * (i % 3) + getRandom().nextFloatBetween(-1, 1) / 10, getRandom().nextFloatBetween(-1, 1) / 10 };
+        }).collect(Collectors.toList());
+        insertVectors(vectors);
+        flush();
+
+        int savedTrainingSize = CompactionGraph.PQ_TRAINING_SIZE;
+        CompactionGraph.PQ_TRAINING_SIZE = vectors.size() / 2;
+        try
+        {
+            compact();
+        }
+        finally
+        {
+            CompactionGraph.PQ_TRAINING_SIZE = savedTrainingSize;
+        }
+
+        assertThat(recallAroundVectors(vectors, 1000, 50)).isGreaterThan(0.95);
+    }
+
+    private void insertVectors(List<float[]> vectors)
+    {
+        for (int pk = 0; pk < vectors.size(); pk++)
+            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", pk, vector(vectors.get(pk)));
+    }
+
+    // The searches are around stored vectors, so that each has a result
+    private double recallAroundVectors(List<float[]> vectors, int distanceInMeters, int searches)
+    {
+        long expected = 0;
+        long actual = 0;
+        for (int i = 0; i < searches; i++)
+        {
+            float[] searchVector = vectors.get(getRandom().nextIntBetween(0, vectors.size() - 1));
+            expected += vectors.stream().filter(v -> isWithinDistance(v, searchVector, distanceInMeters)).count();
+            actual += execute("SELECT pk FROM %s WHERE GEO_DISTANCE(val, ?) < " + distanceInMeters, vector(searchVector)).size();
+        }
+        return actual / (double) expected;
     }
 
     public static boolean isWithinDistance(float[] vector, float[] searchVector, float distanceInMeters)

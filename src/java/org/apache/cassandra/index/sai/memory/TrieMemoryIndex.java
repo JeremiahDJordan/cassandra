@@ -219,7 +219,7 @@ public class TrieMemoryIndex extends MemoryIndex
             if (indexesNewValue)
                 recordUpdatedDocLength(primaryKey, newTokenCount, onHeapAllocationsTracker);
             else
-                forgetDocLength(primaryKey);
+                forgetDocLength(primaryKey, onHeapAllocationsTracker);
         }
         finally
         {
@@ -328,9 +328,10 @@ public class TrieMemoryIndex extends MemoryIndex
         Integer previous = docLengths.put(primaryKey, tokenCount);
         totalTermCount += tokenCount;
         if (previous == null)
+        {
             indexedRows++;
-        else
             onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+        }
     }
 
     // Only the new value of an update sets the document length
@@ -341,21 +342,22 @@ public class TrieMemoryIndex extends MemoryIndex
         {
             indexedRows++;
             totalTermCount += tokenCount;
+            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
         }
         else
         {
             totalTermCount += tokenCount - previous;
-            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
         }
     }
 
-    private void forgetDocLength(PrimaryKey primaryKey)
+    private void forgetDocLength(PrimaryKey primaryKey, LongConsumer onHeapAllocationsTracker)
     {
         Integer previous = docLengths.remove(primaryKey);
         if (previous != null)
         {
             indexedRows--;
             totalTermCount -= previous;
+            onHeapAllocationsTracker.accept(-docLengthHeapSize(primaryKey));
         }
     }
 

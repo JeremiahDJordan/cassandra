@@ -56,6 +56,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
@@ -112,7 +113,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     private final TableQueryMetrics tableQueryMetrics;
     // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
     @Nullable
-    private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
+    private final ReplicatedRanges replicatedRanges;
     private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
@@ -141,7 +142,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
     private boolean isReplicated(DecoratedKey key)
     {
-        return replicatedRanges == null || isInRanges(key, replicatedRanges);
+        return replicatedRanges == null || replicatedRanges.contains(key.getToken());
     }
 
     private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)

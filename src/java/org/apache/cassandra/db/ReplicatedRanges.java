@@ -1,0 +1,181 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.db;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import com.google.common.primitives.Ints;
+
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static com.google.common.base.Preconditions.checkArgument;
+
+/**
+ * The token ranges that a node replicates, among those that a query reads.
+ */
+public final class ReplicatedRanges
+{
+    /**
+     * The start (exclusive) and the end (inclusive) of each range, in turn, in the order of the ring. The minimum token
+     * is the start of the ring in the first place and its end in the last one.
+     */
+    private final List<Token> bounds;
+
+    public ReplicatedRanges()
+    {
+        this(new ArrayList<>());
+    }
+
+    private ReplicatedRanges(List<Token> bounds)
+    {
+        this.bounds = bounds;
+    }
+
+    /**
+     * Adds a range that is after the others. The ends of the query's own range can be in the middle of a token range,
+     * which is then added as if it went on to the end of the ring, as the query doesn't read more than its range.
+     */
+    public void add(AbstractBounds<PartitionPosition> range)
+    {
+        Token start = tokenOrMinimum(range.left);
+        Token end = tokenOrMinimum(range.right);
+        int last = bounds.size() - 1;
+        boolean isAfterOthers = last < 0 || !bounds.get(last).isMinimum() && bounds.get(last).compareTo(start) <= 0;
+        checkArgument(isAfterOthers && (end.isMinimum() || start.compareTo(end) < 0), "Range %s isn't in the order of the ring after %s", range, this);
+        if (last >= 0 && bounds.get(last).equals(start))
+            bounds.remove(last);
+        else
+            bounds.add(start);
+        bounds.add(end);
+    }
+
+    private static Token tokenOrMinimum(PartitionPosition position)
+    {
+        return position.kind() == PartitionPosition.Kind.MAX_BOUND ? position.getToken() : position.getPartitioner().getMinimumToken();
+    }
+
+    public boolean contains(Token token)
+    {
+        int size = bounds.size();
+        if (size > 0 && bounds.get(size - 1).isMinimum())
+            size--;
+        int before = Collections.binarySearch(bounds.subList(0, size), token);
+        // a token that is an end belongs to the range before it
+        int preceding = before >= 0 ? before : -before - 1;
+        return preceding % 2 == 1;
+    }
+
+    /**
+     * @return the size that all bounds have, or 0 if they differ
+     */
+    private int boundSize(Token.TokenFactory factory)
+    {
+        int size = bounds.isEmpty() ? 0 : factory.byteSize(bounds.get(0));
+        for (Token bound : bounds)
+        {
+            if (factory.byteSize(bound) != size)
+                return 0;
+        }
+        return size;
+    }
+
+    int serializedSize(IPartitioner partitioner)
+    {
+        Token.TokenFactory factory = partitioner.getTokenFactory();
+        int size = boundSize(factory);
+        long total = TypeSizes.sizeofUnsignedVInt(bounds.size()) + TypeSizes.sizeofUnsignedVInt(size) + (long) size * bounds.size();
+        if (size == 0)
+        {
+            for (Token bound : bounds)
+                total += TypeSizes.sizeofUnsignedVInt(factory.byteSize(bound)) + factory.byteSize(bound);
+        }
+        return Ints.checkedCast(total);
+    }
+
+    /**
+     * @return the ranges in a form that doesn't depend on the version of the receiver, as the sender doesn't know it
+     */
+    byte[] serialize(IPartitioner partitioner)
+    {
+        Token.TokenFactory factory = partitioner.getTokenFactory();
+        int size = boundSize(factory);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeUnsignedVInt32(bounds.size());
+            out.writeUnsignedVInt32(size);
+            for (Token bound : bounds)
+            {
+                if (size == 0)
+                    out.writeUnsignedVInt32(factory.byteSize(bound));
+                factory.serialize(bound, out);
+            }
+            return out.toByteArray();
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    static ReplicatedRanges deserialize(byte[] bytes, IPartitioner partitioner)
+    {
+        Token.TokenFactory factory = partitioner.getTokenFactory();
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            int count = in.readUnsignedVInt32();
+            int size = in.readUnsignedVInt32();
+            List<Token> bounds = new ArrayList<>();
+            for (int i = 0; i < count; i++)
+            {
+                ByteBuffer bound = ByteBufferUtil.read(in, size == 0 ? in.readUnsignedVInt32() : size);
+                bounds.add(factory.fromByteArray(bound));
+            }
+            return new ReplicatedRanges(bounds);
+        }
+        catch (IOException e)
+        {
+            throw new IllegalArgumentException("Invalid replicated ranges", e);
+        }
+    }
+
+    @Override
+    public boolean equals(Object other)
+    {
+        return other instanceof ReplicatedRanges && bounds.equals(((ReplicatedRanges) other).bounds);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return bounds.hashCode();
+    }
+
+    @Override
+    public String toString()
+    {
+        return bounds.toString();
+    }
+}
