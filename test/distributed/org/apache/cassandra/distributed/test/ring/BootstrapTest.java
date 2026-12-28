@@ -58,12 +58,14 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.impl.DistributedTestSnitch;
 import org.apache.cassandra.distributed.shared.JMXUtil;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -84,6 +86,7 @@ import static org.apache.cassandra.distributed.action.GossipHelper.statusToBoots
 import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -262,6 +265,34 @@ public class BootstrapTest extends TestBaseImpl
                 Assert.assertEquals("Node " + e.getKey() + " has incorrect row state",
                                     100L,
                                     e.getValue().longValue());
+        }
+    }
+
+    @Test
+    public void snitchRefusesToJoinClusterTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(2))
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(2, "dc0", "rack0"))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                    .set("endpoint_snitch", RefusingSnitch.class.getName())
+                                                                    .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                        .start())
+        {
+            IInvokableInstance newInstance = cluster.bootstrap(cluster.newInstanceConfig());
+            assertThatThrownBy(() -> newInstance.startup(cluster)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    /**
+     * Refuses to join a cluster that has a node in dc0 and rack0
+     */
+    public static class RefusingSnitch extends DistributedTestSnitch
+    {
+        @Override
+        public boolean validate(Set<String> datacenters, Set<String> racks)
+        {
+            return !datacenters.contains("dc0") || !racks.contains("rack0");
         }
     }
 
