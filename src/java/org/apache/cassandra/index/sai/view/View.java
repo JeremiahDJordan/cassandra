@@ -68,7 +68,7 @@ public class View implements Iterable<SSTableIndex>
         for (SSTableIndex sstableIndex : indexes)
         {
             this.view.put(sstableIndex.getSSTable().descriptor, sstableIndex);
-            if (!sstableIndex.getIndexContext().isVector() && !TypeUtil.isPoint(sstableIndex.getIndexContext().getValidator()))
+            if (!sstableIndex.getIndexContext().isVector() && !TypeUtil.isGeo(sstableIndex.getIndexContext().getValidator()))
                 termTreeBuilder.add(sstableIndex);
 
             keyIntervals.add(Interval.create(new Key(sstableIndex.minKey()),

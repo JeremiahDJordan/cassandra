@@ -39,7 +39,7 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  * Its {@link #serialized} form is sent to replicas: the code of the function and the arguments, numbers in big-endian
  * order and points as longitude and latitude.
  */
-public abstract class GeoPredicate
+public abstract class GeoPredicate implements GeoArea
 {
     public static final String GEO_DISTANCE = "GEO_DISTANCE";
     public static final String GEO_WITHIN = "GEO_WITHIN";
@@ -56,6 +56,8 @@ public abstract class GeoPredicate
     private static final byte NEAREST = 7;
 
     private final ByteBuffer serialized;
+    // made when an index of lines or polygons is first searched, for all of its parts
+    private volatile GeoKeyRanges boxes;
 
     private GeoPredicate(ByteBuffer serialized)
     {
@@ -264,10 +266,22 @@ public abstract class GeoPredicate
                       Math.min(180, GeoKeys.longitude(x2 + 1)), Math.min(90, GeoKeys.latitude(y2 + 1)));
     }
 
-    /**
-     * How a box lies to the area that this matches.
-     */
+    @Override
     public abstract AreaRelation relate(double west, double south, double east, double north);
+
+    /**
+     * @return {@link GeoBoxes#touching} of the area that this matches
+     */
+    public GeoKeyRanges boxes()
+    {
+        GeoKeyRanges result = boxes;
+        if (result == null)
+        {
+            result = GeoBoxes.touching(this);
+            boxes = result;
+        }
+        return result;
+    }
 
     /**
      * Whether a place with the given key can match. Only {@link #matches} tells if it does.

@@ -549,9 +549,11 @@ New features
       than 4 cm can take each other's place at the end of the LIMIT. Rows without a point aren't returned.
     - Queries can filter columns of lines and polygons ('LineStringType' and 'PolygonType') with GEO_WITHIN and
       GEO_WITHIN_BOX, with GEO_INTERSECTS(col, polygon) for those that have a point in common with the polygon, and
-      polygons with GEO_CONTAINS(col, point). These queries need ALLOW FILTERING. Edges are straight lines in longitude
-      and latitude, and a shape on an edge is inside. No line or polygon crosses the date line, and longitudes 180 and
-      -180 aren't the same place for them. Empty shapes, and those with a point that isn't on the earth, match nothing.
+      polygons with GEO_CONTAINS(col, point). SAI supports indexes on regular and static columns of these types, with the
+      same conditions as those on points. Without one, the queries need ALLOW FILTERING. Edges are straight lines in
+      longitude and latitude, and a shape on an edge is inside. No line or polygon crosses the date line, and longitudes
+      180 and -180 aren't the same place for them. Empty shapes, and those with a point that isn't on the earth, match
+      nothing. With an index, writes of the latter are refused.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

@@ -75,6 +75,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
 import org.apache.cassandra.index.sai.geo.GeoCover;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.geo.GeoNearest;
@@ -316,7 +317,9 @@ public class TrieMemoryIndex extends MemoryIndex
         value = indexContext.asIndexTerm(value, version);
         boolean isAdd = transformer == primaryKeysAccumulator;
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && isAdd ? new HashMap<>() : null;
-        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
+        List<ByteBuffer> terms = TypeUtil.isLineOrPolygon(indexContext.getValidator())
+                                 ? GeoBoxes.split(value)
+                                 : ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
         boolean warn = row != null && isAdd;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
@@ -1162,17 +1165,32 @@ public class TrieMemoryIndex extends MemoryIndex
         MergingKeyRangeIterator.Builder builder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
         lastQueueSize.set(builder.size());
 
-        GeoKeyRanges ranges = GeoCover.of(predicate, places(null));
+        boolean isLineOrPolygon = TypeUtil.isLineOrPolygon(indexContext.getValidator());
+        GeoKeyRanges ranges = isLineOrPolygon ? predicate.boxes() : GeoCover.of(predicate, places(null));
         for (int range = 0; range < ranges.size(); range++)
         {
             for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(ranges.first(range), ranges.last(range)).entrySet())
             {
-                if (ranges.isInside(range) || predicate.mayMatch(keyOf(entry)))
+                if (isLineOrPolygon || ranges.isInside(range) || predicate.mayMatch(keyOf(entry)))
                     builder.add(entry.getValue());
             }
         }
 
-        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange);
+        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange)
+        {
+            private PrimaryKey last;
+
+            // several boxes of a line or polygon can be found
+            @Override
+            protected PrimaryKey computeNext()
+            {
+                PrimaryKey next = super.computeNext();
+                while (next != null && next.equals(last))
+                    next = super.computeNext();
+                last = next;
+                return next;
+            }
+        };
     }
 
     private GeoNearest.Keys<PrimaryKeys> places(@Nullable QueryContext context)
@@ -1231,6 +1249,9 @@ public class TrieMemoryIndex extends MemoryIndex
 
     private long estimateNumRowsMatchingGeo(GeoPredicate predicate)
     {
+        if (TypeUtil.isLineOrPolygon(indexContext.getValidator()))
+            return estimateNumRowsOfBoxes(predicate.boxes());
+
         long rows = 0;
         GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places(null));
         for (int range = 0; range < ranges.size(); range++)
@@ -1260,6 +1281,24 @@ public class TrieMemoryIndex extends MemoryIndex
                 return estimateNumRowsOfPlaces(first, last);
         }
         return rows;
+    }
+
+    private long estimateNumRowsOfBoxes(GeoKeyRanges ranges)
+    {
+        // each box of a row that is inside the search finds it
+        double boxesPerRow = Math.max(1, (double) totalTermCount / Math.max(1, indexedRows));
+        double rows = 0;
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            if (ranges.isInside(range))
+            {
+                rows += estimateNumRowsOfPlaces(ranges.first(range), ranges.last(range)) / boxesPerRow;
+                continue;
+            }
+            PrimaryKeys ofBox = data.get(asByteComparable(ByteBufferUtil.bytes(ranges.first(range))));
+            rows += ofBox == null ? 0 : ofBox.size();
+        }
+        return Math.min(indexedRows, Math.round(rows));
     }
 
     private long estimateNumRowsOfPlaces(long first, long last)
@@ -1425,6 +1464,8 @@ public class TrieMemoryIndex extends MemoryIndex
             return 0;
 
         AbstractType<?> termType = indexContext.getValidator();
+        // a line or polygon has several, which the caller takes into account
+        long entries = TypeUtil.isLineOrPolygon(termType) ? totalTermCount : indexedRows;
         ByteComparable minTermComparable = version.onDiskFormat().encodeForTrie(minTerm, termType);
         ByteComparable maxTermComparable = version.onDiskFormat().encodeForTrie(maxTerm, termType);
         // The min/max terms are tracked with TypeUtil#compare, which for most types of a reversed (DESC clustering)
@@ -1450,7 +1491,7 @@ public class TrieMemoryIndex extends MemoryIndex
         if (queryUpperBound.compareTo(indexLowerBound) == 0 && upperExclusive)
             return 0;
         if (queryLowerBound.compareTo(indexLowerBound) <= 0 && queryUpperBound.compareTo(indexUpperBound) >= 0)
-            return indexedRows;
+            return entries;
 
         // A contradictory range (lower bound sorting after the upper bound) cannot always be rejected at
         // prepare time because the bounds may be bind markers, and none of the early-outs above fires when both
@@ -1471,7 +1512,7 @@ public class TrieMemoryIndex extends MemoryIndex
                              ? 1.0
                              : TermsDistribution.divide(queryRangeSize, indexRangeSize);
         assert selectivity >= 0.0 && selectivity <= 1.0 : "selectivity (" + selectivity + ") should be between 0.0 and 1.0";
-        return Math.round(selectivity * indexedRows);
+        return Math.round(selectivity * entries);
     }
 
     /**

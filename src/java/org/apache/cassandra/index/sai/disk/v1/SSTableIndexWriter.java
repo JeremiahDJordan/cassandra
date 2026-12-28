@@ -319,7 +319,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
 
         // a segment starts at the first place on the earth, as its row ids are counted from there
-        if (term.remaining() == 0 && TypeUtil.isPoint(type))
+        if (term.remaining() == 0 && TypeUtil.isGeo(type))
             return;
 
         if (currentBuilder == null)

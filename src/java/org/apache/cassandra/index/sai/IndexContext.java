@@ -81,6 +81,7 @@ import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
+import org.apache.cassandra.index.sai.geo.GeoShape;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -143,6 +144,9 @@ public class IndexContext
     private static final String INVALID_PLACE_MESSAGE =
     "Cannot write a point to column %s, which has the storage-attached index %s, with a longitude that isn't between -180 " +
     "and 180 degrees or a latitude that isn't between -90 and 90: got longitude %s and latitude %s";
+    private static final String INVALID_SHAPE_MESSAGE =
+    "Cannot write a line or polygon to column %s, which has the storage-attached index %s, with a longitude that isn't " +
+    "between -180 and 180 degrees or a latitude that isn't between -90 and 90";
 
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
     "Can't add term of column {} to index for key: {}, term size {} max allowed size {}.";
@@ -737,6 +741,10 @@ public class IndexContext
      */
     public boolean validateMaxTermSize(DecoratedKey key, ByteBuffer term, Version version)
     {
+        // these terms are always small, but can come together
+        if (TypeUtil.isLineOrPolygon(getValidator()))
+            return true;
+
         long maxTermSize = maxTermSize();
         if (!fitsMaxTermSize(term, maxTermSize, version))
         {
@@ -1369,9 +1377,11 @@ public class IndexContext
         if (op.isNegatedPattern())
             return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
 
-        // Points are indexed by keys that only the geo functions can use
-        if (TypeUtil.isPoint(column.type) || op == Operator.GEO || op == Operator.GEO_ORDER)
-            return TypeUtil.isPoint(column.type) && (op == Operator.GEO || op == Operator.GEO_ORDER && column.isRegular());
+        // Geometric types are indexed by numbers that only the geo functions can use
+        if (op == Operator.GEO_ORDER)
+            return TypeUtil.isPoint(column.type) && column.isRegular();
+        if (TypeUtil.isGeo(column.type) || op == Operator.GEO)
+            return TypeUtil.isGeo(column.type) && op == Operator.GEO;
 
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
@@ -1618,8 +1628,10 @@ public class IndexContext
     {
         validateIndexableMapEntries(row);
 
-        // Validate the size of the inserted term.
-        if (validateMaxTermSize == null)
+        // Validate the size of the inserted term. Those of a line or polygon have 8 bytes, however large it is.
+        if (TypeUtil.isLineOrPolygon(getValidator()))
+            validateShape(key, row);
+        else if (validateMaxTermSize == null)
             guardTermSizeForRow(key, row, state);
         else if (validateMaxTermSize)
             validateMaxTermSizeForRow(key, row);
@@ -1639,6 +1651,14 @@ public class IndexContext
                 throw new InvalidRequestException(String.format(INVALID_PLACE_MESSAGE, getColumnName(), getIndexName(),
                                                                 GeoUtils.longitude(value), GeoUtils.latitude(value)));
         }
+    }
+
+    private void validateShape(DecoratedKey key, Row row)
+    {
+        ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+        // an empty one is only left out of the index
+        if (value != null && value.hasRemaining() && !GeoShape.parse(value).isValid())
+            throw new InvalidRequestException(String.format(INVALID_SHAPE_MESSAGE, getColumnName(), getIndexName()));
     }
 
     public void validate(RowFilter rowFilter)

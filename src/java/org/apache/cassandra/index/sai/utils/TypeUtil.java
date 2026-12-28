@@ -50,8 +50,10 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LineStringType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
@@ -61,7 +63,9 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
 import org.apache.cassandra.index.sai.geo.GeoKeys;
+import org.apache.cassandra.index.sai.geo.GeoShape;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -168,7 +172,7 @@ public class TypeUtil
             return BIG_INTEGER_APPROXIMATION_BYTES;
         else if (isBigDecimal(type))
             return DECIMAL_APPROXIMATION_BYTES;
-        else if (isPoint(type))
+        else if (isGeo(type))
             return GeoKeys.KEY_SIZE;
         return DEFAULT_FIXED_LENGTH;
     }
@@ -311,7 +315,7 @@ public class TypeUtil
             ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, BIG_INTEGER_APPROXIMATION_BYTES);
         else if (isBigDecimal(type))
             ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
-        else if (isPoint(type))
+        else if (isGeo(type))
             ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, GeoKeys.KEY_SIZE);
         else
             ByteSourceInverse.readBytesMustFit(type.asComparableBytes(value, BYTE_COMPARABLE_VERSION), bytes);
@@ -333,6 +337,8 @@ public class TypeUtil
             return encodeDecimal(value);
         else if (isPoint(type))
             return GeoKeys.keyOf(value);
+        else if (isLineOrPolygon(type))
+            return GeoBoxes.termsOf(value);
         else if (type instanceof CompositeType)
             return canonicalizeComponents(value, (CompositeType) type);
         else if (isFrozen(type) && !type.isVector() && hasNonUniqueSerialization(type))
@@ -678,12 +684,12 @@ public class TypeUtil
 
     private static boolean useFastByteOperations(AbstractType<?> type, Version version)
     {
-        // BigInteger types, BigDecimal types, points, frozen types and composite types (map entries) use compareUnsigned to
-        // maintain a consistent order between the in-memory index and the on-disk index. Starting with Version.DB,
-        // composite types are compared using their AbstractType.
+        // BigInteger types, BigDecimal types, geometric types, frozen types and composite types (map entries) use
+        // compareUnsigned to maintain a consistent order between the in-memory index and the on-disk index. Starting
+        // with Version.DB, composite types are compared using their AbstractType.
         return isBigInteger(type)
                || isBigDecimal(type)
-               || isPoint(type)
+               || isGeo(type)
                || (!isComposite(type) && isFrozen(type))
                || (isComposite(type) && !version.onOrAfter(Version.DB));
     }
@@ -1019,13 +1025,13 @@ public class TypeUtil
 
     /**
      * Returns {@code true} if the values of the type are indexed unreversed even as a DESC clustering column: inet,
-     * varint, decimal and points, whose index encodings are compared as unsigned bytes and written to the balanced tree without
-     * the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
+     * varint, decimal and geometric types, whose index encodings are compared as unsigned bytes and written to the
+     * balanced tree without the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
      * {@link LongType} column is indexed reversed.
      */
     public static boolean isIndexedUnreversed(AbstractType<?> type)
     {
-        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type) || isPoint(type);
+        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type) || isGeo(type);
     }
 
     /**
@@ -1053,6 +1059,24 @@ public class TypeUtil
     public static boolean isPoint(AbstractType<?> type)
     {
         return baseType(type) instanceof PointType;
+    }
+
+    /**
+     * Returns <code>true</code> if given {@link AbstractType} is {@link LineStringType} or {@link PolygonType}, whose
+     * values are indexed by the numbers of their {@link GeoBoxes}
+     */
+    public static boolean isLineOrPolygon(AbstractType<?> type)
+    {
+        type = baseType(type);
+        return type instanceof LineStringType || type instanceof PolygonType;
+    }
+
+    /**
+     * Returns <code>true</code> if values of the given {@link AbstractType} are indexed for the geo functions
+     */
+    public static boolean isGeo(AbstractType<?> type)
+    {
+        return isPoint(type) || isLineOrPolygon(type);
     }
 
     /**
@@ -1092,15 +1116,17 @@ public class TypeUtil
 
     /**
      * @return {@code true} if the given value of the given type belongs in the index: a non-null value, which is not
-     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}), and a place on the earth if
-     * the type is {@link PointType}. Inserts and updates must
-     * agree on this, so that an update adds and removes exactly the values an insert would index.
+     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}), and only has places on the
+     * earth if {@link #isGeo}. Inserts and updates must agree on this, so that an update adds and removes exactly the
+     * values an insert would index.
      */
     public static boolean indexesValue(@Nullable ByteBuffer value, AbstractType<?> type)
     {
         if (value == null || !value.hasRemaining())
             return value != null && !skipsEmptyValue(type);
-        return !isPoint(type) || GeoUtils.isValid(GeoUtils.longitude(value), GeoUtils.latitude(value));
+        if (isPoint(type))
+            return GeoUtils.isValid(GeoUtils.longitude(value), GeoUtils.latitude(value));
+        return !isLineOrPolygon(type) || GeoShape.parse(value).canMatch();
     }
 
     /**

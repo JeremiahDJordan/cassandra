@@ -67,7 +67,7 @@ public final class V10NumericIndexWriter implements Closeable
         this.encodingVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         int minLeaves = writerConfig.getBkdPostingsMinLeaves();
         // The posting lists of groups of blocks make a search of a wide area no faster
-        int auxMinBlocks = (expectedDistinctCount >= 0L && expectedDistinctCount < minLeaves) || TypeUtil.isPoint(components.context().getValidator())
+        int auxMinBlocks = (expectedDistinctCount >= 0L && expectedDistinctCount < minLeaves) || TypeUtil.isGeo(components.context().getValidator())
                            ? Integer.MAX_VALUE
                            : minLeaves;
         this.dictionaryWriter = new V10DictionaryWriter(outputs,

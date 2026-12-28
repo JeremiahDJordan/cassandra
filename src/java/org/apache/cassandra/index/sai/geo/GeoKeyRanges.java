@@ -21,9 +21,9 @@ import java.util.Arrays;
 import javax.annotation.concurrent.NotThreadSafe;
 
 /**
- * The ranges of {@link GeoKeys} that can hold the points matching a {@link GeoPredicate}, in key order and without
- * overlaps. Every key of a range that is {@link #isInside} is a candidate; those of the others have to be tested with
- * {@link GeoPredicate#mayMatch}. A row with several places can be in more than one range.
+ * The ranges of {@link GeoKeys} or {@link GeoBoxes} that can hold the rows matching a {@link GeoPredicate}, in key order
+ * and without overlaps. Every key of a range that is {@link #isInside} is a candidate; those of the others have to be
+ * tested with {@link GeoPredicate#mayMatch}, unless they are of boxes. A row with several can be in more than one range.
  */
 @NotThreadSafe
 public final class GeoKeyRanges

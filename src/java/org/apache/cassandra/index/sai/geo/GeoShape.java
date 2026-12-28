@@ -36,7 +36,7 @@ import org.apache.lucene.geo.Polygon;
 /**
  * A {@link LineStringType} or {@link PolygonType} value. Edges are straight lines in longitude and latitude.
  */
-public final class GeoShape
+public final class GeoShape implements GeoArea
 {
     /** How far boxes are widened, in degrees, to be sure that no rounding makes a shape seem to be outside. */
     static final double MARGIN = 1e-7;
@@ -198,9 +198,7 @@ public final class GeoShape
         return result;
     }
 
-    /**
-     * How a box lies to this shape.
-     */
+    @Override
     public AreaRelation relate(double west, double south, double east, double north)
     {
         switch (component().relate(west, east, south, north))

@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -62,6 +63,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -85,8 +87,8 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         }
     };
 
-    // so many small key ranges are counted for an estimate
-    private static final int MAX_COUNTED_KEY_RANGES = 16;
+    // small key ranges are counted for an estimate as long as their blocks don't have more bytes together
+    private static final int MAX_COUNTED_BYTES = 16 * V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES;
 
     private final SSTableReader sstable;
     private final V10DictionaryReader reader;
@@ -201,20 +203,35 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         listener.onSegmentHit();
         long startNanos = Clock.Global.nanoTime();
 
-        GeoKeyRanges ranges;
+        GeoKeyRanges ranges = keyRanges(predicate, context);
+        Tracing.trace("Reading {} key ranges of a segment of the geo index {} with {} places",
+                      ranges.size(), indexContext.getIndexName(), reader.meta().postingCount);
+        PostingList result = reader.numericRangesMatch(ranges, edgeTest(predicate), context, new SegmentRows(keyRange), listener);
+        listener.onIntersectionComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        return result;
+    }
+
+    private GeoKeyRanges keyRanges(GeoPredicate predicate, QueryContext context) throws IOException
+    {
+        if (TypeUtil.isLineOrPolygon(indexContext.getValidator()))
+            return predicate.boxes();
+
         try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
         {
-            ranges = GeoCover.of(predicate, places(positions, context));
+            return GeoCover.of(predicate, places(positions, context));
         }
         catch (UncheckedIOException e)
         {
             throw e.getCause();
         }
-        Tracing.trace("Reading {} key ranges of a segment of the geo index {} with {} places",
-                      ranges.size(), indexContext.getIndexName(), reader.meta().postingCount);
-        PostingList result = reader.numericRangesMatch(ranges, predicate::mayMatch, context, new SegmentRows(keyRange), listener);
-        listener.onIntersectionComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
-        return result;
+    }
+
+    /**
+     * @return the test for the keys of ranges that aren't inside
+     */
+    private LongPredicate edgeTest(GeoPredicate predicate)
+    {
+        return TypeUtil.isLineOrPolygon(indexContext.getValidator()) ? number -> true : predicate::mayMatch;
     }
 
     private static GeoCover.Keys places(V10DictionaryReader.BlockPositions positions, QueryContext context)
@@ -237,29 +254,52 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
 
     /**
      * Estimates the rows matching a geo predicate by the size of the leaf blocks of its key ranges. The rows of small
-     * ranges are counted, up to a number of ranges, as a single place can have any number of rows.
+     * ranges are counted, up to a number of bytes, as a single key can have any number of rows. Those of further small
+     * ranges come from the histogram, which knows the keys with the most rows.
      */
     public long estimatePlaces(GeoPredicate predicate)
     {
         V10SegmentMeta meta = reader.meta();
         double bytesPerRow = (double) (meta.blocksEnd - meta.blocksStart) / meta.postingCount;
+        boolean isLineOrPolygon = TypeUtil.isLineOrPolygon(indexContext.getValidator());
+        // each box of a line or polygon that is inside the search finds its row
+        double entriesPerRow = isLineOrPolygon ? Math.max(1, (double) meta.postingCount / metadata.numRows) : 1;
         QueryContext context = new QueryContext();
-        GeoKeyRanges counted = new GeoKeyRanges();
+        GeoKeyRanges inside = new GeoKeyRanges();
+        GeoKeyRanges others = new GeoKeyRanges();
         double rows = 0;
         try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
         {
-            GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places(positions, context));
+            GeoKeyRanges ranges = isLineOrPolygon
+                                  ? predicate.boxes()
+                                  : GeoCover.forEstimate(predicate, places(positions, context));
             long[] firstBlocks = positions.of(ranges.first());
             long[] lastBlocks = positions.of(ranges.last());
+            long countedBytes = 0;
+            long lastCounted = -1;
             for (int range = 0; range < ranges.size(); range++)
             {
                 long bytes = lastBlocks[range] - firstBlocks[range];
-                if (bytes <= V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES && counted.size() < MAX_COUNTED_KEY_RANGES)
-                    counted.add(ranges.first(range), ranges.last(range), ranges.isInside(range));
+                // several small ranges can be in one block
+                long moreBytes = firstBlocks[range] == lastCounted ? bytes : bytes + V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES;
+                if (bytes <= V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES && countedBytes + moreBytes <= MAX_COUNTED_BYTES)
+                {
+                    countedBytes += moreBytes;
+                    lastCounted = lastBlocks[range];
+                    (isLineOrPolygon && ranges.isInside(range) ? inside : others).add(ranges.first(range), ranges.last(range), ranges.isInside(range));
+                }
                 else
-                    rows += Math.max(1, bytes / bytesPerRow);
+                {
+                    double entries = bytes > V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES || metadata.termsDistribution == null
+                                     ? bytes / bytesPerRow
+                                     : metadata.termsDistribution.estimateNumRowsInRange(term(ranges.first(range)), true, term(ranges.last(range)), true);
+                    rows += entries / (ranges.isInside(range) ? entriesPerRow : 1);
+                }
             }
-            rows += reader.numericRangesCount(counted, predicate::mayMatch, context);
+            if (others.size() > 0)
+                rows += reader.numericRangesCount(others, edgeTest(predicate), context);
+            if (inside.size() > 0)
+                rows += reader.numericRangesCount(inside, edgeTest(predicate), context) / entriesPerRow;
         }
         catch (IOException e)
         {
@@ -269,7 +309,12 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         {
             context.closePrefetches();
         }
-        return Math.min(meta.postingCount, Math.round(rows));
+        return Math.min(isLineOrPolygon ? metadata.numRows : meta.postingCount, Math.round(rows));
+    }
+
+    private ByteComparable term(long key)
+    {
+        return metadata.version.onDiskFormat().encodeForTrie(ByteBufferUtil.bytes(key), indexContext.getValidator());
     }
 
     private PostingList exactMatch(byte[] key, QueryEventListener.BKDIndexEventListener listener) throws IOException

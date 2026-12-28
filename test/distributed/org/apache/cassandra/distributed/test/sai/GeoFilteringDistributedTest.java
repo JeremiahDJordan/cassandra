@@ -167,7 +167,7 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
                 .hasMessageContaining("GEO_DISTANCE on a geometric column is not supported while the query can contact nodes on a messaging version without it");
             }
             assertThatThrownBy(() -> cluster.coordinator(2).execute(withKeyspace("CREATE CUSTOM INDEX ON %s.t(loc) USING 'StorageAttachedIndex'"), ConsistencyLevel.ALL))
-            .hasMessageContaining("Cannot create a storage-attached index on the point column loc while there are nodes on a messaging version without it");
+            .hasMessageContaining("Cannot create a storage-attached index on the geometric column loc while there are nodes on a messaging version without it");
             // the functions in the select list only run on the coordinator
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT geo_distance(loc, '" + AMSTERDAM + "') FROM %s.t"), ConsistencyLevel.ALL), row(0.0));
         }
