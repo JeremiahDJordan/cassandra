@@ -179,7 +179,7 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
     public void reportDurable(RedundantBefore addRedundantBefore, int flags)
     {
         upsertRedundantBefore(addRedundantBefore);
-        ReportDurable.reportMaybeTerminate(commandStore(), flags);
+        ReportDurable.reportMaybeTerminate(commandStore(), redundantBefore(), flags);
     }
 
     @Override
