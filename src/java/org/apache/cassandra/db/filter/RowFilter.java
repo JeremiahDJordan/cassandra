@@ -1202,14 +1202,15 @@ public class RowFilter
                                                TableMetadata table,
                                                QueryOptions options,
                                                ClientState state,
-                                               ANNOptions annOptions)
+                                               ANNOptions annOptions,
+                                               boolean guardFilters)
         {
             FilterElement root = doBuild(restrictions, table, options, annOptions);
 
             if (root.isUnsatisfiable())
                 return REJECT_ALL;
 
-            if (Guardrails.queryFilters.enabled(state))
+            if (guardFilters && Guardrails.queryFilters.enabled(state))
                 Guardrails.queryFilters.guard(root.numFilteredValues(), "Select query", false, state);
 
             return new RowFilter(root, needsReconciliation, indexHints, optimizerOptions);
@@ -1926,7 +1927,7 @@ public class RowFilter
         /**
          * Returns the number of values that this filter will filter out after applying any index analyzers.
          */
-        private int numFilteredValues()
+        public int numFilteredValues()
         {
             int result = 0;
 

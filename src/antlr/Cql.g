@@ -38,6 +38,10 @@ import Parser,Lexer;
 
     import org.apache.cassandra.auth.*;
     import org.apache.cassandra.cql3.conditions.*;
+    import org.apache.cassandra.cql3.facets.Facet;
+    import org.apache.cassandra.cql3.facets.FieldFacet;
+    import org.apache.cassandra.cql3.facets.QueryFacet;
+    import org.apache.cassandra.cql3.facets.RangeFacet;
     import org.apache.cassandra.cql3.functions.*;
     import org.apache.cassandra.cql3.functions.masking.*;
     import org.apache.cassandra.cql3.restrictions.CustomIndexExpression;
