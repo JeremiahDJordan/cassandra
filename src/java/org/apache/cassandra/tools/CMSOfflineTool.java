@@ -37,8 +37,10 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.CMSMembership;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -447,7 +449,20 @@ public class CMSOfflineTool implements Runnable
             for (NodeId id : cms.joiningMembers())
                 transformer = transformer.cancelJoiningCMS(id);
 
-            transformer = transformer.startJoiningCMS(nodeId).finishJoiningCMS(nodeId);
+            // a reconfiguration that is still in progress would go on with the previous members
+            ReconfigureCMS reconfiguration = (ReconfigureCMS) metadata.inProgressSequences.get(ReconfigureCMS.SequenceKey.instance);
+            if (reconfiguration != null)
+                transformer = transformer.with(metadata.inProgressSequences.without(ReconfigureCMS.SequenceKey.instance))
+                                         .with(metadata.lockedRanges.unlock(reconfiguration.next.lockKey));
+
+            // the quorum of SERIAL reads is computed from the replication params, not from the members
+            KeyspaceMetadata keyspace = metadata.schema.getKeyspaceMetadata(SchemaConstants.METADATA_KEYSPACE_NAME);
+            ReplicationParams replication = ReplicationParams.simpleMeta(1, metadata.directory.location(nodeId).datacenter);
+            KeyspaceMetadata newKeyspace = keyspace.withSwapped(keyspace.params.withSwapped(replication));
+
+            transformer = transformer.startJoiningCMS(nodeId)
+                                     .finishJoiningCMS(nodeId)
+                                     .with(new DistributedSchema(metadata.schema.getKeyspaces().withAddedOrUpdated(newKeyspace)));
             return transformer.build().metadata;
         }
     }
