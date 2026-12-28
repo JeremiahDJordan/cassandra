@@ -33,6 +33,7 @@ import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.ReflectionUtils;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -94,7 +95,11 @@ public class SAIUtil
         setVersionSelector(versionSelector);
         for (String keyspaceName : Schema.instance.getKeyspaces())
         {
-            // only keyspaces that are already open can have SAI indexes
+            // Local system keyspaces have no SAI indexes, and are opened by the lookup. The other keyspaces can only have
+            // some if they are already open.
+            if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
+                continue;
+
             Keyspace keyspace = Schema.instance.getKeyspaceInstance(keyspaceName);
             if (keyspace == null)
                 continue;
