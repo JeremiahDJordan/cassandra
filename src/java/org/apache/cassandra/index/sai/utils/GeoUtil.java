@@ -43,7 +43,7 @@ public class GeoUtil
      * longitude decreases as you move away from the equator.
      * @param vector search vector
      * @param distanceInMeters the search radius
-     * @return the threshold to use for the given geo point and distance
+     * @return the threshold to use for the given geo point and distance, greater than 0
      */
     public static float amplifiedEuclideanSimilarityThreshold(float[] vector, float distanceInMeters)
     {
@@ -54,7 +54,8 @@ public class GeoUtil
         // two points that are also using degrees as their units.
         double degrees = distanceInMeters / distanceBetweenDegreeLatitude;
 
-        return (float) (1.0 / (1 + Math.pow((float) degrees, 2)));
+        // searches read a threshold of 0 as no threshold, so radii too large for a float similarity get the smallest one
+        return Math.max(Float.MIN_VALUE, (float) (1.0 / (1 + Math.pow((float) degrees, 2))));
     }
 
     /**

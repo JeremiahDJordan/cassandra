@@ -243,6 +243,11 @@ public class CassandraDiskAnn
         if (isRerankless)
             rerankK = limit;
 
+        // Threshold searches score against the geo point instead of the query's ANN target, so they don't share its rerank
+        // floor.
+        boolean isThresholdSearch = threshold > 0;
+        float rerankFloor = isThresholdSearch ? Float.NEGATIVE_INFINITY : context.getAnnRerankFloor();
+
         var graphAccessManager = searchers.get();
         var searcher = graphAccessManager.get();
         // This searcher is reused across searches. We set here every time to ensure it is configured correctly
@@ -251,18 +256,18 @@ public class CassandraDiskAnn
         SearchScoreProvider ssp = null;
         try
         {
-            ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless, threshold > 0);
+            ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless, isThresholdSearch);
             long start = nanoTime();
-            var result = searcher.search(ssp, limit, rerankK, threshold, context.getAnnRerankFloor(), ordinalsMap.ignoringDeleted(acceptBits));
+            var result = searcher.search(ssp, limit, rerankK, threshold, rerankFloor, ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
-            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR)
+            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch)
                 context.updateAnnRerankFloor(result.getWorstApproximateScoreInTopK());
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
             columnQueryMetrics.onSearchResult(result, elapsed, false);
             context.addAnnGraphSearchLatency(elapsed);
             boolean isScoreApproximate = usesNVQ || isRerankless;
-            if (threshold > 0)
+            if (isThresholdSearch)
             {
                 // Threshold based searches are comprehensive and do not need to resume the search.
                 graphAccessManager.release();
