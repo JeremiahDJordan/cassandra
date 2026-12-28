@@ -51,7 +51,7 @@ public class SetConcurrency extends NodeToolCmd
         {
             probe.setConcurrency(args.get(0), corePoolSize, maximumPoolSize);
         }
-        catch (IllegalArgumentException e)
+        catch (IllegalArgumentException | UnsupportedOperationException e)
         {
             String message = e.getMessage() != null ? e.getMessage() : "invalid pool size";
             probe.output().out.println("Unable to set concurrency: " + message);
