@@ -792,7 +792,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (state == null)
             throw new RuntimeException(String.format("Cannot replace_address %s because it doesn't exist in gossip", replaceAddress));
 
-        validateEndpointSnitch(epStates.keySet());
+        validateEndpointSnitch(epStates.values());
         validateReplacementLocation(replaceAddress, state);
         return replaceNodeAndOwnTokens(replaceAddress, epStates, state);
     }
@@ -927,7 +927,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                                      FBUtilities.getBroadcastAddressAndPort(), REPLACE_ADDRESS.getKey()));
         }
 
-        validateEndpointSnitch(epStates.keySet());
+        // gossip can still have the state of an earlier start of this node
+        validateEndpointSnitch(Maps.filterKeys(epStates, endpoint -> !endpoint.equals(FBUtilities.getBroadcastAddressAndPort())).values());
 
         if (shouldBootstrap() && useStrictConsistency && !allowSimultaneousMoves())
         {
@@ -989,16 +990,24 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                     "after the replacement, as other nodes can become replicas without the expected data.", replaceAddress);
     }
 
-    private static void validateEndpointSnitch(Collection<InetAddressAndPort> endpoints)
+    private static void validateEndpointSnitch(Collection<EndpointState> endpointStates)
     {
         Set<String> datacenters = new HashSet<>();
         Set<String> racks = new HashSet<>();
-        endpoints.stream().map(Nodes::localOrPeerInfo).filter(Objects::nonNull).forEach(nodeInfo -> {
-            if (nodeInfo.getDataCenter() != null)
-                datacenters.add(nodeInfo.getDataCenter());
-            if (nodeInfo.getRack() != null)
-                racks.add(nodeInfo.getRack());
-        });
+        // from the shadow round, as Nodes doesn't know the peers of a new node yet
+        for (EndpointState state : endpointStates)
+        {
+            // gossip keeps the state of a removed node for days
+            if (DsePeers.hasLeftTheRing(state))
+                continue;
+
+            VersionedValue val = state.getApplicationState(ApplicationState.DC);
+            if (val != null)
+                datacenters.add(val.value);
+            val = state.getApplicationState(ApplicationState.RACK);
+            if (val != null)
+                racks.add(val.value);
+        }
 
         IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         if (!snitch.validate(datacenters, racks))

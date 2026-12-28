@@ -464,6 +464,10 @@ Upgrading
       without bootstrap, so make sure that the new node isn't one of its seeds and that auto_bootstrap isn't false. To
       start a refused node with a corrected datacenter or rack, clear its data and metadata directories first. An
       unknown datacenter or rack of the replaced node isn't compared and only leads to a warning.
+    - A new node with Ec2Snitch or Ec2MultiRegionSnitch is refused again if its ec2_naming_scheme differs from the
+      one of the cluster. It could join under other datacenter or rack names than the nodes in its availability zone.
+      The check covers all datacenters of the cluster, also those with another snitch.
+      To start a refused node with the right scheme, clear its data and metadata directories first.
     - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
       of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
       To load new SSTables from the data directory of the table itself, use nodetool refresh.
