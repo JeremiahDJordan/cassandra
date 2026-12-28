@@ -97,6 +97,84 @@ ring straight away by setting the hidden parameter
 `auto_bootstrap: false`. This may be useful when restoring a node from a
 backup or creating a new data-center.
 
+== Adding a datacenter
+
+New nodes that join in a new datacenter own no data of a keyspace until
+its replication includes the datacenter. So start the nodes first, then
+change the replication, and copy the data after that.
+
+[arabic]
+. Check that all keyspaces use `NetworkTopologyStrategy`, and change the
+others first. Set the clients to the existing datacenter in their
+load-balancing policy, and let them use `LOCAL_QUORUM` and `LOCAL_SERIAL`
+rather than `QUORUM` and `SERIAL`. From step 3 on, `QUORUM` and `SERIAL`
+need a majority of the replicas of all datacenters, for instance four of
+six. This also goes for every transaction on a table that uses Accord, as
+Accord doesn't accept the consistency levels of a single datacenter.
+. Configure the new nodes with the name of the new datacenter, seeds in the
+existing one and `auto_bootstrap: false`. Start them one at a time, and
+check with `nodetool status` that all of them are `UN`.
+. Add the datacenter to the replication of each keyspace, one after the
+other:
++
+[source,cql]
+----
+ALTER KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3, 'dc2': 3};
+----
++
+Do the same for `system_auth`, `system_distributed` and `system_traces`.
+From now on, the new nodes get all writes, but lack the older data. Don't
+read from them yet. Single conditional updates can time out at the moment of
+the change.
+. If there are tables that use Accord, wait on each new node until the
+newest epoch in `system_views.accord_epochs` is `ready`. Accord copies the
+data of these tables by itself.
+. Run `nodetool rebuild dc1`, with the name of the existing datacenter, on
+each new node. It copies the data of the other tables, and names the
+tables that it leaves out because they use Accord.
+. Run `nodetool repair --full -pr` on every node of both datacenters, one
+after the other. A rebuild copies each range from one replica, which can
+have missed a write. The repair of a table that uses Accord takes some
+seconds for each token range, also if the table is small.
+. Let clients use the new datacenter.
+. Spread the members of the cluster metadata service over the datacenters,
+for instance with `nodetool cms reconfigure dc1:3 dc2:3`. They are all in
+the existing datacenter until then.
+
+== Removing a datacenter
+
+[arabic]
+. Move the clients to the other datacenters.
+. Run `nodetool repair --full -pr` on every node of all datacenters, one
+after the other. Writes at `LOCAL_QUORUM` or `LOCAL_ONE` are only
+acknowledged by the datacenter that is removed.
+. Take the datacenter out of the replication of each keyspace, also of
+`system_distributed` and `system_traces`:
++
+[source,cql]
+----
+ALTER KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};
+----
++
+This is refused for `system_auth` as long as the datacenter has nodes. Set
+its replication factor there to 1 instead.
+. If the datacenter has members of the cluster metadata service, name only
+the others in a reconfiguration, for instance `nodetool cms reconfigure
+dc1:3`.
+. Run `nodetool decommission` on each node of the datacenter, one after the
+other. If it is refused with "Not enough live nodes to maintain replication
+factor", a keyspace still replicates to the datacenter. The log of a member
+of the cluster metadata service names it. For the last node this is
+`system_auth`. Check that it is the only one, and use `nodetool
+decommission --force` there.
+. Stop the nodes. Look up their ids, which have the state `LEFT` in
+`system_views.cluster_metadata_directory`, and run `nodetool cms unregister`
+with all of them.
+. Take the datacenter out of the replication of `system_auth`. Until then,
+statements that write to it, such as `CREATE ROLE`, fail with "Cannot achieve
+consistency level EACH_QUORUM", unless `auth_write_consistency_level` is set
+to another level.
+
 == Removing nodes
 
 You can take a node out of the cluster with `nodetool decommission` to a
