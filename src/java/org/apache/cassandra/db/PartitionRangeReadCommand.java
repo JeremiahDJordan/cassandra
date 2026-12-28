@@ -18,8 +18,6 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -49,17 +47,17 @@ import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
-import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
@@ -83,13 +81,18 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
      * The key of the custom message parameter with the ranges for {@link #replicatedRanges()}. Nodes that don't know it
      * ignore it.
      */
-    private static final String REPLICATED_RANGES_PARAM = "sai.topk.ranges";
+    private static final String REPLICATED_RANGES_PARAM = "sai.topk.token_ranges";
+
+    /**
+     * The receiver needs the whole header of a message, with its parameters, in the first frame.
+     */
+    private static final int MAX_REPLICATED_RANGES_BYTES = OutboundConnections.LARGE_MESSAGE_THRESHOLD / 2;
 
     protected final Slices requestedSlices;
 
-    /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, List)}. */
+    /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, ReplicatedRanges)}. */
     @Nullable
-    private List<AbstractBounds<PartitionPosition>> replicatedRanges;
+    private ReplicatedRanges replicatedRanges;
 
     @VisibleForTesting
     protected PartitionRangeReadCommand(Epoch serializedAtEpoch,
@@ -550,9 +553,20 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     /**
      * Creates a message for this command to a node that replicates only the given ranges of those it selects.
      */
-    public Message<ReadCommand> createMessage(Dispatcher.RequestTime requestTime, List<AbstractBounds<PartitionPosition>> ranges)
+    public Message<ReadCommand> createMessage(Dispatcher.RequestTime requestTime, ReplicatedRanges ranges)
     {
-        return createMessage(false, requestTime).withParam(ParamType.CUSTOM_MAP, Collections.singletonMap(REPLICATED_RANGES_PARAM, serialize(ranges)));
+        return createMessage(false, requestTime).withParam(ParamType.CUSTOM_MAP, Collections.singletonMap(REPLICATED_RANGES_PARAM, ranges.serialize(metadata().partitioner)));
+    }
+
+    /**
+     * @throws InvalidRequestException if a message to a node that replicates only the given ranges would be too large
+     */
+    public void validateReplicatedRanges(InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        int size = ranges.serializedSize(metadata().partitioner);
+        if (size > MAX_REPLICATED_RANGES_BYTES)
+            throw new InvalidRequestException(String.format("Node %s replicates too many separate token ranges for a query that is ordered by an index. " +
+                                                            "They take %d bytes, and at most %d can be sent", node, size, MAX_REPLICATED_RANGES_BYTES));
     }
 
     /**
@@ -560,7 +574,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
      * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
      */
     @Nullable
-    public List<AbstractBounds<PartitionPosition>> replicatedRanges()
+    public ReplicatedRanges replicatedRanges()
     {
         return replicatedRanges;
     }
@@ -568,39 +582,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
     {
         byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
-        replicatedRanges = ranges == null ? null : deserialize(ranges);
-    }
-
-    // The sender doesn't know the receiver's version here, so the format can't depend on it
-    private static byte[] serialize(List<AbstractBounds<PartitionPosition>> ranges)
-    {
-        try (DataOutputBuffer out = new DataOutputBuffer())
-        {
-            out.writeUnsignedVInt32(ranges.size());
-            for (AbstractBounds<PartitionPosition> range : ranges)
-                AbstractBounds.rowPositionSerializer.serialize(range, out, MessagingService.VERSION_40);
-            return out.toByteArray();
-        }
-        catch (IOException e)
-        {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    private List<AbstractBounds<PartitionPosition>> deserialize(byte[] bytes)
-    {
-        try (DataInputBuffer in = new DataInputBuffer(bytes))
-        {
-            int size = in.readUnsignedVInt32();
-            List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
-            for (int i = 0; i < size; i++)
-                ranges.add(AbstractBounds.rowPositionSerializer.deserialize(in, metadata().partitioner, MessagingService.VERSION_40));
-            return ranges;
-        }
-        catch (IOException e)
-        {
-            throw new UncheckedIOException(e);
-        }
+        replicatedRanges = ranges == null ? null : ReplicatedRanges.deserialize(ranges, metadata().partitioner);
     }
 
     @Override

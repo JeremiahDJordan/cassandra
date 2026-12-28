@@ -50,6 +50,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
@@ -650,7 +651,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final boolean coversFullRing;
         // The ranges that this node replicates according to the coordinator, or null if it didn't send them
         @Nullable
-        private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
+        private final ReplicatedRanges replicatedRanges;
         private final CloseableIterator<PrimaryKeyWithScore> scoredPrimaryKeyIterator;
 
         private final boolean isVectorColumnStatic;
@@ -761,7 +762,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private boolean isInRange(DecoratedKey key)
         {
             return (coversFullRing || isInRange(key, keyRanges))
-                   && (replicatedRanges == null || isInRange(key, replicatedRanges));
+                   && (replicatedRanges == null || replicatedRanges.contains(key.getToken()));
         }
 
         private boolean isInRange(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
