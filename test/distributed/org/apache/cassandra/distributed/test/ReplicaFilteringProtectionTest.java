@@ -53,9 +53,11 @@ import org.assertj.core.api.ListAssert;
 import static org.apache.cassandra.config.ReplicaFilteringProtectionOptions.DEFAULT_FAIL_THRESHOLD;
 import static org.apache.cassandra.config.ReplicaFilteringProtectionOptions.DEFAULT_WARN_THRESHOLD;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Exercises the functionality of {@link org.apache.cassandra.service.reads.ReplicaFilteringProtection}, the
@@ -855,6 +857,80 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
         assertEquals(histogramSampleCount + 4, rowsCachedPerQueryCount(cluster.get(1), tableName));
     }
 
+    @Test
+    public void testSingleLocalReplicaReadSkipsRFPWhileRemoteAndMultiReplicaRunIt()
+    {
+        String tableName = "single_replica_skips_rfp";
+        String table = KEYSPACE + '.' + tableName;
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v text, PRIMARY KEY (k, c)) " +
+                             "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'");
+        cluster.schemaChange("CREATE INDEX ON " + table + "(v) USING 'sai'");
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+
+        // Node 1 has stale v='match' for k=0 at ts 10; node 2 has newer v='other' at ts 20.
+        // Both nodes have v='match' for k=1 at ts 10.
+        cluster.get(1).executeInternal("INSERT INTO " + table + " (k, c, v) VALUES (0, 0, 'match') USING TIMESTAMP 10");
+        cluster.get(2).executeInternal("INSERT INTO " + table + " (k, c, v) VALUES (0, 0, 'other') USING TIMESTAMP 20");
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (1, 0, 'match') USING TIMESTAMP 10", ALL);
+
+        long rfpBefore = rowsCachedPerQueryCount(cluster.get(1), tableName);
+        assertRows(cluster.coordinator(1).execute("SELECT k, c, v FROM " + table + " WHERE v = 'match'", ONE),
+                   row(1, 0, "match"), row(0, 0, "match"));
+        assertRows(cluster.coordinator(1).execute("SELECT count(*) FROM " + table + " WHERE v = 'match'", ONE),
+                   row(2L));
+        assertEquals(rfpBefore, rowsCachedPerQueryCount(cluster.get(1), tableName));
+
+        assertRows(cluster.coordinator(1).execute("SELECT k, c, v FROM " + table + " WHERE v = 'match'", ALL),
+                   row(1, 0, "match"));
+        assertRows(cluster.coordinator(1).execute("SELECT count(*) FROM " + table + " WHERE v = 'match'", ALL),
+                   row(1L));
+        assertTrue(rowsCachedPerQueryCount(cluster.get(1), tableName) > rfpBefore);
+
+        // RF=1 table to compare a single local replica against a single remote replica at CL=ONE.
+        String rf1Keyspace = "rf1_single_replica_rfp";
+        String rf1TableName = "t";
+        String rf1Table = rf1Keyspace + '.' + rf1TableName;
+        cluster.schemaChange("CREATE KEYSPACE " + rf1Keyspace +
+                             " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.schemaChange("CREATE TABLE " + rf1Table + " (k int, c int, v text, PRIMARY KEY (k, c)) " +
+                             "WITH read_repair = 'NONE' AND speculative_retry = 'NONE'");
+        cluster.schemaChange("CREATE INDEX ON " + rf1Table + "(v) USING 'sai'");
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, rf1Keyspace);
+
+        int node2Key = -1;
+        for (int k = 0; k < 50; k++)
+        {
+            cluster.coordinator(1).execute("INSERT INTO " + rf1Table + " (k, c, v) VALUES (?, 0, 'match')", ONE, k);
+            cluster.coordinator(1).execute("INSERT INTO " + rf1Table + " (k, c, v) VALUES (?, 1, 'match')", ONE, k);
+            if (node2Key < 0 &&
+                cluster.get(2).executeInternal("SELECT k FROM " + rf1Table + " WHERE k = ?", k).length > 0 &&
+                cluster.get(1).executeInternal("SELECT k FROM " + rf1Table + " WHERE k = ?", k).length == 0)
+            {
+                node2Key = k;
+                break;
+            }
+        }
+        assertTrue("Expected at least one RF=1 partition owned by node 2", node2Key >= 0);
+
+        // Token-range predicates route through PartitionRangeReadCommand -> DataResolver for the sole replica on node 2.
+        String query = "SELECT k, c, v FROM " + rf1Table + " WHERE token(k) >= token(?) AND token(k) <= token(?) AND v = 'match'";
+        String countQuery = "SELECT count(*) FROM " + rf1Table + " WHERE token(k) >= token(?) AND token(k) <= token(?) AND v = 'match'";
+
+        // Own node (node 2) skips RFP, leaving the histogram sample count unchanged.
+        long localBefore = rowsCachedPerQueryCount(cluster.get(2), rf1Keyspace, rf1TableName);
+        assertRows(cluster.coordinator(2).execute(query, ONE, node2Key, node2Key),
+                   row(node2Key, 0, "match"), row(node2Key, 1, "match"));
+        assertRows(cluster.coordinator(2).execute(countQuery, ONE, node2Key, node2Key), row(2L));
+        assertEquals(localBefore, rowsCachedPerQueryCount(cluster.get(2), rf1Keyspace, rf1TableName));
+
+        // Remote coordinator (node 1) reading the sole replica on node 2 still runs RFP.
+        long remoteBefore = rowsCachedPerQueryCount(cluster.get(1), rf1Keyspace, rf1TableName);
+        assertRows(cluster.coordinator(1).execute(query, ONE, node2Key, node2Key),
+                   row(node2Key, 0, "match"), row(node2Key, 1, "match"));
+        assertRows(cluster.coordinator(1).execute(countQuery, ONE, node2Key, node2Key), row(2L));
+        assertEquals(remoteBefore + 2, rowsCachedPerQueryCount(cluster.get(1), rf1Keyspace, rf1TableName));
+    }
+
     private void updateAllRowsOn(int node, String table, String value)
     {
         for (int i = 0; i < PARTITIONS; i++)
@@ -907,7 +983,12 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
 
     private long rowsCachedPerQueryCount(IInvokableInstance instance, String tableName)
     {
-        return instance.callOnInstance(() -> Keyspace.open(KEYSPACE)
+        return rowsCachedPerQueryCount(instance, KEYSPACE, tableName);
+    }
+
+    private long rowsCachedPerQueryCount(IInvokableInstance instance, String keyspace, String tableName)
+    {
+        return instance.callOnInstance(() -> Keyspace.open(keyspace)
                                                      .getColumnFamilyStore(tableName)
                                                      .metric.rfpRowsCachedPerQuery.getCount());
     }

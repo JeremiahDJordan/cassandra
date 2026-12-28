@@ -127,7 +127,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             });
         }
 
-        if (!needsReplicaFilteringProtection())
+        if (!needsReplicaFilteringProtection(replicas))
         {
             ResolveContext context = new ResolveContext(replicas);
             return resolveWithReadRepair(context,
@@ -139,12 +139,18 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         return resolveWithReplicaFilteringProtection(replicas, repairedDataTracker);
     }
 
-    private boolean needsReplicaFilteringProtection()
+    private boolean needsReplicaFilteringProtection(E replicas)
     {
         if (command.rowFilter().isEmpty())
             return false;
 
         if (command.isTopK())
+            return false;
+
+        // Only skip when the sole responding replica is the coordinator itself, so both sides run the
+        // same filtering code and remote peers on other versions remain protected.
+        if ((replicas.isEmpty() || (replicas.size() == 1 && replicas.get(0).isSelf()))
+            && !command.rowFilter().needsReconciliation())
             return false;
 
         Index.QueryPlan queryPlan = command.indexQueryPlan();
