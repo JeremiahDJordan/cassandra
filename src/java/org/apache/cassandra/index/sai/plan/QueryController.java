@@ -1925,6 +1925,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case RANGE:
             case PREFIX:
             case AUTOMATON:
+            case GEO:
                 return (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
                        ? estimateMatchingRowCountUsingHistograms(predicate, scope)
                        : estimateMatchingRowCountUsingIndex(predicate, scope);
@@ -1949,7 +1950,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
 
             for (SSTableIndex index : queryView.sstableIndexes)
+            {
+                queryContext.checkpoint();
                 rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+            }
         }
 
         return rowCount;

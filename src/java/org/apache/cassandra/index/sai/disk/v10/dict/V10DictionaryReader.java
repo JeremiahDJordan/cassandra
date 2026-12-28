@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -35,11 +36,13 @@ import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -657,6 +660,159 @@ public final class V10DictionaryReader implements Closeable
             collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
         listener.postingListsHit(collector.postingListCount());
         return collector.buildPostingList(postingsFile, context, null, listener.postingListEventListener());
+    }
+
+    /**
+     * The rows of the keys in the given ranges of a segment with 8-byte keys, where {@code edge} accepts the keys of the
+     * ranges that aren't {@link GeoKeyRanges#isInside}.
+     */
+    public PostingList numericRangesMatch(GeoKeyRanges ranges,
+                                          LongPredicate edge,
+                                          QueryContext context,
+                                          LazyMergePostingList.Rows rows,
+                                          QueryEventListener.BKDIndexEventListener listener) throws IOException
+    {
+        RangeCollector collector = new RangeCollector(rows);
+        collectRanges(ranges, edge, context, collector);
+        listener.postingListsHit(collector.postingListCount());
+        return collector.buildPostingList(postingsFile, context, null, listener.postingListEventListener());
+    }
+
+    /** Counts the rows of {@link #numericRangesMatch}, when each row contributes at most one key. */
+    public long numericRangesCount(GeoKeyRanges ranges, LongPredicate edge, QueryContext context) throws IOException
+    {
+        CountCollector collector = new CountCollector();
+        collectRanges(ranges, edge, context, collector);
+        return collector.count;
+    }
+
+    private void collectRanges(GeoKeyRanges ranges, LongPredicate edge, QueryContext context, RangeVisitor collector) throws IOException
+    {
+        assert meta.fixedValueLength == Long.BYTES;
+        byte[] lower = new byte[Long.BYTES];
+        byte[] upper = new byte[Long.BYTES];
+        V10NumericLeafBlock.TermCursor terms = new V10NumericLeafBlock.TermCursor();
+        long[] startPositions;
+        long[] endPositions;
+        try (BlockPositions positions = new BlockPositions(context))
+        {
+            startPositions = positions.of(ranges.first());
+            endPositions = positions.of(ranges.last());
+        }
+
+        try (V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+             V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            // several ranges can be in the same block
+            long loadedPos = -1;
+            for (int range = 0; range < ranges.size(); range++)
+            {
+                ByteArrayUtil.putLong(lower, 0, ranges.first(range));
+                ByteArrayUtil.putLong(upper, 0, ranges.last(range));
+                long startPos = startPositions[range];
+                long endPos = endPositions[range];
+                if (startPos > endPos)
+                    throw new CorruptIndexException("Unexpected order of the leaf blocks at " + startPos + " and " + endPos, termsPath);
+                long pos = startPos;
+                while (true)
+                {
+                    context.checkpoint();
+                    boolean isStart = pos == startPos;
+                    boolean isEnd = pos == endPos;
+                    if (ranges.isInside(range) && !isStart && !isEnd)
+                    {
+                        V10BlockCodec.readSectionBOnly(cursor, pos, meta.blocksEnd, view);
+                        loadedPos = -1;
+                        collector.collectBlock(view, 0, view.entryCount, termsPath);
+                    }
+                    else
+                    {
+                        if (pos != loadedPos)
+                        {
+                            V10BlockCodec.readBlock(cursor, pos, meta.blocksEnd, meta.compression, view);
+                            loadedPos = pos;
+                        }
+                        int from = isStart
+                                   ? V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                        meta.fixedValueLength, lower, 0, true, termsPath)
+                                   : 0;
+                        int to = isEnd
+                                 ? V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                      meta.fixedValueLength, upper, 0, true, termsPath)
+                                 : view.entryCount;
+                        if (ranges.isInside(range))
+                            collector.collectBlock(view, from, to, termsPath);
+                        else if (from < to)
+                            collectAccepted(view, from, to, terms, edge, collector);
+                    }
+                    if (isEnd)
+                        break;
+                    pos = view.nextBlockStart;
+                    if (pos > endPos)
+                        throw new CorruptIndexException("Unexpected start of a leaf block: " + pos, termsPath);
+                }
+            }
+        }
+    }
+
+    private void collectAccepted(V10BlockCodec.BlockView view, int from, int to, V10NumericLeafBlock.TermCursor terms,
+                                 LongPredicate edge, RangeVisitor collector) throws IOException
+    {
+        terms.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+        byte[] key = new byte[Long.BYTES];
+        int acceptedFrom = from;
+        for (int entry = from; entry < to; entry++)
+        {
+            terms.decodeAt(entry, key);
+            if (!edge.test(ByteArrayUtil.getLong(key, 0)))
+            {
+                collector.collectBlock(view, acceptedFrom, entry, termsPath);
+                acceptedFrom = entry + 1;
+            }
+        }
+        collector.collectBlock(view, acceptedFrom, to, termsPath);
+    }
+
+    /**
+     * Finds the leaf blocks of 8-byte keys. The keys of a range are in the blocks from that of its first key to that of
+     * its last key.
+     */
+    public final class BlockPositions implements Closeable
+    {
+        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        private final V10PageCursor cursor = new V10PageCursor(source);
+        private final V10UpperTrie.BlockLocation location = new V10UpperTrie.BlockLocation();
+        private final byte[] keyBytes = new byte[Long.BYTES];
+        private final QueryContext context;
+
+        public BlockPositions(QueryContext context)
+        {
+            this.context = context;
+        }
+
+        /**
+         * @param keys in order
+         * @return the position in the file of the block that has the key, if any has, for each of the keys
+         */
+        public long[] of(long[] keys) throws IOException
+        {
+            long[] positions = new long[keys.length];
+            for (int i = 0; i < keys.length; i++)
+            {
+                context.checkpoint();
+                ByteArrayUtil.putLong(keyBytes, 0, keys[i]);
+                floorBlock(cursor, keyBytes, 0, Long.BYTES, location);
+                positions[i] = meta.blocksStart + location.relOffset;
+            }
+            return positions;
+        }
+
+        @Override
+        public void close()
+        {
+            source.close();
+        }
     }
 
     private static boolean isEmptyRange(@Nullable byte[] lower, boolean lowerInclusive, @Nullable byte[] upper, boolean upperInclusive)

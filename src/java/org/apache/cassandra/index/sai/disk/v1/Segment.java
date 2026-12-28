@@ -34,6 +34,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -241,6 +242,8 @@ public class Segment implements Closeable
 
     public long estimateMatchingRowsCount(Expression predicate)
     {
+        if (predicate.getOp() == Expression.Op.GEO)
+            return ((V10NumericIndexSearcher) getIndexSearcher()).estimatePlaces(predicate.getGeoPredicate());
         return metadata.estimateNumRowsMatching(predicate);
     }
 }

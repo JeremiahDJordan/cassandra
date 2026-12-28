@@ -47,6 +47,7 @@ import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -74,6 +75,9 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
+import org.apache.cassandra.index.sai.geo.GeoCover;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
@@ -86,6 +90,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BinaryHeap;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -99,6 +104,8 @@ public class TrieMemoryIndex extends MemoryIndex
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieMemoryIndex.class);
     private static final int MINIMUM_QUEUE_SIZE = 128;
+    // key ranges of places up to this size are read instead of divided
+    private static final int MAX_KEYS_OF_SMALL_RANGE = 128;
     private static final int INTEGER_CACHE_HIGH = 127;
     private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
     private static final long DOC_LENGTHS_ENTRY_OVERHEAD = measureDocLengthsEntryOverhead();
@@ -451,6 +458,8 @@ public class TrieMemoryIndex extends MemoryIndex
             case AUTOMATON:
                 // the terms starting with the automaton's common prefix, filtered by the automaton
                 return automatonMatch(expression.getAutomaton(), getSubtrie(expression), keyRange);
+            case GEO:
+                return geoMatch(expression.getGeoPredicate(), keyRange);
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
         }
@@ -1134,6 +1143,109 @@ public class TrieMemoryIndex extends MemoryIndex
                : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
     }
 
+    private KeyRangeIterator geoMatch(GeoPredicate predicate, AbstractBounds<PartitionPosition> keyRange)
+    {
+        int capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
+        MergingKeyRangeIterator.Builder builder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
+        lastQueueSize.set(builder.size());
+
+        GeoKeyRanges ranges = GeoCover.of(predicate, places());
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(ranges.first(range), ranges.last(range)).entrySet())
+            {
+                if (ranges.isInside(range) || predicate.mayMatch(keyOf(entry)))
+                    builder.add(entry.getValue());
+            }
+        }
+
+        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange);
+    }
+
+    private GeoCover.Keys places()
+    {
+        return new GeoCover.Keys()
+        {
+            @Override
+            public boolean[] areSmall(long[] first, long[] last)
+            {
+                boolean[] small = new boolean[first.length];
+                for (int i = 0; i < small.length; i++)
+                    small[i] = isSmall(first[i], last[i]);
+                return small;
+            }
+
+            private boolean isSmall(long first, long last)
+            {
+                int keys = 0;
+                for (PrimaryKeys ignored : placesSubtrie(first, last).values())
+                {
+                    if (++keys > MAX_KEYS_OF_SMALL_RANGE)
+                        return false;
+                }
+                return true;
+            }
+
+            @Override
+            public void checkpoint()
+            {
+                // as the other searches of a memtable, which don't have the context of the query
+            }
+        };
+    }
+
+    private static long keyOf(Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry)
+    {
+        return ByteArrayUtil.getLong(ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes()), 0);
+    }
+
+    /**
+     * The subtrie of the {@link org.apache.cassandra.index.sai.geo.GeoKeys} in a range, bounds included.
+     */
+    private Trie<PrimaryKeys> placesSubtrie(long first, long last)
+    {
+        return data.slice(asByteComparable(ByteBufferUtil.bytes(first)), true, asByteComparable(ByteBufferUtil.bytes(last)), true);
+    }
+
+    private long estimateNumRowsMatchingGeo(GeoPredicate predicate)
+    {
+        long rows = 0;
+        GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places());
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            long first = ranges.first(range);
+            long last = ranges.last(range);
+            rows += ranges.isInside(range) ? estimateNumRowsOfPlaces(first, last) : estimateNumRowsAtEdge(predicate, first, last);
+        }
+        return rows;
+    }
+
+    /**
+     * Tests the places of a range at the edge of the area, unless they or their rows are so many that the range is
+     * estimated as a whole.
+     */
+    private long estimateNumRowsAtEdge(GeoPredicate predicate, long first, long last)
+    {
+        long rows = 0;
+        int keys = 0;
+        for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(first, last).entrySet())
+        {
+            if (++keys > MAX_KEYS_OF_SMALL_RANGE)
+                return estimateNumRowsOfPlaces(first, last);
+            if (predicate.mayMatch(keyOf(entry)))
+                rows += Iterables.size(Iterables.limit(entry.getValue().keys(), MAX_COUNTED_ROWS));
+            if (rows >= MAX_COUNTED_ROWS)
+                return estimateNumRowsOfPlaces(first, last);
+        }
+        return rows;
+    }
+
+    private long estimateNumRowsOfPlaces(long first, long last)
+    {
+        return estimateNumRowsInTermRange(asByteComparable(ByteBufferUtil.bytes(first)), false,
+                                          asByteComparable(ByteBufferUtil.bytes(last)), false);
+    }
+
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
@@ -1174,6 +1286,8 @@ public class TrieMemoryIndex extends MemoryIndex
                 return estimateNumRowsMatchingPrefix(expression);
             case AUTOMATON:
                 return estimateNumRowsMatchingAutomaton(expression);
+            case GEO:
+                return estimateNumRowsMatchingGeo(expression.getGeoPredicate());
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
         }

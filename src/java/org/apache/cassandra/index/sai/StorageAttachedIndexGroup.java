@@ -1459,7 +1459,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     logger.info("Table {} now uses SAI on-disk format version {} instead of the configured {}, " +
                                 "which can't write its {}; {} is the newest version {}",
                                 table, decided, selected, selected.firstUnwritableIndex(table, indexes), decided,
-                                decided.equals(Version.LATEST) ? "this release writes" : "of its existing SAI components");
+                                decided.onOrAfter(Version.LATEST) ? "this release writes" : "of its existing SAI components");
                 version = decided;
             }
             return decided;

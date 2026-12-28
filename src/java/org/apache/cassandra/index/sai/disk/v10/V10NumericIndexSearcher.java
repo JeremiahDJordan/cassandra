@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
@@ -42,6 +43,10 @@ import org.apache.cassandra.index.sai.disk.v1.KDTreeIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
+import org.apache.cassandra.index.sai.geo.GeoCover;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -49,6 +54,7 @@ import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -69,6 +75,10 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             return new byte[32];
         }
     };
+
+    // key ranges up to this size on disk are read instead of divided, and up to this many are counted for an estimate
+    private static final int SMALL_KEY_RANGE_BYTES = 4096;
+    private static final int MAX_COUNTED_KEY_RANGES = 16;
 
     private final V10DictionaryReader reader;
     private final QueryEventListener.BKDIndexEventListener perColumnEventListener;
@@ -131,6 +141,9 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         if (logger.isTraceEnabled())
             logger.trace(indexContext.logMessage("Searching JA numeric segment on expression '{}'..."), exp);
 
+        if (exp.getOp() == Expression.Op.GEO)
+            return searchPlaces(exp.getGeoPredicate(), keyRange, context);
+
         if (!exp.getOp().isEqualityOrRange())
             throw new IllegalArgumentException(indexContext.logMessage("Unsupported expression during index query: " + exp));
 
@@ -169,6 +182,92 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         long elapsed = Clock.Global.nanoTime() - startNanos;
         listener.onIntersectionComplete(elapsed, TimeUnit.NANOSECONDS);
         return result;
+    }
+
+    private PostingList searchPlaces(GeoPredicate predicate, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        checkTermsWidth();
+        QueryEventListener.BKDIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
+        listener.onSegmentHit();
+        long startNanos = Clock.Global.nanoTime();
+
+        GeoKeyRanges ranges;
+        try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
+        {
+            ranges = GeoCover.of(predicate, places(positions, context));
+        }
+        catch (UncheckedIOException e)
+        {
+            throw e.getCause();
+        }
+        Tracing.trace("Reading {} key ranges of a segment of the geo index {} with {} places",
+                      ranges.size(), indexContext.getIndexName(), reader.meta().postingCount);
+        PostingList result = reader.numericRangesMatch(ranges, predicate::mayMatch, context, new SegmentRows(keyRange), listener);
+        listener.onIntersectionComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        return result;
+    }
+
+    private static GeoCover.Keys places(V10DictionaryReader.BlockPositions positions, QueryContext context)
+    {
+        return new GeoCover.Keys()
+        {
+            @Override
+            public boolean[] areSmall(long[] first, long[] last)
+            {
+                try
+                {
+                    long[] firstBlocks = positions.of(first);
+                    long[] lastBlocks = positions.of(last);
+                    boolean[] small = new boolean[first.length];
+                    for (int i = 0; i < small.length; i++)
+                        small[i] = lastBlocks[i] - firstBlocks[i] <= SMALL_KEY_RANGE_BYTES;
+                    return small;
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+
+            @Override
+            public void checkpoint()
+            {
+                context.checkpoint();
+            }
+        };
+    }
+
+    /**
+     * Estimates the rows matching a geo predicate by the size of the leaf blocks of its key ranges. The rows of small
+     * ranges are counted, up to a number of ranges, as a single place can have any number of rows.
+     */
+    public long estimatePlaces(GeoPredicate predicate)
+    {
+        V10SegmentMeta meta = reader.meta();
+        double bytesPerRow = (double) (meta.blocksEnd - meta.blocksStart) / meta.postingCount;
+        QueryContext context = new QueryContext();
+        GeoKeyRanges counted = new GeoKeyRanges();
+        double rows = 0;
+        try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
+        {
+            GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places(positions, context));
+            long[] firstBlocks = positions.of(ranges.first());
+            long[] lastBlocks = positions.of(ranges.last());
+            for (int range = 0; range < ranges.size(); range++)
+            {
+                long bytes = lastBlocks[range] - firstBlocks[range];
+                if (bytes <= SMALL_KEY_RANGE_BYTES && counted.size() < MAX_COUNTED_KEY_RANGES)
+                    counted.add(ranges.first(range), ranges.last(range), ranges.isInside(range));
+                else
+                    rows += Math.max(1, bytes / bytesPerRow);
+            }
+            rows += reader.numericRangesCount(counted, predicate::mayMatch, context);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        return Math.min(meta.postingCount, Math.round(rows));
     }
 
     private PostingList exactMatch(byte[] key, QueryEventListener.BKDIndexEventListener listener) throws IOException

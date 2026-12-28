@@ -301,8 +301,9 @@ public class V1SearchableIndex implements SearchableIndex
 
         for (SegmentMetadata metadata : metadatas)
         {
-            String minTerm = indexContext.isVector() ? "N/A" : indexContext.getValidator().getSerializer().deserialize(metadata.minTerm).toString();
-            String maxTerm = indexContext.isVector() ? "N/A" : indexContext.getValidator().getSerializer().deserialize(metadata.maxTerm).toString();
+            boolean hasReadableTerms = !indexContext.isVector() && !TypeUtil.isPoint(indexContext.getValidator());
+            String minTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.minTerm).toString() : "N/A";
+            String maxTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.maxTerm).toString() : "N/A";
 
             dataset.row(sstable.metadata().keyspace, indexContext.getIndexName(), sstable.getFilename(), metadata.segmentRowIdOffset)
                    .column(TABLE_NAME, sstable.descriptor.cfname)

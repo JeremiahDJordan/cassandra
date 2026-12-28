@@ -534,6 +534,14 @@ New features
       DataStax 5.0 messaging version DS 23. DataStax 6.0 nodes don't support them. With
       new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query. GEO_DISTANCE on
       vector<float, 2> columns is unchanged.
+    - SAI supports indexes on regular and static 'PointType' columns, for the geo functions above. They need the SAI
+      on-disk format version ja, so a table with such an index writes ja whatever cassandra.sai.latest.version is, for
+      its other indexes too. Creating one is refused while the table has SAI components of an older version (run nodetool
+      upgradesstables -a with ja selected first), while a node of the cluster isn't on DataStax 5.0 messaging version
+      DS 23, unless new_feature_peer_version_check is none, and in storage compatibility modes other than UPGRADING and
+      NONE. With the index, writes of a point whose longitude isn't between -180 and 180 or whose latitude isn't between
+      -90 and 90 are refused. Such points written before aren't indexed, as they match nothing. The index doesn't serve
+      =, IS NULL and IS NOT NULL on a point, which need ALLOW FILTERING.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

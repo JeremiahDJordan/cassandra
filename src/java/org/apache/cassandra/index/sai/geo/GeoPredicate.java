@@ -184,6 +184,28 @@ public abstract class GeoPredicate
     public abstract boolean matches(double longitude, double latitude);
 
     /**
+     * How the area between the given {@link GeoKeys} steps lies to the one this matches. A key stands for all the places
+     * that are rounded to it, and its conversion to degrees rounds again, so the area is widened by a step on each side.
+     */
+    final AreaRelation relate(long x1, long y1, long x2, long y2)
+    {
+        return relate(Math.max(-180, GeoKeys.longitude(x1 - 1)), Math.max(-90, GeoKeys.latitude(y1 - 1)),
+                      Math.min(180, GeoKeys.longitude(x2 + 1)), Math.min(90, GeoKeys.latitude(y2 + 1)));
+    }
+
+    protected abstract AreaRelation relate(double west, double south, double east, double north);
+
+    /**
+     * Whether a place with the given key can match. Only {@link #matches} tells if it does.
+     */
+    public boolean mayMatch(long key)
+    {
+        long x = GeoKeys.x(key);
+        long y = GeoKeys.y(key);
+        return relate(x, y, x + 1, y + 1) != AreaRelation.OUTSIDE;
+    }
+
+    /**
      * @return the CQL function
      */
     public abstract String function();
@@ -219,6 +241,9 @@ public abstract class GeoPredicate
         private final double latitude;
         private final double radius;
         private final boolean inclusive;
+        private final Haversine haversine;
+        private final double maxHaversine;
+        private final double maxHaversineOfCenter;
 
         private Circle(ByteBuffer serialized, double longitude, double latitude, double radius, boolean inclusive)
         {
@@ -227,6 +252,9 @@ public abstract class GeoPredicate
             this.latitude = latitude;
             this.radius = radius;
             this.inclusive = inclusive;
+            this.haversine = new Haversine(longitude, latitude);
+            this.maxHaversine = Haversine.ofDistance(radius);
+            this.maxHaversineOfCenter = Haversine.ofDistance(radius + GeoKeys.CELL_METERS);
         }
 
         @Override
@@ -234,6 +262,20 @@ public abstract class GeoPredicate
         {
             double distance = GeoUtils.distance(this.longitude, this.latitude, longitude, latitude);
             return inclusive ? distance <= radius : distance < radius;
+        }
+
+        @Override
+        protected AreaRelation relate(double west, double south, double east, double north)
+        {
+            if (haversine.lowerBound(west, south, east, north) > maxHaversine)
+                return AreaRelation.OUTSIDE;
+            return haversine.upperBound(west, south, east, north) <= maxHaversine ? AreaRelation.INSIDE : AreaRelation.ON_EDGE;
+        }
+
+        @Override
+        public boolean mayMatch(long key)
+        {
+            return haversine.of(GeoKeys.centerLongitude(key), GeoKeys.centerLatitude(key)) <= maxHaversineOfCenter;
         }
 
         @Override
@@ -265,6 +307,28 @@ public abstract class GeoPredicate
         public boolean matches(double longitude, double latitude)
         {
             return rings.contains(longitude, latitude);
+        }
+
+        @Override
+        protected AreaRelation relate(double west, double south, double east, double north)
+        {
+            switch (rings.component().relate(west, east, south, north))
+            {
+                case CELL_OUTSIDE_QUERY:
+                    return AreaRelation.OUTSIDE;
+                case CELL_INSIDE_QUERY:
+                    return AreaRelation.INSIDE;
+                default:
+                    return AreaRelation.ON_EDGE;
+            }
+        }
+
+        @Override
+        public boolean mayMatch(long key)
+        {
+            // much cheaper than relate, and enough for most places inside
+            return rings.component().contains(GeoKeys.centerLongitude(key), GeoKeys.centerLatitude(key))
+                   || super.mayMatch(key);
         }
 
         @Override
@@ -304,6 +368,27 @@ public abstract class GeoPredicate
             boolean between = west <= east ? longitude >= west && longitude <= east
                                            : longitude >= west || longitude <= east;
             return between && latitude >= south && latitude <= north;
+        }
+
+        @Override
+        protected AreaRelation relate(double west, double south, double east, double north)
+        {
+            if (north < this.south || south > this.north)
+                return AreaRelation.OUTSIDE;
+
+            boolean insideLatitudes = south >= this.south && north <= this.north;
+            if (this.west <= this.east)
+                return relate(this.west, this.east, west, east, insideLatitudes);
+
+            AreaRelation toWest = relate(this.west, 180, west, east, insideLatitudes);
+            return toWest == AreaRelation.OUTSIDE ? relate(-180, this.east, west, east, insideLatitudes) : toWest;
+        }
+
+        private static AreaRelation relate(double boxWest, double boxEast, double west, double east, boolean insideLatitudes)
+        {
+            if (east < boxWest || west > boxEast)
+                return AreaRelation.OUTSIDE;
+            return insideLatitudes && west >= boxWest && east <= boxEast ? AreaRelation.INSIDE : AreaRelation.ON_EDGE;
         }
 
         @Override

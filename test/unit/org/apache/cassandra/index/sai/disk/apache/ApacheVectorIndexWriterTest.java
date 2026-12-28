@@ -28,6 +28,8 @@ import com.google.common.collect.Iterables;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -137,7 +139,7 @@ public class ApacheVectorIndexWriterTest extends Cassandra5ModeIndexTester
         flush();
 
         assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'"))
-        .hasMessageContaining(StorageAttachedIndex.vectorUnsupportedByExistingVersionError(Version.BA));
+        .hasMessageContaining(StorageAttachedIndex.unsupportedByExistingVersionError(Version.BA, VectorType.getInstance(FloatType.instance, 2)));
     }
 
     private Map<String, List<Object>> fileKeys() throws IOException

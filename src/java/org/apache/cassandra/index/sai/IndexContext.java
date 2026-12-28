@@ -81,6 +81,7 @@ import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
@@ -139,6 +140,10 @@ public class IndexContext
     public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
+    private static final String INVALID_PLACE_MESSAGE =
+    "Cannot write a point to column %s, which has the storage-attached index %s, with a longitude that isn't between -180 " +
+    "and 180 degrees or a latitude that isn't between -90 and 90: got longitude %s and latitude %s";
+
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
     "Can't add term of column {} to index for key: {}, term size {} max allowed size {}.";
     private static final String TERM_OVERSIZE_ERROR_MESSAGE =
@@ -380,7 +385,7 @@ public class IndexContext
         return liveMemtables.computeIfAbsent(memtable, mt -> {
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
             Version version = group == null ? Version.current(keyspace) : group.memtableVersion(mt);
-            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.LATEST);
+            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.latestFor(getValidator()));
         });
     }
 
@@ -1363,6 +1368,11 @@ public class IndexContext
     {
         if (op.isNegatedPattern())
             return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
+
+        // Points are indexed by keys that only the geo functions can use
+        if (TypeUtil.isPoint(column.type) || op == Operator.GEO)
+            return TypeUtil.isPoint(column.type) && op == Operator.GEO;
+
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
         if (op.isNormalized())
@@ -1620,6 +1630,14 @@ public class IndexContext
             float[] value = TypeUtil.decomposeVector(getValidator(), getValueOf(key, row, FBUtilities.nowInSeconds()));
             if (value != null)
                 VectorValidation.validateIndexable(value, vectorSimilarityFunction);
+        }
+
+        if (TypeUtil.isPoint(getValidator()))
+        {
+            ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+            if (value != null && value.hasRemaining() && !TypeUtil.indexesValue(value, getValidator()))
+                throw new InvalidRequestException(String.format(INVALID_PLACE_MESSAGE, getColumnName(), getIndexName(),
+                                                                GeoUtils.longitude(value), GeoUtils.latitude(value)));
         }
     }
 

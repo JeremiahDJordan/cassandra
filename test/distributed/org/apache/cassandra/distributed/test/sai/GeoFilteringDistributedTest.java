@@ -56,7 +56,7 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
             cluster.get(2).executeInternal(withKeyspace("DELETE FROM %s.t USING TIMESTAMP 2 WHERE k = 3"));
 
             assertDifferentData(cluster);
-            for (String column : new String[]{ "kind" })
+            for (String column : new String[]{ "loc", "kind" })
             {
                 cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX " + column + "_idx ON %s.t(" + column + ") USING 'StorageAttachedIndex'"));
                 SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
@@ -104,6 +104,8 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
                 assertThatThrownBy(() -> select(cluster, coordinator, NEAR_AMSTERDAM))
                 .hasMessageContaining("GEO_DISTANCE on a point column is not supported while the query can contact nodes on a messaging version without it");
             }
+            assertThatThrownBy(() -> cluster.coordinator(2).execute(withKeyspace("CREATE CUSTOM INDEX ON %s.t(loc) USING 'StorageAttachedIndex'"), ConsistencyLevel.ALL))
+            .hasMessageContaining("Cannot create a storage-attached index on the point column loc while there are nodes on a messaging version without it");
             // the functions in the select list only run on the coordinator
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT geo_distance(loc, '" + AMSTERDAM + "') FROM %s.t"), ConsistencyLevel.ALL), row(0.0));
         }

@@ -200,9 +200,8 @@ public class SSTableIndexWriter implements PerIndexWriter
         if (maybeAbort())
             return;
 
-        // newSegmentBuilder only runs for a row with a vector, so an sstable without any is checked here.
-        if (indexContext.isVector() && apacheTermType == null)
-            checkVectorSupport();
+        // newSegmentBuilder only runs for a row with a value, so an sstable without any is checked here.
+        checkVersionSupport();
 
         long start = stopwatch.elapsed(TimeUnit.MILLISECONDS);
         long elapsed;
@@ -318,6 +317,10 @@ public class SSTableIndexWriter implements PerIndexWriter
             missingPresence = true;
             return;
         }
+
+        // a segment starts at the first place on the earth, as its row ids are counted from there
+        if (term.remaining() == 0 && TypeUtil.isPoint(type))
+            return;
 
         if (currentBuilder == null)
         {
@@ -487,18 +490,22 @@ public class SSTableIndexWriter implements PerIndexWriter
     }
 
     /**
-     * The version of the components written must support vectors. The per-index components are written at the
-     * version of the sstable's per-sstable components. Checked before a graph is built.
+     * The version of the components written must support vector and geo indexes. The per-index components are written at the
+     * version of the sstable's per-sstable components. Checked before anything is built.
      */
-    private void checkVectorSupport()
+    private void checkVersionSupport()
     {
-        if (!perIndexComponents.version().onOrAfter(Version.JVECTOR_EARLIEST))
-            throw new UnsupportedOperationException(StorageAttachedIndex.vectorUnsupportedByComponentsVersionError(perIndexComponents.version()));
+        // Apache Cassandra's format has its own writer for vectors, and none for points
+        if (indexContext.isVector() && apacheTermType != null)
+            return;
+        if (!perIndexComponents.version().canWrite(indexContext))
+            throw new UnsupportedOperationException(StorageAttachedIndex.unsupportedByComponentsVersionError(perIndexComponents.version(), indexContext.getValidator()));
     }
 
     private SegmentBuilder newSegmentBuilder(long rowIdOffset) throws IOException
     {
         SegmentBuilder builder;
+        checkVersionSupport();
 
         if (indexContext.isVector() && apacheTermType != null)
         {
@@ -507,7 +514,6 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         else if (indexContext.isVector())
         {
-            checkVectorSupport();
             // if we have a PQ instance available, we can use it to build a CompactionGraph;
             // otherwise, build on heap (which will create PQ for next time, if we have enough vectors)
             var pqi = CassandraOnHeapGraph.getPqIfPresent(indexContext, indexContext.getIndexWriterConfig()::canRefinePq);

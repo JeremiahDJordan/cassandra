@@ -1056,9 +1056,10 @@ abstract public class Plan
             if (predicate == null
                 || predicate.getOp() == Expression.Op.RANGE
                 || predicate.getOp() == Expression.Op.PREFIX
-                || predicate.getOp() == Expression.Op.AUTOMATON)
+                || predicate.getOp() == Expression.Op.AUTOMATON
+                || predicate.getOp() == Expression.Op.GEO)
             {
-                // prefix and pattern (automaton) predicates scan a range of terms and merge their posting lists,
+                // prefix, pattern (automaton) and geo predicates scan ranges of terms and merge their posting lists,
                 // like range predicates
                 skipCostFactor = RANGE_SCAN_SKIP_COST;
                 postingsCountFactor = RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_FACTOR;

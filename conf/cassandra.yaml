@@ -1936,7 +1936,7 @@ transparent_data_encryption_options:
 # partition key restrictions under OR, are rejected while such a node is below DS 23 or on DataStax 6.0, as those nodes
 # can't evaluate them or may miss rows. CREATE INDEX of a storage-attached index on blob values is rejected while any
 # node, even down, is below DS 22, as such nodes don't support blob indexes, and of one with an analyzer on map entries
-# while any node is below DS 23 or on DataStax 6.0, as such nodes don't analyze them.
+# or on a point column while any node is below DS 23 or on DataStax 6.0, as such nodes don't support them.
 # This setting can also be set at runtime through the StorageService MBean (setNewFeaturePeerVersionCheck). It doesn't
 # change the refusals of the DSE compatibility modes.
 # - messaging: the messaging versions of the nodes are checked.

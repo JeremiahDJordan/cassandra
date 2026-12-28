@@ -532,6 +532,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             case RANGE:
             case PREFIX:
             case AUTOMATON:
+            case GEO:
                 return estimateNumRowsMatchingRange(expression);
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
