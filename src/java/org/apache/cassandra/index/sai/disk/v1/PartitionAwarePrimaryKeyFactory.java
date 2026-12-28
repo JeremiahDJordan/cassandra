@@ -159,8 +159,8 @@ public class PartitionAwarePrimaryKeyFactory implements PrimaryKey.Factory
          * <p>
          * This implementation uses a two-tier comparison strategy:
          * <ul>
-         *   <li>If the given primary key is token only, compares by token only</li>
-         *   <li>If both partition keys are available, performs full partition key comparison</li>
+         *   <li>If the tokens differ or the given primary key is token only, compares by token only</li>
+         *   <li>Otherwise performs full partition key comparison</li>
          * </ul>
          * Note: This comparison is partition-aware only and does not consider clustering keys.
          *
@@ -171,8 +171,10 @@ public class PartitionAwarePrimaryKeyFactory implements PrimaryKey.Factory
         @Override
         public int compareTo(PrimaryKey o)
         {
-            if (o.isTokenOnly())
-                return token().compareTo(o.token());
+            // Compare the tokens first, because the partition keys may have to be loaded
+            int cmp = token().compareTo(o.token());
+            if (cmp != 0 || o.isTokenOnly())
+                return cmp;
             return partitionKey().compareTo(o.partitionKey());
         }
 

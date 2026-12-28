@@ -564,15 +564,26 @@ public class KeyRangeUnionIteratorTest extends AbstractKeyRangeIteratorTest
     @Test
     public void testKeysWithDistinctTokensAreNotLoadedWithoutClusteringColumns()
     {
-        AtomicInteger loaded = new AtomicInteger();
-        KeyRangeIterator first = unionIterator(List.of(deferredKeys(loaded, 1, 4, 10, 13), deferredKeys(loaded, 2, 5, 8, 11)));
-        KeyRangeIterator second = unionIterator(List.of(deferredKeys(loaded, 3, 6, 10, 12), deferredKeys(loaded, 7, 9, 14)));
+        testKeysWithDistinctTokensAreNotLoaded(SAIUtil.currentVersion().onDiskFormat().newPrimaryKeyFactory(new ClusteringComparator()));
+    }
 
-        Assert.assertEquals(convert(10L), convert(buildIntersection(first, second)));
+    @Test
+    public void testPartitionAwareKeysWithDistinctTokensAreNotLoaded()
+    {
+        testKeysWithDistinctTokensAreNotLoaded(TEST_AA_KEY_FACTORY);
+    }
+
+    private static void testKeysWithDistinctTokensAreNotLoaded(PrimaryKey.Factory factory)
+    {
+        AtomicInteger loaded = new AtomicInteger();
+        KeyRangeIterator first = unionIterator(List.of(deferredKeys(factory, loaded, 1, 4, 10, 13), deferredKeys(factory, loaded, 2, 5, 8, 11)));
+        KeyRangeIterator second = unionIterator(List.of(deferredKeys(factory, loaded, 3, 6, 10, 12), deferredKeys(factory, loaded, 7, 9, 14)));
+
+        Assert.assertEquals(convert(10L), convert(KeyRangeIntersectionIterator.builder().add(List.of(first, second)).build()));
         assertTrue("Loaded " + loaded + " keys, but only 2 have the token of another key", loaded.get() <= 2);
 
         // keys that are in both inputs are returned once
-        KeyRangeIterator union = unionIterator(List.of(deferredKeys(loaded, 1, 4, 6), deferredKeys(loaded, 1, 5, 6)));
+        KeyRangeIterator union = unionIterator(List.of(deferredKeys(factory, loaded, 1, 4, 6), deferredKeys(factory, loaded, 1, 5, 6)));
         Assert.assertEquals(convert(1L, 4L, 5L, 6L), convert(union));
     }
 
@@ -590,9 +601,8 @@ public class KeyRangeUnionIteratorTest extends AbstractKeyRangeIteratorTest
         Assert.assertFalse(union.hasNext());
     }
 
-    private static List<PrimaryKey> deferredKeys(AtomicInteger loaded, long... tokens)
+    private static List<PrimaryKey> deferredKeys(PrimaryKey.Factory factory, AtomicInteger loaded, long... tokens)
     {
-        PrimaryKey.Factory factory = SAIUtil.currentVersion().onDiskFormat().newPrimaryKeyFactory(new ClusteringComparator());
         List<PrimaryKey> keys = new ArrayList<>(tokens.length);
         for (long token : tokens)
         {

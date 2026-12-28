@@ -36,14 +36,17 @@ public class PrimaryKeyWithSource implements PrimaryKey
     private PrimaryKeyMap primaryKeyMap;
     private final PrimaryKey sourceSstableMinKey;
     private final PrimaryKey sourceSstableMaxKey;
+    // Whether the row is known to have a clustering, without loading the key
+    private final boolean hasClustering;
 
-    public PrimaryKeyWithSource(PrimaryKeyMap primaryKeyMap, long sstableRowId, PrimaryKey sourceSstableMinKey, PrimaryKey sourceSstableMaxKey)
+    public PrimaryKeyWithSource(PrimaryKeyMap primaryKeyMap, long sstableRowId, PrimaryKey sourceSstableMinKey, PrimaryKey sourceSstableMaxKey, boolean hasClustering)
     {
         this.primaryKeyMap = primaryKeyMap;
         this.sourceSstableId = primaryKeyMap.getSSTableId();
         this.sourceRowId = sstableRowId;
         this.sourceSstableMinKey = sourceSstableMinKey;
         this.sourceSstableMaxKey = sourceSstableMaxKey;
+        this.hasClustering = hasClustering;
     }
 
     PrimaryKey primaryKey()
@@ -95,7 +98,7 @@ public class PrimaryKeyWithSource implements PrimaryKey
     @Override
     public boolean hasClustering()
     {
-        return primaryKey().hasClustering();
+        return hasClustering || primaryKey().hasClustering();
     }
 
     @Override

@@ -67,9 +67,12 @@ public class V2RowAwarePrimaryKeyFactory implements PrimaryKey.Factory
         return new RowAwarePrimaryKey(token, partitionKey, clustering, primaryKeySupplier);
     }
 
-    public PrimaryKey createWithSource(PrimaryKeyMap primaryKeyMap, long sstableRowId, PrimaryKey sourceSstableMinKey, PrimaryKey sourceSstableMaxKey)
+    /**
+     * @param isRegularRow whether the row is known not to be a static one
+     */
+    public PrimaryKey createWithSource(PrimaryKeyMap primaryKeyMap, long sstableRowId, PrimaryKey sourceSstableMinKey, PrimaryKey sourceSstableMaxKey, boolean isRegularRow)
     {
-        return new PrimaryKeyWithSource(primaryKeyMap, sstableRowId, sourceSstableMinKey, sourceSstableMaxKey);
+        return new PrimaryKeyWithSource(primaryKeyMap, sstableRowId, sourceSstableMinKey, sourceSstableMaxKey, isRegularRow && hasClustering);
     }
 
     protected class RowAwarePrimaryKey implements PrimaryKey

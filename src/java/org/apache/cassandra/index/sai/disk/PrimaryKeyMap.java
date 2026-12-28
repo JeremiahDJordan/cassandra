@@ -106,6 +106,16 @@ public interface PrimaryKeyMap extends Closeable
     }
 
     /**
+     * As {@link #primaryKeyFromRowId(long, PrimaryKey, PrimaryKey)}, for a row ID that isn't that of a static row. Two
+     * such keys of an SSTable can be compared by their row IDs also in a table with static columns, whose static rows
+     * compare as equal to all the rows of their partitions.
+     */
+    default PrimaryKey primaryKeyFromRegularRowId(long sstableRowId, @Nonnull PrimaryKey lowerBound, @Nonnull PrimaryKey upperBound)
+    {
+        return primaryKeyFromRowId(sstableRowId, lowerBound, upperBound);
+    }
+
+    /**
      * Returns a row Id for a {@link PrimaryKey}. If there is no such term, returns the `-(next row id) - 1` where
      * `next row id` is the row id of the next greatest {@link PrimaryKey} in the map.
      *
