@@ -1010,6 +1010,8 @@ public class StatementRestrictions
         partitionKeyRestrictions.addFunctionsTo(functions);
         clusteringColumnsRestrictions.addFunctionsTo(functions);
         nonPrimaryKeyRestrictions.addFunctionsTo(functions);
+        for (ExternalRestriction expression : filterRestrictions.getExternalExpressions())
+            expression.addFunctionsTo(functions);
 
         for (StatementRestrictions child : children)
             child.addFunctionsTo(functions);

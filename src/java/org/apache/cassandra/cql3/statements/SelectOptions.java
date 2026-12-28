@@ -118,6 +118,19 @@ public class SelectOptions extends PropertyDefinitions
     }
 
     /**
+     * Returns these options for the read of the facets of a query, which isn't ordered. The indexes that the query has to
+     * use can be those that order it, so they aren't required for the facets.
+     */
+    SelectOptions forFacets()
+    {
+        SelectOptions options = new SelectOptions();
+        options.properties.putAll(properties);
+        options.properties.remove(ANN_OPTIONS);
+        options.properties.remove(INCLUDED_INDEXES);
+        return options;
+    }
+
+    /**
      * Parse the {@link IndexHints}, performing query-independent validation. Query-dependent validation should be done
      * later, when the query plan is built, by calling {@link IndexHints#validate(Index.QueryPlan)}.
      *

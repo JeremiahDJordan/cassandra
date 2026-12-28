@@ -325,6 +325,7 @@ abstract class TokenFilter implements PartitionKeyRestrictions
     public void addFunctionsTo(List<Function> functions)
     {
         restrictions.addFunctionsTo(functions);
+        tokenRestriction.addFunctionsTo(functions);
     }
 
     @Override

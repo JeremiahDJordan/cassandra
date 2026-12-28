@@ -497,6 +497,29 @@ public class FormatJACountTest extends SAITester
         assertFallback("n = 1", 2);
     }
 
+    /**
+     * The sensors of a request that returns rows and facets are those of both reads.
+     */
+    @Test
+    public void testSensorsOfRowsWithFacets() throws Throwable
+    {
+        createTable(SCHEMA);
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (pk, ck, n) VALUES (?, 0, 1)", i);
+        flush();
+
+        String sensor = "READ_BYTES_REQUEST." + KEYSPACE + '.' + currentTable();
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.V5))
+        {
+            double rows = client.execute(formatQuery("SELECT n FROM %s LIMIT 1"), ConsistencyLevel.ONE).getCustomPayload().get(sensor).getDouble(0);
+            double facets = client.execute(formatQuery("SELECT FACET(n) FROM %s"), ConsistencyLevel.ONE).getCustomPayload().get(sensor).getDouble(0);
+            Map<String, ByteBuffer> payload = client.execute(formatQuery("SELECT n FROM %s LIMIT 1 FACET BY n"), ConsistencyLevel.ONE).getCustomPayload();
+            assertTrue(rows > 0 && facets > 0);
+            assertEquals(rows + facets, payload.get(sensor).getDouble(0), 0);
+            assertEquals("{\"n\": [{\"value\": 1, \"count\": 100}]}", ByteBufferUtil.string(payload.get("facets")));
+        }
+    }
+
     private TableQueryMetrics.PerTableAll metrics()
     {
         TableQueryMetrics metrics = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics();

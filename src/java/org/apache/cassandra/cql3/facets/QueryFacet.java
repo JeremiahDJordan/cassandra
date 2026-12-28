@@ -198,7 +198,7 @@ public final class QueryFacet extends Facet
         {
             List<Bucket> buckets = new ArrayList<>(rows.length);
             for (int i = 0; i < rows.length; i++)
-                buckets.add(new Bucket(conditions.get(i).text, rows[i]));
+                buckets.add(Bucket.ofText(conditions.get(i).text, rows[i]));
             buckets.sort((a, b) -> Long.compare(b.count, a.count));
             return buckets;
         }

@@ -344,6 +344,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return !(other instanceof AnalyzerMatchesRestriction);
+        }
+
+        @Override
         protected void addToRowFilter(RowFilter.Builder filter, List<ByteBuffer> values)
         {
             // an IN without values matches no row, as the plain IN does
@@ -389,6 +395,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public void addFunctionsTo(List<Function> functions)
         {
             slice.addFunctionsTo(functions);
+            for (MarkerOrTerms values : skippedValues)
+                values.addFunctionsTo(functions);
         }
 
         @Override
@@ -1752,6 +1760,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public boolean isAnalyzerMatches()
         {
             return true;
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            // an IN is a disjunction of matches, so it stays a restriction of its own
+            return !(other instanceof AnalyzerMatchesINRestriction);
         }
 
         List<Term> getValues()

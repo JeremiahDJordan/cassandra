@@ -146,9 +146,9 @@ public final class FieldFacet extends ColumnFacet
             int size = Math.min(entries.size(), top);
             List<Bucket> buckets = new ArrayList<>(size + 1);
             for (Map.Entry<ByteBuffer, Rows> entry : entries.subList(0, size))
-                buckets.add(new Bucket(Bucket.text(valueType, entry.getKey()), entry.getValue().count));
+                buckets.add(Bucket.ofValue(valueType, entry.getKey(), entry.getValue().count));
             if (nullRows > 0)
-                buckets.add(new Bucket(null, nullRows));
+                buckets.add(Bucket.ofNull(nullRows));
             return buckets;
         }
     }

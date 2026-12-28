@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
@@ -217,9 +219,25 @@ public class Ordering
             return new Ordering(expression.bind(table, boundNames, direction), direction);
         }
 
+        /**
+         * Returns the relation that selects the rows that this ordering does, or {@code null} if it selects none by
+         * itself. A query ordered by BM25 only returns the rows with all the terms that it searches.
+         */
+        @Nullable
+        public Relation selectingRelation()
+        {
+            return expression.selectingRelation();
+        }
+
         public interface Expression
         {
             Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction);
+
+            @Nullable
+            default Relation selectingRelation()
+            {
+                return null;
+            }
         }
 
         public static class SingleColumn implements Expression
@@ -277,6 +295,12 @@ public class Ordering
                 Term value = queryValue.prepare(table.keyspace, column);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Bm25(column, value, direction);
+            }
+
+            @Override
+            public Relation selectingRelation()
+            {
+                return new SingleColumnRelation(columnId, Operator.ANALYZER_MATCHES, queryValue);
             }
         }
     }

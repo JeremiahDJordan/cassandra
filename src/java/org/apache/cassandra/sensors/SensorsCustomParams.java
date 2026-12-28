@@ -164,6 +164,24 @@ public final class SensorsCustomParams
         response.setCustomPayload(customPayload);
     }
 
+    /**
+     * Adds the sensors in the custom payload of a response to those of another one, for a request that has the reads of both.
+     */
+    public static void addSensorsOfResponse(org.apache.cassandra.transport.Message.Response response, org.apache.cassandra.transport.Message.Response other)
+    {
+        if (other.getCustomPayload() == null)
+            return;
+
+        Map<String, ByteBuffer> customPayload = response.getCustomPayload() == null ? new HashMap<>() : new HashMap<>(response.getCustomPayload());
+        for (Map.Entry<String, ByteBuffer> sensor : other.getCustomPayload().entrySet())
+        {
+            ByteBuffer value = customPayload.get(sensor.getKey());
+            double sum = sensor.getValue().getDouble(0) + (value == null ? 0D : value.getDouble(0));
+            customPayload.put(sensor.getKey(), sensorValueAsByteBuffer(sum));
+        }
+        response.setCustomPayload(customPayload);
+    }
+
     private static <T> void addSensorToInternodeResponse(Message.Builder<T> response, Sensor requestSensor, Function<Sensor, Double> valueFunction)
     {
         Optional<String> requestParam = paramForRequestSensor(requestSensor);
