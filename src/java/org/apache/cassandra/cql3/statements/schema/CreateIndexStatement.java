@@ -278,7 +278,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
 
-        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
+        // SAI indexes on blob values (CASSANDRA-20012) and the compression option require cluster support
         if (guardRails == IndexGuardrails.SAI)
             StorageAttachedIndex.validateSupportedByAllNodes(table, index);
 
