@@ -1,4 +1,5 @@
 5.0.10
+ * Leave rows of ranges that a node doesn't replicate out of ANN queries (CASSANDRA-XXXXX)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)
