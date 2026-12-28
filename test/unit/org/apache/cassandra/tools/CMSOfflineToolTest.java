@@ -82,6 +82,7 @@ import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
 import org.apache.cassandra.tcm.transformations.Register;
+import org.apache.cassandra.tcm.transformations.cms.PrepareCMSReconfiguration;
 import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getStoragePort;
@@ -720,6 +721,7 @@ public class CMSOfflineToolTest extends OfflineToolUtils
         InetAddressAndPort nodeAddress = metadata.directory.getNodeAddresses(nodeId).broadcastAddress;
         assertThat(outMetadata.isCMSMember(nodeAddress)).isTrue();
         assertThat(outMetadata.fullCMSMembers().size()).isEqualTo(1);
+        assertThat(ReplicationParams.meta(outMetadata)).isEqualTo(ReplicationParams.simpleMeta(1, DC));
 
         assertCorrectEnvPostTest();
     }
@@ -736,9 +738,29 @@ public class CMSOfflineToolTest extends OfflineToolUtils
         assertResetCMS("127.0.0.1");
     }
 
-    private void assertResetCMS(String ipAddress) throws IOException
+    @Test
+    public void testResetCMSDuringReconfiguration() throws IOException
     {
         ClusterMetadata metadata = getThreeNodeClusterMetadata();
+        metadata = new PrepareCMSReconfiguration.Complex(ReplicationParams.simpleMeta(1, DC), Set.of()).execute(metadata).success().metadata;
+        assertThat(metadata.inProgressSequences.isEmpty()).isFalse();
+
+        ClusterMetadata outMetadata = assertResetCMS(metadata, "127.0.0.3");
+        assertThat(outMetadata.inProgressSequences.isEmpty()).isTrue();
+        assertThat(outMetadata.lockedRanges.locked).isEmpty();
+
+        // the CMS can be extended again
+        PrepareCMSReconfiguration reconfiguration = new PrepareCMSReconfiguration.Complex(ReplicationParams.simpleMeta(3, DC), Set.of());
+        assertThat(reconfiguration.execute(outMetadata).isSuccess()).isTrue();
+    }
+
+    private void assertResetCMS(String ipAddress) throws IOException
+    {
+        assertResetCMS(getThreeNodeClusterMetadata(), ipAddress);
+    }
+
+    private ClusterMetadata assertResetCMS(ClusterMetadata metadata, String ipAddress) throws IOException
+    {
         String metadataFile = dumpMetadata(metadata);
         String outputFile = temporaryFolder.getRoot() + "/metadata-out" + new Random().nextLong() + ".dump";
 
@@ -762,8 +784,10 @@ public class CMSOfflineToolTest extends OfflineToolUtils
         InetAddressAndPort candidate = InetAddressAndPort.getByNameUnchecked(ipAddress);
         assertThat(outMetadata.isCMSMember(candidate)).isTrue();
         assertThat(outMetadata.fullCMSMembers().size()).isEqualTo(1);
+        assertThat(ReplicationParams.meta(outMetadata)).isEqualTo(ReplicationParams.simpleMeta(1, DC));
 
         assertCorrectEnvPostTest();
+        return outMetadata;
     }
 
     @Test
