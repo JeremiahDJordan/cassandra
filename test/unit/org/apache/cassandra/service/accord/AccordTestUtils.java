@@ -34,9 +34,11 @@ import java.util.stream.IntStream;
 import com.google.common.collect.Sets;
 
 import org.junit.Assert;
+import org.mockito.Mockito;
 
 import accord.api.AsyncExecutor;
 import accord.api.Data;
+import accord.api.DataStore;
 import accord.api.ExclusiveAsyncExecutor;
 import accord.api.Journal;
 import accord.api.ProgressLog;
@@ -344,12 +346,13 @@ public class AccordTestUtils
         {
             private ToLongFunction<TimeUnit> elapsed = TimeService.elapsedWrapperFromNonMonotonicSource(TimeUnit.MICROSECONDS, this::now);
             private long stamp = 0;
+            private final DurabilityService durability = Mockito.mock(DurabilityService.class);
 
             @Override public AsyncExecutor someExecutor() { return null; }
             @Override public ExclusiveAsyncExecutor someExclusiveExecutor() { return null; }
             @Override public Timeouts timeouts() { return null; }
             @Override public DurableBefore durableBefore() { return DurableBefore.EMPTY; }
-            @Override public DurabilityService durability() { return null; }
+            @Override public DurabilityService durability() { return durability; }
             @Override public Id id() { return node;}
             @Override public long epoch() {return 1; }
             @Override public long now() {return now.getAsLong(); }
@@ -379,7 +382,7 @@ public class AccordTestUtils
         journal.start(null);
 
         Ranges ranges = topology.rangesForNode(node);
-        return new AccordCommandStore(0, time, agent, null,
+        return new AccordCommandStore(0, time, agent, Mockito.mock(DataStore.class),
                                                            progressLogFactory,
                                                            cs -> new DefaultLocalListeners(cs, new NoOpRemoteListeners(), new NoOpNotifySink()),
                                       new RangesForEpoch(1, ranges), journal, executor);

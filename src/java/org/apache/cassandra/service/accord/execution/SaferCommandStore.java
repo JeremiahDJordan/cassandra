@@ -61,6 +61,7 @@ import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Loc
 public final class SaferCommandStore extends AbstractSafeCommandStore<SaferCommand, SaferCommandsForKey, ExclusiveCaches>
 {
     final SafeTask<?> task;
+    boolean isSaving;
 
     SaferCommandStore(SafeTask<?> task, ExecutionContext context)
     {
@@ -115,6 +116,15 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
             caches.commands().release(safeCommand, task);
             throw illegalState("Attempted to take a duplicate reference to %s", safeCommand.txnId());
         }
+    }
+
+    @Override
+    protected void onFailureAfterSave(Throwable t)
+    {
+        super.onFailureAfterSave(t);
+        // the journal has our changes, but not everything that follows from them has happened
+        if (isSaving)
+            commandStore().exclusiveExecutor().onFailedConsequence();
     }
 
     @Override
@@ -179,7 +189,7 @@ public final class SaferCommandStore extends AbstractSafeCommandStore<SaferComma
     public void reportDurable(RedundantBefore addRedundantBefore, int flags)
     {
         upsertRedundantBefore(addRedundantBefore);
-        ReportDurable.reportMaybeTerminate(commandStore(), flags);
+        ReportDurable.reportMaybeTerminate(commandStore(), redundantBefore(), flags);
     }
 
     @Override

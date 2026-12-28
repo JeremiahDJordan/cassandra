@@ -111,9 +111,9 @@ public class AccordDurableOnFlush implements BiConsumer<Long, TableMetadata>
             return redundantBefore.toString();
         }
 
-        public static void reportMaybeTerminate(AccordCommandStore commandStore, int flags)
+        public static void reportMaybeTerminate(AccordCommandStore commandStore, RedundantBefore redundantBefore, int flags)
         {
-            commandStore.maybeTerminated(ReportDurable.isCommandStoreFlush(flags), ReportDurable.isDataStoreFlush(flags));
+            commandStore.maybeTerminated(redundantBefore, ReportDurable.isCommandStoreFlush(flags), ReportDurable.isDataStoreFlush(flags));
         }
     }
 

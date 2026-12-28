@@ -551,17 +551,25 @@ public class AccordCommandStore extends CommandStore
     {
         super.markShardDurable(safeStore, globalSyncId, durableRanges, durability);
         if (durability == Universal)
-            rangeIndex.prune(globalSyncId, durableRanges, safeStore.redundantBefore());
+            pruneRangeIndex(globalSyncId, durableRanges);
     }
 
     @Override
     protected void markExclusiveSyncPointLocallyApplied(SafeCommandStore safeStore, TxnId txnId, TxnId txnIdWithFlags, RangeRoute route, Ranges ranges, SaveStatus prevStatus)
     {
         super.markExclusiveSyncPointLocallyApplied(safeStore, txnId, txnIdWithFlags, route, ranges, prevStatus);
-        rangeIndex.prune(txnIdWithFlags, ranges, safeStore.redundantBefore());
+        pruneRangeIndex(txnIdWithFlags, ranges);
     }
 
-    void maybeTerminated(boolean setCommandStoreDurable, boolean setDataStoreDurable)
+    /**
+     * In a task that follows the current one, as it is cancelled if that one fails and then needs what we would prune
+     */
+    private void pruneRangeIndex(TxnId syncId, Ranges ranges)
+    {
+        executeContinuation((Empty)() -> "Prune Range Index", safeStore -> { rangeIndex.prune(syncId, ranges, safeStore.redundantBefore()); }, agent);
+    }
+
+    void maybeTerminated(RedundantBefore redundantBefore, boolean setCommandStoreDurable, boolean setDataStoreDurable)
     {
         if (terminated != null)
         {
@@ -570,12 +578,12 @@ public class AccordCommandStore extends CommandStore
             if (terminated.isReadyToTerminate())
             {
                 Invariants.require(exclusiveExecutor.stopped());
-                boolean syncPointsDurable = unsafeGetRedundantBefore().foldl((b, v, p2, p3) -> {
+                boolean syncPointsDurable = redundantBefore.foldl((b, v, p2, p3) -> {
                     return v && (b == null || b.maxBound(LOCALLY_APPLIED).compareTo(b.maxBoundBoth(LOCALLY_DURABLE_TO_DATA_STORE, LOCALLY_DURABLE_TO_COMMAND_STORE)) <= 0);
                 }, true, null, null, ignore -> false);
 
                 if (!syncPointsDurable)
-                    logger.error("{} has flushed command and data stores, but sync points recorded in RedundantBefore are not durable: {}", this, DurablyAppliedTo.summarise(unsafeGetRedundantBefore()));
+                    logger.error("{} has flushed command and data stores, but sync points recorded in RedundantBefore are not durable: {}", this, DurablyAppliedTo.summarise(redundantBefore));
 
                 exclusiveExecutor.fullStop();
                 terminated.signalAll();
