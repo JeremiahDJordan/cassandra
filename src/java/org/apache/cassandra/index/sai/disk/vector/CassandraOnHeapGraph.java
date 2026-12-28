@@ -494,6 +494,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
         return bytesUsed;
     }
 
+    public boolean containsUnitVectors()
+    {
+        return allVectorsAreUnitLength;
+    }
+
     private long insertIntoGraph(int ordinal, VectorFloat<?> vector)
     {
         long bytesUsed = builder.addGraphNode(ordinal, vector);
@@ -593,7 +598,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         {
             var ssf = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectorValues);
             long start = nanoTime();
-            var result = searcher.search(ssf, limit, rerankK, threshold, Float.NEGATIVE_INFINITY, graphBits);
+            var result = searcher.search(ssf, limit, rerankK, threshold, Float.NEGATIVE_INFINITY, context.limitAnnSearch(graphBits));
             long elapsed = nanoTime() - start;
             Tracing.trace("ANN search for {}/{} (usePruning: {}) visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);

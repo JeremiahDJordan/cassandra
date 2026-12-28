@@ -184,6 +184,19 @@ public class SAIUtil
     }
 
     /**
+     * Waits until the given index, which can be of any class, becomes queryable on ALL cluster nodes.
+     *
+     * @param cluster the cluster
+     * @param keyspace the keyspace name
+     * @param index the index name
+     */
+    public static void waitForIndexQueryableOnAllNodes(Cluster cluster, String keyspace, String index)
+    {
+        for (int node = 1; node <= cluster.size(); node++)
+            waitForIndexQueryable(cluster, keyspace, index, node);
+    }
+
+    /**
      * Returns whether the index is queryable on the node, as its {@link SecondaryIndexManager} sees it.
      */
     public static boolean isIndexQueryable(IInvokableInstance node, String keyspace, String table, String index)

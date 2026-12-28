@@ -29,7 +29,8 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 public class ClientRangeRequestMetrics extends ClientRequestMetrics
 {
     /**
-     * Metric for tracking the number of round trips made for a range request.
+     * Metric for tracking the number of round trips made for a range request in the order of the tokens. The pages of a
+     * sorted query on a JSON index aren't in it.
      */
     public final Histogram roundTrips;
 

@@ -1199,7 +1199,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Returns {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS}, or if it isn't set, the cap derived
      * from the maximum heap size and {@code concurrent_reads}.
      */
-    private static int maxFilterThenSortKeys()
+    public static int maxFilterThenSortKeys()
     {
         return CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt(maxFilterThenSortKeys(Runtime.getRuntime().maxMemory(),
                                                                                                       DatabaseDescriptor.getConcurrentReaders()));
@@ -1390,7 +1390,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return true;
     }
 
-    private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
+    /**
+     * Sorts the given keys, which are sorted and no more than {@link #maxFilterThenSortKeys()}, with the configured {@link Orderer}.
+     */
+    public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
@@ -1679,7 +1682,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * @param command a read command
      * @return the data ranges covered by {@code command}
      */
-    private static List<DataRange> dataRanges(ReadCommand command)
+    public static List<DataRange> dataRanges(ReadCommand command)
     {
         if (command instanceof SinglePartitionReadCommand)
         {
