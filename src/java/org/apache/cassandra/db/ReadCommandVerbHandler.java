@@ -59,6 +59,9 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         ReadCommand command = message.payload;
         validateTransientStatus(message);
 
+        if (command.isTopK() && command instanceof PartitionRangeReadCommand)
+            ((PartitionRangeReadCommand) command).setReplicatedRanges(message.header.customParams());
+
         // Initialize the sensor and set ExecutorLocals
         RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
         Context context = Context.from(command);

@@ -18,11 +18,19 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -52,7 +60,17 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 {
     protected static final SelectionDeserializer selectionDeserializer = new Deserializer();
 
+    /**
+     * The key of the custom message parameter with the ranges for {@link #replicatedRanges()}. Nodes that don't know it
+     * ignore it.
+     */
+    private static final String REPLICATED_RANGES_PARAM = "sai.topk.token_ranges";
+
     private final DataRange dataRange;
+
+    /** Not serialized with the command, see {@link #createMessage(ReplicatedRanges)}. */
+    @Nullable
+    private ReplicatedRanges replicatedRanges;
 
     private PartitionRangeReadCommand(boolean isDigest,
                                      int digestVersion,
@@ -391,6 +409,41 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     public Verb verb()
     {
         return Verb.RANGE_REQ;
+    }
+
+    /**
+     * Creates a message for this command to a node that replicates only the given ranges of those it selects.
+     */
+    public Message<ReadCommand> createMessage(ReplicatedRanges ranges)
+    {
+        return withCustomParam(createMessage(false), Collections.singletonMap(REPLICATED_RANGES_PARAM, ranges.serialize(metadata().partitioner)));
+    }
+
+    /**
+     * @throws InvalidRequestException if a message to a node that replicates only the given ranges would be too large
+     */
+    public void validateReplicatedRanges(InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        int size = ranges.serializedSize(metadata().partitioner);
+        if (size > OutboundConnections.MAX_CUSTOM_PARAM_SIZE)
+            throw new InvalidRequestException(String.format("Node %s replicates too many separate token ranges for a query that is ordered by an index. " +
+                                                            "They take %d bytes, and at most %d can be sent", node, size, OutboundConnections.MAX_CUSTOM_PARAM_SIZE));
+    }
+
+    /**
+     * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
+     * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
+     */
+    @Nullable
+    public ReplicatedRanges replicatedRanges()
+    {
+        return replicatedRanges;
+    }
+
+    void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    {
+        byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
+        replicatedRanges = ranges == null ? null : ReplicatedRanges.deserialize(ranges, metadata().partitioner);
     }
 
     @Override
