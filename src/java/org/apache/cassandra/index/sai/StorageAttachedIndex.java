@@ -43,6 +43,7 @@ import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -377,8 +378,7 @@ public class StorageAttachedIndex implements Index
     public static final Object SAME_NAME_FILES_LOCK = new Object();
 
     /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
-    @VisibleForTesting
-    static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
+    public static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
 
     /**
      * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
@@ -1084,28 +1084,11 @@ public class StorageAttachedIndex implements Index
      */
     private boolean tryMarkQueryableWithoutInitialBuild()
     {
-        for (Memtable memtable : baseCfs.getTracker().getView().getAllMemtables())
-        {
-            if (!memtable.isClean())
-                return false;
-        }
-
         StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
         // Leave version incompatibilities to the initial build, which fails the index with a clear error.
-        if (vectorVersionIncompatibility(indexGroup) != null)
-            return false;
-
-        // If SSTables are being added without this index's components (streamed or imported), leave it to the initial
-        // build, which selects them once added
-        Boolean loaded =
-            baseCfs.indexManager.trySelectSSTablesForInitialBuild(() -> isIndexLoadedForAllSSTables(indexGroup));
-        if (!Boolean.TRUE.equals(loaded))
-            return false;
-
-        // CNDB may want the index to stay non-queryable after the initial build.
-        if (!IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
+        if (!isCompleteAtStart(baseCfs, () -> vectorVersionIncompatibility(indexGroup) == null && isIndexLoadedForAllSSTables(indexGroup)))
             return false;
 
         // From now on, all memtables will have an attached memtable index, so it is safe to flush indexes directly
@@ -1114,6 +1097,28 @@ public class StorageAttachedIndex implements Index
         baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
         logger.debug(indexContext.logMessage("Skipping initial build, as the index is already built for all SSTables..."));
         return true;
+    }
+
+    /**
+     * @param loadAll loads the index of every live SSTable, and returns whether every one of them has a valid index
+     * @return whether an index attached to the SSTables of the table needs no initial build, see
+     * {@link #tryMarkQueryableWithoutInitialBuild}
+     */
+    public static boolean isCompleteAtStart(ColumnFamilyStore cfs, Supplier<Boolean> loadAll)
+    {
+        for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
+        {
+            if (!memtable.isClean())
+                return false;
+        }
+
+        // If SSTables are being added without the index's components (streamed or imported), leave it to the initial
+        // build, which selects them once added
+        if (!Boolean.TRUE.equals(cfs.indexManager.trySelectSSTablesForInitialBuild(loadAll)))
+            return false;
+
+        // CNDB may want the index to stay non-queryable after the initial build.
+        return IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(cfs);
     }
 
     /**
@@ -1312,22 +1317,8 @@ public class StorageAttachedIndex implements Index
         if (vectorVersionError != null)
             throw new FeatureNeedsIndexRebuildException(vectorVersionError);
 
-        // Stop in-progress compaction tasks, and wait for them to stop, to prevent compacted sstables not being indexed:
-        // their writers were created without this index, and their results could be added after the sstables to build
-        // are selected below.
         logger.debug(indexContext.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
-        CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
-                                                          COMPACTIONS_STOPPED_BY_INITIAL_BUILD,
-                                                          Predicates.alwaysTrue(),
-                                                          true,
-                                                          TableOperation.StopTrigger.INDEX_BUILD);
-
-        // Force another flush to make sure on disk index is generated for memtable data before marking it queryable.
-        // In case of offline scrub, there is no live memtables.
-        if (!baseCfs.getTracker().getView().liveMemtables.isEmpty())
-        {
-            baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
-        }
+        stopCompactionsAndFlush(baseCfs);
 
         // From now on, all memtable will have attached memtable index. It is now safe to flush indexes directly from flushing Memtables.
         canFlushFromMemtableIndex = true;
@@ -1379,6 +1370,20 @@ public class StorageAttachedIndex implements Index
                              existingVersion,
                              Version.JVECTOR_EARLIEST,
                              CassandraRelevantProperties.SAI_CURRENT_VERSION.name());
+    }
+
+    /**
+     * Stops compactions whose writers were created without a new index and flushes live memtables before an initial build.
+     */
+    public static void stopCompactionsAndFlush(ColumnFamilyStore cfs)
+    {
+        CompactionManager.instance.interruptCompactionFor(Collections.singleton(cfs.metadata()),
+                                                          COMPACTIONS_STOPPED_BY_INITIAL_BUILD,
+                                                          Predicates.alwaysTrue(),
+                                                          true,
+                                                          TableOperation.StopTrigger.INDEX_BUILD);
+        if (!cfs.getTracker().getView().liveMemtables.isEmpty())
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
     }
 
     /**

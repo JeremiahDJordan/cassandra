@@ -202,6 +202,7 @@ ObjectName: org.apache.cassandra.metrics:type=ClientRequest,scope=RangeSlice,nam
 ----
 
 The `RoundTripsPerReadHistogram` metric tracks the number of round-trip requests sent for range query commands from the coordinator.
+The pages of a sorted query on a JSON index aren't in it, as they aren't read in the order of the tokens.
 Fewer requests typically mean the server is operating more efficiently than ones requiring more requests to satisfy the same range queries.
 
 Latency metric tracks the min, max, mean as well as a set of percentiles for range read requests latency.

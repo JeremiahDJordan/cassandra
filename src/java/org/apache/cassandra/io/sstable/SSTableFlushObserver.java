@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.sstable;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 
@@ -43,6 +44,11 @@ public interface SSTableFlushObserver
      *                           position as expected by {@link IKeyFetcher#apply(long)} when created for SASI.
      */
     void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI);
+
+    /**
+     * Called after {@link #startPartition(DecoratedKey, long, long)} if the partition has a deletion.
+     */
+    default void partitionLevelDeletion(DeletionTime deletionTime) {}
 
     /**
      * Called when a static row is being written to the sstable. If static columns are present in the table, it is called

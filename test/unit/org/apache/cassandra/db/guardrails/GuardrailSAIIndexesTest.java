@@ -30,6 +30,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.GuardrailsOptions;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.json.JsonIndex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -141,6 +143,31 @@ public class GuardrailSAIIndexesTest extends GuardrailTester
 
         assertIndexCreationFails("custom_index_name2", "v2");
         assertIndexesOnCurrentTable(1);
+    }
+
+    @Test
+    public void testJsonIndexesAreCountedWithTheOthers() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            String json = "CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'';
+            createTable("CREATE TABLE %s (k int primary key, v1 int, doc text)");
+            createIndex(getCreateIndexStatement("v1"));
+            assertFails(json, "Tables cannot have more than 1 StorageAttachedIndex secondary indexes");
+
+            createTable("CREATE TABLE %s (k int primary key, v1 int, doc text)");
+            createIndex(json);
+            assertFails(getCreateIndexStatement("v1"), "Tables cannot have more than 1 StorageAttachedIndex secondary indexes");
+
+            createTable("CREATE TABLE %s (k int primary key, v1 int, doc text)");
+            assertFails(json, "Cannot have more than 2 StorageAttachedIndex secondary indexes across all keyspaces");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

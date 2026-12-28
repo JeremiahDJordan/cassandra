@@ -260,6 +260,13 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     /// Get a cell for the specified path directly.
     Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column);
 
+    /// The write time of the cell, or Long.MIN_VALUE if absent.
+    default long getCellTimestamp(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
+        Cell<?> cell = getCellForKey(partitionKey, clustering, column);
+        return cell == null ? Long.MIN_VALUE : cell.timestamp();
+    }
+
     interface MemtableUnfilteredPartitionIterator extends UnfilteredPartitionIterator
     {
         /**

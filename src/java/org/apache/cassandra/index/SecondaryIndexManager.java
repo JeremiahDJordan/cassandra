@@ -683,12 +683,17 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public boolean validateSSTableAttachedIndexes(Collection<SSTableReader> sstables, boolean throwOnIncomplete, boolean validateChecksum)
     {
+        return validateSSTableAttachedIndexes(sstables, group -> throwOnIncomplete, validateChecksum);
+    }
+
+    private boolean validateSSTableAttachedIndexes(Collection<SSTableReader> sstables, Predicate<Index.Group> throwOnIncomplete, boolean validateChecksum)
+    {
         boolean complete = true;
 
         for (Index.Group group : indexGroups.values())
         {
             if (group.getIndexes().stream().anyMatch(Index::isSSTableAttached))
-                complete &= group.validateSSTableAttachedIndexes(sstables, throwOnIncomplete, validateChecksum);
+                complete &= group.validateSSTableAttachedIndexes(sstables, throwOnIncomplete.test(group), validateChecksum);
         }
 
         return complete;
@@ -726,7 +731,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * @param sstables SSTables that aren't live yet, and are about to be added to the table
      * @param complete SSTable-attached indexes known to be complete on the SSTables, e.g. because their writers wrote
      *                 them, which are not validated
-     * @param throwOnIncomplete whether to throw rather than build an index that is incomplete on the SSTables
+     * @param throwOnIncomplete whether to throw rather than build an index that is incomplete on the SSTables, unless its
+     *                          group {@link Index.Group#buildsMissingIndexesOfEntireSSTables}
      * @param validateChecksum whether to validate the checksums of the index components
      *
      * @return the lock to release once the SSTables are added
@@ -759,7 +765,10 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 return lock;
 
             Set<Index> indexes = listSSTableAttachedIndexes();
-            if (validateSSTableAttachedIndexes(sstables, throwOnIncomplete || builds == MAX_SSTABLE_ATTACHED_INDEX_BUILDS, validateChecksum))
+            boolean isLast = builds == MAX_SSTABLE_ATTACHED_INDEX_BUILDS;
+            if (validateSSTableAttachedIndexes(sstables,
+                                               group -> isLast || (throwOnIncomplete && !group.buildsMissingIndexesOfEntireSSTables()),
+                                               validateChecksum))
             {
                 complete = indexes;
             }

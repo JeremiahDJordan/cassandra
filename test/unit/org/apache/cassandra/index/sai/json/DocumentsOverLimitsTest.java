@@ -1,0 +1,374 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.Set;
+
+import org.junit.Test;
+
+import com.datastax.driver.core.exceptions.ReadFailureException;
+
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.index.json.JsonSAITester;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.JsonTableModel;
+import org.apache.cassandra.index.json.JsonTableModel.Query;
+import org.apache.cassandra.index.json.JsonTableModel.Row;
+import org.apache.cassandra.index.json.JsonTableModel.Write;
+import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.search.PageLimit;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.sai.disk.json.SegmentReader;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.MonotonicClock;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Queries find documents that are over the limits of the index, because they were there before it.
+ */
+public class DocumentsOverLimitsTest extends JsonSAITester
+{
+    private final JsonTableModel model = new JsonTableModel();
+    private String index;
+    private long timestamp = 1000;
+
+    private void createTableWithoutIndex()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        disableCompaction();
+    }
+
+    private void createJsonIndex()
+    {
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+    }
+
+    private void write(Write write)
+    {
+        execute(write.cql, write.values);
+        model.apply(write);
+    }
+
+    /**
+     * As a write does that was sent before the index was there.
+     */
+    private void writeUnchecked(String id, String doc)
+    {
+        new RowUpdateBuilder(currentTableMetadata(), ++timestamp, id).add("doc", doc).build().applyUnsafe();
+        model.apply(Write.updateDoc(id, doc, timestamp));
+    }
+
+    private void assertSameAsModel(String message)
+    {
+        for (Query query : DocumentsOverLimits.queries())
+        {
+            for (int pageSize : new int[]{ 2, 100 })
+            {
+                List<Row> rows = new ArrayList<>();
+                for (com.datastax.driver.core.Row row : executeNetWithPaging(query.cql(index), pageSize))
+                    rows.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
+                JsonTableModel.assertSameRows(message + ", " + (query.expression().length() > 1000 ? "long name" : query), model.select(query), rows);
+            }
+        }
+    }
+
+    @Test
+    public void testDocumentsFromBeforeTheIndex()
+    {
+        createTableWithoutIndex();
+        write(Write.updateDoc("other", "{\"kind\": \"y\", \"n\": 0, \"z\": 1}", ++timestamp));
+        DocumentsOverLimits.whole().forEach((id, doc) -> write(Write.updateDoc(id, doc, ++timestamp)));
+        flush();
+        DocumentsOverLimits.notWhole().forEach((id, doc) -> write(Write.updateDoc(id, doc, ++timestamp)));
+        createJsonIndex();
+        assertSameAsModel("on disk");
+
+        write(Write.updateDoc("one more", "{\"kind\": \"y\", \"n\": 6, \"z\": 94}", ++timestamp));
+        flush();
+        compact();
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
+        assertSameAsModel("after a merge");
+
+        write(Write.updateDoc("parsed", "{\"kind\": \"x\", \"n\": 7}", ++timestamp));
+        write(Write.deleteRow("path", ++timestamp));
+        assertSameAsModel("replaced in the memtable");
+        flush();
+        assertSameAsModel("replaced on disk");
+    }
+
+    @Test
+    public void testDocumentsInTheMemtable()
+    {
+        createTableWithoutIndex();
+        createJsonIndex();
+        write(Write.updateDoc("other", "{\"kind\": \"y\", \"n\": 0, \"z\": 1}", ++timestamp));
+        for (Map<String, String> documents : List.of(DocumentsOverLimits.whole(), DocumentsOverLimits.notWhole()))
+        {
+            documents.forEach((id, doc) -> {
+                assertThatThrownBy(() -> execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, doc)).isInstanceOf(InvalidRequestException.class);
+                writeUnchecked(id, doc);
+            });
+        }
+        assertSameAsModel("in memory");
+        flush();
+        assertSameAsModel("flushed");
+        // the memtable has the newer document
+        writeUnchecked("parsed", DocumentsOverLimits.notWhole().get("path"));
+        assertSameAsModel("replaced by another one");
+    }
+
+    /**
+     * The entries are those of the moment before the write, which has the document that the row has when it is read.
+     */
+    @Test
+    public void testReplacedWhileAPageIsRead() throws Exception
+    {
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            createTableWithoutIndex();
+            createJsonIndex();
+            for (int i = 0; i < 5; i++)
+                writeUnchecked("k" + i, overLimit("\"price\": " + i));
+            if (isFlushed)
+                flush();
+            for (boolean isWhole : new boolean[]{ false, true })
+            {
+                try (SortedEntries entries = sortedEntries("{\"sort\": {\"price\": 1}}"))
+                {
+                    writeUnchecked("k3", isWhole ? "{\"price\": 3, \"n\": 1}" : overLimit("\"price\": 3, \"n\": 1"));
+                    List<String> ids = new ArrayList<>();
+                    for (SortedEntries.Entry entry = entries.next(); entry != null; entry = entries.next())
+                        ids.add(UTF8Type.instance.compose(entry.place.key.partitionKey.getKey()));
+                    assertThat(ids).as(isFlushed + " " + isWhole).containsExactly("k0", "k1", "k2", "k3", "k4");
+                }
+            }
+        }
+    }
+
+    /**
+     * The same for the entries by score.
+     */
+    @Test
+    public void testReplacedWhileARankedPageIsRead() throws Exception
+    {
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            createTableWithoutIndex();
+            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            for (int i = 0; i < 5; i++)
+                writeUnchecked("k" + i, overLimit("\"title\": \"red\""));
+            if (isFlushed)
+                flush();
+            JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+            JsonExpression expression = ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}"));
+            TextQuery query = expression.query().sort().search();
+            expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, new PageLimit(Long.MAX_VALUE, 0)), false));
+            for (boolean isWhole : new boolean[]{ false, true })
+            {
+                try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, new PageLimit(Long.MAX_VALUE, 0)))
+                {
+                    writeUnchecked("k3", isWhole ? "{\"title\": \"red\", \"n\": 1}" : overLimit("\"title\": \"red\", \"n\": 1"));
+                    List<String> ids = new ArrayList<>();
+                    for (SortedEntries.Entry entry = entries.next(); entry != null; entry = entries.next())
+                        ids.add(UTF8Type.instance.compose(entry.place.key.partitionKey.getKey()));
+                    assertThat(ids).as(isFlushed + " " + isWhole).containsExactlyInAnyOrder("k0", "k1", "k2", "k3", "k4");
+                }
+            }
+        }
+    }
+
+    /**
+     * The words of documents that aren't indexed whole are cut for each ranked search.
+     */
+    @Test
+    public void testStepsOfARankedSearch() throws Exception
+    {
+        createTableWithoutIndex();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 3; i++)
+            writeUnchecked("k" + i, overLimit("\"title\": \"" + "red ".repeat(1000) + '"'));
+        JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        JsonExpression expression = ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}"));
+        TextQuery query = expression.query().sort().search();
+        expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, new PageLimit(Long.MAX_VALUE, 0)), false));
+        AtomicLong steps = new AtomicLong();
+        try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, steps::addAndGet))
+        {
+            assertThat(entries.next()).isNotNull();
+        }
+        // the number of words is rounded down
+        assertThat(steps.get()).isGreaterThan(3 * (SearchSteps.ROW_READ + 900 * SearchSteps.WORD_READ));
+    }
+
+    /**
+     * Documents that aren't parsed, with too many bytes and with too many values, are found by their own words and not by those of the document before.
+     */
+    @Test
+    public void testWordsOfDocumentsThatAreNotParsed()
+    {
+        createTableWithoutIndex();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 20; i++)
+            writeUnchecked("red" + i, "{\"title\": \"red\"}");
+        writeUnchecked("green", "{\"title\": \"green\", \"long\": \"" + "a".repeat(4_200_000) + "\"}");
+        writeUnchecked("red20", "{\"title\": \"red\"}");
+        writeUnchecked("blue", "{\"title\": \"blue\", \"many\": [1" + ",1".repeat(100_001) + "]}");
+        assertFoundByOwnWords("in memory");
+        flush();
+        assertFoundByOwnWords("on disk");
+        writeUnchecked("red20", "{\"title\": \"red\"}");
+        flush();
+        compact();
+        assertFoundByOwnWords("compacted");
+        getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Set.of(index));
+        assertFoundByOwnWords("built again");
+    }
+
+    private void assertFoundByOwnWords(String message)
+    {
+        for (String word : new String[]{ "red", "green", "blue" })
+        {
+            for (String expression : new String[]{ "{\"sort\": {\"title\": \"" + word + "\"}}", "{\"filter\": {\"title\": {\"$match\": \"" + word + "\"}}}" })
+            {
+                List<String> ids = new ArrayList<>();
+                for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100"))
+                    ids.add(row.getString("id"));
+                assertThat(ids).as(message + ", " + expression).hasSize(word.equals("red") ? 21 : 1).allMatch(id -> id.startsWith(word));
+            }
+        }
+    }
+
+    /**
+     * Each batch of a page asks for the entries again.
+     */
+    @Test
+    public void testPlacesAreReadOnce() throws Throwable
+    {
+        Injections.Counter reads = Injections.newCounter("reads_of_entries")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(BatchedEntries.class).onMethod("read"))
+                                             .build();
+        Injections.inject(reads);
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            createTableWithoutIndex();
+            createJsonIndex();
+            for (int i = 0; i < 50; i++)
+                writeUnchecked("k" + i, overLimit("\"price\": " + i));
+            if (isFlushed)
+                flush();
+            for (int i = 0; i < 3; i++)
+            {
+                reads.reset();
+                try (SortedEntries entries = sortedEntries("{\"sort\": {\"price\": -1}}"))
+                {
+                    assertThat(entries.next().place.key.partitionKey.getKey()).isEqualTo(ByteBufferUtil.bytes("k49"));
+                }
+                assertThat(reads.get()).isEqualTo(i == 0 ? 50 : 0);
+            }
+            try (SortedEntries entries = sortedEntries("{\"sort\": {\"n\": -1}}", new PageLimit(MonotonicClock.Global.approxTime.now() - 1, 0)))
+            {
+                assertThatThrownBy(entries::next).isInstanceOf(AbortedOperationException.class);
+            }
+        }
+    }
+
+    /**
+     * The index has only the starts of long strings, so all rows with the same one are read for their order. The filter has to say before which rows can match.
+     */
+    @Test
+    public void testRowsWithTheSameStartOfAString() throws Throwable
+    {
+        Injections.Counter reads = Injections.newCounter("reads_of_strings")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(BatchedEntries.class).onMethod("read"))
+                                             .build();
+        Injections.inject(reads);
+        createTableWithoutIndex();
+        createJsonIndex();
+        for (int i = 0; i < 300; i++)
+            writeUnchecked("k" + i, "{\"price\": \"" + "p".repeat(200) + (1000 + i) + "\", \"kind\": " + i + '}');
+        ConditionChoice.readsWithoutIndex = Long.MAX_VALUE;
+        try
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                reads.reset();
+                try (SortedEntries entries = sortedEntries("{\"filter\": {\"kind\": {\"$in\": [3, 250]}}, \"sort\": {\"price\": -1}}"))
+                {
+                    assertThat(entries.next().place.key.partitionKey.getKey()).isEqualTo(ByteBufferUtil.bytes("k250"));
+                    assertThat(entries.next().place.key.partitionKey.getKey()).isEqualTo(ByteBufferUtil.bytes("k3"));
+                    assertThat(entries.next()).isNull();
+                }
+                assertThat(reads.get()).isEqualTo(2);
+                flush();
+            }
+        }
+        finally
+        {
+            ConditionChoice.readsWithoutIndex = -1;
+        }
+    }
+
+    private static String overLimit(String members)
+    {
+        return '{' + members + ", \"" + "p".repeat(1100) + "\": 1}";
+    }
+
+    private SortedEntries sortedEntries(String expression)
+    {
+        return sortedEntries(expression, new PageLimit(Long.MAX_VALUE, 0));
+    }
+
+    private SortedEntries sortedEntries(String expression, SearchLimit work)
+    {
+        JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        return ofTable.sortedEntries(ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(expression)),
+                                     List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, work);
+    }
+
+    @Test
+    public void testTooManyDocumentsNotIndexedWhole()
+    {
+        createTableWithoutIndex();
+        String doc = DocumentsOverLimits.notWhole().get("deepest");
+        for (int i = 0; i <= SegmentReader.MAX_NOT_WHOLE; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, doc);
+        createJsonIndex();
+        String query = "SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"kind\": \"y\"}}')";
+        assertThatThrownBy(() -> executeNet(query)).isInstanceOf(ReadFailureException.class);
+
+        execute("DELETE FROM %s WHERE id = 'k0'");
+        flush();
+        compact();
+        assertThat(executeNet(query).all()).isEmpty();
+    }
+}

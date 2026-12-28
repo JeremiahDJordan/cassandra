@@ -125,7 +125,7 @@ public class IndexDescriptor
      * descriptor uses them (e.g. to delete them through
      * {@link org.apache.cassandra.io.sstable.SSTableWatcher#onIndexDropped}).
      */
-    public IndexComponents.ForWrite perIndexComponentsOfBuild(IndexContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
+    public IndexComponents.ForWrite perIndexComponentsOfBuild(ComponentsContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
     {
         IndexComponentsImpl components = new IndexComponentsImpl(context, buildId);
         for (IndexComponentType type : types)
@@ -277,7 +277,7 @@ public class IndexDescriptor
             components.add(customComponentFor(buildId, component, null));
 
         for (StorageAttachedIndex index : indices)
-            addPerIndexComponentsForNewlyFlushedSSTable(components, buildId, index.getIndexContext());
+            addPerIndexComponents(components, buildId, index.getIndexContext());
         return components;
     }
 
@@ -287,19 +287,24 @@ public class IndexDescriptor
      * <p>
      * This is a subset of {@link #componentsForNewlyFlushedSSTable(Collection, Version, boolean)} and has the same caveats.
      */
-    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context, Version version)
+    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(ComponentsContext context, Version version)
     {
-        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(version), context);
+        return perIndexComponentsForBuild(context, ComponentsBuildId.forNewSSTable(version));
     }
 
-    private static Set<Component> addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
+    public static Set<Component> perIndexComponentsForBuild(ComponentsContext context, ComponentsBuildId buildId)
     {
-        for (IndexComponentType component : buildId.version().onDiskFormat().perIndexComponentTypes(context))
+        return addPerIndexComponents(new HashSet<>(), buildId, context);
+    }
+
+    private static Set<Component> addPerIndexComponents(Set<Component> addTo, ComponentsBuildId buildId, ComponentsContext context)
+    {
+        for (IndexComponentType component : context.perIndexComponentTypes(buildId.version()))
             addTo.add(customComponentFor(buildId, component, context));
         return addTo;
     }
 
-    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable IndexContext context)
+    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable ComponentsContext context)
     {
         return new Component(SSTableFormat.Components.Types.CUSTOM, buildId.formatAsComponent(componentType, context));
     }

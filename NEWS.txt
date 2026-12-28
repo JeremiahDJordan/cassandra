@@ -377,6 +377,26 @@ New features
       (skip-list) or the shard's write lock (trie), so that the writes of one partition or shard don't wait for each
       other's graph inserts. With either setting, a write that adds a row to a vector that a write of another
       partition is adding returns only once ANN searches find that vector.
+    - JSON indexes find the documents of a text column by the values at their paths. After CREATE CUSTOM INDEX
+      books_by_doc ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', the query SELECT id FROM books
+      WHERE expr(books_by_doc, '{"filter": {"year": {"$gte": 2020}}, "sort": {"year": -1}}') LIMIT 10 returns the
+      latest ten books since 2020. An expression has a filter, a sort or both. A sort is by the value at a path, by the
+      words of a text ("$search", for the paths in the index option text_paths) or by the similarity to a vector in
+      another column of the table ("$vector").
+    - The vector for the sort of a query on a JSON index can also be in the statement, where it can be a bound value:
+      SELECT id FROM books WHERE expr(books_by_doc, ?) ORDER BY embedding ANN OF ? LIMIT 10. The expression then has
+      only a filter, or is '{}' for all rows, and the result is that of a sort by "$vector". The column needs a
+      storage-attached index. The query needs a LIMIT of at most 1000 and returns all rows on one page, whatever the
+      page size is. WITH ann_options = {'rerank_k': n} sets the number of candidates whose vectors are compared, from
+      the LIMIT to 1000. The option use_pruning isn't supported.
+    - A page of a sorted query on a JSON index stops when its rows pass page_weight_fail_threshold, as in other queries,
+      and the next page goes on from there. A query without pages, with a LIMIT below the page size or by the similarity
+      to a vector returns fewer rows then.
+    - JSON indexes count together with storage-attached indexes for the thresholds sai_indexes_per_table and
+      sai_indexes_total. Words of text_paths that are longer than 1024 bytes aren't indexed, and a write with such a word
+      returns a warning. As with a storage-attached index, a write is refused if a tuple or user type in its clustering
+      has an empty value that sorts as null, and so is ALTER TYPE ... ADD for a type in the clustering. An import that
+      requires index components (nodetool import) checks those of JSON indexes, too.
 
 Upgrading
 ---------
@@ -539,6 +559,12 @@ Upgrading
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
       unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
       downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)
+    - The files of a JSON index are components of its SSTables, named as those of SAI's other indexes. Earlier releases
+      have no JSON indexes: a node of theirs doesn't start if the schema has one, and an SAI index with the same name
+      can take the files for its own and leave rows out. Before downgrading, drop the JSON indexes while every node is
+      up. Don't use their names for other indexes until the SSTables of that time have been compacted. A rebuild of a
+      JSON index keeps the files of the last build until searches use the new ones, so it needs the disk space of the
+      index twice.
     - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
       named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or
