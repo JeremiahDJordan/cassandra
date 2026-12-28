@@ -210,12 +210,24 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 {
                     assert !(keysIterator instanceof KeyRangeIterator);
                     var scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
-                    var retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
+                    ScoreOrderedResultRetriever retriever;
+                    TopKProcessor topKProcessor;
+                    try
+                    {
+                        retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
                                                                     executionController, queryContext,
                                                                     command.nowInSec(),
                                                                     command.limits().count(),
                                                                     ordering.context.getDefinition());
-                    result = new TopKProcessor(command).filter(retriever);
+                        topKProcessor = new TopKProcessor(command);
+                    }
+                    catch (Throwable t)
+                    {
+                        // the index may have been dropped since the keys were opened
+                        FileUtils.closeQuietly(scoredKeysIterator);
+                        throw t;
+                    }
+                    result = topKProcessor.filter(retriever);
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
             }
@@ -706,8 +718,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             int limit,
                                             ColumnMetadata orderedColumn)
         {
-            IndexContext context = controller.getOrderer().context;
-            this.view = controller.getQueryView(context).viewFragment;
+            this.view = controller.getOrderingQueryView().viewFragment;
             this.keyRanges = controller.dataRanges().stream().map(DataRange::keyRange).collect(Collectors.toList());
             this.coversFullRing = keyRanges.size() == 1 && RangeUtil.coversFullRing(keyRanges.get(0));
 
