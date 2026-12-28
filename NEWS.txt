@@ -271,6 +271,12 @@ Upgrading
       such as ALTER TABLE ... ADD, it rejects the change for any table that sets the option. Before downgrading,
       remove the option from those tables with ALTER TABLE ... WITH compaction = {...} listing the other options
       only. (CASSANDRA-21615)
+    - Compactions and builds of SAI vector indexes count the heap memory of the vectors. Before, they counted about as
+      much for a vector of any dimension, and with many dimensions used several times segment_write_buffer_size.
+      Index segments have fewer vectors for this, about 120,000 with 1,024 dimensions at the default of 1024MiB, and
+      fewer still if several SSTables are indexed at the same time. ANN queries search more segments, which takes more
+      CPU and memory. If the heap has room for larger segments, raise segment_write_buffer_size.
+      (CASSANDRA-XXXXX)
     - Commit logs written with direct I/O, compression or encryption can use up to the new commitlog_buffer_space
       (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that are not yet synced,
       instead of commitlog_max_compression_buffers_in_pool (3) segments, so writes no longer wait for a new segment

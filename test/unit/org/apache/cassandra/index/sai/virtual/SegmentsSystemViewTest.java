@@ -25,6 +25,7 @@ import java.util.Map;
 
 import com.google.common.collect.ImmutableList;
 
+import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -86,6 +87,44 @@ public class SegmentsSystemViewTest extends SAITester
         VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(SchemaConstants.VIRTUAL_VIEWS, ImmutableList.of(new SegmentsSystemView(SchemaConstants.VIRTUAL_VIEWS))));
 
         requireNetwork();
+    }
+
+    @After
+    public void resetLastValidSegmentRowId()
+    {
+        SegmentBuilder.updateLastValidSegmentRowId(-1);
+    }
+
+    @Test
+    public void testVectorSegmentsFitInMemoryLimit() throws Throwable
+    {
+        int dimension = 1024;
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, " + dimension + ">)");
+        disableCompaction();
+        for (int i = 0; i < 400; i++)
+        {
+            Float[] vector = new Float[dimension];
+            for (int j = 0; j < dimension; j++)
+                vector[j] = getRandom().nextFloat();
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", i, vector(vector));
+        }
+        flush();
+
+        int limit = 1 << 20;
+        setSegmentWriteBufferSpace(limit);
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+
+        // a segment builder keeps two copies of each vector, and passes the limit with its last one
+        long maxVectors = limit / (2 * dimension * Float.BYTES) + 1;
+        long vectors = 0;
+        for (UntypedResultSet.Row row : execute(SELECT, index))
+        {
+            long count = row.getLong(SegmentsSystemView.CELL_COUNT);
+            assertTrue(count + " vectors in a segment", count <= maxVectors);
+            vectors += count;
+        }
+        assertEquals(400, vectors);
+        dropIndex("DROP INDEX %s." + index);
     }
 
     @Test
