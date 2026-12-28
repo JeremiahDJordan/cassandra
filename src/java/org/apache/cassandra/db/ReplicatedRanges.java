@@ -60,11 +60,20 @@ public final class ReplicatedRanges
      */
     public void add(AbstractBounds<PartitionPosition> range)
     {
-        Token start = tokenOrMinimum(range.left);
-        Token end = tokenOrMinimum(range.right);
+        add(tokenOrMinimum(range.left), tokenOrMinimum(range.right));
+    }
+
+    /**
+     * Adds a range that is after the others.
+     *
+     * @param start exclusive, or the minimum token
+     * @param end inclusive, or the minimum token for the end of the ring
+     */
+    public void add(Token start, Token end)
+    {
         int last = bounds.size() - 1;
         boolean isAfterOthers = last < 0 || !bounds.get(last).isMinimum() && bounds.get(last).compareTo(start) <= 0;
-        checkArgument(isAfterOthers && (end.isMinimum() || start.compareTo(end) < 0), "Range %s isn't in the order of the ring after %s", range, this);
+        checkArgument(isAfterOthers && (end.isMinimum() || start.compareTo(end) < 0), "Range (%s, %s] isn't in the order of the ring after %s", start, end, this);
         if (last >= 0 && bounds.get(last).equals(start))
             bounds.remove(last);
         else
@@ -75,6 +84,11 @@ public final class ReplicatedRanges
     private static Token tokenOrMinimum(PartitionPosition position)
     {
         return position.kind() == PartitionPosition.Kind.MAX_BOUND ? position.getToken() : position.getPartitioner().getMinimumToken();
+    }
+
+    public boolean isWholeRing()
+    {
+        return bounds.size() == 2 && bounds.get(0).isMinimum() && bounds.get(1).isMinimum();
     }
 
     public boolean contains(Token token)
