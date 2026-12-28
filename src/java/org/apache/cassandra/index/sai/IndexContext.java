@@ -1348,6 +1348,8 @@ public class IndexContext
 
     public boolean supports(Operator op)
     {
+        if (op.isNegatedPattern())
+            return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
         if (op.isNormalized())

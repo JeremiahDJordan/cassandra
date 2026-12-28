@@ -450,7 +450,9 @@ public abstract class RestrictionSet implements Restrictions
         {
             return restriction instanceof SingleColumnRestriction.NullRestriction
                    || (restriction instanceof SingleColumnRestriction.AnalyzerMatchesRestriction
-                       && ((SingleColumnRestriction.AnalyzerMatchesRestriction) restriction).isNegated());
+                       && ((SingleColumnRestriction.AnalyzerMatchesRestriction) restriction).isNegated())
+                   || (restriction instanceof SingleColumnRestriction.LikeRestriction
+                       && ((SingleColumnRestriction.LikeRestriction) restriction).isNegated());
         }
 
         private void addRestrictionForColumns(List<ColumnMetadata> columnDefs,

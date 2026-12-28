@@ -121,9 +121,7 @@ public class Operation
             // The row filter has normalized these terms with the indexing analyzer. The query analyzer may split them.
             if (e.operator() == Operator.TOKEN_LIKE)
             {
-                ByteBuffer pattern = e.analyzer().queriedTokens().get(0);
-                Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.toIndexedPattern(pattern);
-                perColumn.add(new Expression(indexContext).add(specific.left, specific.right));
+                perColumn.add(patternExpression(indexContext, e));
                 continue;
             }
             if (e.operator().isNormalized())
@@ -139,11 +137,10 @@ public class Operation
                 continue;
             }
 
-            if (e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX)
+            if (e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX || e.operator().isNegatedPattern())
             {
-                // The row filter has already normalized the fuzzy term. Never tokenize the pattern or its edit limit.
-                ByteBuffer pattern = e.analyzer() == null ? e.getIndexValue() : e.analyzer().queriedTokens().get(0);
-                perColumn.add(new Expression(indexContext).add(e.operator(), pattern));
+                Expression pattern = patternExpression(indexContext, e);
+                perColumn.add(e.operator().isNegatedPattern() ? Expression.notMatching(pattern) : pattern);
                 columnIsMultiExpression.put(e.column(), Boolean.TRUE);
                 continue;
             }
@@ -324,6 +321,21 @@ public class Operation
         }
 
         return analyzed;
+    }
+
+    /**
+     * Returns the expression of the pattern of the given restriction, without the negation if it has one.
+     */
+    private static Expression patternExpression(IndexContext indexContext, RowFilter.Expression e)
+    {
+        // The row filter has already normalized the pattern. Never tokenize it, nor the edit limit of a fuzzy term.
+        ByteBuffer pattern = e.analyzer() == null ? e.getIndexValue() : e.analyzer().queriedTokens().get(0);
+        Operator operator = e.operator().withoutNegation();
+        if (operator != Operator.TOKEN_LIKE)
+            return new Expression(indexContext).add(operator, pattern);
+
+        Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.toIndexedPattern(pattern);
+        return new Expression(indexContext).add(specific.left, specific.right);
     }
 
     /**

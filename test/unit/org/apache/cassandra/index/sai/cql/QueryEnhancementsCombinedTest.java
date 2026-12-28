@@ -183,6 +183,9 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertSelects("category = 'b' AND dept IS NULL AND body : '\"red shoe\"'", 8);
         assertSelects("body TOKEN_LIKE 'sh%%' AND NOT (body : 'red')", 4);
         assertSelects("body : '\"red shoe\"' AND body TOKEN_LIKE 'sal_'", 6);
+        assertSelects("body : '\"red shoe\"' AND NOT (body TOKEN_LIKE 'sal_')", 1, 8);
+        assertSelects("category = 'b' AND NOT (body TOKEN_LIKE 'sh%%')", 7);
+        assertSelects("dept NOT LIKE 'sp%%' AND category IS NOT NULL", 2, 3, 4, 8);
         assertSelects("name IS NOT NULL AND NORMALIZED(name) >= 'C'", 3, 4, 6, 8);
         assertSelects("name IS NULL OR NORMALIZED(name) < 'b'", 2, 5, 7);
     }
@@ -197,6 +200,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
         // the ordered index also has the restriction
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name)", 5, 2, 3, 4, 6, 8);
         assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
+        assertOrdered("NOT (name FUZZY 'BEE'~1) ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name) NULLS LAST", 7);
         assertOrdered("name IS NULL ORDER BY NORMALIZED(name)");
     }
