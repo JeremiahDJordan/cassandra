@@ -18,11 +18,17 @@
 package org.apache.cassandra.index.sai.iterators;
 
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.Pair;
@@ -555,6 +561,49 @@ public class KeyRangeUnionIteratorTest extends AbstractKeyRangeIteratorTest
         }
     }
 
+    @Test
+    public void testKeysWithDistinctTokensAreNotLoadedWithoutClusteringColumns()
+    {
+        AtomicInteger loaded = new AtomicInteger();
+        KeyRangeIterator first = unionIterator(List.of(deferredKeys(loaded, 1, 4, 10, 13), deferredKeys(loaded, 2, 5, 8, 11)));
+        KeyRangeIterator second = unionIterator(List.of(deferredKeys(loaded, 3, 6, 10, 12), deferredKeys(loaded, 7, 9, 14)));
+
+        Assert.assertEquals(convert(10L), convert(buildIntersection(first, second)));
+        assertTrue("Loaded " + loaded + " keys, but only 2 have the token of another key", loaded.get() <= 2);
+
+        // keys that are in both inputs are returned once
+        KeyRangeIterator union = unionIterator(List.of(deferredKeys(loaded, 1, 4, 6), deferredKeys(loaded, 1, 5, 6)));
+        Assert.assertEquals(convert(1L, 4L, 5L, 6L), convert(union));
+    }
+
+    @Test
+    public void testTokenOnlyKeyBeforeKeysWithItsToken()
+    {
+        PrimaryKey first = makeKeyForRegularRow(1, 1);
+        PrimaryKey second = makeKeyForRegularRow(1, 2);
+        PrimaryKey tokenOnly = TEST_PRIMARY_KEY_FACTORY.createTokenOnly(first.token());
+
+        // a token only key names no partition, so the other keys with its token aren't skipped
+        KeyRangeIterator union = KeyRangeUnionIterator.build(List.of(PrimaryKeyListIterator.create(tokenOnly), PrimaryKeyListIterator.create(first, second)));
+        Assert.assertSame(tokenOnly, union.next());
+        Assert.assertSame(second, union.next());
+        Assert.assertFalse(union.hasNext());
+    }
+
+    private static List<PrimaryKey> deferredKeys(AtomicInteger loaded, long... tokens)
+    {
+        PrimaryKey.Factory factory = SAIUtil.currentVersion().onDiskFormat().newPrimaryKeyFactory(new ClusteringComparator());
+        List<PrimaryKey> keys = new ArrayList<>(tokens.length);
+        for (long token : tokens)
+        {
+            Murmur3Partitioner.LongToken longToken = new Murmur3Partitioner.LongToken(token);
+            keys.add(factory.createDeferred(longToken, () -> {
+                loaded.incrementAndGet();
+                return factory.create(new BufferDecoratedKey(longToken, Murmur3Partitioner.LongToken.keyForToken(longToken)), Clustering.EMPTY);
+            }));
+        }
+        return keys;
+    }
 
     private static List<PrimaryKey> union(List<List<PrimaryKey>> inputs)
     {
