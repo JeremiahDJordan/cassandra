@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
 
@@ -162,6 +163,22 @@ public final class Facets
             for (Facet.Counter counter : counters)
                 filteredValues += counter.numFilteredValues();
             Guardrails.queryFilters.guard(filteredValues, "Select query", false, state);
+        }
+
+        /**
+         * Returns the counters of the facets, or {@code null} if one of them needs whole rows.
+         */
+        @Nullable
+        public List<FacetValueCounter> valueCounters()
+        {
+            List<FacetValueCounter> valueCounters = new ArrayList<>(counters.length);
+            for (Facet.Counter counter : counters)
+            {
+                if (!(counter instanceof FacetValueCounter))
+                    return null;
+                valueCounters.add((FacetValueCounter) counter);
+            }
+            return valueCounters;
         }
 
         /**

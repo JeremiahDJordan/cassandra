@@ -558,6 +558,10 @@ New features
       should avoid `FACET BY` in queries that raise client warnings, such as `ORDER BY ... ANN OF` or `BM25 OF` at a
       consistency level above `ONE` or `LOCAL_ONE`, or `=` and `IN` on a column with an analyzed index, and get the counts
       with `SELECT FACET(...)` instead, which has no payload.
+    - With `-Dcassandra.sai.enable_count_pushdown=true` facets are also taken from SAI indexes of format `ja` without
+      reading rows, in the same cases as `SELECT COUNT(*)` above. All the facets have to be of columns or ranges, and all
+      of their columns and those of the `WHERE` clause, which can be left out, need an index that can serve such a count.
+      Tables with dropped columns don't qualify. The table metric `TotalCountPushdowns` counts these queries too.
     - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
       the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
       for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.

@@ -137,6 +137,12 @@ public final class FieldFacet extends ColumnFacet
         }
 
         @Override
+        public void addRows(ByteBuffer value, long rows)
+        {
+            rows(value).count += rows;
+        }
+
+        @Override
         List<Bucket> buckets()
         {
             List<Map.Entry<ByteBuffer, Rows>> entries = new ArrayList<>(rowsByValue.entrySet());

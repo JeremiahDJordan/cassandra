@@ -74,6 +74,7 @@ import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.facets.Facet;
+import org.apache.cassandra.cql3.facets.FacetValueCounter;
 import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
@@ -139,6 +140,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.plan.FacetIndexCount;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
@@ -1202,8 +1204,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
         {
             StorageAttachedIndexQueryPlan plan = (StorageAttachedIndexQueryPlan) query.indexQueryPlan();
-            ConsistencyLevel consistency = pager instanceof Pager.InternalPager ? null : options.getConsistency();
-            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, consistency, requestTime);
+            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, indexCountConsistency(pager, options, state), requestTime);
             if (count.isPresent())
             {
                 ResultSet result = new ResultSet(getResultMetadata().copy());
@@ -1254,14 +1255,47 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             counts = facets.newCounts(options, state.getClientState());
             counts.guardFilters(query.rowFilter(), state.getClientState());
         }
-        try (PartitionIterator partitions = pager.fetchPage(pageSize, requestTime))
+        if (!countFacetsFromIndexes(counts, state, query, pager, options, pageSize, requestTime))
         {
-            counts.add(partitions, restrictions.returnStaticContentOnPartitionWithNoRows(), nowInSec);
+            try (PartitionIterator partitions = pager.fetchPage(pageSize, requestTime))
+            {
+                counts.add(partitions, restrictions.returnStaticContentOnPartitionWithNoRows(), nowInSec);
+            }
         }
         // The iterator is now closed, so the sensors have the values of the read.
         ResultMessage.Rows msg = new ResultMessage.Rows(counts.toResultSet(userLimit));
         addSensors(msg, options);
         return msg;
+    }
+
+    private boolean countFacetsFromIndexes(Facets.Counts counts,
+                                           QueryState state,
+                                           ReadQuery query,
+                                           Pager pager,
+                                           QueryOptions options,
+                                           PageSize pageSize,
+                                           Dispatcher.RequestTime requestTime)
+    {
+        List<FacetValueCounter> counters = counts.valueCounters();
+        return counters != null
+               && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
+               && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
+               && query instanceof PartitionRangeReadCommand
+               && FacetIndexCount.tryCount((PartitionRangeReadCommand) query, restrictions.indexHints(), counters,
+                                           indexCountConsistency(pager, options, state), requestTime);
+    }
+
+    /**
+     * Returns the consistency level of a count from indexes, or {@code null} for an internal execution, which has no
+     * timeout and gets the errors as they are. A request of a client at NODE_LOCAL is also executed internally, but it
+     * has the timeout and errors of other requests.
+     */
+    @Nullable
+    private static ConsistencyLevel indexCountConsistency(Pager pager, QueryOptions options, QueryState state)
+    {
+        boolean isClientRequest = !(pager instanceof Pager.InternalPager)
+                                  || (options.getConsistency() == ConsistencyLevel.NODE_LOCAL && !state.getClientState().isInternal);
+        return isClientRequest ? options.getConsistency() : null;
     }
 
     private void warn(String msg)

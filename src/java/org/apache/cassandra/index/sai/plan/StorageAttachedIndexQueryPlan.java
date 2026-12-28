@@ -67,10 +67,8 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
-import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
-import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexSearcher;
+import org.apache.cassandra.index.sai.disk.v10.V10CountingSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -285,18 +283,32 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             || cfs.indexManager.getIndex(index.getIndexMetadata()) != index || !allIndexesQueryable())
             return OptionalLong.empty();
 
-        Expression expression = countExpression(command.rowFilter().root, context);
+        RowFilter.FilterElement filter = command.rowFilter().root;
+        if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().isEmpty())
+            return OptionalLong.empty();
+
+        Expression expression = countExpression(filter.expressions(), context);
         if (expression == null || (consistency != null && !readsOnlyLocalData(command, consistency)))
             return OptionalLong.empty();
 
-        try (ReadExecutionController controller = consistency == null ? null : command.executionController())
+        try (ReadExecutionController controller = executionController(command, consistency))
         {
             return countLocal(command, expression, consistency, requestTime);
         }
     }
 
-    private static boolean readsOnlyLocalData(PartitionRangeReadCommand command, ConsistencyLevel consistency)
+    /** An internal execution, which a read at NODE_LOCAL also is, already has a controller. */
+    @Nullable
+    static ReadExecutionController executionController(PartitionRangeReadCommand command, @Nullable ConsistencyLevel consistency)
     {
+        return consistency == null || consistency == ConsistencyLevel.NODE_LOCAL ? null : command.executionController();
+    }
+
+    static boolean readsOnlyLocalData(PartitionRangeReadCommand command, ConsistencyLevel consistency)
+    {
+        if (consistency == ConsistencyLevel.NODE_LOCAL)
+            return true;
+
         if (consistency.isSerialConsistency() || DatabaseDescriptor.getPartitionDenylistEnabled()
             || StorageProxy.queryTracker() != QueryInfoTracker.NOOP)
             return false;
@@ -314,14 +326,15 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         return sawAny;
     }
 
+    /**
+     * Returns the expression whose postings are exactly the rows that match all the predicates, or {@code null} if the
+     * index can't tell.
+     */
     @Nullable
-    private static Expression countExpression(RowFilter.FilterElement filter, IndexContext context)
+    static Expression countExpression(List<RowFilter.Expression> predicates, IndexContext context)
     {
-        if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().isEmpty())
-            return null;
-
         Expression expression = new Expression(context);
-        for (RowFilter.Expression predicate : filter.expressions())
+        for (RowFilter.Expression predicate : predicates)
         {
             Operator op = predicate.operator();
             if (!(predicate instanceof RowFilter.SimpleExpression) || !context.getDefinition().equals(predicate.column())
@@ -330,7 +343,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                 return null;
 
             if (op == Operator.EQ)
-                return filter.expressions().size() == 1 ? expression.add(op, predicate.getIndexValue()) : null;
+                return predicates.size() == 1 ? expression.add(op, predicate.getIndexValue()) : null;
 
             boolean lower = op == Operator.GT || op == Operator.GTE;
             if (lower ? expression.lower != null : expression.upper != null)
@@ -344,11 +357,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                                     @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
         View view = cfs.getTracker().getView();
-        for (Memtable memtable : view.getAllMemtables())
-            if (!memtable.isClean())
-                return OptionalLong.empty();
-
-        if (view.liveSSTables().isEmpty() || Guardrails.saiSSTableIndexesPerQuery.triggersOn(view.liveSSTables().size(), null))
+        if (!hasOnlySSTables(view))
             return OptionalLong.empty();
 
         // Flush and compaction publish the table and index views separately. Match the readers by identity.
@@ -357,30 +366,13 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             return OptionalLong.empty();
         try
         {
-            List<SSTableIndex> ordered = new ArrayList<>(indexView.getIndexes());
-            if (ordered.size() != view.liveSSTables().size())
+            List<SSTableIndex> ordered = exactIndexes(view, indexView);
+            if (ordered == null)
                 return OptionalLong.empty();
 
-            ordered.sort(SSTABLE_INDEX_ORDER);
-            DecoratedKey last = null;
-            for (SSTableIndex index : ordered)
-            {
-                SSTableReader reader = index.getSSTable();
-                if (index.getVersion() != Version.JA || index.isEmpty() || view.getLiveSSTable(reader.getDataFile().name()) != reader
-                    || reader.openReason != SSTableReader.OpenReason.NORMAL || reader.getDataFileSliceDescriptor().exists()
-                    || reader.mayHaveTombstones() || reader.getMaxTTL() != Cell.NO_TTL
-                    || (last != null && last.compareTo(reader.first) >= 0))
-                    return OptionalLong.empty();
-                last = reader.last;
-                for (Segment segment : index.getSegments())
-                {
-                    String exact = segment.metadata.componentMetadatas.get(IndexComponentType.TERMS_DATA).attributes.get(V10OnDiskFormat.EXACT_COUNT);
-                    if (!"1".equals(exact))
-                        return OptionalLong.empty();
-                }
-            }
-
-            return OptionalLong.of(count(ordered, command, expression, consistency, requestTime));
+            RowCount count = new RowCount(ordered, expression);
+            runCount(count, cfs, queryMetrics, command, consistency, requestTime);
+            return OptionalLong.of(count.rows);
         }
         finally
         {
@@ -388,8 +380,89 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         }
     }
 
-    private long count(List<SSTableIndex> ordered, PartitionRangeReadCommand command, Expression expression,
-                       @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    static boolean hasOnlySSTables(View view)
+    {
+        for (Memtable memtable : view.getAllMemtables())
+            if (!memtable.isClean())
+                return false;
+
+        return !view.liveSSTables().isEmpty() && !Guardrails.saiSSTableIndexesPerQuery.triggersOn(view.liveSSTables().size(), null);
+    }
+
+    /**
+     * Returns the indexes of all the SSTables in token order, if no two of them can have the same partition, each row
+     * is live and the postings are exactly the rows that have a value, or {@code null} otherwise.
+     */
+    @Nullable
+    static List<SSTableIndex> exactIndexes(View view, org.apache.cassandra.index.sai.view.View indexView)
+    {
+        List<SSTableIndex> ordered = new ArrayList<>(indexView.getIndexes());
+        if (ordered.size() != view.liveSSTables().size())
+            return null;
+
+        ordered.sort(SSTABLE_INDEX_ORDER);
+        DecoratedKey last = null;
+        for (SSTableIndex index : ordered)
+        {
+            SSTableReader reader = index.getSSTable();
+            if (index.getVersion() != Version.JA || index.isEmpty() || view.getLiveSSTable(reader.getDataFile().name()) != reader
+                || reader.openReason != SSTableReader.OpenReason.NORMAL || reader.getDataFileSliceDescriptor().exists()
+                || reader.mayHaveTombstones() || reader.getMaxTTL() != Cell.NO_TTL
+                || (last != null && last.compareTo(reader.first) >= 0))
+                return null;
+            last = reader.last;
+            for (Segment segment : index.getSegments())
+            {
+                String exact = segment.metadata.componentMetadatas.get(IndexComponentType.TERMS_DATA).attributes.get(V10OnDiskFormat.EXACT_COUNT);
+                if (!"1".equals(exact))
+                    return null;
+            }
+        }
+        return ordered;
+    }
+
+    /** A count from the indexes of SSTables. */
+    static abstract class IndexCount
+    {
+        /** The index that is being read, which an error names in the log. */
+        SSTableIndex current;
+
+        abstract void run(QueryContext context) throws IOException;
+    }
+
+    private static class RowCount extends IndexCount
+    {
+        private final List<SSTableIndex> indexes;
+        private final Expression expression;
+        private long rows;
+
+        private RowCount(List<SSTableIndex> indexes, Expression expression)
+        {
+            this.indexes = indexes;
+            this.expression = expression;
+        }
+
+        @Override
+        void run(QueryContext context) throws IOException
+        {
+            for (SSTableIndex index : indexes)
+            {
+                current = index;
+                context.addSstablesHit(1);
+                for (Segment segment : index.getSegments())
+                {
+                    context.addSegmentsHit(1);
+                    rows += ((V10CountingSearcher) segment.getIndexSearcher()).count(expression, context);
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs a count in place of the given read, with the timeout, metrics, sensors and errors of a range read.
+     */
+    static void runCount(IndexCount count, ColumnFamilyStore cfs, TableQueryMetrics queryMetrics, PartitionRangeReadCommand command,
+                         @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
         long startNanos = Clock.Global.nanoTime();
         if (consistency != null)
@@ -399,24 +472,9 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
         ClientRangeRequestMetrics rangeMetrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace).rangeMetrics;
         QueryContext context = new QueryContext(command);
-        SSTableIndex current = null;
         try
         {
-            long count = 0;
-            for (SSTableIndex index : ordered)
-            {
-                current = index;
-                context.addSstablesHit(1);
-                for (Segment segment : index.getSegments())
-                {
-                    context.addSegmentsHit(1);
-                    IndexSearcher searcher = segment.getIndexSearcher();
-                    count += expression.context.isLiteral()
-                             ? ((V10LiteralIndexSearcher) searcher).count(expression, context)
-                             : ((V10NumericIndexSearcher) searcher).count(expression, context);
-                }
-            }
-
+            count.run(context);
             context.checkpoint();
             if (consistency != null)
             {
@@ -424,7 +482,6 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                 trackSensors(command, Clock.Global.nanoTime() - startNanos);
             }
             queryMetrics.recordCountPushdown();
-            return count;
         }
         catch (Throwable t)
         {
@@ -441,7 +498,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             if (!Throwables.anyCauseMatches(t, c -> c instanceof IOException || c instanceof CorruptSSTableException || c instanceof FSReadError))
                 throw Throwables.throwAsUncheckedException(t);
 
-            logger.error(expression.context.logMessage("Failed to count the rows of the index of SSTable {}"), current.getSSTable().getFilename(), t);
+            logger.error(count.current.getIndexContext().logMessage("Failed to count the rows of the index of SSTable {}"),
+                         count.current.getSSTable().getFilename(), t);
             JVMStabilityInspector.inspectThrowable(t);
             if (consistency == null)
                 throw Throwables.throwAsUncheckedException(t);

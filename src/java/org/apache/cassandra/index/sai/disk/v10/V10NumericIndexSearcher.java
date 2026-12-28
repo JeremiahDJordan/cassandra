@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
@@ -49,12 +50,13 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /**
  * Executes 1D numeric {@link Expression} and {@link Orderer} queries against a SAI format JA
  * {@link V10DictionaryReader} with columnar 128-element leaf blocks and auxiliary postings pyramid.
  */
-public final class V10NumericIndexSearcher extends IndexSearcher
+public final class V10NumericIndexSearcher extends IndexSearcher implements V10CountingSearcher
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
     private static final FastThreadLocal<byte[]> EQ_BOUND_SCRATCH = new FastThreadLocal<byte[]>()
@@ -97,11 +99,27 @@ public final class V10NumericIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
+    @Override
     public long count(Expression expression, QueryContext context) throws IOException
     {
         checkTermsWidth();
         return reader.count(encodeBound(expression.lower), expression.lower == null || expression.lower.inclusive,
                             encodeBound(expression.upper), expression.upper == null || expression.upper.inclusive, context);
+    }
+
+    @Override
+    public PostingList postings(Expression expression, QueryContext context) throws IOException
+    {
+        return searchPosting(expression, null, context);
+    }
+
+    @Override
+    public void visitValues(ValueVisitor visitor, QueryContext context) throws IOException
+    {
+        checkTermsWidth();
+        AbstractType<?> type = indexContext.getValidator();
+        reader.visitTerms((term, postings) -> visitor.visit(TypeUtil.fromComparableBytes(ByteSource.preencoded(term), type, TypeUtil.BYTE_COMPARABLE_VERSION),
+                                                            postings), context);
     }
 
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException

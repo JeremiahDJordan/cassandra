@@ -73,6 +73,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_COST_CALCULATOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FACTORY;
@@ -92,12 +93,15 @@ public class FormatJACountTest extends SAITester
      */
     public static class ReadCostCalculator implements CostCalculator
     {
+        private static volatile double lastReadCost;
+
         @Override
         public double computeReadCost(RequestSensors sensors)
         {
             double cost = 0;
             for (Sensor sensor : sensors.getSensors(s -> s.getType() == Type.READ_BYTES || s.getType() == Type.READ_EXECUTION_TIME))
                 cost += sensor.getValue();
+            lastReadCost = cost;
             return cost;
         }
 
@@ -345,6 +349,13 @@ public class FormatJACountTest extends SAITester
             .satisfies(e -> assertThat(Throwables.getStackTraceAsString(e)).doesNotContain(path));
         assertEquals(failures + 1, rangeMetrics.failures.getCount());
         assertThatThrownBy(() -> executeInternal(COUNT + "n = 1")).hasRootCauseInstanceOf(IOException.class);
+        properties.set(ENABLE_NODELOCAL_QUERIES, true);
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
+        {
+            assertThatThrownBy(() -> client.execute(formatQuery(COUNT + "n = 1"), ConsistencyLevel.NODE_LOCAL))
+                .hasCauseInstanceOf(org.apache.cassandra.exceptions.ReadFailureException.class)
+                .satisfies(e -> assertThat(Throwables.getStackTraceAsString(e)).doesNotContain(path));
+        }
         injection.disable();
 
         injection = failCount("wrapped_abort", Expression.newInstance(AbortedOperationException.class).args());
@@ -517,6 +528,31 @@ public class FormatJACountTest extends SAITester
             assertTrue(rows > 0 && facets > 0);
             assertEquals(rows + facets, payload.get(sensor).getDouble(0), 0);
             assertEquals("{\"n\": [{\"value\": 1, \"count\": 100}]}", ByteBufferUtil.string(payload.get("facets")));
+        }
+    }
+
+    /**
+     * At NODE_LOCAL only the count from the index has sensors, and the read of the facets doesn't report them again.
+     */
+    @Test
+    public void testSensorsOfNodeLocalCountWithFacets() throws Throwable
+    {
+        createTable(SCHEMA);
+        createSAIIndex("n", null);
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (pk, ck, n) VALUES (?, 0, 1)", i);
+        flush();
+
+        properties.set(ENABLE_NODELOCAL_QUERIES, true);
+        long pushdowns = metrics().totalCountPushdowns.getCount();
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.V5))
+        {
+            ResultMessage<?> response = client.execute(formatQuery(COUNT + "n = 1 FACET BY QUERIES (n = 1)"), ConsistencyLevel.NODE_LOCAL);
+            assertEquals(ByteBufferUtil.bytes(100L), ((ResultMessage.Rows) response).result.rows.get(0).get(0));
+            assertEquals("{\"queries\": [{\"value\": \"n = 1\", \"count\": 100}]}", ByteBufferUtil.string(response.getCustomPayload().get("facets")));
+            assertEquals(pushdowns + 1, metrics().totalCountPushdowns.getCount());
+            assertTrue(ReadCostCalculator.lastReadCost > 0);
+            assertEquals(ReadCostCalculator.lastReadCost, response.getCustomPayload().get("READ_COST_REQUEST").getDouble(0), 0);
         }
     }
 
