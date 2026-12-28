@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.BitSet;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -74,6 +75,11 @@ public final class V10NumericIndexWriter implements Closeable
                                                         auxMinBlocks,
                                                         0L,
                                                         maxAuxMemoryBytes);
+    }
+
+    public void setPresentRows(BitSet rows)
+    {
+        dictionaryWriter.setPresentRows(rows);
     }
 
     /**

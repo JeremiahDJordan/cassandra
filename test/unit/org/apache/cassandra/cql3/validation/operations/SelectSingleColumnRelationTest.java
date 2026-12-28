@@ -76,7 +76,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
                              "SELECT * FROM %s WHERE c = 0 AND b NOT IN (?)", set(0));
         assertInvalidMessage("Collection column 'b' (set<int>) cannot be restricted by a '!=' relation",
                 "SELECT * FROM %s WHERE c = 0 AND b != 5");
-        assertInvalidMessage("Unsupported restriction: b IS NOT NULL",
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
                 "SELECT * FROM %s WHERE c = 0 AND b IS NOT NULL");
     }
 
@@ -722,7 +722,7 @@ public class SelectSingleColumnRelationTest extends CQLTester
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b NOT IN (?)", udt);
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b LIKE ?", udt);
         assertInvalidMessage(msg, "SELECT * FROM %s WHERE b != {a: 0}", udt);
-        assertInvalidMessage("Unsupported restriction: b IS NOT NULL",
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
                              "SELECT * FROM %s WHERE b IS NOT NULL", udt);
         assertInvalidMessage("Cannot use CONTAINS on non-collection column b",
                              "SELECT * FROM %s WHERE b CONTAINS ?", udt);

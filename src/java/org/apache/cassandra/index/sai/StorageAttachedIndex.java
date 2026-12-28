@@ -1776,7 +1776,8 @@ public class StorageAttachedIndex implements Index
         if (operator.isNormalized())
             return analyzerOf(analyze(indexContext.getAnalyzerFactory(), queriedValue));
 
-        if (operator == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, queriedValue))
+        if ((operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES)
+            && PhraseQuery.isPhrase(indexContext, queriedValue))
             return Optional.of(new PhraseQuery(indexContext, queriedValue));
 
         return getAnalyzer(queriedValue);

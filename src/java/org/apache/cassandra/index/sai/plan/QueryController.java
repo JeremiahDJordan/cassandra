@@ -96,12 +96,15 @@ import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.iterators.KeyRangeCollectionIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowWithSource;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
@@ -178,6 +181,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
+    private List<Expression> exclusions = List.of();
 
     /**
      * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if a
@@ -378,6 +382,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     case GTE:
                         indexTargetType = IndexTarget.Type.KEYS_AND_VALUES;
                         break;
+                    case IS_NULL:
+                    case IS_NOT:
                     case CONTAINS:
                     case NOT_CONTAINS:
                         indexTargetType = IndexTarget.Type.VALUES;
@@ -557,6 +563,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (!usesStrictFiltering())
             detectUnrepairedMatches(tree, true);
 
+        exclusions = candidateExclusions(tree);
         whereKeysPlan = tree.plan(this);
 
         // Because the orderer has a specific queue view
@@ -573,6 +580,63 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             throw invalidRequest(INDEX_MAY_HAVE_BEEN_DROPPED);
 
         return keysIterationPlan;
+    }
+
+    /**
+     * With a sibling scan, subtract exact matches from its keys instead of enumerating the complement.
+     * The filter tree still checks each surviving row after reconciliation.
+     */
+    private List<Expression> candidateExclusions(Operation.Node tree)
+    {
+        if (orderer != null || !usesStrictFiltering() || !(tree instanceof Operation.AndNode)
+            || tree.expressionMap.size() < 2 || !indexFeatureSet.isRowAware() || command.rowFilter().hasPartitionLevelExpression())
+            return List.of();
+
+        List<Expression> excluded = new ArrayList<>();
+        boolean hasSibling = false;
+        for (Expression expression : scannableExpressions(tree.expressionMap.values()))
+        {
+            if (expression.getOp() == Expression.Op.IS_NULL || expression.getOp() == Expression.Op.NOT_MATCH)
+                excluded.add(expression);
+            else
+                hasSibling = true;
+        }
+        if (!hasSibling || excluded.isEmpty())
+            return List.of();
+
+        tree.expressionMap.values().removeAll(excluded);
+        return excluded;
+    }
+
+    private static boolean hasMemtableData(QueryView view)
+    {
+        for (MemtableIndex index : view.memtableIndexes)
+            if (!index.getMemtable().isClean())
+                return true;
+        return false;
+    }
+
+    private KeyRangeIterator subtractExclusions(KeyRangeIterator candidates)
+    {
+        try
+        {
+            for (Expression expression : exclusions)
+            {
+                QueryView view = getQueryView(expression.context);
+                if (view.sstableIndexes.size() != 1 || hasMemtableData(view))
+                    continue;
+                SSTableIndex index = view.sstableIndexes.iterator().next();
+                queryContext.checkpoint();
+                queryContext.addSstablesHit(1);
+                candidates = index.subtractMatches(candidates, expression, mergeRange, queryContext, true);
+            }
+            return candidates;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(candidates);
+            throw Throwables.cleaned(t);
+        }
     }
 
     /**
@@ -698,7 +762,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             Plan.KeysIteration keysIteration = plan.firstNodeOfType(Plan.KeysIteration.class);
             assert keysIteration != null : "No index scan found";
-            return keysIteration.execute(this);
+            Iterator<? extends PrimaryKey> keys = keysIteration.execute(this);
+            return exclusions.isEmpty() ? keys : subtractExclusions((KeyRangeIterator) keys);
         }
         finally
         {
@@ -804,6 +869,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private Plan.KeysIteration buildIndexScanPlan(Expression predicate, Plan.DataScope scope)
     {
         assert predicate.getOp() != Expression.Op.NOT_EQ : "inequalities are planned by buildInequalityPlan";
+        if (predicate.getOp().isNullPredicate() || predicate.getOp() == Expression.Op.NOT_MATCH)
+            return planFactory.indexScan(predicate, planFactory.tableMetrics.rows, scope);
+
         if (predicate.hasUnindexedEmptyValue())
         {
             // The index can't search an empty value it doesn't store, but we know which indexed values it selects.
@@ -1111,9 +1179,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(Expression predicate, int softLimit)
     {
-        MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, predicate, mergeRange, softLimit);
-        SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, predicate, mergeRange, queryContext, softLimit, totalRows);
-        return searchTopKRows(memtableSearcher, ssTableSearcher);
+        // these select no range of the terms, so only the filter of the rows checks them
+        boolean isSlice = predicate != null && !predicate.getOp().isNullPredicate() && predicate.getOp() != Expression.Op.NOT_MATCH;
+        Expression slice = isSlice ? predicate : null;
+        MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, slice, mergeRange, softLimit);
+        SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, slice, mergeRange, queryContext, softLimit, totalRows);
+        return searchTopKRows(memtableSearcher, ssTableSearcher, null);
     }
 
     /**
@@ -1247,9 +1318,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * The ordering indexes need a key per row, but a key without a clustering (of a static row, from an index on a
      * static or partition key column) stands for its whole partition. This replaces the keys of every partition with
      * such a key by the keys of its rows that the command selects and that have a value for the ordered column in the
-     * ordering index's memtables and sstables. The keys of a partition are adjacent, since they are sorted by partition
-     * first. The rows count against the cap on the keys of a filter-then-sort: this stops reading them and returns null
-     * as soon as there are more than {@code maxKeys} keys, if it is positive.
+     * ordering index's memtables and sstables, or by the keys of all of those rows with NULLS FIRST or NULLS LAST. The
+     * keys of a partition are adjacent, since they are sorted by partition first. The rows count against the cap on the
+     * keys of a filter-then-sort: this stops reading them and returns null as soon as there are more than
+     * {@code maxKeys} keys, if it is positive.
      */
     @Nullable
     private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys, int maxKeys)
@@ -1287,7 +1359,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             {
                 expanded = new ArrayList<>(keys.subList(0, start));
                 // every row has a value for a primary key column, which no cell holds
-                columnFilter = orderedColumn.isPrimaryKeyColumn()
+                columnFilter = selectsRowsWithoutCell(orderedColumn)
                                ? ColumnFilter.all(table)
                                : ColumnFilter.selection(RegularAndStaticColumns.of(orderedColumn));
             }
@@ -1306,6 +1378,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return expanded == null ? keys : expanded;
     }
 
+    private boolean selectsRowsWithoutCell(ColumnMetadata orderedColumn)
+    {
+        return orderedColumn.isPrimaryKeyColumn() || orderer.includesNulls();
+    }
+
     /**
      * Adds the keys of the rows of the partition to {@code keys}, unless that makes more than {@code maxKeys} keys (if
      * it is positive).
@@ -1317,12 +1394,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         QueryView view = getQueryView(orderer.context);
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
         int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
+        ColumnMetadata requiredColumn = selectsRowsWithoutCell(orderedColumn) ? null : orderedColumn;
         Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
         for (Memtable memtable : view.viewFragment.memtables)
-            if (!addClusterings(memtable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(memtable, partitionKey, slices, requiredColumn, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
         for (SSTableReader sstable : view.viewFragment.sstables)
-            if (!addClusterings(sstable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(sstable, partitionKey, slices, requiredColumn, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
 
         for (Clustering<?> clustering : clusterings)
@@ -1331,12 +1409,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
+     * @param requiredColumn the column that the rows must have a cell for, or null for all the rows
      * @return false if this made more than {@code maxClusterings} clusterings
      */
     private static boolean addClusterings(UnfilteredSource source,
                                           DecoratedKey partitionKey,
                                           Slices slices,
-                                          ColumnMetadata orderedColumn,
+                                          @Nullable ColumnMetadata requiredColumn,
                                           ColumnFilter columnFilter,
                                           NavigableSet<Clustering<?>> clusterings,
                                           int maxClusterings,
@@ -1355,7 +1434,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 // Rows without a value for the ordered column in this source can't be ordered by it from this source.
                 Row row = (Row) unfiltered;
-                if ((orderedColumn.isPrimaryKeyColumn() || row.getCell(orderedColumn) != null)
+                if ((requiredColumn == null || row.getCell(requiredColumn) != null)
                     && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
                     return false;
             }
@@ -1377,7 +1456,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                                      orderer,
                                                                                      softLimit,
                                                                                      totalRows);
-        return searchTopKRows(memtableSearcher, ssTableSearcher);
+        return searchTopKRows(memtableSearcher, ssTableSearcher, keys);
     }
 
     private QueryView getOrderingQueryView()
@@ -1438,7 +1517,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return staticKeys;
     }
 
-    private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)
+    private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher,
+                                                                              @Nullable List<PrimaryKey> candidates)
     {
         List<CloseableIterator<PrimaryKeyWithSortKey>> memtableResults = new ArrayList<>();
         try
@@ -1486,7 +1566,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 memtableResults.addAll(memtableSearcher.search(index));
             List<CloseableIterator<PrimaryKeyWithSortKey>> sstableScoredPrimaryKeyIterators = searchSSTables(view, ssTableSearcher);
             sstableScoredPrimaryKeyIterators.addAll(memtableResults);
-            return MergeIterator.getNonReducingCloseable(sstableScoredPrimaryKeyIterators, orderer.getComparator());
+            CloseableIterator<PrimaryKeyWithSortKey> sorted = MergeIterator.getNonReducingCloseable(sstableScoredPrimaryKeyIterators, orderer.getComparator());
+            return orderer.includesNulls() && !whereClauseExcludesNulls() ? withNulls(sorted, candidates) : sorted;
         }
         catch (Throwable t)
         {
@@ -1494,6 +1575,72 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 FileUtils.closeQuietly(memtableResults);
             throw t;
         }
+    }
+
+    /** Whether a restriction of the ordered column leaves out the rows without a value. */
+    private boolean whereClauseExcludesNulls()
+    {
+        RowFilter.FilterElement root = command.rowFilter().root();
+        if (root.isDisjunction())
+            return false;
+
+        for (RowFilter.Expression expression : root.expressions())
+        {
+            Operator operator = expression.operator();
+            if (orderer.context.getDefinition().equals(expression.column())
+                && (operator == Operator.IS_NOT || operator == Operator.EQ || operator == Operator.IN || operator.isSlice()))
+                return true;
+        }
+        return false;
+    }
+
+    /** Open the primary key scan only when the ordered read asks for its first null. */
+    private CloseableIterator<PrimaryKeyWithSortKey> withNulls(CloseableIterator<PrimaryKeyWithSortKey> sorted,
+                                                                       @Nullable List<PrimaryKey> candidates)
+    {
+        return new CloseableIterator<>()
+        {
+            private KeyRangeIterator absent;
+
+            private KeyRangeIterator absent()
+            {
+                if (absent == null)
+                {
+                    Expression predicate = new Expression(orderer.context).add(Operator.IS_NULL, orderer.term);
+                    absent = buildIterator(predicate, Plan.DataScope.ALL);
+                    if (candidates != null)
+                    {
+                        KeyRangeIterator keys = new KeyRangeCollectionIterator(candidates.get(0), candidates.get(candidates.size() - 1), candidates);
+                        absent = KeyRangeIntersectionIterator.builder(List.of(keys, absent)).withTimeoutChecks(queryContext).build();
+                    }
+                }
+                return absent;
+            }
+
+            public boolean hasNext()
+            {
+                return orderer.nullsFirst() ? absent().hasNext() || sorted.hasNext() : sorted.hasNext() || absent().hasNext();
+            }
+
+            public PrimaryKeyWithSortKey next()
+            {
+                if (orderer.nullsFirst() ? !absent().hasNext() : sorted.hasNext())
+                    return sorted.next();
+                return new PrimaryKeyWithByteComparable(orderer.context, absent().next());
+            }
+
+            public void close()
+            {
+                try
+                {
+                    sorted.close();
+                }
+                finally
+                {
+                    FileUtils.closeQuietly(absent);
+                }
+            }
+        };
     }
 
     @FunctionalInterface

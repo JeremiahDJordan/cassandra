@@ -34,6 +34,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -106,6 +107,21 @@ public class QueryView implements AutoCloseable
     public boolean hasRepairedSSTableIndexes()
     {
         return !repairedSSTableIndexes().isEmpty();
+    }
+
+    /**
+     * Whether the memtables and sstables of this view, whatever its scope, may hold deletions or expiring cells. A range
+     * or partition deletion can shadow an indexed cell of another source without contributing a key of its own.
+     */
+    public boolean mayHaveDeletions()
+    {
+        for (Memtable memtable : viewFragment.memtables)
+            if (memtable.getMinLocalDeletionTime() != Cell.NO_DELETION_TIME)
+                return true;
+        for (SSTableReader sstable : viewFragment.sstables)
+            if (sstable.mayHaveTombstones())
+                return true;
+        return false;
     }
 
     private Set<SSTableIndex> repairedSSTableIndexes()

@@ -360,7 +360,7 @@ public final class TrieSaiReadExecutor
                             break;
                     }
                 }
-                if (acceptedCount == 0 && (!command.selectsFullPartition() || staticRow.isEmpty() || !filterTree.isSatisfiedBy(key, staticRow, staticRow)))
+                if (acceptedCount == 0 && (!command.selectsFullPartition() || staticRow.isEmpty() || !filterTree.isSatisfiedByStaticRow(key, staticRow)))
                     return;
                 if (partition.emit(new ClusteringIndexNamesFilter(accepted.build(), filter.isReversed())) > 0)
                     queryContext.addPartitionsReturned(1);

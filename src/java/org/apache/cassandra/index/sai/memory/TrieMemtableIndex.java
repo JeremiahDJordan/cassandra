@@ -88,6 +88,9 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     private final Context sensorContext;
     private final RequestTracker requestTracker;
 
+    // Whether some row had an empty value of a type whose empty values aren't indexed
+    private volatile boolean hasUnindexedValues;
+
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
         this(indexContext, memtable, AbstractShardedMemtable.getDefaultShardCount(), version);
@@ -151,6 +154,20 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     public int shardCount()
     {
         return rangeIndexes.length;
+    }
+
+    /** Whether some rows may have a value that this index holds nothing for, not even a document length. */
+    public boolean hasUnindexedValues()
+    {
+        return hasUnindexedValues;
+    }
+
+    private boolean indexesValue(@Nullable ByteBuffer value)
+    {
+        boolean indexed = TypeUtil.indexesValue(value, validator);
+        if (value != null && !indexed && !hasUnindexedValues)
+            hasUnindexedValues = true;
+        return indexed;
     }
 
     @Override
@@ -220,7 +237,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup, @Nullable Row row)
     {
-        if (!TypeUtil.indexesValue(value, validator))
+        if (!indexesValue(value))
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -267,7 +284,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         // Ignore the values the index doesn't hold, such as the empty values of the types that skip them, but not the
         // empty values of those that index them: an update from or to an empty value changes the index
         boolean indexesOld = TypeUtil.indexesValue(oldValue, validator);
-        boolean indexesNew = TypeUtil.indexesValue(newValue, validator);
+        boolean indexesNew = indexesValue(newValue);
         if (!indexesOld && !indexesNew)
             return;
 
@@ -547,13 +564,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 keys,
                 key ->
                 {
-                    Cell<?> cell = getCellForKey(queryContext, key);
-                    if (cell == null)
+                    ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
+                    if (sortKey == null)
                         return null;
 
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what
                     // we have for now. I leave it to the reader to inspect the two methods to see the nuanced differences.
-                    ByteComparable encoding = encode(TypeUtil.asIndexBytes(indexContext.sortKey(cell.buffer()), validator));
+                    ByteComparable encoding = encode(TypeUtil.asIndexBytes(sortKey, validator));
                     return new PrimaryKeyWithByteComparable(indexContext, memtable, key, encoding);
                 },
                 Runnables.doNothing()

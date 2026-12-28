@@ -512,6 +512,8 @@ public class SelectFacetTest extends CQLTester
         assertInvalidMessage("Invalid STRING constant (a) for \"v\" of type int", "SELECT FACET(v RANGES (> 'a')) FROM %s");
 
         assertInvalidMessage("Unsupported condition in a facet: token(k) > 1", "SELECT FACET(QUERIES (token(k) > 1)) FROM %s");
+        assertInvalidMessage("Unsupported condition in a facet: k IS NULL", "SELECT FACET(QUERIES (k IS NULL)) FROM %s");
+        assertInvalidMessage("Unsupported condition in a facet: c IS NOT NULL", "SELECT FACET(QUERIES (c IS NOT NULL)) FROM %s");
         assertInvalidMessage("The condition v : 1 in a facet needs an index that supports it", "SELECT FACET(QUERIES (v : 1)) FROM %s");
         assertInvalidMessage("Unsupported null value for column v", "SELECT FACET(QUERIES (v = ?)) FROM %s", (Object) null);
 

@@ -1,0 +1,211 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.sai.cql;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.SimpleClient;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
+import static org.junit.Assert.assertEquals;
+
+/**
+ * Tests queries that combine facets, phrases, TOKEN_LIKE, NORMALIZED, null predicates and negated matches.
+ */
+@RunWith(Parameterized.class)
+public class QueryEnhancementsCombinedTest extends SAITester
+{
+    @Parameterized.Parameter
+    public boolean countPushdown;
+
+    @Parameterized.Parameters(name = "countPushdown={0}")
+    public static List<Object[]> data()
+    {
+        return Arrays.asList(new Object[]{ false }, new Object[]{ true });
+    }
+
+    private final WithProperties properties = new WithProperties();
+    private StorageCompatibilityMode savedMode;
+
+    @Before
+    public void setUp()
+    {
+        savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        properties.set(SAI_ENABLE_COUNT_PUSHDOWN, countPushdown);
+    }
+
+    @After
+    public void restoreSettings()
+    {
+        properties.close();
+        SAIUtil.resetCurrentVersion();
+        SegmentBuilder.updateLastValidSegmentRowId(-1L);
+        DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+    }
+
+    @Test
+    public void testCombinedQueries() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text, dept text, category text, price int)");
+        disableCompaction();
+        createSAIIndex("body", "{'index_analyzer': 'standard', 'positions': 'true'}");
+        createSAIIndex("name", "{'case_sensitive': 'false'}");
+        createSAIIndex("dept", null);
+        createSAIIndex("category", null);
+        createSAIIndex("price", null);
+
+        insert("{\"k\": 1, \"body\": \"red shoe\", \"name\": \"Bee\", \"dept\": \"sport\", \"category\": \"a\", \"price\": 10}");
+        insert("{\"k\": 2, \"body\": \"shoe red\", \"name\": \"apple\", \"category\": \"b\", \"price\": 5}");
+        insert("{\"k\": 3, \"body\": \"red big shoe\", \"name\": \"Cat\", \"dept\": \"home\", \"category\": \"a\"}");
+        insert("{\"k\": 4, \"body\": \"blue shirt\", \"name\": \"DOG\", \"category\": \"b\", \"price\": 7}");
+        checkPredicatesOfFirstRows();
+        flush();
+        checkPredicatesOfFirstRows();
+
+        insert("{\"k\": 5, \"name\": \"ant\", \"dept\": \"sport\", \"category\": \"a\", \"price\": 3}");
+        insert("{\"k\": 6, \"body\": \"red shoe sale\", \"name\": \"eel\", \"dept\": \"home\"}");
+        insert("{\"k\": 7, \"body\": \"green hat\", \"dept\": \"sport\", \"category\": \"b\", \"price\": 1}");
+        insert("{\"k\": 8, \"body\": \"red shoe\", \"name\": \"Fox\", \"category\": \"b\", \"price\": 2}");
+        checkFacets();
+        checkPredicates();
+        checkOrderings();
+        flush();
+        checkFacets();
+        checkPredicates();
+        checkOrderings();
+
+        for (long lastSegmentRowId : new long[]{ -1L, 2L })
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(lastSegmentRowId);
+            FormatJAParityTest.compactWithMode(this, savedMode);
+            checkFacets();
+            checkPredicates();
+            checkOrderings();
+        }
+    }
+
+    private void insert(String json) throws Throwable
+    {
+        // the missing columns are unset, as a null would be a deletion
+        execute("INSERT INTO %s JSON ? DEFAULT UNSET", json);
+    }
+
+    private void checkPredicatesOfFirstRows() throws Throwable
+    {
+        assertSelects("body IS NOT NULL", 1, 2, 3, 4);
+        assertSelects("body IS NULL");
+        assertSelects("dept IS NULL AND NOT (body : '\"red shoe\"')", 2, 4);
+    }
+
+    private void checkFacets() throws Throwable
+    {
+        assertFacets("SELECT k FROM %s WHERE body : '\"red shoe\"~1' LIMIT 2 FACET BY dept",
+                     2, "{\"dept\": [{\"value\": \"home\", \"count\": 2}, {\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+        assertFacets("SELECT k FROM %s WHERE body TOKEN_LIKE 'sh%%' LIMIT 2 FACET BY dept",
+                     2, "{\"dept\": [{\"value\": \"home\", \"count\": 2}, {\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 3}]}");
+        assertFacets("SELECT k FROM %s WHERE dept IS NULL LIMIT 2 FACET BY category",
+                     2, "{\"category\": [{\"value\": \"b\", \"count\": 3}]}");
+        assertFacets("SELECT k FROM %s WHERE dept IS NOT NULL ORDER BY NORMALIZED(name) NULLS FIRST LIMIT 1 FACET BY category",
+                     1, "{\"category\": [{\"value\": \"a\", \"count\": 3}, {\"value\": \"b\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+        assertRows(execute("SELECT FACET(dept) FROM %s WHERE NOT (body : 'red')"), row("dept", "sport", 2L), row("dept", null, 1L));
+        assertRows(execute("SELECT FACET(dept, price RANGES (>= 5)) FROM %s"),
+                   row("dept", "sport", 3L), row("dept", "home", 2L), row("dept", null, 3L),
+                   row("price", ">= 5", 3L), row("price", null, 2L));
+        assertRows(execute("SELECT FACET(QUERIES (body TOKEN_LIKE 'sh%%' AS sh, dept IS NOT NULL AS dept, NOT (body : '\"red shoe\"') AS phrase, " +
+                           "dept IS NULL AS nodept, NORMALIZED(name) < 'C' AS name)) FROM %s"),
+                   row("queries", "sh", 6L), row("queries", "dept", 5L), row("queries", "phrase", 5L),
+                   row("queries", "nodept", 3L), row("queries", "name", 3L));
+    }
+
+    private void checkPredicates() throws Throwable
+    {
+        assertSelects("body IS NULL", 5);
+        assertSelects("body IS NOT NULL", 1, 2, 3, 4, 6, 7, 8);
+        assertSelects("NOT (body : '\"red shoe\"')", 2, 3, 4, 5, 7);
+        assertSelects("NOT (body : '\"red shoe\"~1') AND dept IS NOT NULL", 5, 7);
+        assertSelects("category = 'a' AND NOT (body : '\"red shoe\"')", 3, 5);
+        assertSelects("category = 'b' AND dept IS NULL AND body : '\"red shoe\"'", 8);
+        assertSelects("body TOKEN_LIKE 'sh%%' AND NOT (body : 'red')", 4);
+        assertSelects("body : '\"red shoe\"' AND body TOKEN_LIKE 'sal_'", 6);
+        assertSelects("name IS NOT NULL AND NORMALIZED(name) >= 'C'", 3, 4, 6, 8);
+        assertSelects("name IS NULL OR NORMALIZED(name) < 'b'", 2, 5, 7);
+    }
+
+    private void checkOrderings() throws Throwable
+    {
+        assertOrdered("NOT (body : 'red') ORDER BY NORMALIZED(name) DESC", 4, 5);
+        assertOrdered("NOT (body : 'red') ORDER BY NORMALIZED(name) DESC NULLS FIRST", 7, 4, 5);
+        assertOrdered("NOT (body : 'red') ORDER BY NORMALIZED(name) NULLS LAST", 5, 4, 7);
+        assertOrdered("body : '\"red shoe\"' AND dept IS NOT NULL ORDER BY price ASC NULLS LAST", 1, 6);
+        assertOrdered("body : '\"red shoe\"' AND dept IS NOT NULL ORDER BY price DESC NULLS FIRST", 6, 1);
+        // the ordered index also has the restriction
+        assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name)", 5, 2, 3, 4, 6, 8);
+        assertOrdered("NOT (name : 'BEE') ORDER BY NORMALIZED(name) DESC NULLS LAST", 8, 6, 4, 3, 2, 5, 7);
+        assertOrdered("name IS NULL ORDER BY NORMALIZED(name) NULLS LAST", 7);
+        assertOrdered("name IS NULL ORDER BY NORMALIZED(name)");
+    }
+
+    private void assertSelects(String where, Integer... keys) throws Throwable
+    {
+        assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + where), rows(keys));
+        assertRows(execute("SELECT count(*) FROM %s WHERE " + where), row((long) keys.length));
+    }
+
+    private void assertOrdered(String query, Integer... keys) throws Throwable
+    {
+        assertRows(execute("SELECT k FROM %s WHERE " + query + " LIMIT 10"), rows(keys));
+        assertRows(execute("SELECT k FROM %s WHERE " + query + " LIMIT 1"), rows(keys.length == 0 ? keys : Arrays.copyOf(keys, 1)));
+    }
+
+    private static Object[][] rows(Integer... keys)
+    {
+        return Arrays.stream(keys).map(k -> row(k)).toArray(Object[][]::new);
+    }
+
+    private void assertFacets(String query, int rows, String expected) throws Throwable
+    {
+        requireNetwork();
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
+        {
+            List<ByteBuffer> values = Collections.emptyList();
+            ResultMessage<?> response = client.execute(formatQuery(query), values, ConsistencyLevel.ONE);
+            assertEquals(rows, ((ResultMessage.Rows) response).result.size());
+            assertEquals(expected, UTF8Type.instance.compose(response.getCustomPayload().get("facets")));
+        }
+    }
+}

@@ -184,7 +184,7 @@ public enum Operator
         @Override
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            throw new UnsupportedOperationException();
+            return leftOperand != null;
         }
     },
     LIKE_PREFIX(10)
@@ -483,6 +483,40 @@ public enum Operator
             throw new UnsupportedOperationException();
         }
     },
+    IS_NULL(105)
+    {
+        @Override
+        public String toString()
+        {
+            return "IS";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return leftOperand == null;
+        }
+    },
+    NOT_ANALYZER_MATCHES(106)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT :";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException("NOT (column : term) requires an analyzed index");
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !ANALYZER_MATCHES.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
     BM25(104)
     {
         @Override
@@ -709,6 +743,11 @@ public enum Operator
      */
     public boolean requiresIndex()
     {
-        return isOrderBy() || this == ANALYZER_MATCHES || this == TOKEN_LIKE || isNormalized();
+        return isOrderBy() || this == ANALYZER_MATCHES || this == NOT_ANALYZER_MATCHES || this == TOKEN_LIKE || isNormalized();
+    }
+
+    public boolean isNullPredicate()
+    {
+        return this == IS_NOT || this == IS_NULL;
     }
 }

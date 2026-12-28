@@ -66,6 +66,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         { "SELECT * FROM %s WHERE body TOKEN_LIKE 'Sh_e'", "The TOKEN_LIKE operator" },
         { "SELECT * FROM %s WHERE NORMALIZED(name) >= 'A' AND NORMALIZED(name) < 'M'", "A range restriction on NORMALIZED" },
         { "SELECT * FROM %s ORDER BY NORMALIZED(name) DESC LIMIT 5", "ORDER BY NORMALIZED" },
+        { "SELECT * FROM %s ORDER BY NORMALIZED(name) NULLS LAST LIMIT 5", "ORDER BY NORMALIZED" },
     };
 
     private boolean previousNonStrict;
@@ -130,6 +131,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE n = 1 OR n = 2", "The OR operator");
         queries.put("SELECT * FROM %s ORDER BY n LIMIT 1", "ORDER BY on a non-clustering column");
         queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE");
+        queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
+        queries.put("SELECT * FROM %s WHERE n IS NOT NULL", "IS NOT NULL");
+        queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
 
         // check every query before failing, to report all of them
         List<String> failures = new ArrayList<>();
@@ -361,6 +365,62 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                         .isInstanceOf(IncompatibleMessagingVersionException.class)
                         .hasMessage("Cannot serialize a row filter for messaging version " + version +
                                     ": the LIKE operator needs DS 22");
+
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                    serialize(filter, version);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        }
+    }
+
+    /**
+     * IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST and NULLS LAST are only sent to nodes on DS 23, which read
+     * them back, unless new_feature_peer_version_check is none.
+     */
+    @Test
+    public void testNullPredicatesForNodesBelowDS23() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        Map<String, String> queries = new LinkedHashMap<>();
+        queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR (n > 2 AND n IS NOT NULL)", "IS NOT NULL");
+        queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
+        queries.put("SELECT * FROM %s ORDER BY n NULLS FIRST LIMIT 1", "ORDER BY with NULLS FIRST");
+        queries.put("SELECT * FROM %s ORDER BY n DESC NULLS LAST LIMIT 1", "ORDER BY with NULLS LAST");
+
+        Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        try
+        {
+            for (Map.Entry<String, String> entry : queries.entrySet())
+            {
+                String query = entry.getKey();
+                RowFilter filter = rowFilter(query);
+                assertReadRequestSize(query, MessagingService.VERSION_DS_23);
+                try (DataInputBuffer in = new DataInputBuffer(serialize(filter, MessagingService.VERSION_DS_23)))
+                {
+                    RowFilter deserialized = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23,
+                                                                              currentTableMetadata(), filter.needsReconciliation());
+                    assertThat(deserialized.expressions()).as(query).isEqualTo(filter.expressions());
+                    assertThat(deserialized.toString()).as(query).isEqualTo(filter.toString());
+                }
+
+                for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20,
+                                              MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                    RowFilter.serializer.serializedSize(filter, version);
+                    assertThatThrownBy(() -> serialize(filter, version))
+                        .as(query + " for " + version)
+                        .isInstanceOf(IncompatibleMessagingVersionException.class)
+                        .hasMessage("Cannot serialize a row filter for messaging version " + version +
+                                    ": " + entry.getValue() + " needs DS 23");
 
                     DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
                     serialize(filter, version);

@@ -18,14 +18,17 @@
 
 package org.apache.cassandra.cql3;
 
+import java.nio.ByteBuffer;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
  * A single element of an ORDER BY clause.
@@ -68,17 +71,21 @@ public class Ordering
         public final ColumnMetadata column;
         private final Ordering.Direction direction;
         private final boolean normalized;
+        private final NullPlacement nulls;
 
         public SingleColumn(ColumnMetadata column, Ordering.Direction direction)
         {
-            this(column, direction, false);
+            this(column, direction, false, NullPlacement.DEFAULT);
         }
 
-        private SingleColumn(ColumnMetadata column, Ordering.Direction direction, boolean normalized)
+        private SingleColumn(ColumnMetadata column, Ordering.Direction direction, boolean normalized, NullPlacement nulls)
         {
             this.normalized = normalized;
             this.column = column;
             this.direction = direction;
+            this.nulls = nulls;
+            if (nulls != NullPlacement.DEFAULT && !column.isRegular())
+                throw new InvalidRequestException("NULLS FIRST and NULLS LAST require an indexed regular column");
         }
 
         @Override
@@ -90,9 +97,9 @@ public class Ordering
         @Override
         public SingleRestriction toRestriction()
         {
-            if (normalized)
-                return new SingleColumnRestriction.OrderRestriction(column, direction == Direction.DESC ? Operator.NORMALIZED_DESC : Operator.NORMALIZED_ASC);
-            return new SingleColumnRestriction.OrderRestriction(column, direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
+            Operator operator = normalized ? (direction == Direction.DESC ? Operator.NORMALIZED_DESC : Operator.NORMALIZED_ASC)
+                                           : (direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
+            return new SingleColumnRestriction.OrderRestriction(column, operator, nulls);
         }
 
         @Override
@@ -199,6 +206,28 @@ public class Ordering
         }
     }
 
+    public enum NullPlacement
+    {
+        DEFAULT, FIRST, LAST;
+
+        public ByteBuffer encode()
+        {
+            return this == DEFAULT ? ByteBufferUtil.EMPTY_BYTE_BUFFER : ByteBufferUtil.bytes((byte) (this == FIRST ? 1 : 0));
+        }
+
+        public static NullPlacement decode(ByteBuffer value)
+        {
+            if (value == null || !value.hasRemaining())
+                return DEFAULT;
+            return value.get(value.position()) == 1 ? FIRST : LAST;
+        }
+
+        public String suffix()
+        {
+            return this == DEFAULT ? "" : " NULLS " + name();
+        }
+    }
+
     public enum Direction
     {ASC, DESC}
 
@@ -254,22 +283,19 @@ public class Ordering
             final ColumnIdentifier column;
 
             private final boolean normalized;
+            private final NullPlacement nulls;
 
-            SingleColumn(ColumnIdentifier column)
-            {
-                this(column, false);
-            }
-
-            SingleColumn(ColumnIdentifier column, boolean normalized)
+            SingleColumn(ColumnIdentifier column, boolean normalized, NullPlacement nulls)
             {
                 this.normalized = normalized;
                 this.column = column;
+                this.nulls = nulls;
             }
 
             @Override
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
             {
-                return new Ordering.SingleColumn(table.getExistingColumn(column), direction, normalized);
+                return new Ordering.SingleColumn(table.getExistingColumn(column), direction, normalized, nulls);
             }
         }
 

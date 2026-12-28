@@ -20,6 +20,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -77,6 +78,7 @@ public final class V10DictionaryWriter implements Closeable
     private final IndexOutputWriter termsOut;
     private final V10PageChecksums.Writer termsWriter;
     private final V10PostingsWriter postingsWriter;
+    private BitSet presentRows;
     private final long termsStartOffset;
     private final long postingsStartOffset;
     private final long blocksStart;
@@ -223,6 +225,11 @@ public final class V10DictionaryWriter implements Closeable
         }
         this.postingsWriter = pw;
         this.blockCompressor = bc;
+    }
+
+    public void setPresentRows(BitSet rows)
+    {
+        this.presentRows = rows;
     }
 
     public long getPostingCount()
@@ -893,6 +900,7 @@ public final class V10DictionaryWriter implements Closeable
         long dataEnd = termsWriter.finishSegment();
         assert dataEnd == termsOut.getFilePointer() : "Footer pointer mismatch: " + termsOut.getFilePointer() + " vs " + dataEnd;
         SAICodecUtils.writeFooter(termsOut);
+        long presentRoot = postingsWriter.writePresentRows(presentRows);
         postingsWriter.complete();
 
         long termsLength = termsOut.getFilePointer() - termsStartOffset;
@@ -904,7 +912,7 @@ public final class V10DictionaryWriter implements Closeable
         Map<String, String> attrs = meta.toAttributes();
 
         SegmentMetadata.ComponentMetadataMap metadataMap = new SegmentMetadata.ComponentMetadataMap();
-        metadataMap.put(IndexComponentType.POSTING_LISTS, -1L, postingsStartOffset, postingsLength, Collections.emptyMap());
+        metadataMap.put(IndexComponentType.POSTING_LISTS, presentRoot, postingsStartOffset, postingsLength, Collections.emptyMap());
         metadataMap.put(IndexComponentType.TERMS_DATA, blocksStart, termsStartOffset, termsLength, attrs);
         return metadataMap;
     }

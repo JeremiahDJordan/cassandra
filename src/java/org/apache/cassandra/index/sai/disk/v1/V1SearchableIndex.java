@@ -34,7 +34,9 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -263,6 +265,14 @@ public class V1SearchableIndex implements SearchableIndex
             FileUtils.closeQuietly(results);
             throw t;
         }
+    }
+
+    public V10PresentRows presentRows(boolean present, QueryContext context)
+    {
+        for (SegmentMetadata segment : metadatas)
+            if (segment.componentMetadatas.get(IndexComponentType.POSTING_LISTS).root == V10PresentRows.UNKNOWN)
+                return null;
+        return new V10PresentRows(metadatas, indexFiles.postingLists(), present, context);
     }
 
     @Override

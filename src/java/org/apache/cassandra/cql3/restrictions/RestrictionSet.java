@@ -416,7 +416,7 @@ public abstract class RestrictionSet implements Restrictions
         {
             List<ColumnMetadata> columnDefs = restriction.getColumnDefs();
 
-            if (isDisjunction)
+            if (isDisjunction || separateRestriction(restriction))
             {
                 // If this restriction is part of a disjunction query then we don't want
                 // to merge the restrictions, we just add the new restriction
@@ -432,7 +432,7 @@ public abstract class RestrictionSet implements Restrictions
                 for (var existing : existingRestrictions)
                 {
                     // shouldMerge exists for the BM25/MATCH/IN and TOKEN_LIKE cases
-                    if (existing.shouldMerge(restriction))
+                    if (!separateRestriction(existing) && existing.shouldMerge(restriction))
                     {
                         var merged = existing.mergeWith(restriction);
                         addRestrictionForColumns(merged.getColumnDefs(), merged, Set.of(existing));
@@ -443,6 +443,13 @@ public abstract class RestrictionSet implements Restrictions
                 // no existing restrictions that we should merge the new one with, add a new one
                 addRestrictionForColumns(columnDefs, restriction, null);
             }
+        }
+
+        private static boolean separateRestriction(SingleRestriction restriction)
+        {
+            return restriction instanceof SingleColumnRestriction.NullRestriction
+                   || (restriction instanceof SingleColumnRestriction.AnalyzerMatchesRestriction
+                       && ((SingleColumnRestriction.AnalyzerMatchesRestriction) restriction).isNegated());
         }
 
         private void addRestrictionForColumns(List<ColumnMetadata> columnDefs,

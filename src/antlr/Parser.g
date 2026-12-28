@@ -513,17 +513,23 @@ orderByClause[List<Ordering.Raw> orderings]
     @init {
         Ordering.Direction direction = Ordering.Direction.ASC;
         Ordering.Raw.Expression expr = null;
+        Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
+        boolean normalized = false;
     }
-    : ( K_NORMALIZED '(' c=cident ')' { expr = new Ordering.Raw.SingleColumn(c, true); }
+    : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
       | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
         )?
       )
         (K_ASC | K_DESC { direction = Ordering.Direction.DESC; })?
+        (K_NULLS (K_FIRST { nulls = Ordering.NullPlacement.FIRST; }
+                 | K_LAST  { nulls = Ordering.NullPlacement.LAST; }))?
     {
         if (expr == null)
-            expr = new Ordering.Raw.SingleColumn(c);
+            expr = new Ordering.Raw.SingleColumn(c, normalized, nulls);
+        else if (nulls != Ordering.NullPlacement.DEFAULT)
+            addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
     ;
@@ -1885,6 +1891,8 @@ relation[WhereClause.Builder clauses]
     | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
     | name=cident K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createTokenLikeRelation(name, t, e)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
+    | K_NOT '(' name=cident ':' t=term ')' { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+    | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
         { $clauses.add(new TokenRelation(l, type, t)); }
@@ -2190,5 +2198,8 @@ name_keyword returns [String str]
         | K_TOP
         | K_TOKEN_LIKE
         | K_NORMALIZED
+        | K_NULLS
+        | K_FIRST
+        | K_LAST
         ) { $str = $k.text.toLowerCase(); }
     ;

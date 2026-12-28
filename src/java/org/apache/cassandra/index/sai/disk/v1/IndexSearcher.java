@@ -26,7 +26,6 @@ import java.util.List;
 import com.google.common.util.concurrent.Runnables;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -128,11 +127,11 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                 {
                     // Each key costs an SSTable read, so check the query timeout before each one.
                     context.checkpoint();
-                    Cell<?> cell = cells.read(key.partitionKey(), key.clustering());
-                    if (cell == null)
+                    ByteBuffer sortKey = indexContext.sortKey(cells.read(key.partitionKey(), key.clustering()));
+                    if (sortKey == null)
                         return null;
                     // We encode the bytes to make sure they compare correctly.
-                    ByteComparable byteComparable = encode(indexContext.sortKey(cell.buffer()));
+                    ByteComparable byteComparable = encode(sortKey);
                     return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
                 },
                 Runnables.doNothing()
