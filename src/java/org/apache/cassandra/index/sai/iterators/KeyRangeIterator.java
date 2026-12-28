@@ -310,21 +310,32 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
                b.hasNext() && min.compareTo(b.getMaximum()) <= 0 && b.peek().compareTo(max) <= 0;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMin(T a, T b)
+    private static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
 
-        return a.compareTo(b) > 0 ? b : a;
+        int cmp = a.compareTo(b);
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? b : a;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMax(T a, T b)
+    private static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
 
-        return a.compareTo(b) > 0 ? a : b;
+        int cmp = a.compareTo(b);
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? a : b;
+    }
+
+    /**
+     * A key without a clustering or partition key equals all keys of its partition or token, so as a bound it includes
+     * keys that an equal, more specific key doesn't.
+     */
+    private static PrimaryKey lessSpecific(PrimaryKey a, PrimaryKey b)
+    {
+        if (a.isTokenOnly() || b.isTokenOnly())
+            return a.isTokenOnly() ? a : b;
+        return a.hasClustering() ? b : a;
     }
 }
