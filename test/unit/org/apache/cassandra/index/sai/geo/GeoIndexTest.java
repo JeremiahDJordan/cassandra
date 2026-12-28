@@ -63,7 +63,7 @@ public class GeoIndexTest extends SAITester
     /**
      * Creates an index in a compatibility mode that allows it, whatever that of the test configuration.
      */
-    private String createGeoIndex(String options)
+    protected String createGeoIndex(String options)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);

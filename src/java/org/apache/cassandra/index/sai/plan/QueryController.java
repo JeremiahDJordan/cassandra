@@ -1817,11 +1817,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private void closeQueryViews()
     {
-        Iterator<Map.Entry<IndexContext, QueryView>> entries = queryViews.entrySet().iterator();
-        while (entries.hasNext())
+        try
         {
-            entries.next().getValue().close();
-            entries.remove();
+            queryContext.closePrefetches();
+        }
+        finally
+        {
+            Iterator<Map.Entry<IndexContext, QueryView>> entries = queryViews.entrySet().iterator();
+            while (entries.hasNext())
+            {
+                entries.next().getValue().close();
+                entries.remove();
+            }
         }
     }
 

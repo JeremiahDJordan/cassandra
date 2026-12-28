@@ -59,10 +59,23 @@ public final class V10RebuffererCursor implements Closeable
         attach(fileHandle);
     }
 
+    /**
+     * @param rebufferer reads the file, closed with this cursor
+     */
+    public V10RebuffererCursor(FileHandle fileHandle, Rebufferer rebufferer)
+    {
+        attach(fileHandle, rebufferer);
+    }
+
     public void attach(FileHandle fileHandle)
     {
+        attach(fileHandle, fileHandle.instantiateRebufferer(null, ReadPattern.RANDOM));
+    }
+
+    private void attach(FileHandle fileHandle, Rebufferer rebufferer)
+    {
         detach();
-        this.rebufferer = fileHandle.instantiateRebufferer(null, ReadPattern.RANDOM);
+        this.rebufferer = rebufferer;
         this.fileLength = fileHandle.dataLength();
         this.filePath = fileHandle.path();
         this.position = 0L;

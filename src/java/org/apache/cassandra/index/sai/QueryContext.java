@@ -28,6 +28,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.MonotonicClock;
 
 import static java.lang.Math.max;
@@ -125,6 +126,9 @@ public class QueryContext
     private float annRerankFloor = Float.NEGATIVE_INFINITY; // only called from single-threaded setup code
 
     private long postFilteringReadLatency = 0;
+
+    @Nullable
+    private Prefetches prefetches;
 
     // Determines the order of using indexes for filtering and sorting.
     // Null means the query execution order hasn't been decided yet.
@@ -334,6 +338,29 @@ public class QueryContext
             queryTimedOut = true;
             throw new AbortedOperationException();
         }
+    }
+
+    /**
+     * The chunks that the query loads before it needs them. The searches of all its indexes share what it may load at
+     * once, until {@link #closePrefetches}. Each takes a {@link Prefetches#part} and closes it when it ends, which drops
+     * the loads that haven't begun.
+     */
+    public Prefetches prefetches()
+    {
+        checkThreadOwnership();
+
+        if (prefetches == null)
+            prefetches = new Prefetches();
+        return prefetches;
+    }
+
+    /**
+     * Called when the query ends.
+     */
+    public void closePrefetches()
+    {
+        if (prefetches != null)
+            prefetches.close();
     }
 
     public float getAnnRerankFloor()
