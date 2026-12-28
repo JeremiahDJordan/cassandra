@@ -34,6 +34,7 @@ import org.apache.cassandra.utils.progress.ProgressEventType;
 import org.apache.cassandra.utils.progress.jmx.JMXNotificationProgressListener;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus.COMPLETED;
 import static org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus.FAILED;
 import static org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus.valueOf;
 import static org.apache.cassandra.tools.NodeProbe.JMX_NOTIFICATION_POLL_INTERVAL_SECONDS;
@@ -65,7 +66,7 @@ public class RepairRunner extends JMXNotificationProgressListener implements Clo
     private final Condition condition = newOneTimeCondition();
 
     private final RepairCmd repairCmd;
-    private Integer cmd;
+    private volatile Integer cmd;
     private volatile Exception error;
 
     public RepairRunner(PrintStream out, JMXConnector jmxc, StorageServiceMBean ssProxy, RepairCmd repairCmd)
@@ -82,6 +83,13 @@ public class RepairRunner extends JMXNotificationProgressListener implements Clo
             jmxc.addConnectionNotificationListener(this, null, null);
         ssProxy.addNotificationListener(this, null, null);
         this.cmd = repairCmd.start();
+        // a repair with nothing to do can end before its number is known here, and its last notification was ignored then
+        if (cmd != null && cmd > 0)
+        {
+            List<String> status = ssProxy.getParentRepairStatus(cmd);
+            if (status != null && (valueOf(status.get(0)) == COMPLETED || valueOf(status.get(0)) == FAILED))
+                condition.signalAll();
+        }
     }
 
     @Override
