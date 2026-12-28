@@ -103,8 +103,13 @@ public class QueryView implements AutoCloseable
 
             private MissingIndexException(IndexContext context)
             {
+                this(context, context.isDropped());
+            }
+
+            MissingIndexException(IndexContext context, boolean isDropped)
+            {
                 super();
-                this.isDropped = context.isDropped();
+                this.isDropped = isDropped;
                 this.indexName = context.getIndexName();
             }
 
