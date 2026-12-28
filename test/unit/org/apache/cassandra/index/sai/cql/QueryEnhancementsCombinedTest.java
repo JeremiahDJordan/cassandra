@@ -35,6 +35,7 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -292,6 +293,46 @@ public class QueryEnhancementsCombinedTest extends SAITester
         ResultSet rows = executeNetWithPaging(query, fetchSize);
         assertTrue(query, rows.getAvailableWithoutFetching() <= fetchSize);
         return rows.all().stream().map(row -> row.getInt(0)).collect(Collectors.toList());
+    }
+
+    @Test
+    public void testCollections() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, attrs map<text, text>, tags set<text>, dept text, " +
+                    "numbers set<int>, words set<text>)");
+        assertInvalidMessage("SAI positions require an analyzed text or varchar column",
+                             "CREATE INDEX ON %s(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+        createSAIIndex("ENTRIES(attrs)", "{'index_analyzer': 'standard'}");
+        createSAIIndex("tags", null);
+        createSAIIndex("words", "{'index_analyzer': 'standard'}");
+        createSAIIndex("dept", null);
+        execute("INSERT INTO %s (k, attrs, tags, dept) VALUES (1, {'color': 'dark red'}, {'shoe', 'sale'}, 'sport')");
+        execute("INSERT INTO %s (k, attrs, tags) VALUES (2, {'color': 'red dark'}, {'hat'})");
+        execute("INSERT INTO %s (k, attrs, tags, dept) VALUES (3, {'color': 'blue', 'size': 'red'}, {'shirt'}, 'home')");
+        execute("INSERT INTO %s (k, dept) VALUES (4, 'sport')");
+
+        beforeAndAfterFlush(() -> {
+            assertSelects("attrs['color'] : 'red' AND dept IS NULL", 2);
+            assertSelects("attrs['size'] : 'red' AND attrs IS NOT NULL", 3);
+            assertSelects("attrs IS NULL", 4);
+            // an index on map entries has no positions, so the quotes aren't those of a phrase
+            assertSelects("attrs['color'] : '\"dark red\"'", 1, 2);
+            assertSelects("tags CONTAINS LIKE 'sh%%' AND dept IS NOT NULL", 1, 3);
+            assertSelects("tags CONTAINS < 'i' OR tags IS NULL", 2, 4);
+            assertFacets("SELECT k FROM %s WHERE attrs['color'] : 'red' LIMIT 1 FACET BY dept",
+                         1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+            assertRows(execute("SELECT FACET(QUERIES (attrs['color'] : 'red' AS red, tags CONTAINS LIKE 'sh%%' AS sh, tags CONTAINS < 'i' AS hat, " +
+                               "attrs IS NULL AS missing)) FROM %s"),
+                       row("queries", "red", 2L), row("queries", "sh", 2L), row("queries", "hat", 1L), row("queries", "missing", 1L));
+        });
+
+        assertInvalidThrow(SyntaxException.class, "SELECT k FROM %s WHERE NOT (attrs['color'] : 'red')");
+        assertInvalidThrow(SyntaxException.class, "SELECT k FROM %s WHERE attrs['color'] TOKEN_LIKE 'r%%'");
+        // the conditions of facets are refused as those of a WHERE clause are
+        assertInvalidMessage("CONTAINS LIKE is not supported on column numbers", "SELECT FACET(QUERIES (numbers CONTAINS LIKE 37)) FROM %s");
+        assertInvalidMessage("CONTAINS LIKE is not supported on column words", "SELECT FACET(QUERIES (words CONTAINS LIKE 'a%%')) FROM %s");
+        assertInvalidMessage("The condition attrs['color'] : 'red' in a facet needs an index that supports it",
+                             "SELECT FACET(QUERIES (attrs['color'] : 'red')) FROM %s WITH excluded_indexes = {*}");
     }
 
     private void assertSelects(String where, Integer... keys) throws Throwable

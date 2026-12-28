@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -193,6 +194,7 @@ public class IndexContext
     private final ColumnQueryMetrics columnQueryMetrics;
     private final IndexWriterConfig indexWriterConfig;
     private final boolean isAnalyzed;
+    private final boolean isAnalyzedMapEntries;
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
     private final AbstractAnalyzer.AnalyzerFactory queryAnalyzerFactory;
@@ -231,15 +233,22 @@ public class IndexContext
         this.cfs = cfs;
 
         String columnName = column.name.toString();
+        this.isAnalyzedMapEntries = config != null
+                                    && isAnalyzedMapEntries(validator, config.options)
+                                    && hasValidMapEntriesAnalyzers(config);
 
         if (config != null)
         {
             String fullIndexName = String.format("%s.%s.%s", this.keyspace, this.table, this.config.name);
             this.indexWriterConfig = IndexWriterConfig.fromOptions(fullIndexName, validator, config.options);
             this.isAnalyzed = AbstractAnalyzer.isAnalyzed(config.options);
-            this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, config.options);
-            this.queryAnalyzerFactory = AbstractAnalyzer.hasQueryAnalyzer(config.options)
-                                        ? AbstractAnalyzer.fromOptionsQueryAnalyzer(validator, config.options)
+            // map entries whose analyzers aren't valid are indexed as they are
+            Map<String, String> analyzerOptions = isAnalyzedMapEntries || !isAnalyzedMapEntries(validator, config.options)
+                                                  ? config.options
+                                                  : Collections.emptyMap();
+            this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, analyzerOptions);
+            this.queryAnalyzerFactory = AbstractAnalyzer.hasQueryAnalyzer(analyzerOptions)
+                                        ? AbstractAnalyzer.fromOptionsQueryAnalyzer(validator, analyzerOptions)
                                         : this.analyzerFactory;
             this.vectorSimilarityFunction = indexWriterConfig.getSimilarityFunction();
             this.hasEuclideanSimilarityFunc = vectorSimilarityFunction == VectorSimilarityFunction.EUCLIDEAN;
@@ -1184,6 +1193,14 @@ public class IndexContext
     }
 
     /**
+     * @return whether this index holds the terms that its analyzer makes of the values of map entries, with their keys
+     */
+    public boolean isAnalyzedMapEntries()
+    {
+        return isAnalyzedMapEntries;
+    }
+
+    /**
      * Called when index is dropped. Mark all {@link SSTableIndex} as released and per-column index files
      * will be removed when in-flight queries completed and {@code obsolete} is true.
      *
@@ -1225,9 +1242,8 @@ public class IndexContext
      * and the other patterns to automaton intersections with it.
      * <p>
      * Collections are not supported, frozen (the term is the whole serialized collection) or not: {@code LIKE}
-     * is a restriction on the value of a column, and CQL defines no element-wise semantics for it, as it does for
-     * {@code CONTAINS}/{@code CONTAINS KEY} (which {@code LIKE_KEY}/{@code LIKE_VALUE} operators and the
-     * corresponding post-filtering would have to introduce).
+     * is a restriction on the value of a column. {@code CONTAINS LIKE} and {@code CONTAINS KEY LIKE} are those on the
+     * elements and keys (see {@link #supportsElementQueries}).
      * <p>
      * Reversed (DESC clustering) string columns are supported: their terms are the raw, un-reversed value bytes.
      */
@@ -1242,9 +1258,58 @@ public class IndexContext
      */
     private boolean supportsLiteralRangeQueries()
     {
+        return hasOrderedLiteralTerms() && hasValuesAsTerms();
+    }
+
+    private boolean hasOrderedLiteralTerms()
+    {
         // a string or a boolean, whose raw bytes are in the order of the values: the serialized bytes of the frozen
         // collections, tuples and UDTs, and the composite terms of the map entries, are not
-        return (TypeUtil.isUTF8OrAscii(validator) || TypeUtil.isBoolean(validator)) && hasValuesAsTerms();
+        return TypeUtil.isUTF8OrAscii(validator) || TypeUtil.isBoolean(validator);
+    }
+
+    /**
+     * Whether this index serves the given condition on the elements of a non-frozen collection, or the keys of a map
+     * (see {@link Operator#isContainsElement()}). Its terms must be those elements or keys, not analyzed, of a string
+     * type for {@code LIKE} and in the order of the values for the ranges.
+     */
+    private boolean supportsElementQueries(Operator op)
+    {
+        IndexTarget.Type target = op.isContainsKeyElement() ? IndexTarget.Type.KEYS : IndexTarget.Type.VALUES;
+        if (!isNonFrozenCollection() || indexType != target || isAnalyzed)
+            return false;
+        if (op.elementOperator().isLike())
+            return TypeUtil.isUTF8OrAscii(validator);
+        return (!TypeUtil.isLiteral(validator) && !isVector()) || hasOrderedLiteralTerms();
+    }
+
+    /**
+     * Whether the analyzers of this index on map entries are valid, logging an error if they aren't. Earlier versions
+     * ignored them, so an existing index can have invalid ones, which mustn't stop the node or its schema changes.
+     */
+    private boolean hasValidMapEntriesAnalyzers(IndexMetadata config)
+    {
+        try
+        {
+            AbstractAnalyzer.validateOptions(column.name.toString(), validator, config.options);
+            return true;
+        }
+        catch (InvalidRequestException e)
+        {
+            logger.error("Index {}.{}.{} on the entries of map {} has an invalid analyzer and indexes the whole values " +
+                         "of the entries. Drop it, and create it again with a valid analyzer or without one.",
+                         keyspace, table, config.name, column.name, e);
+            return false;
+        }
+    }
+
+    /**
+     * Whether an index with the given options on terms of the given type analyzes the values of map entries, if its
+     * analyzers are valid.
+     */
+    public static boolean isAnalyzedMapEntries(AbstractType<?> validator, Map<String, String> options)
+    {
+        return AbstractAnalyzer.isAnalyzableMapEntry(validator) && AbstractAnalyzer.isAnalyzed(options);
     }
 
     /**
@@ -1295,8 +1360,11 @@ public class IndexContext
             return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
         if (op.isLike())
             return supportsLikeQueries();
+        if (op.isContainsElement())
+            return supportsElementQueries(op);
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.
-        if (op == Operator.ANALYZER_MATCHES) return isAnalyzed;
+        // On a collection, ANALYZER_MATCHES is only a restriction of map entries.
+        if (op == Operator.ANALYZER_MATCHES) return isNonFrozenCollection() ? isAnalyzedMapEntries : isAnalyzed;
         // BM25 frequency calculations only work on non-collection columns because it assumes a 1:1 mapping from PrK
         // to frequency, but collections have mulitple documents.
         if (op == Operator.BM25) return isAnalyzed && !isCollection();
@@ -1335,6 +1403,9 @@ public class IndexContext
             if (indexType == IndexTarget.Type.VALUES)
                 return operator == Expression.Op.CONTAINS_VALUE
                        || operator == Expression.Op.NOT_CONTAINS_VALUE;
+            // the terms of analyzed entries don't tell the values that differ from another, nor their order
+            if (isAnalyzedMapEntries)
+                return operator == Expression.Op.EQ;
             return indexType == IndexTarget.Type.KEYS_AND_VALUES &&
                    (operator == Expression.Op.EQ || operator == Expression.Op.NOT_EQ || operator == Expression.Op.RANGE);
         }
@@ -1606,6 +1677,8 @@ public class IndexContext
             case LTE:
             case CONTAINS:
             case CONTAINS_KEY:
+            case CONTAINS_LTE:
+            case CONTAINS_KEY_LTE:
                 return !value.hasRemaining();
             case IN:
                 // as in Operation#buildExpression

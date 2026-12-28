@@ -205,6 +205,11 @@ public class StorageAttachedIndex implements Index
     public static final String POSITIONS_OPTION_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
     "Cannot create a storage-attached index with the positions option while storage_compatibility_mode is %s; " +
     "set storage_compatibility_mode to UPGRADING or NONE";
+    public static final String MAP_ENTRIES_ANALYZER_ERROR =
+    "Cannot create an index with an analyzer on the entries of map %s, because its values of type %s cannot be analyzed.";
+    public static final String MAP_ENTRIES_ANALYZER_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index with an analyzer on the entries of map %s while there are nodes on a " +
+    "messaging version without it, because nodes %s do not support it";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -538,9 +543,31 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects an index on blob values (CASSANDRA-20012) or with the compression or positions option while
-     * some node of the cluster may not be able to build it (see {@link DataStaxFeatureSupport}), or when creating an
-     * index with compression or positions in a compatibility mode that still allows rolling back to an earlier release.
+     * Rejects the creation of an index with an analyzer on the entries of a map whose values can't be analyzed, or with
+     * an invalid analyzer. Only checked when the index is created, so that an index created by an earlier version, which
+     * ignored the analyzer, keeps working.
+     */
+    public static void validateMapEntriesAnalyzer(TableMetadata table, IndexMetadata index)
+    {
+        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
+        if (target == null || !AbstractAnalyzer.isAnalyzed(index.options))
+            return;
+
+        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+        if (TypeUtil.isComposite(type) && !AbstractAnalyzer.isAnalyzableMapEntry(type))
+        {
+            throw new InvalidRequestException(String.format(MAP_ENTRIES_ANALYZER_ERROR,
+                                                            target.left.name, type.subTypes().get(1).asCQL3Type()));
+        }
+
+        AbstractAnalyzer.validateOptions(target.left.name.toString(), type, index.options);
+    }
+
+    /**
+     * Rejects an index on blob values (CASSANDRA-20012), with an analyzer on the entries of a map or with the
+     * compression or positions option while some node of the cluster may not be able to build it (see
+     * {@link DataStaxFeatureSupport}), or when creating an index with compression or positions in a compatibility mode
+     * that still allows rolling back to an earlier release.
      * Frozen ({@code FULL}) indexes of blobs are not affected by the blob check. Only checked when the index is
      * created, so an existing index does not block other schema changes.
      */
@@ -550,10 +577,12 @@ public class StorageAttachedIndex implements Index
         if (target == null)
             return;
 
-        boolean hasBlobTerms = indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right));
+        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+        boolean hasBlobTerms = indexesBlobTerms(type);
         boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
         boolean hasPositionsOption = index.options.containsKey(IndexWriterConfig.POSITIONS);
-        if (!hasBlobTerms && !hasCompression && !hasPositionsOption)
+        boolean isAnalyzedMapEntries = IndexContext.isAnalyzedMapEntries(type, index.options);
+        if (!hasBlobTerms && !hasCompression && !hasPositionsOption && !isAnalyzedMapEntries)
             return;
 
         boolean positions = Boolean.parseBoolean(index.options.get(IndexWriterConfig.POSITIONS));
@@ -626,6 +655,15 @@ public class StorageAttachedIndex implements Index
             Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::supportsSaiBlockCompression);
             if (!unsupported.isEmpty())
                 throw new InvalidRequestException(String.format(COMPRESSION_OPTION_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+        }
+
+        if (isAnalyzedMapEntries)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::supportsDataStax23Features);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(MAP_ENTRIES_ANALYZER_UNSUPPORTED_BY_NODES_MESSAGE,
+                                                                target.left.name, unsupported));
         }
     }
 
@@ -733,19 +771,27 @@ public class StorageAttachedIndex implements Index
         if (Boolean.parseBoolean(options.get(IndexWriterConfig.POSITIONS)) && (!isAnalyzed || target.left.type != UTF8Type.instance))
             throw new InvalidRequestException("SAI positions require an analyzed text or varchar column");
 
-        // Blob values can't be analyzed, alone or in map entries. Unlike the other non-string types, whose
-        // index_analyzer is ignored with a warning, reject any analyzer option, query_analyzer included: blob indexes
-        // are new (CASSANDRA-20012), so no existing index has one.
-        if (indexesBlobTerms(type) && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
+        // Blob values can't be analyzed, alone or in map entries, whose keys aren't analyzed. Unlike the other non-string
+        // types, whose index_analyzer is ignored with a warning, reject any analyzer option, query_analyzer included: blob
+        // indexes are new (CASSANDRA-20012), so no existing index has one.
+        if (indexesBlobTerms(type)
+            && !AbstractAnalyzer.isAnalyzableMapEntry(type)
+            && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
             throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
 
         // Validate analyzers by building them
-        try (AbstractAnalyzer.AnalyzerFactory analyzerFactory = AbstractAnalyzer.fromOptions(targetColumn, type, options))
+        try
         {
-            if (AbstractAnalyzer.hasQueryAnalyzer(options))
-                AbstractAnalyzer.fromOptionsQueryAnalyzer(type, options).close();
-            else if (analyzerFactory.isNGram())
+            if (AbstractAnalyzer.validateOptions(targetColumn, type, options))
                 ClientWarn.instance.warn(NGRAM_WITHOUT_QUERY_ANALYZER_WARNING);
+        }
+        catch (InvalidRequestException e)
+        {
+            // Those of map entries are refused when the index is created (see validateMapEntriesAnalyzer). An existing
+            // index can have invalid ones, as earlier versions ignored them.
+            if (!IndexContext.isAnalyzedMapEntries(type, options))
+                throw e;
+            logger.warn("The analyzer of an index on the entries of map {} is not valid", target.left, e);
         }
 
         var config = IndexWriterConfig.fromOptions(null, type, options);
@@ -1127,7 +1173,7 @@ public class StorageAttachedIndex implements Index
         try
         {
             File file = marker.get(IndexComponentType.COLUMN_COMPLETION_MARKER).file();
-            return Arrays.equals(IndexDefinitionDigest.readMarker(file), IndexDefinitionDigest.markerContent(config));
+            return Arrays.equals(IndexDefinitionDigest.readMarker(file), IndexDefinitionDigest.markerContent(config, indexContext.isAnalyzedMapEntries()));
         }
         catch (IOException e)
         {
@@ -1758,7 +1804,7 @@ public class StorageAttachedIndex implements Index
         if (!indexContext.isAnalyzed())
             return Optional.empty();
 
-        return analyzerOf(analyze(indexContext.getQueryAnalyzerFactory(), queriedValue));
+        return analyzerOf(analyze(indexContext.getQueryAnalyzerFactory().forValues(), queriedValue));
     }
 
     @Override
@@ -1792,7 +1838,7 @@ public class StorageAttachedIndex implements Index
             @Override
             public List<ByteBuffer> indexedTokens(ByteBuffer value)
             {
-                return analyze(indexContext.getAnalyzerFactory(), value);
+                return analyze(indexContext.getAnalyzerFactory().forValues(), value);
             }
 
             @Override

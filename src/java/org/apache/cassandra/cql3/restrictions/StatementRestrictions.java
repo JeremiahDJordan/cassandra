@@ -108,6 +108,8 @@ public class StatementRestrictions
     "If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING";
 
     public static final String INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE = "Index on column %s does not support LIKE restrictions.";
+    public static final String INDEX_DOES_NOT_SUPPORT_CONTAINS_LIKE_MESSAGE =
+    "%s is not supported on column %s. It needs text or ascii elements, and an index on them without an analyzer if they have one with an analyzer.";
 
     public static final String INDEX_DOES_NOT_SUPPORT_ANALYZER_MATCHES_MESSAGE = "Index on column %s does not support ':' restrictions.";
 
@@ -459,7 +461,8 @@ public class StatementRestrictions
              */
             for (Relation relation : element.relations())
             {
-                if ((relation.isContains() || relation.isContainsKey() || relation.isNotContains() || relation.isNotContainsKey())
+                if ((relation.isContains() || relation.isContainsKey() || relation.isNotContains() || relation.isNotContainsKey()
+                     || relation.isContainsElement())
                         && (type.isUpdate() || type.isDelete()))
                 {
                     throw invalidRequest("Cannot use %s with %s", type, relation.operator());
@@ -495,6 +498,16 @@ public class StatementRestrictions
                         {
                             throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, restriction.getFirstColumn());
                         }
+                    }
+                    if (relation.isContainsElement())
+                    {
+                        // nodes that don't support these conditions couldn't read the definition of the view
+                        if (forView)
+                            throw invalidRequest("Cannot use %s in a materialized view", relation.operator());
+                        if (relation.operator().elementOperator().isLike()
+                            && !restriction.hasSupportingIndex(indexRegistry, indexHints)
+                            && !SingleColumnRestriction.LikeRestriction.supportsElementFiltering(restriction.getFirstColumn(), relation.operator(), indexRegistry))
+                            throw invalidRequest(INDEX_DOES_NOT_SUPPORT_CONTAINS_LIKE_MESSAGE, relation.operator(), restriction.getFirstColumn());
                     }
                     if ((relation.operator() == Operator.TOKEN_LIKE || relation.operator().isNormalized())
                         && (!type.allowUseOfSecondaryIndices() || forView || indexRegistry == null
