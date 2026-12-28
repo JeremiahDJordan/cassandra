@@ -247,7 +247,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         }
 
         // let the hints choose the best index from those supporting the expression
-        Optional<StorageAttachedIndex> preferred = hints.getBestIndexFor(candidates, p -> true, expression.operator().isAnyContains());
+        Optional<StorageAttachedIndex> preferred = hints.getBestIndexFor(candidates, p -> true, expression.operator().prefersUnanalyzedIndex());
         preferred.ifPresent(selectedIndexes::add);
 
         return preferred.isPresent();

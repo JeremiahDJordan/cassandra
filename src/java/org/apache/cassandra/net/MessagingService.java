@@ -235,7 +235,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
         VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds trie commitlog/partition update serialization
         VERSION_DS_22(MessagingService.VERSION_DS_22, true), // adds LIKE semantics and blob indexes
-        VERSION_DS_23(MessagingService.VERSION_DS_23, true), // adds trie table streaming and trie coordinator reads
+        VERSION_DS_23(MessagingService.VERSION_DS_23, true), // adds trie table streaming, trie coordinator reads, REGEX and FUZZY
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
@@ -293,7 +293,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
     public static final int VERSION_DS_21 = 111; // adds trie commitlog/partition update serialization
     public static final int VERSION_DS_22 = 112; // adds LIKE semantics and blob indexes
-    public static final int VERSION_DS_23 = 113; // adds trie table streaming and trie coordinator reads
+    public static final int VERSION_DS_23 = 113; // adds trie table streaming, trie coordinator reads, REGEX and FUZZY
     public static final int minimum_version = VERSION_40;
     public static final int maximum_version = VERSION_DS_23;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
@@ -405,9 +405,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
-     * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages and
-     * optional BM25 read parameters but keeps the stored data format of {@link #VERSION_DS_21}. Data written for
-     * storage and the checks that need the same serialization on both sides use this version.
+     * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages, operators and
+     * optional parameters of the filter of a read, but keeps the stored data format of {@link #VERSION_DS_21}. Data
+     * written for storage and the checks that need the same serialization on both sides use this version.
      */
     public static int serializationVersion(int version)
     {

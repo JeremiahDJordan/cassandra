@@ -143,7 +143,9 @@ public abstract class Relation
 
     public final boolean isLIKE()
     {
-        return relationType == Operator.LIKE_PREFIX
+        return relationType == Operator.REGEX
+                || relationType == Operator.FUZZY
+                || relationType == Operator.LIKE_PREFIX
                 || relationType == Operator.LIKE_SUFFIX
                 || relationType == Operator.LIKE_CONTAINS
                 || relationType == Operator.LIKE_MATCHES
@@ -228,6 +230,8 @@ public abstract class Relation
                 return newContainsElementRestriction(table, boundNames);
             case IS_NULL:
             case IS_NOT: return newIsNotRestriction(table, boundNames);
+            case REGEX:
+            case FUZZY:
             case LIKE_PREFIX:
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:

@@ -1358,10 +1358,12 @@ public class IndexContext
             return !column.isPrimaryKeyColumn();
         if (op == Operator.NOT_ANALYZER_MATCHES)
             return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
-        if (op.isLike())
+        if (op.isLike() || op == Operator.REGEX)
             return supportsLikeQueries();
         if (op.isContainsElement())
             return supportsElementQueries(op);
+        if (op == Operator.FUZZY)
+            return TypeUtil.isUTF8OrAscii(validator) && !isCollection();
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.
         // On a collection, ANALYZER_MATCHES is only a restriction of map entries.
         if (op == Operator.ANALYZER_MATCHES) return isNonFrozenCollection() ? isAnalyzedMapEntries : isAnalyzed;

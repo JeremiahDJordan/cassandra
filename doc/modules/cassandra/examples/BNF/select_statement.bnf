@@ -15,6 +15,9 @@ selector::== `column_name`
 	| COUNT '(' '_' ')' 
 where_clause::= `relation` ( AND `relation` )*
 relation::= column_name operator term
+	column_name BETWEEN term AND term
+	column_name ( REGEX | RLIKE ) term
+	column_name FUZZY term [ '~' ( `integer` | `bind_marker` ) ]
 	'(' column_name ( ',' column_name )* ')' operator tuple_literal 
 	TOKEN '(' column_name# ( ',' column_name )* ')' operator term 
 operator::= '=' | '<' | '>' | '<=' | '>=' | '!=' | IN | CONTAINS | CONTAINS KEY 

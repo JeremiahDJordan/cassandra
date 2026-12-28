@@ -170,6 +170,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         Map<String, String> queries = new LinkedHashMap<>();
         queries.put("SELECT * FROM %s WHERE n = 1", null);
         queries.put("SELECT * FROM %s WHERE n > 1 AND n <= 5", null);
+        queries.put("SELECT * FROM %s WHERE n BETWEEN 1 AND 5", null);
+        queries.put("SELECT * FROM %s WHERE t REGEX 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b FUZZY 'abc'~1", "The FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n IN (1, 2)", null);
         queries.put("SELECT * FROM %s WHERE n NOT IN (1, 2)", null); // sent as != expressions
         queries.put("SELECT * FROM %s WHERE n != 1", null);
@@ -451,7 +454,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     @Test
     public void testDataStax23Features() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text, attrs map<text, text>, s set<int>, m map<text, text>)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text, attrs map<text, text>, s set<int>, m map<text, text>, t text)");
+        createIndex("CREATE INDEX ON %s(t) USING 'sai'");
         createIndex("CREATE INDEX ON %s(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE INDEX ON %s(s) USING 'sai'");
         createIndex("CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
@@ -473,6 +477,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE attrs['color'] != 'Dark Red' ALLOW FILTERING", "The != operator on a map entry");
         queries.put("SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator");
         queries.put("SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator");
+        queries.put("SELECT * FROM %s WHERE t RLIKE 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE t FUZZY 'abc'~0", "The FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR b FUZZY 'ABC'~1", "The FUZZY operator");
         for (String query : new String[]{ "SELECT * FROM %s WHERE k = 1 OR n = 2 ALLOW FILTERING",
                                           "SELECT * FROM %s WHERE n = 2 OR (k = 1 AND n = 3) ALLOW FILTERING",
                                           "SELECT * FROM %s WHERE n = 2 AND (k > 1 OR n = 3) ALLOW FILTERING" })

@@ -463,6 +463,31 @@ New features
       an earlier 5.0 release are upgraded, such a query is rejected. DataStax 6.0 nodes don't support them. With
       new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query or leave out
       rows. IS NOT NULL in CREATE MATERIALIZED VIEW is unchanged.
+    - WHERE c BETWEEN low AND high is inclusive, equivalent to c >= low AND c <= high. It uses the same range
+      scans and filtering rules. Reversed bounds match no rows. BETWEEN rejects blobs, collections and
+      columns outside of the primary key whose only index is analyzed.
+    - WHERE c REGEX 'pattern' (also RLIKE) and WHERE c FUZZY 'term' match whole text, varchar and ascii values.
+      SAI serves both operators, and ALLOW FILTERING permits them without an index. Both require messaging
+      version DS 23 in the 5.0 family on all nodes the query can contact.
+      REGEX uses the standard operators of Lucene RegExp syntax: . ? * + {n,m} | ( ) [ ] [^ ], the classes \d \w
+      \s and their negations \D \W \S, \ to escape a character, and "..." for literal text. Its optional operators
+      are off, so @ # & ~ < > are literal characters. The pattern matches the entire value without anchors, and
+      ^ and $ are literal characters too. Use '.*abc.*' for a substring. Backreferences and the
+      PCRE groups that start with (?, such as (?:ab), (?i) and lookarounds, are rejected. There are no lazy or
+      possessive repetitions, so a+? is the same as (a+)?. Matching uses a deterministic automaton and takes linear
+      time in the value length. A pattern can have up to 1000 characters. Invalid or overly complex patterns are
+      rejected, such as those with repetitions of thousands of characters. REGEX requires an unanalyzed column or
+      index.
+      FUZZY defaults to two edits. Append ~0, ~1 or ~2 outside the quotes to set the limit, as in
+      c FUZZY 'teh'~1 or c FUZZY ?~?. Lucene's Damerau-Levenshtein distance counts insertion, deletion,
+      substitution and adjacent transposition of Unicode characters as one edit each, so 'teh' matches 'the'
+      at distance one. The term can have up to 255 characters, or 9999 with ~0.
+      On an analyzed SAI index, FUZZY takes a single term of the query analyzer and matches any indexed token in a
+      value. The term is normalized, for example to lower case, but not stemmed. So if the analyzer indexes 'running'
+      as 'run', 'running'~0 doesn't match it.
+      If both kinds of index exist, FUZZY prefers the unanalyzed index unless an index hint selects the other.
+      Several FUZZY restrictions, TOKEN_LIKE and matches (:) can restrict the same column, also with ORDER BY BM25 OF.
+      They can hold for different tokens.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

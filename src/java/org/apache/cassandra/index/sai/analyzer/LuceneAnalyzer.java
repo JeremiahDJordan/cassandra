@@ -20,6 +20,8 @@ package org.apache.cassandra.index.sai.analyzer;
 
 import java.io.CharArrayReader;
 import java.io.IOException;
+import java.io.Reader;
+import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -30,14 +32,18 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.disk.io.BytesRefUtil;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.CharFilterFactory;
 import org.apache.lucene.analysis.TokenFilterFactory;
 import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
 import org.apache.lucene.analysis.core.LowerCaseFilterFactory;
 import org.apache.lucene.analysis.core.StopFilterFactory;
 import org.apache.lucene.analysis.custom.CustomAnalyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.analysis.standard.StandardTokenizerFactory;
+import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.BytesRef;
@@ -57,6 +63,7 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     private final CharsRefBuilder charsBuilder = new CharsRefBuilder();
     private TermToBytesRefAttribute termAttr;
     private PositionIncrementAttribute posIncAttr;
+    private OffsetAttribute offsetAttr;
     private final BytesRefBuilder bytesBuilder = new BytesRefBuilder();
     private final Map<String, String> options;
 
@@ -145,6 +152,56 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     }
 
     @Override
+    public ByteBuffer nextNormalized()
+    {
+        if (!hasNext)
+        {
+            throw new NoSuchElementException();
+        }
+        if (offsetAttr == null)
+            return next();
+
+        String text = new String(charsBuilder.chars(), offsetAttr.startOffset(), offsetAttr.endOffset() - offsetAttr.startOffset());
+        try
+        {
+            BytesRef normalized = analyzer instanceof CustomAnalyzer ? normalize((CustomAnalyzer) analyzer, text)
+                                                                     : analyzer.normalize("field", text);
+            return ByteBuffer.wrap(BytesRef.deepCopyOf(normalized).bytes);
+        }
+        catch (IOException ex)
+        {
+            throw Throwables.cleaned(ex);
+        }
+    }
+
+    /**
+     * As {@link Analyzer#normalize}, which leaves out the character filters that don't only normalize characters, such
+     * as the one that strips HTML, although they change the indexed terms.
+     */
+    private static BytesRef normalize(CustomAnalyzer analyzer, String text) throws IOException
+    {
+        Reader reader = new StringReader(text);
+        for (CharFilterFactory charFilter : analyzer.getCharFilterFactories())
+            reader = charFilter.create(reader);
+
+        Tokenizer tokenizer = new KeywordTokenizer();
+        tokenizer.setReader(reader);
+        TokenStream stream = tokenizer;
+        for (TokenFilterFactory tokenFilter : analyzer.getTokenFilterFactories())
+            stream = tokenFilter.normalize(stream);
+
+        try (TokenStream tokens = stream)
+        {
+            TermToBytesRefAttribute term = tokens.getAttribute(TermToBytesRefAttribute.class);
+            tokens.reset();
+            tokens.incrementToken();
+            BytesRef normalized = BytesRef.deepCopyOf(term.getBytesRef());
+            tokens.end();
+            return normalized;
+        }
+    }
+
+    @Override
     protected void resetInternal(ByteBuffer input)
     {
         try
@@ -161,6 +218,7 @@ public class LuceneAnalyzer extends AbstractAnalyzer
             tokenStream.reset();
             termAttr = tokenStream.getAttribute(TermToBytesRefAttribute.class);
             posIncAttr = tokenStream.getAttribute(PositionIncrementAttribute.class);
+            offsetAttr = tokenStream.getAttribute(OffsetAttribute.class);
 
             this.hasNext = true;
         }

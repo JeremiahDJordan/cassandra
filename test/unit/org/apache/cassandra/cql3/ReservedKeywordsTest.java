@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3;
 
+import java.util.Locale;
+
 import org.junit.Test;
 
 import org.junit.Assert;
@@ -25,6 +27,22 @@ import org.apache.cassandra.exceptions.SyntaxException;
 
 public class ReservedKeywordsTest extends CQLTester
 {
+    @Test
+    public void testRangeAndPatternKeywordsAsIdentifiers() throws Exception
+    {
+        for (String word : new String[]{ "between", "regex", "rlike", "fuzzy" })
+        {
+            QueryProcessor.parseStatement("CREATE USER " + word + " WITH PASSWORD 'pwd'");
+            QueryProcessor.parseStatement("ALTER USER " + word + " WITH PASSWORD 'newpwd'");
+            QueryProcessor.parseStatement("DROP USER " + word);
+            QueryProcessor.parseStatement("ADD IDENTITY " + word + " TO ROLE " + word);
+            QueryProcessor.parseStatement("DROP IDENTITY " + word);
+            String qualified = "ks." + word.toUpperCase(Locale.ROOT);
+            QueryProcessor.parseStatement("SELECT " + qualified + "(v) FROM ks.t WHERE " + word + " = 0");
+            Assert.assertEquals(word, CQLFragmentParser.parseAnyUnhandled(CqlParser::functionName, qualified).name);
+        }
+    }
+
     @Test
     public void testReservedWordsForColumns()
     {

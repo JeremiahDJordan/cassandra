@@ -1895,6 +1895,14 @@ relation[WhereClause.Builder clauses]
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
     | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
     | name=cident K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createTokenLikeRelation(name, t, e)); }
+    | name=cident K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.add(SingleColumnRelation.createBetweenStart(name, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new SingleColumnRelation(name, Operator.LTE, hi));
+        }
+    | name=cident (K_REGEX | K_RLIKE) t=term { $clauses.add(new SingleColumnRelation(name, Operator.REGEX, t)); }
+    | name=cident K_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(SingleColumnRelation.createFuzzyRelation(name, t, edits)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
     | K_NOT '(' name=cident ':' t=term ')' { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
     | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
@@ -2213,5 +2221,9 @@ name_keyword returns [String str]
         | K_NULLS
         | K_FIRST
         | K_LAST
+        | K_BETWEEN
+        | K_REGEX
+        | K_RLIKE
+        | K_FUZZY
         ) { $str = $k.text.toLowerCase(); }
     ;

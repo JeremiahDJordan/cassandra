@@ -216,7 +216,7 @@ public class QueryEnhancementsCombinedTest extends SAITester
         Counter rowsFetched = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics()
                                                        .perTableMetrics.get(TableQueryMetrics.QueryKind.ALL).totalRowsFetched;
         beforeAndAfterFlush(() -> {
-            for (String restriction : List.of("NORMALIZED(name) >= 'a'", "name : 'BEE'", "name TOKEN_LIKE 'b%%'", "name IS NOT NULL"))
+            for (String restriction : List.of("NORMALIZED(name) >= 'a'", "name : 'BEE'", "name TOKEN_LIKE 'b%%'", "name FUZZY 'bea'~1", "name IS NOT NULL"))
             {
                 long fetched = rowsFetched.getCount();
                 assertOrdered(restriction + " ORDER BY NORMALIZED(name) NULLS FIRST", 0);
@@ -367,6 +367,48 @@ public class QueryEnhancementsCombinedTest extends SAITester
                        row("queries", "other", 3L), row("queries", "two", 1L));
         });
         assertInvalidMessage("Unsupported restriction: k IS NULL", "SELECT k FROM %s WHERE k IS NULL OR category = 'a'");
+    }
+
+    @Test
+    public void testBetweenAndPatterns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text, label text, price int, dept text, tags set<text>)");
+        createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        createSAIIndex("name", "{'case_sensitive': 'false'}");
+        for (String column : List.of("k", "label", "price", "dept", "tags"))
+            createSAIIndex(column, null);
+        execute("INSERT INTO %s (k, body, name, label, price, dept, tags) VALUES (1, 'red shoe', 'Bee', 'abc', 10, 'sport', {'sale'})");
+        execute("INSERT INTO %s (k, body, name, label, price) VALUES (2, 'blue shoes', 'apple', 'abd', 5)");
+        execute("INSERT INTO %s (k, body, name, label, dept) VALUES (3, 'red hat', 'Cat', 'xyz', 'home')");
+        execute("INSERT INTO %s (k, body, label, price, tags) VALUES (4, 'green shoe', 'abcd', 7, {'sale', 'new'})");
+
+        beforeAndAfterFlush(() -> {
+            assertSelects("price BETWEEN 5 AND 7 AND dept IS NULL", 2, 4);
+            assertSelects("label REGEX 'ab.' OR dept IS NOT NULL", 1, 2, 3);
+            assertSelects("label FUZZY 'abx'~1 AND NOT (body : 'red')", 2);
+            assertSelects("k IN (1, 2) AND label REGEX 'ab[cx]'", 1);
+            assertSelects("(k = 3 OR price BETWEEN 6 AND 8) AND label REGEX '.*[dz]'", 3, 4);
+            assertSelects("tags CONTAINS LIKE 'sa%%' AND label FUZZY 'abcx'~1", 1, 4);
+
+            // each condition can hold for another token
+            assertSelects("body : 'red' AND body FUZZY 'sheo'~1", 1);
+            assertSelects("body FUZZY 'sheo' AND body TOKEN_LIKE 'blu%%'", 2);
+            assertSelects("body FUZZY 'rde'~1 AND body FUZZY 'hta'~1", 3);
+            assertRows(execute("SELECT k FROM %s WHERE body FUZZY 'hta'~1 ORDER BY body BM25 OF 'red' LIMIT 10"), row(3));
+
+            assertOrdered("label REGEX 'ab.*' ORDER BY label DESC NULLS LAST", 2, 4, 1);
+            assertOrdered("label REGEX 'ab.*' ORDER BY NORMALIZED(name) NULLS LAST", 2, 1, 4);
+            assertOrdered("price BETWEEN 5 AND 7 ORDER BY NORMALIZED(name) NULLS FIRST", 4, 2);
+            assertOrdered("name FUZZY 'bea'~1 ORDER BY NORMALIZED(name) NULLS FIRST", 1);
+
+            assertFacets("SELECT k FROM %s WHERE label REGEX 'ab.*' LIMIT 1 FACET BY dept",
+                         1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 2}]}");
+            assertRows(execute("SELECT FACET(dept) FROM %s WHERE price BETWEEN 5 AND 10"), row("dept", "sport", 1L), row("dept", null, 2L));
+            assertRows(execute("SELECT FACET(QUERIES (price BETWEEN 5 AND 10, label REGEX 'ab.' AS ab, body FUZZY 'hta'~1 AS hat)) FROM %s"),
+                       row("queries", "price >= 5 AND price <= 10", 3L), row("queries", "ab", 2L), row("queries", "hat", 1L));
+        });
+        assertInvalidMessage("REGEX is not supported on column body", "SELECT FACET(QUERIES (body REGEX 'red.*')) FROM %s");
+        assertInvalidMessage("FUZZY is not supported on column body", "SELECT FACET(QUERIES (body FUZZY 'red')) FROM %s WITH excluded_indexes = {*}");
     }
 
     private void assertSelects(String where, Integer... keys) throws Throwable

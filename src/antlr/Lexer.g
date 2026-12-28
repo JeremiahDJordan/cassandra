@@ -228,6 +228,10 @@ K_UNSET:       U N S E T;
 K_LIKE:        L I K E;
 K_TOKEN_LIKE:  T O K E N '_' L I K E;
 K_NORMALIZED:  N O R M A L I Z E D;
+K_BETWEEN:     B E T W E E N;
+K_REGEX:       R E G E X;
+K_RLIKE:       R L I K E;
+K_FUZZY:       F U Z Z Y;
 K_ESCAPE:      E S C A P E;
 
 K_MASKED:      M A S K E D;
@@ -358,6 +362,10 @@ fragment DURATION_UNIT
 
 INTEGER
     : '-'? DIGIT+
+    ;
+
+TILDE
+    : '~'
     ;
 
 QMARK
