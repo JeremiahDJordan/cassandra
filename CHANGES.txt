@@ -1,4 +1,5 @@
 4.1.13
+ * Let nodetool setconcurrency raise the core and maximum pool size together (CASSANDRA-XXXXX)
  * Don't fail nodetool setconcurrency for RequestResponseStage (CASSANDRA-XXXXX)
  * Update dtest-api to 0.0.19 to fix signer mismatch for classes from signed jars in simulator tests (CASSANDRA-21801)
  * Count tasks SEPExecutor.maybeExecuteImmediately runs on the calling thread as completed (CASSANDRA-21927)
