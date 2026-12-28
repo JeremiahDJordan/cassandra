@@ -81,12 +81,10 @@ public class IndexStatusManager
      * @param keyspace to be queried
      * @param indexQueryPlan index query plan used in the read command
      * @param level consistency level of read command
+     * @param queryableNonSucceeded collects the queryable endpoints whose indexes are not all built
      */
-    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level)
+    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level, Set<Replica> queryableNonSucceeded)
     {
-        // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
-        Set<Replica> queryableNonSucceeded = new HashSet<>(4);
-
         Map<InetAddressAndPort, Index.Status> indexStatusMap = new HashMap<>();
 
         E queryableEndpoints = liveEndpoints.filter(replica -> {
@@ -110,10 +108,6 @@ public class IndexStatusManager
 
             return true;
         });
-
-        // deprioritize replicas with queryable but non-succeeded indexes
-        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
-            queryableEndpoints = queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         int initial = liveEndpoints.size();
         int filtered = queryableEndpoints.size();
@@ -139,6 +133,22 @@ public class IndexStatusManager
                 throw new ReadFailureException(level, filtered, required, false, failureReasons);
             }
         }
+
+        return queryableEndpoints;
+    }
+
+    /**
+     * Move the endpoints that {@link #filterForQuery} found queryable but not all built behind the others,
+     * keeping the order within each group.
+     *
+     * @param queryableEndpoints endpoints returned by {@link #filterForQuery}, in any order
+     * @param queryableNonSucceeded the endpoints {@link #filterForQuery} collected as not all built
+     */
+    public static <E extends Endpoints<E>> E prioritizeForQuery(E queryableEndpoints, Set<Replica> queryableNonSucceeded)
+    {
+        // deprioritize replicas with queryable but non-succeeded indexes
+        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
+            return queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         return queryableEndpoints;
     }
