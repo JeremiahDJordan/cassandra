@@ -21,7 +21,9 @@ package org.apache.cassandra.index.sai.plan;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -35,7 +37,6 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
-import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -93,6 +94,9 @@ public class TopKProcessor
     private final IndexContext indexContext;
     private final RowFilter.Expression expression;
     private final ColumnMetadata scoreColumn;
+    // Null unless the query orders by several columns
+    @Nullable
+    private final MultiColumnSort multiColumnSort;
     // Lazily compute this value, if needed.
     private VectorFloat<?> queryVector = null;
 
@@ -113,6 +117,9 @@ public class TopKProcessor
         this.expression = indexAndExpression.right;
         this.limit = command.limits().count();
         this.perPartitionLimit = command.limits().perPartitionCount();
+        this.multiColumnSort = expression.tieBreakers().isEmpty()
+                               ? null
+                               : new MultiColumnSort(command, expression, indexContext.columnFamilyStore().indexManager);
         this.scoreColumn = ColumnMetadata.syntheticScoreColumn(expression.column(), FloatType.instance);
     }
 
@@ -130,10 +137,7 @@ public class TopKProcessor
         // original iterator is closed to prevent leaking resources, which could compound the effect of an exception.
         try (partitions)
         {
-            Comparator<Triple<PartitionInfo, Row, ?>> comparator = comparator()
-                   .thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
-                   .thenComparing(Triple::getMiddle, command.metadata().comparator);
-
+            Comparator<Triple<PartitionInfo, Row, ?>> comparator = rowComparator();
             TopKSelector<Triple<PartitionInfo, Row, ?>> topK = new TopKSelector<>(comparator, limit);
             while (partitions.hasNext())
             {
@@ -149,9 +153,7 @@ public class TopKProcessor
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
-                            Cell<?> cell = row.getCell(expression.column());
-                            ByteBuffer value = cell == null ? null : indexContext.sortKey(cell.buffer());
-                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
+                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, sortValue(partitionRowIterator, row)));
                         }
                         addPartitionRows(topK, rows, comparator);
                     }
@@ -205,6 +207,13 @@ public class TopKProcessor
         {
             TreeMap<PartitionInfo, TreeSet<Unfiltered>> unfilteredByPartition = new TreeMap<>(Comparator.comparing(pi -> pi.key));
 
+            if (multiColumnSort != null)
+            {
+                for (Triple<PartitionInfo, Row, ?> row : selectMultiColumn(partitions))
+                    addUnfiltered(unfilteredByPartition, row.getLeft(), row.getMiddle());
+                return new InMemoryUnfilteredPartitionIterator(command, unfilteredByPartition);
+            }
+
             int rowsMatched = 0;
             // Because each “partition” from ScoreOrderedResultRetriever is actually a single row, or the rows of a
             // partition that share the score of its static row or of its partition key, we can simply read them until
@@ -222,6 +231,109 @@ public class TopKProcessor
     }
 
     /**
+     * Selects the first {@link #limit} rows of an {@code ORDER BY} on several columns. The partitions have one row each
+     * and only come in the order of the first column, so this also reads all the rows that tie on it with the last one
+     * that is needed. It keeps less than twice as many rows as it selects, but {@code partitions} remembers the primary
+     * key of every row that it returns, so the memory for the keys grows with the number of rows that tie.
+     */
+    private List<Triple<PartitionInfo, Row, ?>> selectMultiColumn(ScoreOrderedResultRetriever partitions)
+    {
+        Comparator<Triple<PartitionInfo, Row, ?>> comparator = rowComparator();
+        List<Triple<PartitionInfo, Row, ?>> rows = new ArrayList<>();
+        // With a per-partition limit, the number of rows read of each partition until it reaches that limit, and the value
+        // of the first column in the row that reaches it. Neither gets partitions once there are enough rows, because the
+        // next rows only tie with the last one.
+        Map<DecoratedKey, Integer> rowsByPartition = new HashMap<>();
+        Map<DecoratedKey, ByteBuffer> lastByPartition = new HashMap<>();
+        boolean limitsPartitions = perPartitionLimit < limit;
+
+        int selected = 0;
+        // The value of the first column in the last of the selected rows
+        ByteBuffer last = null;
+        while (partitions.hasNext())
+        {
+            try (BaseRowIterator<?> partition = partitions.next())
+            {
+                DecoratedKey key = partition.partitionKey();
+                Row row = (Row) partition.next();
+                ByteBuffer[] values = multiColumnSort.read(key, partition.staticRow(), row);
+
+                ByteBuffer first = values[0];
+
+                if (selected >= limit && multiColumnSort.compareFirst(first, last) > 0)
+                    break;
+
+                boolean isPartitionFull = limitsPartitions && lastByPartition.containsKey(key);
+                if (isPartitionFull && multiColumnSort.compareFirst(first, lastByPartition.get(key)) > 0)
+                {
+                    partitions.skipPartition(key);
+                    continue;
+                }
+
+                rows.add(Triple.of(PartitionInfo.create(partition), row, values));
+
+                if (selected < limit && !isPartitionFull)
+                {
+                    if (limitsPartitions && rowsByPartition.merge(key, 1, Integer::sum) == perPartitionLimit)
+                    {
+                        rowsByPartition.remove(key);
+                        lastByPartition.put(key, first);
+                    }
+
+                    // The first rows can come in any order, see ScoreOrderedResultRetriever#fillPendingRows
+                    if (selected == 0 || multiColumnSort.compareFirst(first, last) > 0)
+                        last = first;
+                    if (++selected == limit)
+                        rowsByPartition.clear();
+                }
+
+                if (rows.size() - limit >= limit)
+                    keepFirstRows(rows, comparator);
+            }
+        }
+        keepFirstRows(rows, comparator);
+        return rows;
+    }
+
+    /**
+     * Sorts the given rows and removes those that can't be in the results because of the limits.
+     */
+    private void keepFirstRows(List<Triple<PartitionInfo, Row, ?>> rows, Comparator<Triple<PartitionInfo, Row, ?>> comparator)
+    {
+        rows.sort(comparator);
+        Map<DecoratedKey, Integer> rowsByPartition = new HashMap<>();
+        int kept = 0;
+        for (int i = 0; i < rows.size() && kept < limit; i++)
+        {
+            Triple<PartitionInfo, Row, ?> row = rows.get(i);
+            if (perPartitionLimit >= limit || rowsByPartition.merge(row.getLeft().key, 1, Integer::sum) <= perPartitionLimit)
+                rows.set(kept++, row);
+        }
+        rows.subList(kept, rows.size()).clear();
+    }
+
+    /**
+     * The order of the results: that of {@link #comparator()}, and the primary key for the rows that tie.
+     */
+    private Comparator<Triple<PartitionInfo, Row, ?>> rowComparator()
+    {
+        return comparator().thenComparing(Triple::getLeft, Comparator.comparing(pi -> pi.key))
+                           .thenComparing(Triple::getMiddle, command.metadata().comparator);
+    }
+
+    /**
+     * @return what {@link #comparator()} compares of a row for a scalar ordering
+     */
+    private Object sortValue(BaseRowIterator<?> partition, Row row)
+    {
+        if (multiColumnSort != null)
+            return multiColumnSort.read(partition.partitionKey(), partition.staticRow(), row);
+
+        Cell<?> cell = row.getCell(expression.column());
+        return cell == null ? null : indexContext.sortKey(cell.buffer());
+    }
+
+    /**
      * Constructs a comparator for triple (PartitionInfo, Row, X) used for top-K ranking.
      * For ANN/BM25 we compare descending by X (float score). For ORDER_BY_ASC or DESC,
      * we compare ascending/descending by the row’s relevant ByteBuffer data.
@@ -234,11 +346,10 @@ public class TopKProcessor
             return Comparator.comparing((Triple<PartitionInfo, Row, ?> t) -> (Float) t.getRight()).reversed();
         }
 
-        Comparator<ByteBuffer> values = indexContext.getValidator();
-        if (expression.operator().termOperator() == Operator.ORDER_BY_DESC)
-            values = values.reversed();
-        boolean nullsFirst = NullPlacement.decode(expression.getIndexValue()) == NullPlacement.FIRST;
-        return Comparator.comparing(t -> (ByteBuffer) t.getRight(), nullsFirst ? Comparator.nullsFirst(values) : Comparator.nullsLast(values));
+        if (multiColumnSort != null)
+            return Comparator.comparing(t -> (ByteBuffer[]) t.getRight(), multiColumnSort);
+
+        return Comparator.comparing(t -> (ByteBuffer) t.getRight(), MultiColumnSort.comparator(expression, indexContext.getValidator()));
     }
 
     /**

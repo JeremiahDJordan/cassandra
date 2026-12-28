@@ -21,9 +21,12 @@ package org.apache.cassandra.index.sai.plan;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -34,6 +37,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
@@ -44,6 +48,7 @@ import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.IndexMetadata;
 
 import static org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat.JVECTOR_USE_PRUNING_DEFAULT;
 
@@ -58,6 +63,8 @@ public class Orderer
     public final Operator operator;
     public final ByteBuffer term;
     private final NullPlacement nulls;
+    // The orderings by the columns after the first one of a multi-column ORDER BY
+    private final List<RowFilter.Expression> tieBreakers;
 
     // Vector search parameters
     private float[] rawVector;
@@ -79,7 +86,13 @@ public class Orderer
      */
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
+        this(context, operator, term, annOptions, List.of());
+    }
+
+    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, List<RowFilter.Expression> tieBreakers)
+    {
         this.context = context;
+        this.tieBreakers = tieBreakers;
         assert operator.isOrderBy() : "Invalid operator for order by clause " + operator;
         this.operator = operator;
         this.annOptions = annOptions;
@@ -100,6 +113,14 @@ public class Orderer
     public boolean nullsFirst()
     {
         return nulls == NullPlacement.FIRST;
+    }
+
+    /**
+     * Whether other columns order the rows with the same value of the column of this orderer.
+     */
+    public boolean hasTieBreakers()
+    {
+        return !tieBreakers.isEmpty();
     }
 
     public boolean isAscending()
@@ -179,7 +200,30 @@ public class Orderer
         var index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
                                 .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
-        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions());
+        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), orderExpression.tieBreakers());
+    }
+
+    /**
+     * The indexes whose analyzers normalize the values of the {@code NORMALIZED} columns after the first one of the
+     * given ordering. The query doesn't search them.
+     */
+    public static Set<IndexMetadata> normalizingIndexes(SecondaryIndexManager indexManager, RowFilter.Expression ordering, IndexHints hints)
+    {
+        Set<IndexMetadata> indexes = null;
+        for (RowFilter.Expression tieBreaker : ordering.tieBreakers())
+        {
+            if (!tieBreaker.operator().isNormalized())
+                continue;
+
+            Optional<StorageAttachedIndex> index = indexManager.getBestIndexFor(tieBreaker, hints, StorageAttachedIndex.class);
+            if (index.isEmpty())
+                continue;
+
+            if (indexes == null)
+                indexes = new HashSet<>();
+            indexes.add(index.get().getIndexMetadata());
+        }
+        return indexes == null ? Collections.emptySet() : indexes;
     }
 
     public static boolean isFilterExpressionOrderer(RowFilter.Expression expression)
@@ -201,9 +245,12 @@ public class Orderer
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
-        if (operator.isNormalized())
-            return "NORMALIZED(" + context.getColumnName() + ") " + direction + nulls.suffix();
-        return context.getColumnName() + ' ' + direction + nulls.suffix();
+        StringBuilder sb = new StringBuilder();
+        sb.append(operator.isNormalized() ? "NORMALIZED(" + context.getColumnName() + ')' : context.getColumnName())
+          .append(' ').append(direction).append(nulls.suffix());
+        for (RowFilter.Expression tieBreaker : tieBreakers)
+            sb.append(", ").append(tieBreaker.orderingToCQLString());
+        return sb.toString();
     }
 
     public String getVectorTermAsString(Redaction redaction)

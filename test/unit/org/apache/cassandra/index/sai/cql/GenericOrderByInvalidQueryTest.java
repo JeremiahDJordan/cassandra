@@ -37,6 +37,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
+import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE;
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -190,13 +191,13 @@ public class GenericOrderByInvalidQueryTest extends SAITester
     }
 
     @Test
-    public void testTextOrderingIsNotAllowedWithClusteringOrdering()
+    public void testTextOrderingIsNotAllowedAfterClusteringOrdering()
     {
         createTable("CREATE TABLE %s (pk int, ck int, val text, PRIMARY KEY(pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
 
-        assertInvalidMessage("Cannot combine clustering column ordering with non-clustering column ordering",
-                             "SELECT * FROM %s ORDER BY val, ck ASC LIMIT 2");
+        assertInvalidMessage(String.format(MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, "ck"),
+                             "SELECT * FROM %s WHERE pk = 1 ORDER BY ck ASC, val LIMIT 2");
     }
 
     @Test

@@ -141,6 +141,9 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         assertToCQLString("SELECT * FROM %s ORDER BY n DESC LIMIT 10",
                           "SELECT * FROM %s ORDER BY n DESC LIMIT 10 ALLOW FILTERING",
                           "SELECT * FROM %s ORDER BY n DESC LIMIT 10 ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s ORDER BY n DESC NULLS LAST, k, c DESC LIMIT 10",
+                          "SELECT * FROM %s ORDER BY n DESC NULLS LAST, k ASC, c DESC LIMIT 10 ALLOW FILTERING",
+                          "SELECT * FROM %s ORDER BY n DESC NULLS LAST, k ASC, c DESC LIMIT 10 ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s WHERE n = 0 ORDER BY n LIMIT 10",
                           "SELECT * FROM %s WHERE n = 0 ORDER BY n ASC LIMIT 10 ALLOW FILTERING",
                           "SELECT * FROM %s WHERE n = ? ORDER BY n ASC LIMIT 10 ALLOW FILTERING");

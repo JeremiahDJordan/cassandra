@@ -42,7 +42,6 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -2501,7 +2500,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                             .collect(Collectors.toMap(ordering -> ordering.expression.getColumn(),
                                                       ordering -> ordering,
                                                       (a, b) -> {
-                                                          throw new IllegalStateException("Duplicate keys");
+                                                          throw invalidRequest("Column %s cannot appear more than once in ORDER BY", a.expression.getColumn());
                                                       },
                                                       LinkedHashMap::new));
         }
@@ -2716,10 +2715,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             for (Map.Entry<ColumnMetadata, Ordering> e : orderingColumns.entrySet())
             {
                 if (e.getValue().expression.hasNonClusteredOrdering())
-                {
-                    Preconditions.checkState(orderingColumns.size() == 1);
                     return new IndexColumnComparator();
-                }
             }
 
             if (!restrictions.keyIsInRelation())

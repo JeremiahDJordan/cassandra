@@ -378,8 +378,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     /**
-     * IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST and NULLS LAST are only sent to nodes on DS 23, which read
-     * them back, unless new_feature_peer_version_check is none.
+     * IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST, NULLS LAST and an ORDER BY on several columns are only sent
+     * to nodes on DS 23, which read them back, unless new_feature_peer_version_check is none.
      */
     @Test
     public void testNullPredicatesForNodesBelowDS23() throws Throwable
@@ -394,6 +394,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
         queries.put("SELECT * FROM %s ORDER BY n NULLS FIRST LIMIT 1", "ORDER BY with NULLS FIRST");
         queries.put("SELECT * FROM %s ORDER BY n DESC NULLS LAST LIMIT 1", "ORDER BY with NULLS LAST");
+        queries.put("SELECT * FROM %s ORDER BY n, b DESC LIMIT 1", "ORDER BY on several columns");
+        queries.put("SELECT * FROM %s WHERE n > 1 AND b : 'x' ORDER BY n DESC NULLS LAST, b NULLS FIRST, k LIMIT 1", "ORDER BY on several columns");
 
         Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         try
