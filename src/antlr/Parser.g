@@ -1823,7 +1823,15 @@ relationType returns [Operator op]
     | ':'  { $op = Operator.ANALYZER_MATCHES; }
     ;
 
+inequalityType returns [Operator op]
+    : '<'  { $op = Operator.LT; }
+    | '<=' { $op = Operator.LTE; }
+    | '>'  { $op = Operator.GT; }
+    | '>=' { $op = Operator.GTE; }
+    ;
+
 relation[WhereClause.Builder clauses]
+    @init { boolean isKey = false; }
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
@@ -1839,7 +1847,14 @@ relation[WhereClause.Builder clauses]
         { $clauses.add(SingleColumnRelation.createInRelation($name.id, inValues)); }
     | name=cident K_NOT K_IN inValues=singleColumnInValues
             { $clauses.add(SingleColumnRelation.createNotInRelation($name.id, inValues)); }
-    | name=cident rt=containsOperator t=term { $clauses.add(new SingleColumnRelation(name, rt, t)); }
+    | name=cident K_NOT K_CONTAINS (K_KEY { isKey = true; })? t=term
+        { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.NOT_CONTAINS_KEY : Operator.NOT_CONTAINS, t)); }
+    | name=cident K_CONTAINS (K_KEY { isKey = true; })?
+        ( it=inequalityType t=term { $clauses.add(new SingleColumnRelation(name, Operator.containsElement(isKey, it), t)); }
+        // LIKE followed by a parenthesis or a dot is a call of a function, or the keyspace of one, of that name
+        | (K_LIKE ~('(' | '.'))=> K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createContainsLikeRelation(name, isKey, t, e)); }
+        | t=term { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.CONTAINS_KEY : Operator.CONTAINS, t)); }
+        )
     | name=cident '[' key=term ']' type=relationType t=term { $clauses.add(new SingleColumnRelation(name, key, type, t)); }
     | ids=tupleOfIdentifiers
       ( K_IN

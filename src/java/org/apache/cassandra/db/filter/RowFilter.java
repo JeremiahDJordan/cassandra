@@ -103,6 +103,7 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -183,6 +184,9 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String COLLECTION_SEARCH_UNSUPPORTED_BY_NODES_MESSAGE =
+    "%s is not supported while the query can contact nodes on a messaging version without it, because nodes %s do not support it";
+
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
@@ -261,8 +265,25 @@ public class RowFilter
 
         // going through the filter is cheaper than checking the peers
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
-        if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
+        if (feature == null)
+            return;
+
+        if (mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        for (Expression expression : expressions())
+        {
+            if (!expression.isCollectionSearch())
+                continue;
+
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsSaiCollectionSearch);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(COLLECTION_SEARCH_UNSUPPORTED_BY_NODES_MESSAGE,
+                                                                Expression.dataStaxOnlyFeature(expression, false),
+                                                                unsupported));
+            return;
+        }
     }
 
     /**
@@ -1432,7 +1453,7 @@ public class RowFilter
 
         public void addMapComparison(ColumnMetadata def, ByteBuffer key, Operator op, ByteBuffer value)
         {
-            add(new MapComparisonExpression(def, key, op, value));
+            add(new MapComparisonExpression(def, key, op, value, MapComparisonExpression.usesAnalyzer(op) ? analyzer(def, op, value) : null));
         }
 
         @Nullable
@@ -2425,6 +2446,20 @@ public class RowFilter
             return operator.requiresIndex();
         }
 
+        /**
+         * Whether this is an analyzer match of a map entry or its negation, or a condition on the elements of a
+         * collection, which only nodes that {@link MessagingService#supportsSaiCollectionSearch} evaluate as this one.
+         */
+        boolean isCollectionSearch()
+        {
+            if (operator == null)
+                return false;
+
+            return operator.isContainsElement()
+                   || (kind() == Kind.MAP_COMPARISON
+                       && (operator == Operator.ANALYZER_MATCHES || (operator == Operator.NEQ && analyzer() != null)));
+        }
+
         public boolean isOrderingExpression()
         {
             return operator == Operator.ANN || operator == Operator.BM25 || operator == Operator.ORDER_BY_ASC || operator == Operator.ORDER_BY_DESC;
@@ -2613,6 +2648,10 @@ public class RowFilter
                     if (feature != null)
                         throw incompatibleVersion(version, feature);
                 }
+                else if (expression.isCollectionSearch() && !MessagingService.supportsSaiCollectionSearch(version))
+                {
+                    throw serializationRefused(version, dataStaxOnlyFeature(expression, false) + " needs DS 23");
+                }
                 else if (expression.operator.isLike()
                          && !MessagingService.isDataStax22OrLater(version)
                          && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
@@ -2725,7 +2764,10 @@ public class RowFilter
                     case MAP_COMPARISON:
                         ByteBuffer key = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer val = ByteBufferUtil.readWithShortLength(in);
-                        return new MapComparisonExpression(column, key, operator, val);
+                        Index.Analyzer valueAnalyzer = MapComparisonExpression.usesAnalyzer(operator)
+                                                       ? indexRegistry.getAnalyzerFor(column, operator, val, indexHints).orElse(null)
+                                                       : null;
+                        return new MapComparisonExpression(column, key, operator, val, valueAnalyzer);
                     case VECTOR_RADIUS:
                         Operator boundaryOperator = Operator.readFrom(in);
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
@@ -2877,6 +2919,17 @@ public class RowFilter
                     return !contains(metadata, partitionKey, row, nowInSec);
                 case NOT_CONTAINS_KEY:
                     return !containsKey(metadata, partitionKey, row, nowInSec);
+                case CONTAINS_LIKE:
+                case CONTAINS_KEY_LIKE:
+                case CONTAINS_LT:
+                case CONTAINS_LTE:
+                case CONTAINS_GT:
+                case CONTAINS_GTE:
+                case CONTAINS_KEY_LT:
+                case CONTAINS_KEY_LTE:
+                case CONTAINS_KEY_GT:
+                case CONTAINS_KEY_GTE:
+                    return containsElement(metadata, partitionKey, row, nowInSec);
             }
             throw new AssertionError("Unsupported operator: " + operator);
         }
@@ -2926,6 +2979,27 @@ public class RowFilter
                 ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
                 return foundValue != null && Operator.CONTAINS.isSatisfiedBy(type, foundValue, value);
             }
+        }
+
+        private boolean containsElement(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            CollectionType<?> type = (CollectionType<?>) column.type.unwrap();
+            if (!column.isComplex())
+                return isSatisfiedBy(type, getValue(metadata, partitionKey, row, nowInSec));
+
+            ComplexColumnData complexData = row.getComplexColumnData(column);
+            if (complexData == null)
+                return false;
+
+            boolean isInPath = operator.isContainsKeyElement() || type.kind == CollectionType.Kind.SET;
+            AbstractType<?> elementType = isInPath ? type.nameComparator() : type.valueComparator();
+            for (Cell<?> cell : complexData)
+            {
+                if (cell.isLive(nowInSec)
+                    && operator.elementOperator().isSatisfiedBy(elementType, isInPath ? cell.path().get(0) : cell.buffer(), value))
+                    return true;
+            }
+            return false;
         }
 
         private boolean containsKey(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -2985,6 +3059,23 @@ public class RowFilter
                     assert type.unwrap() instanceof MapType;
                     type = ((MapType<?, ?>)type.unwrap()).nameComparator();
                     break;
+                case CONTAINS_LIKE:
+                case CONTAINS_KEY_LIKE:
+                case CONTAINS_LT:
+                case CONTAINS_LTE:
+                case CONTAINS_GT:
+                case CONTAINS_GTE:
+                case CONTAINS_KEY_LT:
+                case CONTAINS_KEY_LTE:
+                case CONTAINS_KEY_GT:
+                case CONTAINS_KEY_GTE:
+                    CollectionType<?> collection = (CollectionType<?>) type.unwrap();
+                    type = operator.isContainsKeyElement() || collection.kind == CollectionType.Kind.SET
+                           ? collection.nameComparator()
+                           : collection.valueComparator();
+                    if (operator.elementOperator().isLike())
+                        return likeToCQLString("'%s'", type, redaction, false);
+                    break;
                 case IN:
                 case NOT_IN:
                     type = ListType.getInstance(type.freeze(), false);
@@ -3012,15 +3103,16 @@ public class RowFilter
 
         private String likeToCQLString(String pattern, AbstractType<?> type, Redaction redaction, boolean literal)
         {
+            String like = operator.isContainsElement() ? operator.toString() : "LIKE";
             if (redaction.shouldRedact())
-                return String.format("%s LIKE ?", column.name.toCQLString());
+                return String.format("%s %s ?", column.name.toCQLString(), like);
 
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
             String stringValue = String.format(pattern, term);
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
-            return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
+            return String.format("%s %s %s%s", column.name.toCQLString(), like, truncateValue(stringValue), escape);
         }
 
         private static String truncateValue(String value)
@@ -3038,11 +3130,15 @@ public class RowFilter
     /**
      * An expression of the form 'column' ['key'] OPERATOR 'value' (which is only
      * supported when 'column' is a map) and where the operator can be {@link Operator#EQ}, {@link Operator#NEQ},
-     * {@link Operator#LT}, {@link Operator#LTE}, {@link Operator#GT}, or {@link Operator#GTE}.
+     * {@link Operator#LT}, {@link Operator#LTE}, {@link Operator#GT}, {@link Operator#GTE} or
+     * {@link Operator#ANALYZER_MATCHES}.
      */
     public static class MapComparisonExpression extends Expression
     {
         private final ByteBuffer key;
+        /** The analyzer of the map values, for the operators that {@link #usesAnalyzer}. */
+        @Nullable
+        private final Index.Analyzer analyzer;
         private ByteBuffer indexValue = null;
 
         public MapComparisonExpression(ColumnMetadata column,
@@ -3050,9 +3146,42 @@ public class RowFilter
                                        Operator operator,
                                        ByteBuffer value)
         {
+            this(column, key, operator, value, null);
+        }
+
+        public MapComparisonExpression(ColumnMetadata column,
+                                       ByteBuffer key,
+                                       Operator operator,
+                                       ByteBuffer value,
+                                       @Nullable Index.Analyzer analyzer)
+        {
             super(column, operator, value);
-            assert column.type instanceof MapType && (operator == Operator.EQ || operator == Operator.NEQ || operator.isSlice());
+            assert column.type instanceof MapType
+                   && (operator == Operator.EQ || operator == Operator.NEQ || operator.isSlice() || operator == Operator.ANALYZER_MATCHES);
             this.key = key;
+            this.analyzer = analyzer;
+        }
+
+        /**
+         * Whether an analyzed index of the map entries serves the operator, or, for a !=, the = that it negates. An =
+         * that such an index serves is an analyzer match.
+         */
+        private static boolean usesAnalyzer(Operator operator)
+        {
+            return operator == Operator.ANALYZER_MATCHES || operator == Operator.NEQ;
+        }
+
+        @Override
+        @Nullable
+        public Index.Analyzer analyzer()
+        {
+            return analyzer;
+        }
+
+        @Override
+        protected int numFilteredValues()
+        {
+            return analyzer == null ? super.numFilteredValues() : analyzer.queriedTokens().size();
         }
 
         @Override
@@ -3090,8 +3219,8 @@ public class RowFilter
 
         /**
          * Returns whether the provided row satisfies this expression. For equality, it validates that the row contains
-         * the exact key/value pair. For inequalities, it validates that the row contains the key, then that the value
-         * satisfies the inequality.
+         * the exact key/value pair, or, with an analyzer, that the value of the key has all the terms of the queried one.
+         * For inequalities, it validates that the row contains the key, then that the value satisfies the inequality.
          *
          * @param metadata the metadata of the queried table
          * @param partitionKey the partition key for row to check.
@@ -3123,6 +3252,10 @@ public class RowFilter
                 Cell<?> cell = row.getCell(column, CellPath.create(key));
                 if (cell == null || !cell.isLive(nowInSec))
                     return false;
+                if (analyzer != null)
+                    return Operator.ANALYZER_MATCHES.isSatisfiedByAnalyzed(mt.valueComparator(),
+                                                                           analyzer.indexedTokens(cell.buffer()),
+                                                                           analyzer.queriedTokens());
                 comp = mt.valueComparator().compare(cell.buffer(), value);
             }
             else

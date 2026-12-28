@@ -109,7 +109,9 @@ public class Operation
                 // if there is no EQ operations and NOT_EQ is met or a single NOT_EQ expression present,
                 // in such case we know exactly that there would be no more EQ/RANGE expressions for given column
                 // since NOT_EQ has the lowest priority.
-                boolean isMultiExpression = columnIsMultiExpression.getOrDefault(e.column(), Boolean.FALSE);
+                // A slice on a map entry is always a range of its own, whose other bound is that of its key.
+                boolean isMapSlice = e instanceof RowFilter.MapComparisonExpression && e.operator().isSlice();
+                boolean isMultiExpression = !isMapSlice && columnIsMultiExpression.getOrDefault(e.column(), Boolean.FALSE);
                 switch (e.operator())
                 {
                     // case BM25: leave it at the default of `false`
@@ -131,6 +133,18 @@ public class Operation
                     case LIKE_CONTAINS:
                     case LIKE_MATCHES:
                     case ANALYZER_MATCHES:
+                    // Each condition on the elements of a collection can hold for a different one, so two bounds are
+                    // never combined into a range.
+                    case CONTAINS_LIKE:
+                    case CONTAINS_KEY_LIKE:
+                    case CONTAINS_LT:
+                    case CONTAINS_LTE:
+                    case CONTAINS_GT:
+                    case CONTAINS_GTE:
+                    case CONTAINS_KEY_LT:
+                    case CONTAINS_KEY_LTE:
+                    case CONTAINS_KEY_GT:
+                    case CONTAINS_KEY_GTE:
                         isMultiExpression = true;
                         break;
                     case NEQ:
@@ -139,7 +153,8 @@ public class Operation
                         isMultiExpression = isMultiExpression || perColumn.isEmpty();
                         break;
                 }
-                columnIsMultiExpression.put(e.column(), isMultiExpression);
+                if (isMultiExpression)
+                    columnIsMultiExpression.put(e.column(), Boolean.TRUE);
 
                 if (isMultiExpression)
                 {
@@ -299,6 +314,16 @@ public class Operation
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
+            case CONTAINS_LIKE:
+            case CONTAINS_KEY_LIKE:
+            case CONTAINS_LT:
+            case CONTAINS_LTE:
+            case CONTAINS_GT:
+            case CONTAINS_GTE:
+            case CONTAINS_KEY_LT:
+            case CONTAINS_KEY_LTE:
+            case CONTAINS_KEY_GT:
+            case CONTAINS_KEY_GTE:
                 return 5;
 
             case GTE:

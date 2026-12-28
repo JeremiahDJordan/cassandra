@@ -450,6 +450,16 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the given messaging version supports analyzed SAI indexes on the entries of a map, with analyzer matches
+     * of map entries, and the {@code LIKE} and range conditions on the elements of collections
+     * ({@link #VERSION_DS_23} in the 5.0 family, excluding {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}).
+     */
+    public static boolean supportsSaiCollectionSearch(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
      * Whether this node and {@code endpoint} both speak a messaging version that {@link #supportsTrieReads}. An endpoint
      * whose version isn't known doesn't.
      */

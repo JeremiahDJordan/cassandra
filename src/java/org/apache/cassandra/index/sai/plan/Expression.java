@@ -41,6 +41,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -53,6 +54,7 @@ import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.lucene.util.SloppyMath;
@@ -260,7 +262,8 @@ public class Expression
      */
     private boolean isReversedTerms()
     {
-        return context.getDefinition().isReversedType()
+        // not the type of the column, which can be a reversed frozen collection whose elements this is about
+        return validator.isReversed()
                && !TypeUtil.isLiteral(validator)
                && !TypeUtil.isIndexedUnreversed(validator);
     }
@@ -307,6 +310,16 @@ public class Expression
 
     public Expression add(Operator op, ByteBuffer value)
     {
+        // the terms are the elements or keys, and a row matches if one of its values does (see #isSatisfiedBy(Iterator))
+        if (op.isContainsElement())
+        {
+            if (!op.elementOperator().isLike())
+                return add(op.elementOperator(), value);
+
+            Pair<Operator, ByteBuffer> pattern = SingleColumnRestriction.LikeRestriction.toIndexedPattern(value);
+            return add(pattern.left, pattern.right);
+        }
+
         // A boolean is true for any non-zero byte, which the index stores as it is: whatever non-zero byte the query
         // value is, = true and CONTAINS true are the range of the non-zero bytes, an inclusive upper bound or an
         // exclusive lower bound true is the largest true byte, and the other bounds true the smallest one.

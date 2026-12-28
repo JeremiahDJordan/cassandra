@@ -37,12 +37,14 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -252,6 +254,92 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             }
         }
         assertThat(failures).isEmpty();
+    }
+
+    /**
+     * Analyzer matches of map entries and conditions on the elements of collections are only sent to nodes from DS 23 on,
+     * but not to those of DS 30.
+     */
+    @Test
+    public void testCollectionSearch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, attrs map<text, text>, s set<int>, m map<text, text>)");
+        createIndex("CREATE INDEX ON %s(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
+
+        String[][] queries = {
+            { "SELECT * FROM %s WHERE attrs['color'] : 'Dark Red'", "The : operator on a map entry" },
+            { "SELECT * FROM %s WHERE attrs['color'] != 'Dark Red' ALLOW FILTERING", "The != operator on a map entry" },
+            { "SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator" },
+            { "SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator" },
+            { "SELECT * FROM %s WHERE s CONTAINS < 1", "The CONTAINS < operator" },
+            { "SELECT * FROM %s WHERE s CONTAINS <= 1", "The CONTAINS <= operator" },
+            { "SELECT * FROM %s WHERE s CONTAINS > 1", "The CONTAINS > operator" },
+            { "SELECT * FROM %s WHERE s CONTAINS >= 1 AND k = 1", "The CONTAINS >= operator" },
+            { "SELECT * FROM %s WHERE m CONTAINS KEY < 'a'", "The CONTAINS KEY < operator" },
+            { "SELECT * FROM %s WHERE m CONTAINS KEY <= 'a'", "The CONTAINS KEY <= operator" },
+            { "SELECT * FROM %s WHERE m CONTAINS KEY > 'a'", "The CONTAINS KEY > operator" },
+            { "SELECT * FROM %s WHERE m CONTAINS KEY >= 'a'", "The CONTAINS KEY >= operator" },
+        };
+        for (String[] query : queries)
+        {
+            RowFilter filter = rowFilter(query[0]);
+            assertThatThrownBy(() -> serialize(filter, APACHE_50))
+                .isInstanceOf(IncompatibleMessagingVersionException.class)
+                .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
+            for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22,
+                                          MessagingService.VERSION_DS_30, MessagingService.VERSION_DSE_68 })
+            {
+                assertThatThrownBy(() -> serialize(filter, version))
+                    .as(query[0] + " for " + version)
+                    .isInstanceOf(IncompatibleMessagingVersionException.class)
+                    .hasMessageContaining(query[1] + " needs DS 23");
+            }
+
+            assertReadRequestSize(query[0], MessagingService.VERSION_DS_23);
+            byte[] bytes = serialize(filter, MessagingService.VERSION_DS_23);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter read = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23, currentTableMetadata(), filter.needsReconciliation());
+                assertThat(read.expressions()).as(query[0]).isEqualTo(filter.expressions());
+                assertThat(read.requiresIndex()).as(query[0]).isFalse();
+            }
+
+            try (FakePeer peer = new FakePeer("127.0.0.2"))
+            {
+                StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer.address);
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    peer.messagingVersion(version);
+                    assertThatThrownBy(() -> rowFilter(query[0]))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessage(String.format(RowFilter.COLLECTION_SEARCH_UNSUPPORTED_BY_NODES_MESSAGE, query[1], Collections.singleton(peer.address)));
+                }
+                peer.messagingVersion(MessagingService.VERSION_DS_23);
+                assertThat(rowFilter(query[0])).as(query[0]).isNotNull();
+
+                // without the check, the coordinator accepts the query, but still doesn't send it to a node that can't read it
+                Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+                DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                try
+                {
+                    peer.messagingVersion(MessagingService.VERSION_DS_22);
+                    RowFilter unchecked = rowFilter(query[0]);
+                    assertThatThrownBy(() -> serialize(unchecked, MessagingService.VERSION_DS_22))
+                        .isInstanceOf(IncompatibleMessagingVersionException.class)
+                        .hasMessageContaining(query[1] + " needs DS 23");
+                }
+                finally
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+                }
+            }
+        }
+
+        // a != on a map without an analyzed index compares the values as the nodes on DS 22 do
+        serialize(rowFilter("SELECT * FROM %s WHERE m['a'] != 'b' ALLOW FILTERING"), MessagingService.VERSION_DS_22);
     }
 
     /**

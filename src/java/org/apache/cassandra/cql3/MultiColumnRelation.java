@@ -234,6 +234,12 @@ public class MultiColumnRelation extends Relation
     }
 
     @Override
+    protected Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        throw invalidRequest("%s cannot be used for multi-column relations", operator());
+    }
+
+    @Override
     protected Restriction newIsNotRestriction(TableMetadata table, VariableSpecifications boundNames)
     {
         // this is currently disallowed by the grammar
