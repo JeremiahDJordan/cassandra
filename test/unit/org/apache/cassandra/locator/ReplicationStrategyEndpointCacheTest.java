@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.locator;
 
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.apache.commons.lang3.StringUtils;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -28,6 +31,9 @@ import org.apache.cassandra.dht.RandomPartitioner.BigIntegerToken;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.KeyspaceParams;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class ReplicationStrategyEndpointCacheTest
 {
@@ -92,6 +98,52 @@ public class ReplicationStrategyEndpointCacheTest
         replicas = strategy.getNaturalReplicasForToken(searchToken);
         assert replicas.size() == 5 : StringUtils.join(replicas, ",");
         Util.assertNotRCEquals(replicas, initial);
+    }
+
+    /**
+     * A node joins while another request looks for the replicas, and the cache has those of the new ring already.
+     */
+    @Test
+    public void testLookupWithConcurrentTokenChange() throws Exception
+    {
+        InetAddressAndPort added = InetAddressAndPort.getByName("127.0.0.9");
+        AtomicBoolean change = new AtomicBoolean();
+        tmd = new TokenMetadata()
+        {
+            @Override
+            public ArrayList<Token> sortedTokens()
+            {
+                ArrayList<Token> tokens = super.sortedTokens();
+                changeRing();
+                return tokens;
+            }
+
+            @Override
+            public TokenMetadata cachedOnlyTokenMap()
+            {
+                TokenMetadata copy = super.cachedOnlyTokenMap();
+                changeRing();
+                return copy;
+            }
+
+            private void changeRing()
+            {
+                if (change.compareAndSet(true, false))
+                {
+                    updateNormalToken(new BigIntegerToken("17"), added);
+                    strategy.getNaturalReplicasForToken(new BigIntegerToken("18"));
+                }
+            }
+        };
+        strategy = getStrategyWithNewTokenMetadata(Keyspace.open(KEYSPACE).getReplicationStrategy(), tmd);
+        for (int i = 1; i <= 8; i++)
+            tmd.updateNormalToken(new BigIntegerToken(String.valueOf(i * 10)), InetAddressAndPort.getByName("127.0.0." + i));
+        searchToken = new BigIntegerToken("15");
+
+        change.set(true);
+        assertTrue(strategy.getNaturalReplicas(searchToken).range().contains(searchToken));
+        assertFalse(change.get());
+        assertTrue(strategy.getNaturalReplicasForToken(searchToken).endpoints().contains(added));
     }
 
     private AbstractReplicationStrategy getStrategyWithNewTokenMetadata(AbstractReplicationStrategy strategy, TokenMetadata newTmd) throws ConfigurationException
