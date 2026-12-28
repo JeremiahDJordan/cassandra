@@ -362,7 +362,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                 throw new InvalidRequestException(COMPACT_COLUMN_IN_COMPACT_STORAGE);
         }
 
-        if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1)
+        if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1
+            && (kind != IndexMetadata.Kind.CUSTOM || !StorageAttachedIndex.isStorageAttachedIndexClass(IndexMetadata.expandAliases(attrs.customClass))))
             throw ire(ONLY_PARTITION_KEY, column);
 
         if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)

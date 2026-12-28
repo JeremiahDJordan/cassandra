@@ -111,6 +111,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", maskedRow);
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", "[k]");
@@ -127,6 +130,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", maskedRow);
@@ -143,6 +149,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", CLEAR_ROW);

@@ -335,6 +335,40 @@ public class QueryEnhancementsCombinedTest extends SAITester
                              "SELECT FACET(QUERIES (attrs['color'] : 'red')) FROM %s WITH excluded_indexes = {*}");
     }
 
+    @Test
+    public void testPartitionKeys() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, dept text, category text)");
+        createSAIIndex("k", null);
+        createSAIIndex("body", "{'index_analyzer': 'standard'}");
+        createSAIIndex("dept", null);
+        createSAIIndex("category", null);
+        insert("{\"k\": 1, \"body\": \"red shoe\", \"dept\": \"sport\", \"category\": \"a\"}");
+        insert("{\"k\": 2, \"body\": \"red hat\", \"category\": \"a\"}");
+        insert("{\"k\": 3, \"body\": \"blue shoe\", \"dept\": \"home\", \"category\": \"b\"}");
+        insert("{\"k\": 4, \"body\": \"shirt\", \"category\": \"b\"}");
+        insert("{\"k\": 5}");
+
+        beforeAndAfterFlush(() -> {
+            assertSelects("k IN (1, 2, 4) AND dept IS NULL", 2, 4);
+            assertSelects("k IN (1, 3, 4) AND NOT (body : 'shoe')", 4);
+            assertSelects("k IN (1, 2, 3) AND body TOKEN_LIKE 'sh%%'", 1, 3);
+            assertSelects("k = 1 OR dept IS NULL", 1, 2, 4, 5);
+            assertSelects("k > 3 OR body TOKEN_LIKE 'h%%'", 2, 4, 5);
+            assertSelects("k > 1 AND NOT (body : 'shoe')", 2, 4, 5);
+            assertSelects("category = 'a' AND (k IN (2, 3) OR dept IS NOT NULL)", 1, 2);
+            assertFacets("SELECT k FROM %s WHERE k IN (1, 2, 4) AND category = 'a' LIMIT 1 FACET BY dept",
+                         1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 1}]}");
+            assertRows(execute("SELECT FACET(category) FROM %s WHERE k = 1 OR dept IS NULL"),
+                       row("category", "a", 2L), row("category", "b", 1L), row("category", null, 1L));
+            assertRows(execute("SELECT FACET(category) FROM %s WHERE k > 1"),
+                       row("category", "b", 2L), row("category", "a", 1L), row("category", null, 1L));
+            assertRows(execute("SELECT FACET(QUERIES (k IN (1, 2) AS two, k > 3 OR dept IS NOT NULL AS other)) FROM %s WHERE k > 1"),
+                       row("queries", "other", 3L), row("queries", "two", 1L));
+        });
+        assertInvalidMessage("Unsupported restriction: k IS NULL", "SELECT k FROM %s WHERE k IS NULL OR category = 'a'");
+    }
+
     private void assertSelects(String where, Integer... keys) throws Throwable
     {
         assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + where), rows(keys));

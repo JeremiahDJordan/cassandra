@@ -123,11 +123,14 @@ public class GuardrailInSelectCartesianProductTest extends ThresholdTester
     }
 
     @Test
-    public void testPkCartesianProductMultiColumnBelowThreshold() throws Throwable
+    public void testPkCartesianProductMultiColumn() throws Throwable
     {
-        String inTerms = IntStream.range(0, 5).mapToObj(i -> String.format("(%d, %d)", i, i + 1)).collect(Collectors.joining(", "));
-        String query = String.format("SELECT * FROM %%s WHERE (pk1, pk2) in (%s)", inTerms);
-        assertInvalidMessage("Multi-column relations can only be applied to clustering columns but was applied to: pk1", query);
+        for (int count : new int[]{ 5, WARN_THRESHOLD + 1, FAIL_THRESHOLD + 1 })
+        {
+            String inTerms = IntStream.range(0, count).mapToObj(i -> String.format("(%d, %d)", i, i + 1)).collect(Collectors.joining(", "));
+            String query = String.format("SELECT * FROM %%s WHERE (pk1, pk2) in (%s)", inTerms);
+            testCartesianProduct(() -> execute(userClientState, query), count, 1);
+        }
     }
 
     private void testPkCartesianProduct(int pk1Terms, int pk2Terms) throws Throwable

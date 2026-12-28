@@ -361,6 +361,43 @@ public class RowFilterPeerGateTest extends CQLTester
         }
     }
 
+    /**
+     * A partition key restriction under OR is rejected while the query can contact a node below DS 23 or a DataStax 6.0
+     * node, unless new_feature_peer_version_check is none. An OR of other columns isn't.
+     */
+    @Test
+    public void testPartitionKeyUnderOrBelowDS23() throws Throwable
+    {
+        String query = "SELECT k FROM %s WHERE k = 1 OR a = 5 ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        Config.NewFeaturePeerVersionCheck previous = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        addToRing(peer);
+        try
+        {
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+            assertEquals(1, execute(query).size());
+
+            for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                MessagingService.instance().versions.set(peer, version);
+                assertInvalidMessage("A partition key restriction under OR is not supported while the query can contact nodes", query);
+                assertInvalidMessage("A partition key restriction under OR is not supported while the query can contact nodes", "SELECT k FROM %s WHERE a = 1 AND (k = 1 OR b = 5) ALLOW FILTERING");
+                assertAccepted();
+                getQuery(query, ConsistencyLevel.NODE_LOCAL);
+
+                DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                assertEquals(1, execute(query).size());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(previous);
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
     private void getQuery(ConsistencyLevel consistency)
     {
         getQuery(OR, consistency);

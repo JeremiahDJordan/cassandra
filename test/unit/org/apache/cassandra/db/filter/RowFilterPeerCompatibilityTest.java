@@ -473,6 +473,10 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE attrs['color'] != 'Dark Red' ALLOW FILTERING", "The != operator on a map entry");
         queries.put("SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator");
         queries.put("SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator");
+        for (String query : new String[]{ "SELECT * FROM %s WHERE k = 1 OR n = 2 ALLOW FILTERING",
+                                          "SELECT * FROM %s WHERE n = 2 OR (k = 1 AND n = 3) ALLOW FILTERING",
+                                          "SELECT * FROM %s WHERE n = 2 AND (k > 1 OR n = 3) ALLOW FILTERING" })
+            queries.put(query, "A partition key restriction under OR");
         for (String operator : new String[]{ "<", "<=", ">", ">=" })
         {
             queries.put("SELECT * FROM %s WHERE s CONTAINS " + operator + " 1", "The CONTAINS " + operator + " operator");
@@ -527,6 +531,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             // a != on a map without an analyzed index compares the values as the nodes on DS 22 do
             DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
             serialize(rowFilter("SELECT * FROM %s WHERE m['a'] != 'b' ALLOW FILTERING"), MessagingService.VERSION_DS_22);
+            serialize(rowFilter("SELECT * FROM %s WHERE k > 1 AND (n = 1 OR n = 2) ALLOW FILTERING"), MessagingService.VERSION_DS_22);
         }
         finally
         {

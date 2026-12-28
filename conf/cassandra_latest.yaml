@@ -1864,18 +1864,18 @@ transparent_data_encryption_options:
 # features (see NEWS.txt) are rejected while such a node is below DS 10, and LIKE restrictions, served by an index or
 # filtered, while it is below DS 22 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes
 # before 5.0.10, which may match them as a plain "contains" and return wrong rows. The SELECT features that need DS 23
-# (see NEWS.txt), such as TOKEN_LIKE, NORMALIZED, IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST and NULLS LAST,
-# are rejected while such a node is below DS 23 or on DataStax 6.0, as those nodes can't evaluate them. CREATE INDEX of
-# a storage-attached index on blob values is rejected while any node, even down, is below DS 22, as such nodes don't
-# support blob indexes, and of one with an analyzer on map entries while any node is below DS 23 or on DataStax 6.0, as
-# such nodes don't analyze them.
+# (see NEWS.txt), such as TOKEN_LIKE, NORMALIZED, IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST, NULLS LAST and
+# partition key restrictions under OR, are rejected while such a node is below DS 23 or on DataStax 6.0, as those nodes
+# can't evaluate them or may miss rows. CREATE INDEX of a storage-attached index on blob values is rejected while any
+# node, even down, is below DS 22, as such nodes don't support blob indexes, and of one with an analyzer on map entries
+# while any node is below DS 23 or on DataStax 6.0, as such nodes don't analyze them.
 # This setting can also be set at runtime through the StorageService MBean (setNewFeaturePeerVersionCheck). It doesn't
 # change the refusals of the DSE compatibility modes.
 # - messaging: the messaging versions of the nodes are checked.
 # - none: nothing is checked, and a read with these options or features fails on an older node, or gets wrong rows from
-#   it for LIKE, NULLS FIRST, NULLS LAST and != on analyzed map entries, and such a node fails to build a blob index and
-#   holds whole values in an index with an analyzer on map entries. Only use it in a deployment that guarantees that
-#   every node runs the same build and messaging version, such as one without gossip.
+#   it for LIKE, NULLS FIRST, NULLS LAST, != on analyzed map entries and a partition key under OR, and such a node fails
+#   to build a blob index and holds whole values in an index with an analyzer on map entries. Only use it in a
+#   deployment that guarantees that every node runs the same build and messaging version, such as one without gossip.
 # new_feature_peer_version_check: messaging
 
 #####################

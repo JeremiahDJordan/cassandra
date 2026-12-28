@@ -417,6 +417,18 @@ public class Operation
         return unindexed == null ? Collections.emptySet() : unindexed;
     }
 
+    /**
+     * An IN on a partition key column under OR, or the equality to one of its elements. It compares whole values, so an
+     * index with an analyzer doesn't serve it (see {@code StorageAttachedIndex#supportsExpression}).
+     */
+    public static class WholeKeyExpression extends RowFilter.SimpleExpression
+    {
+        private WholeKeyExpression(ColumnMetadata column, Operator operator, ByteBuffer value)
+        {
+            super(column, operator, value, null, null);
+        }
+    }
+
     public static abstract class Node
     {
         ListMultimap<ColumnMetadata, Expression> expressionMap;
@@ -473,19 +485,31 @@ public class Operation
             return false;
         }
 
-        static Node buildTree(QueryController controller, List<RowFilter.Expression> expressions, List<RowFilter.FilterElement> children, boolean isDisjunction)
+        static Node buildTree(QueryController controller, RowFilter.FilterElement filterOperation)
         {
+            return buildTree(controller, filterOperation, false);
+        }
+
+        private static Node buildTree(QueryController controller, RowFilter.FilterElement filterOperation, boolean isUnderOr)
+        {
+            boolean isDisjunction = filterOperation.isDisjunction();
+            isUnderOr |= isDisjunction;
             OperatorNode node = isDisjunction ? new OrNode() : new AndNode();
-            for (RowFilter.Expression expression : expressions)
-                node.add(buildExpression(controller, expression, isDisjunction));
-            for (RowFilter.FilterElement child : children)
-                node.add(buildTree(controller, child));
+            for (RowFilter.Expression expression : filterOperation.expressions())
+                node.add(buildExpression(controller, comparingWholeKeys(expression, isUnderOr), isDisjunction));
+            for (RowFilter.FilterElement child : filterOperation.children())
+                node.add(buildTree(controller, child, isUnderOr));
             return node;
         }
 
-        static Node buildTree(QueryController controller, RowFilter.FilterElement filterOperation)
+        /**
+         * Returns the given expression, as a {@link WholeKeyExpression} if it's an IN on a partition key column under OR.
+         */
+        static RowFilter.Expression comparingWholeKeys(RowFilter.Expression expression, boolean isUnderOr)
         {
-            return buildTree(controller, filterOperation.expressions(), filterOperation.children(), filterOperation.isDisjunction());
+            return isUnderOr && expression.operator() == Operator.IN && expression.column().isPartitionKey()
+                   ? new WholeKeyExpression(expression.column(), Operator.IN, expression.getIndexValue())
+                   : expression;
         }
 
         static Node buildExpression(QueryController controller, RowFilter.Expression expression, boolean isDisjunction)
@@ -545,9 +569,13 @@ public class Operation
 
         private static RowFilter.Expression inElement(RowFilter.Expression expression, int offset)
         {
+            ByteBuffer value = ListSerializer.readValue(expression.getIndexValue(), ByteBufferAccessor.instance, offset);
+            if (expression instanceof WholeKeyExpression)
+                return new WholeKeyExpression(expression.column(), Operator.EQ, value);
+
             return new RowFilter.SimpleExpression(expression.column(),
                                                   Operator.EQ,
-                                                  ListSerializer.readValue(expression.getIndexValue(), ByteBufferAccessor.instance, offset),
+                                                  value,
                                                   expression.analyzer(),
                                                   expression.annOptions());
         }
