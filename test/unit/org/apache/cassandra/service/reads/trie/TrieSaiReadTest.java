@@ -301,6 +301,7 @@ public class TrieSaiReadTest extends SAITester
                 {
                     String select = "SELECT " + columns + " FROM %s WHERE ";
                     assertTopKParity(select + "body : 'shoe' ORDER BY body BM25 OF 'red' LIMIT 1", 1);
+                    assertTopKParity(select + "body TOKEN_LIKE 'sho%%' ORDER BY body BM25 OF 'red' LIMIT 2", 2);
                     assertTopKParity(select + "GEO_DISTANCE(v, [0, 0]) < 100 ORDER BY v ANN OF [0, 0] LIMIT 3", 3);
                 }
             }

@@ -103,6 +103,7 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -183,6 +184,9 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String DATASTAX_23_FEATURE_ERROR =
+    "%s is not supported while the query can contact nodes on a messaging version without it, because nodes %s do not support it";
+
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
@@ -245,9 +249,10 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing.
+     * gate. A part that needs DS 23 (see {@link Expression#dataStax23Feature}) is also rejected while such a node doesn't
+     * support it. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is
+     * sent to other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted,
+     * as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -263,6 +268,19 @@ public class RowFilter
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
         if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        for (Expression expression : expressions())
+        {
+            feature = Expression.dataStax23Feature(expression);
+            if (feature != null)
+            {
+                Set<InetAddressAndPort> unsupported =
+                    DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsDataStax23Features);
+                if (!unsupported.isEmpty())
+                    throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
+                return;
+            }
+        }
     }
 
     /**
@@ -2315,6 +2333,10 @@ public class RowFilter
             if (operator == Operator.NEQ && expression.analyzer() != null)
                 return "A != or NOT IN on an analyzed index";
 
+            String feature = dataStax23Feature(expression);
+            if (feature != null)
+                return feature;
+
             if (!operator.isDataStaxOnly())
                 return null;
 
@@ -2327,6 +2349,34 @@ public class RowFilter
                     return "ORDER BY BM25";
                 default:
                     return String.format("The %s operator", operator);
+            }
+        }
+
+        /**
+         * Returns a description of the given expression if only nodes whose messaging version {@link
+         * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise.
+         */
+        @Nullable
+        private static String dataStax23Feature(Expression expression)
+        {
+            Operator operator = expression.operator();
+            if (operator == null)
+                return null;
+
+            switch (operator)
+            {
+                case TOKEN_LIKE:
+                    return "The TOKEN_LIKE operator";
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
+                    return "ORDER BY NORMALIZED";
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return "A range restriction on NORMALIZED";
+                default:
+                    return null;
             }
         }
 
@@ -2414,7 +2464,7 @@ public class RowFilter
          */
         public boolean requiresIndex()
         {
-            return operator.requiresIndex() && !(operator == Operator.ANALYZER_MATCHES && analyzer() != null);
+            return operator.requiresIndex() && (operator.isOrderBy() || analyzer() == null);
         }
 
         /**
@@ -2428,7 +2478,7 @@ public class RowFilter
 
         public boolean isOrderingExpression()
         {
-            return operator == Operator.ANN || operator == Operator.BM25 || operator == Operator.ORDER_BY_ASC || operator == Operator.ORDER_BY_DESC;
+            return operator != null && operator.isOrderBy();
         }
 
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
@@ -2598,7 +2648,8 @@ public class RowFilter
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
              * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
+             * for nodes below DS 22, which may evaluate it with other semantics, and the parts that need DS 23 (see
+             * {@link #dataStax23Feature}) for the nodes that don't support them. The coordinator normally rejects such
              * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
              * The read then fails for that replica, right away.
              * <p>
@@ -2623,6 +2674,13 @@ public class RowFilter
                     // DataStaxFeatureSupport#nodesNotSupporting), but it may not know the node's version yet, or
                     // the read may reach another datacenter
                     throw serializationRefused(version, "the LIKE operator needs DS 22");
+                }
+                else if (!MessagingService.supportsDataStax23Features(version)
+                         && dataStax23Feature(expression) != null
+                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
+                            != Config.NewFeaturePeerVersionCheck.none)
+                {
+                    throw serializationRefused(version, dataStax23Feature(expression) + " needs DS 23");
                 }
             }
 
@@ -2857,6 +2915,11 @@ public class RowFilter
                             return isSatisfiedBy(column.type, foundValue);
                         }
                     }
+                case TOKEN_LIKE:
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
                 case LIKE_PREFIX:
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
@@ -2990,6 +3053,15 @@ public class RowFilter
                 case NOT_IN:
                     type = ListType.getInstance(type.freeze(), false);
                     break;
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
+                    return String.format("ORDER BY NORMALIZED(%s) %s", column.name.toCQLString(), operator.termOperator());
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return String.format("NORMALIZED(%s) %s %s", column.name.toCQLString(), operator.termOperator(),
+                                         truncateValue(type.toCQLString(value, redaction)));
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
@@ -3002,6 +3074,7 @@ public class RowFilter
                     return likeToCQLString("'%%%s'", type, redaction, true);
                 case LIKE_CONTAINS:
                     return likeToCQLString("'%%%s%%'", type, redaction, true);
+                case TOKEN_LIKE:
                 case LIKE_MATCHES:
                     // already a pattern, in the internal form of LikePatterns#ESCAPE
                     return likeToCQLString("'%s'", type, redaction, false);
@@ -3013,15 +3086,16 @@ public class RowFilter
 
         private String likeToCQLString(String pattern, AbstractType<?> type, Redaction redaction, boolean literal)
         {
+            String op = operator == Operator.TOKEN_LIKE ? "TOKEN_LIKE" : "LIKE";
             if (redaction.shouldRedact())
-                return String.format("%s LIKE ?", column.name.toCQLString());
+                return String.format("%s %s ?", column.name.toCQLString(), op);
 
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
             String stringValue = String.format(pattern, term);
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
-            return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
+            return String.format("%s %s %s%s", column.name.toCQLString(), op, truncateValue(stringValue), escape);
         }
 
         private static String truncateValue(String value)

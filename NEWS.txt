@@ -369,6 +369,21 @@ New features
       value whose analyzed terms reach cassandra.sai.max_analyzed_size_kb, reach the client. Replica warnings add to
       write acknowledgements, so a very small internode message size limit (internode_max_message_size) can make those
       acknowledgements fail.
+    - On a text or varchar column with an analyzed SAI index, WHERE body TOKEN_LIKE 'sho%' matches a row if
+      any indexed token begins with 'sho'. The pattern is matched against the terms stored in the index. The character
+      filters and the case and character folding of the index analyzer apply to the literal parts of the pattern, which
+      are not split, stemmed, removed as stop words or expanded with synonyms. With a stemming analyzer such as
+      'english', TOKEN_LIKE 'shoes' doesn't match the text 'shoes', which is stored as 'shoe'. As in LIKE, '%' matches
+      zero or more characters, '_' matches one character and ESCAPE quotes a wildcard or the escape character itself.
+      For example, body TOKEN_LIKE 's_oe' matches the token 'shoe'. A match cannot span tokens. Patterns that are empty
+      or made up only of '%', before or after normalization, are refused.
+    - SAI indexes that normalize each string as one term with case_sensitive set to false, normalize set to true
+      or ascii set to true support WHERE NORMALIZED(name) >= 'a' AND NORMALIZED(name) < 'm' and
+      ORDER BY NORMALIZED(name) ASC or DESC with LIMIT. The same normalization applies to bounds and values.
+      Results contain the original column values. These operations require an index without index_analyzer, and
+      ORDER BY NORMALIZED requires a regular column. Plain ranges, LIKE and ORDER BY keep their existing semantics.
+      Neither TOKEN_LIKE nor NORMALIZED works on primary key columns. Use them after all nodes have been upgraded.
+      Neither feature requires rebuilding indexes.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

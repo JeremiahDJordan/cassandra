@@ -76,6 +76,24 @@ public class TrieTopKResolverTest extends CQLTester
     }
 
     @Test
+    public void testNormalizedOrdering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, name text)");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai' WITH OPTIONS = {'case_sensitive':'false', 'ascii':'true'}");
+        startRead("SELECT name FROM %s ORDER BY NORMALIZED(name) LIMIT 2");
+        addResponse("INSERT INTO %s (pk, name) VALUES (1, 'Álpha') USING TIMESTAMP 1",
+                    "INSERT INTO %s (pk, name) VALUES (2, 'Zulu') USING TIMESTAMP 1");
+        assertRows(resolve(), row("Álpha"), row("Zulu"));
+
+        startRead("SELECT name FROM %s ORDER BY NORMALIZED(name) LIMIT 2");
+        addResponse("INSERT INTO %s (pk, name) VALUES (1, 'Álpha') USING TIMESTAMP 1",
+                    "INSERT INTO %s (pk, name) VALUES (2, 'Zulu') USING TIMESTAMP 1");
+        addResponse("INSERT INTO %s (pk, name) VALUES (1, 'Écho') USING TIMESTAMP 2",
+                    "INSERT INTO %s (pk, name) VALUES (3, 'bravo') USING TIMESTAMP 1");
+        assertRows(resolve(), row("bravo"), row("Écho"));
+    }
+
+    @Test
     public void testStaticRowOfReplicaWithoutTheFirstRow() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s text static, b int, PRIMARY KEY (pk, ck))");

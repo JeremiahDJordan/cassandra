@@ -452,7 +452,7 @@ public final class TrieSaiReadExecutor
                             if (cell == null)
                                 continue;
                             accepted.add(row.clustering());
-                            ByteBuffer value = cell.buffer();
+                            ByteBuffer value = orderer.context.sortKey(cell.buffer());
                             float score = orderer.isANN() ? orderer.score(value) : 0f;
                             Scored candidate = new Scored(key, row.clustering(), value, score, recordsAllDeletions);
                             if (limit <= 0)

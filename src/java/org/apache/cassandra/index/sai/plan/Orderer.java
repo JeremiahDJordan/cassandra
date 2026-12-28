@@ -22,7 +22,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -54,12 +53,6 @@ public class Orderer
 {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
-    // The list of operators that are valid for order by clauses.
-    static final EnumSet<Operator> ORDER_BY_OPERATORS = EnumSet.of(Operator.ANN,
-                                                                   Operator.BM25,
-                                                                   Operator.ORDER_BY_ASC,
-                                                                   Operator.ORDER_BY_DESC);
-
     public final IndexContext context;
     public final Operator operator;
     public final ByteBuffer term;
@@ -85,7 +78,7 @@ public class Orderer
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
         this.context = context;
-        assert ORDER_BY_OPERATORS.contains(operator) : "Invalid operator for order by clause " + operator;
+        assert operator.isOrderBy() : "Invalid operator for order by clause " + operator;
         this.operator = operator;
         this.annOptions = annOptions;
         this.term = term;
@@ -99,7 +92,7 @@ public class Orderer
     public boolean isAscending()
     {
         // Note: ANN is always descending.
-        return operator == Operator.ORDER_BY_ASC;
+        return operator.termOperator() == Operator.ORDER_BY_ASC;
     }
 
     public Comparator<? super PrimaryKeyWithSortKey> getComparator()
@@ -178,7 +171,7 @@ public class Orderer
 
     public static boolean isFilterExpressionOrderer(RowFilter.Expression expression)
     {
-        return ORDER_BY_OPERATORS.contains(expression.operator());
+        return expression.isOrderingExpression();
     }
 
     @Override
@@ -195,6 +188,8 @@ public class Orderer
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
+        if (operator.isNormalized())
+            return "NORMALIZED(" + context.getColumnName() + ") " + direction;
         return context.getColumnName() + ' ' + direction;
     }
 

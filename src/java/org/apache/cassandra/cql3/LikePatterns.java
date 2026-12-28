@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -130,6 +131,51 @@ public final class LikePatterns
             pattern.append(c);
         }
         return pattern.toString();
+    }
+
+    /** Normalizes the literal runs of a pattern in internal form without introducing new wildcards. */
+    public static ByteBuffer normalize(ByteBuffer value, UnaryOperator<String> normalizer)
+    {
+        String pattern = utf8(value);
+        StringBuilder result = new StringBuilder(pattern.length());
+        StringBuilder literal = new StringBuilder();
+        boolean lastWasPercent = false;
+        for (int i = 0; i <= pattern.length(); i++)
+        {
+            if (i < pattern.length())
+            {
+                char c = pattern.charAt(i);
+                if (c != '%' && c != '_')
+                {
+                    if (c == ESCAPE)
+                    {
+                        if (++i == pattern.length())
+                            throw new IllegalArgumentException("LIKE pattern ends with an escape: " + pattern);
+                        c = pattern.charAt(i);
+                    }
+                    literal.append(c);
+                    continue;
+                }
+            }
+            if (literal.length() > 0)
+            {
+                String normalized = normalizer.apply(literal.toString());
+                if (!normalized.isEmpty())
+                {
+                    result.append(escape(normalized));
+                    lastWasPercent = false;
+                }
+                literal.setLength(0);
+            }
+            if (i < pattern.length())
+            {
+                char wildcard = pattern.charAt(i);
+                if (wildcard != '%' || !lastWasPercent)
+                    result.append(wildcard);
+                lastWasPercent = wildcard == '%';
+            }
+        }
+        return ByteBufferUtil.bytes(result.toString());
     }
 
     /**
@@ -314,7 +360,8 @@ public final class LikePatterns
      *       without inner wildcards; it is matched literally;</li>
      *   <li>{@link Operator#LIKE_MATCHES}: the value is a pattern in internal form (see {@link #ESCAPE}), either
      *       wildcard-free (exact match) or the whole pattern of a LIKE with an inner wildcard (including any
-     *       leading/trailing ones), see {@link #patternAutomaton}.</li>
+     *       leading/trailing ones), see {@link #patternAutomaton};</li>
+     *   <li>{@link Operator#TOKEN_LIKE}: the same as {@link Operator#LIKE_MATCHES}, whose cache entries it shares.</li>
      * </ul>
      *
      * @param operator the pattern operator
@@ -328,7 +375,8 @@ public final class LikePatterns
         // Zero-copy, lock-free probe: this runs per candidate row from the Operator#isSatisfiedBy post-filters,
         // so it must neither copy the pattern buffer nor contend on a shared monitor. ByteBuffer#equals/hashCode
         // compare content, so the caller's buffer can key the lookup directly.
-        CacheKey probe = new CacheKey(operator, value);
+        Operator termOperator = operator.termOperator();
+        CacheKey probe = new CacheKey(termOperator, value);
         CompiledAutomaton cached = COMPILE_CACHE.getIfPresent(probe);
         if (cached != null)
             return cached;
@@ -336,7 +384,7 @@ public final class LikePatterns
         CompiledAutomaton automaton;
         try
         {
-            automaton = buildForPatternOperator(operator, value);
+            automaton = buildForPatternOperator(termOperator, value);
         }
         catch (TooComplexToDeterminizeException | IllegalArgumentException e)
         {
@@ -347,7 +395,7 @@ public final class LikePatterns
         // Store under a defensive copy of the pattern bytes: the static cache must not retain (and potentially
         // pin) a buffer owned by the caller. A concurrent compile of the same pattern just replaces the entry
         // with an equivalent value.
-        COMPILE_CACHE.put(new CacheKey(operator, ByteBufferUtil.clone(value)), automaton);
+        COMPILE_CACHE.put(new CacheKey(termOperator, ByteBufferUtil.clone(value)), automaton);
         return automaton;
     }
 

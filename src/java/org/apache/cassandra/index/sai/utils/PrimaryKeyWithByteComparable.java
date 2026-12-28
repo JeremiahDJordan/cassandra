@@ -66,7 +66,7 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         {
             ByteSource byteSource = TypeUtil.termBytes(byteComparable);
             byte[] indexedValue = ByteSourceInverse.readBytes(byteSource);
-            return ByteBufferUtil.compare(indexedValue, value) == 0;
+            return ByteBufferUtil.compare(indexedValue, context.sortKey(value)) == 0;
         }
         else
         {

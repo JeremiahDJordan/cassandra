@@ -120,7 +120,7 @@ public final class QueryFacet extends Facet
             {
                 checkFalse(relation.onToken() || relation.operator() == Operator.IS_NOT, "Unsupported condition in a facet: %s", relation);
                 Restriction restriction = relation.toRestriction(table, boundNames, indexRegistry, indexHints);
-                checkTrue(relation.operator() != Operator.ANALYZER_MATCHES || restriction.hasSupportingIndex(indexRegistry, indexHints),
+                checkTrue(!relation.operator().requiresIndex() || restriction.hasSupportingIndex(indexRegistry, indexHints),
                           "The condition %s in a facet needs an index that supports it", relation);
                 restrictions.add(restriction);
             }

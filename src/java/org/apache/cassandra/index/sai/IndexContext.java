@@ -62,6 +62,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
@@ -72,6 +73,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
@@ -194,6 +196,9 @@ public class IndexContext
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
     private final AbstractAnalyzer.AnalyzerFactory queryAnalyzerFactory;
+    // only used for AbstractAnalyzer#normalize, which keeps no state, so queries can share it
+    @Nullable
+    private final AbstractAnalyzer sortKeyNormalizer;
     // the term size guardrail of this index and the limits it falls back to, see #maxTermSize()
     private final MaxThreshold termSizeGuardrail;
     private final Function<GuardrailsConfig, DataStorageSpec.LongBytesBound> termSizeFailThreshold;
@@ -260,6 +265,8 @@ public class IndexContext
             this.indexMetrics = Optional.empty();
             this.columnQueryMetrics = null;
         }
+
+        this.sortKeyNormalizer = isAnalyzed ? analyzerFactory.create() : null;
 
         CassandraRelevantProperties maxTermSizeProperty;
         if (isVector())
@@ -1252,12 +1259,26 @@ public class IndexContext
         return !isNonFrozenCollection() && !isAnalyzed;
     }
 
+    /** The term used to order a live cell or compare it to a key read from the index. */
+    public ByteBuffer sortKey(ByteBuffer value)
+    {
+        if (sortKeyNormalizer == null)
+            return value;
+
+        return validator.fromString(sortKeyNormalizer.normalize(validator.getString(value)));
+    }
+
     public boolean supports(Operator op)
     {
+        if (op == Operator.TOKEN_LIKE)
+            return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
+        if (op.isNormalized())
+            return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn()
+                   && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER)
+                   && (!op.isOrderBy() || column.isRegular());
         if (op.isLike())
             return supportsLikeQueries();
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.
-        // The only supported operators are ANALYZER_MATCHES and BM25.
         if (op == Operator.ANALYZER_MATCHES) return isAnalyzed;
         // BM25 frequency calculations only work on non-collection columns because it assumes a 1:1 mapping from PrK
         // to frequency, but collections have mulitple documents.

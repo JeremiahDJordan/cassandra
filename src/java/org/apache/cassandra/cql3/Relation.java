@@ -189,7 +189,7 @@ public abstract class Relation
                                            @Nullable IndexRegistry indexRegistry,
                                            IndexHints indexHints)
     {
-        switch (relationType)
+        switch (relationType.termOperator())
         {
             case EQ:
                 // EQ can be ambiguous between EQ and ANALYZER_MATCHES depending on the restriction and on indexes and
