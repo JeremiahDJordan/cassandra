@@ -99,17 +99,18 @@ public abstract class AbstractReplicationStrategy
 
     public EndpointsForRange getNaturalReplicas(RingPosition<?> searchPosition)
     {
-        ArrayList<Token> sortedTokens = tokenMetadata.sortedTokens();
+        // the ring can change at any time, so take the tokens and the version from the same copy
+        TokenMetadata tm = tokenMetadata.cachedOnlyTokenMap();
+        ArrayList<Token> sortedTokens = tm.sortedTokens();
         if (sortedTokens.isEmpty())
             return EndpointsForRange.empty(new Range<>(tokenMetadata.partitioner.getMinimumToken(), tokenMetadata.partitioner.getMinimumToken()));
 
         Token searchToken = searchPosition.getToken();
-        long currentRingVersion = tokenMetadata.getRingVersion();
         Token keyToken = TokenMetadata.firstToken(sortedTokens, searchToken);
-        EndpointsForRange endpoints = getCachedReplicas(currentRingVersion, keyToken);
+        EndpointsForRange endpoints = getCachedReplicas(tm.getRingVersion(), keyToken);
         if (endpoints == null)
         {
-            TokenMetadata tm = tokenMetadata.cachedOnlyTokenMap();
+            tm = tokenMetadata.cachedOnlyTokenMap();
             // if our cache got invalidated, it's possible there is a new token to account for too
             keyToken = TokenMetadata.firstToken(tm.sortedTokens(), searchToken);
             endpoints = calculateNaturalReplicas(searchToken, tm);
