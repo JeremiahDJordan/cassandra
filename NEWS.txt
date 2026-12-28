@@ -175,6 +175,12 @@ Upgrading
       such as ALTER TABLE ... ADD, it rejects the change for any table that sets the option. Before downgrading,
       remove the option from those tables with ALTER TABLE ... WITH compaction = {...} listing the other options
       only. (CASSANDRA-21615)
+    - Compactions and builds of SAI vector indexes count the heap memory of the vectors. Before, they counted about as
+      much for a vector of any dimension, and with many dimensions used several times segment_write_buffer_size.
+      Index segments have fewer vectors for this, about 120,000 with 1,024 dimensions at the default of 1024MiB, and
+      fewer still if several SSTables are indexed at the same time. ANN queries search more segments, which takes more
+      CPU and memory. If the heap has room for larger segments, raise segment_write_buffer_size.
+      (CASSANDRA-XXXXX)
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
