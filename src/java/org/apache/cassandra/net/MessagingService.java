@@ -450,6 +450,16 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether nodes on the given messaging version support IS NULL, IS NOT NULL and NOT (column : term) in a row filter,
+     * and ORDER BY with NULLS FIRST or NULLS LAST ({@link #VERSION_DS_23} in the 5.0 family, excluding
+     * {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}).
+     */
+    public static boolean supportsNullPredicates(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
      * Whether this node and {@code endpoint} both speak a messaging version that {@link #supportsTrieReads}. An endpoint
      * whose version isn't known doesn't.
      */

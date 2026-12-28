@@ -465,16 +465,17 @@ public class StatementRestrictions
                     throw invalidRequest("Cannot use %s with %s", type, relation.operator());
                 }
 
-                if (relation.operator() == Operator.IS_NOT)
+                if (relation.operator() == Operator.IS_NOT && forView)
                 {
-                    if (!forView)
-                        throw invalidRequest("Unsupported restriction: %s", relation);
-
                     notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, restrictionIndexes, indexHints).getColumnDefs());
                 }
                 else
                 {
                     Restriction restriction = relation.toRestriction(table, boundNames, restrictionIndexes, indexHints);
+
+                    if (relation.operator().isNullPredicate()
+                        && (forView || !type.isSelect() || restriction.getFirstColumn().isPrimaryKeyColumn()))
+                        throw invalidRequest("Unsupported restriction: %s", relation);
 
                     // A LIKE restriction that no index supports is filtered on string columns of a SELECT without an
                     // index with an analyzer, which requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks
@@ -495,7 +496,7 @@ public class StatementRestrictions
                             throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, restriction.getFirstColumn());
                         }
                     }
-                    if (relation.operator() == Operator.ANALYZER_MATCHES)
+                    if (relation.operator() == Operator.ANALYZER_MATCHES || relation.operator() == Operator.NOT_ANALYZER_MATCHES)
                     {
                         if (!type.allowUseOfSecondaryIndices())
                         {

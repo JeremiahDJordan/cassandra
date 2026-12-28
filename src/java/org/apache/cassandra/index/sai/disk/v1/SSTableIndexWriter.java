@@ -51,6 +51,7 @@ import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
@@ -87,6 +88,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     private final boolean isFlush;
     private boolean checkCount;
     private long indexedCells;
+    private boolean missingPresence;
 
     private boolean aborted = false;
 
@@ -302,7 +304,10 @@ public class SSTableIndexWriter implements PerIndexWriter
         // The size of literal values is checked term by term once they're analyzed (see SegmentBuilder#analyzeAndAdd),
         // as the memtable index does: a value may be larger than the max term size, but not its terms.
         if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version()))
+        {
+            missingPresence = true;
             return;
+        }
 
         if (currentBuilder == null)
         {
@@ -315,7 +320,10 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
 
         if (term.remaining() == 0 && TypeUtil.skipsEmptyValue(indexContext.getValidator()))
+        {
+            currentBuilder.recordPresence(key, sstableRowId);
             return;
+        }
 
         long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
         currentBuilder.countRow(sstableRowId);
@@ -364,6 +372,8 @@ public class SSTableIndexWriter implements PerIndexWriter
             SegmentMetadata segmentMetadata = currentBuilder.isEmpty() ? null : currentBuilder.flush();
             long flushMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
 
+            if (segmentMetadata == null && currentBuilder.presentRows != null && !currentBuilder.presentRows.isEmpty())
+                missingPresence = true;
             if (segmentMetadata != null)
             {
                 segments.add(segmentMetadata);
@@ -406,6 +416,10 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         if (segments.isEmpty())
             return;
+
+        // A segment with no terms has no metadata to hold the presence map.
+        if (missingPresence && perIndexComponents.version() == Version.JA && !indexContext.isVector())
+            V10PresentRows.discard(segments.get(0).componentMetadatas);
 
         // A scalar cell supplies at most one term. Empty or oversized values can leave it without one.
         if (checkCount)

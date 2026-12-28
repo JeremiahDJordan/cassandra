@@ -71,7 +71,7 @@ public class Expression
 
     public enum Op
     {
-        EQ, MATCH, PREFIX, NOT_EQ, RANGE,
+        EQ, MATCH, NOT_MATCH, IS_NULL, IS_NOT_NULL, PREFIX, NOT_EQ, RANGE,
         CONTAINS_KEY, CONTAINS_VALUE,
         NOT_CONTAINS_VALUE, NOT_CONTAINS_KEY,
         IN, ORDER_BY, BOUNDED_ANN, AUTOMATON;
@@ -118,6 +118,12 @@ public class Expression
 
                 case ANALYZER_MATCHES:
                     return MATCH;
+                case NOT_ANALYZER_MATCHES:
+                    return NOT_MATCH;
+                case IS_NULL:
+                    return IS_NULL;
+                case IS_NOT:
+                    return IS_NOT_NULL;
 
                 case IN:
                     return IN;
@@ -148,7 +154,12 @@ public class Expression
 
         public boolean isNonEquality()
         {
-            return this == NOT_EQ || this == NOT_CONTAINS_KEY || this == NOT_CONTAINS_VALUE;
+            return this == NOT_EQ || this == NOT_CONTAINS_KEY || this == NOT_CONTAINS_VALUE || this == NOT_MATCH || this == IS_NULL;
+        }
+
+        public boolean isNullPredicate()
+        {
+            return this == IS_NULL || this == IS_NOT_NULL;
         }
 
         public boolean isContains()
@@ -307,6 +318,12 @@ public class Expression
 
     public Expression add(Operator op, ByteBuffer value)
     {
+        if (op.isNullPredicate())
+        {
+            operation = Op.valueOf(op);
+            return this;
+        }
+
         // A boolean is true for any non-zero byte, which the index stores as it is: whatever non-zero byte the query
         // value is, = true and CONTAINS true are the range of the non-zero bytes, an inclusive upper bound or an
         // exclusive lower bound true is the largest true byte, and the other bounds true the smallest one.
@@ -330,6 +347,7 @@ public class Expression
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
             case ANALYZER_MATCHES:
+            case NOT_ANALYZER_MATCHES:
             case EQ:
             case CONTAINS:
             case CONTAINS_KEY:
@@ -435,8 +453,10 @@ public class Expression
     // VSTODO seems like we could optimize for CompositeType here since we know we have a key match
     public boolean isSatisfiedBy(ByteBuffer columnValue)
     {
+        if (operation.isNullPredicate())
+            return (columnValue == null) == (operation == Op.IS_NULL);
         if (columnValue == null)
-            return false;
+            return operation == Op.NOT_MATCH;
 
         if (withoutTerms)
             return operation.isNonEquality();
@@ -716,6 +736,7 @@ public class Expression
                     case CONTAINS_VALUE:
                         isMatch = validator.compare(term, requestedValue) == 0;
                         break;
+                    case NOT_MATCH:
                     case NOT_EQ:
                     case NOT_CONTAINS_KEY:
                     case NOT_CONTAINS_VALUE:
@@ -763,7 +784,7 @@ public class Expression
      */
     public Expression addAllTerms(List<ByteBuffer> terms)
     {
-        assert operation == Op.NOT_CONTAINS_VALUE || operation == Op.NOT_CONTAINS_KEY
+        assert operation == Op.NOT_MATCH || operation == Op.NOT_CONTAINS_VALUE || operation == Op.NOT_CONTAINS_KEY
                || operation == Op.CONTAINS_VALUE || operation == Op.CONTAINS_KEY : operation;
         assert terms.contains(lower.value.raw);
         allTerms = terms;
@@ -1114,6 +1135,12 @@ public class Expression
     private int compareTerms(Bound a, Bound b)
     {
         return TypeUtil.compare(a.value.encoded, b.value.encoded, validator, context.version());
+    }
+
+    public List<ByteBuffer> matchingTerms()
+    {
+        assert operation == Op.NOT_MATCH;
+        return allTerms == null ? Collections.singletonList(lower.value.raw) : allTerms;
     }
 
     /**

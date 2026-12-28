@@ -465,15 +465,20 @@ orderByClause[List<Ordering.Raw> orderings]
     @init {
         Ordering.Direction direction = Ordering.Direction.ASC;
         Ordering.Raw.Expression expr = null;
+        Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
     }
     : c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
         )?
         (K_ASC | K_DESC { direction = Ordering.Direction.DESC; })?
+        (K_NULLS (K_FIRST { nulls = Ordering.NullPlacement.FIRST; }
+                 | K_LAST  { nulls = Ordering.NullPlacement.LAST; }))?
     {
         if (expr == null)
-            expr = new Ordering.Raw.SingleColumn(c);
+            expr = new Ordering.Raw.SingleColumn(c, nulls);
+        else if (nulls != Ordering.NullPlacement.DEFAULT)
+            addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
     ;
@@ -1663,6 +1668,7 @@ functionName returns [FunctionName s]
 allowedFunctionName returns [String s]
     : f=IDENT                       { $s = $f.text.toLowerCase(); }
     | f=QUOTED_NAME                 { $s = $f.text; }
+    | (K_NULLS | K_FIRST | K_LAST) => f=(K_NULLS | K_FIRST | K_LAST) { $s = $f.text.toLowerCase(); }
     | u=unreserved_function_keyword { $s = u; }
     | K_TOKEN                       { $s = "token"; }
     | K_GEO_DISTANCE                { $s = "GEO_DISTANCE"; }
@@ -1826,6 +1832,8 @@ relationType returns [Operator op]
 relation[WhereClause.Builder clauses]
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
+    | K_NOT '(' name=cident ':' t=term ')' { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+    | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
         { $clauses.add(new TokenRelation(l, type, t)); }
@@ -2004,12 +2012,18 @@ vector_type returns [CQL3Type.Raw vt]
 
 username
     : IDENT
+    | K_NULLS
+    | K_FIRST
+    | K_LAST
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
+    | K_NULLS
+    | K_FIRST
+    | K_LAST
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
@@ -2111,6 +2125,9 @@ basic_unreserved_keyword returns [String str]
         | K_DROPPED
         | K_COLUMN
         | K_RECORD
+        | K_NULLS
+        | K_FIRST
+        | K_LAST
         | K_ANN
         | K_BM25
         | K_OFFSET

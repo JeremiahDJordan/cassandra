@@ -33,6 +33,7 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -63,6 +64,7 @@ public class Orderer
     public final IndexContext context;
     public final Operator operator;
     public final ByteBuffer term;
+    private final NullPlacement nulls;
 
     // Vector search parameters
     private float[] rawVector;
@@ -89,11 +91,22 @@ public class Orderer
         this.operator = operator;
         this.annOptions = annOptions;
         this.term = term;
+        this.nulls = isANN() || isBM25() ? NullPlacement.DEFAULT : NullPlacement.decode(term);
     }
 
     public String getIndexName()
     {
         return context.getIndexName();
+    }
+
+    public boolean includesNulls()
+    {
+        return nulls != NullPlacement.DEFAULT;
+    }
+
+    public boolean nullsFirst()
+    {
+        return nulls == NullPlacement.FIRST;
     }
 
     public boolean isAscending()
@@ -195,7 +208,7 @@ public class Orderer
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
-        return context.getColumnName() + ' ' + direction;
+        return context.getColumnName() + ' ' + direction + nulls.suffix();
     }
 
     public String getVectorTermAsString(Redaction redaction)

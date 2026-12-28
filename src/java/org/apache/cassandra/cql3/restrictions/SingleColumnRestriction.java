@@ -35,6 +35,7 @@ import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.MarkerOrTerms;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Terms;
@@ -975,11 +976,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
     }
 
 
-    public static final class IsNotNullRestriction extends SingleColumnRestriction
+    public static final class NullRestriction extends SingleColumnRestriction
     {
-        public IsNotNullRestriction(ColumnMetadata columnDef)
+        private final Operator operator;
+
+        public NullRestriction(ColumnMetadata columnDef, Operator operator)
         {
             super(columnDef);
+            this.operator = operator;
         }
 
         @Override
@@ -990,7 +994,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean isNotNull()
         {
-            return true;
+            return operator == Operator.IS_NOT;
         }
 
         @Override
@@ -1006,7 +1010,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            throw new UnsupportedOperationException("Secondary indexes do not support IS NOT NULL restrictions");
+            filter.add(columnDef, operator, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         }
 
         @Override
@@ -1018,7 +1022,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return "IS NOT NULL";
+            return operator + " NULL";
         }
 
         @Override
@@ -1030,7 +1034,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         protected boolean isSupportedBy(Index index)
         {
-            return index.supportsExpression(columnDef, Operator.IS_NOT);
+            return index.supportsExpression(columnDef, operator);
         }
     }
 
@@ -1383,14 +1387,17 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final SingleColumnRestriction otherRestriction;
         private final Operator direction;
 
-        public OrderRestriction(ColumnMetadata columnDef, Operator direction)
+        private final NullPlacement nulls;
+
+        public OrderRestriction(ColumnMetadata columnDef, Operator direction, NullPlacement nulls)
         {
-            this(columnDef, null, direction);
+            this(columnDef, null, direction, nulls);
         }
 
-        private OrderRestriction(ColumnMetadata columnDef, SingleColumnRestriction otherRestriction, Operator direction)
+        private OrderRestriction(ColumnMetadata columnDef, SingleColumnRestriction otherRestriction, Operator direction, NullPlacement nulls)
         {
             super(columnDef);
+            this.nulls = nulls;
             this.otherRestriction = otherRestriction;
             this.direction = direction;
 
@@ -1423,7 +1430,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            filter.add(columnDef, direction, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+            filter.add(columnDef, direction, nulls.encode());
             if (otherRestriction != null)
                 otherRestriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
         }
@@ -1437,7 +1444,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return String.format("ORDER BY %s %s", columnDef.name, direction);
+            return String.format("ORDER BY %s %s%s", columnDef.name, direction, nulls.suffix());
         }
 
         @Override
@@ -1449,9 +1456,9 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                      otherRestriction.toString());
             var otherSingleColumnRestriction = (SingleColumnRestriction) otherRestriction;
             if (this.otherRestriction == null)
-                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction);
+                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction, nulls);
             var mergedOtherRestriction = this.otherRestriction.doMergeWith(otherSingleColumnRestriction);
-            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction);
+            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction, nulls);
         }
 
         @Override
@@ -1733,14 +1740,22 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
         private final List<Term> values;
 
+        private final Operator operator;
+
         public AnalyzerMatchesRestriction(ColumnMetadata columnDef, Term value)
         {
-            this(columnDef, Collections.singletonList(value));
+            this(columnDef, value, Operator.ANALYZER_MATCHES);
         }
 
-        public AnalyzerMatchesRestriction(ColumnMetadata columnDef, List<Term> values)
+        public AnalyzerMatchesRestriction(ColumnMetadata columnDef, Term value, Operator operator)
+        {
+            this(columnDef, Collections.singletonList(value), operator);
+        }
+
+        private AnalyzerMatchesRestriction(ColumnMetadata columnDef, List<Term> values, Operator operator)
         {
             super(columnDef);
+            this.operator = operator;
             // If we don't fail here, we would alternatively fail with the call to this::appendTo, which produces
             // an unhelpful error message.
             if (columnDef.isClusteringColumn())
@@ -1752,6 +1767,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public boolean isAnalyzerMatches()
         {
             return true;
+        }
+
+        boolean isNegated()
+        {
+            return operator == Operator.NOT_ANALYZER_MATCHES;
         }
 
         List<Term> getValues()
@@ -1783,7 +1803,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             for (Term value : values)
             {
-                filter.add(columnDef, Operator.ANALYZER_MATCHES, value.bindAndGet(options));
+                filter.add(columnDef, operator, value.bindAndGet(options));
             }
         }
 
@@ -1796,7 +1816,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return String.format("ANALYZER_MATCHES(%s)", values);
+            return String.format(isNegated() ? "NOT ANALYZER_MATCHES(%s)" : "ANALYZER_MATCHES(%s)", values);
         }
 
         /**
@@ -1814,13 +1834,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             List<Term> newValues = new ArrayList<>(values.size() + otherValues.size());
             newValues.addAll(values);
             newValues.addAll(otherValues);
-            return new AnalyzerMatchesRestriction(columnDef, newValues);
+            return new AnalyzerMatchesRestriction(columnDef, newValues, operator);
         }
 
         @Override
         protected boolean isSupportedBy(Index index)
         {
-            return index.supportsExpression(columnDef, Operator.ANALYZER_MATCHES);
+            return index.supportsExpression(columnDef, operator);
         }
     }
 }

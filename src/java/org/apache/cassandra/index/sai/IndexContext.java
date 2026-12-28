@@ -950,6 +950,9 @@ public class IndexContext
      */
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange, boolean subtractMatches)
     {
+        if (expression.getOp().isNullPredicate() || expression.getOp() == Expression.Op.NOT_MATCH)
+            return scanMemtable(keyRange, memtables);
+
         if (expression.getOp().isNonEquality())
         {
             return getNonEqIterator(context, memtables, expression, keyRange, subtractMatches);
@@ -1249,6 +1252,10 @@ public class IndexContext
 
     public boolean supports(Operator op)
     {
+        if (op.isNullPredicate())
+            return !column.isPrimaryKeyColumn();
+        if (op == Operator.NOT_ANALYZER_MATCHES)
+            return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
         if (op.isLike())
             return supportsLikeQueries();
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.

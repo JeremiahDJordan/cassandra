@@ -186,6 +186,9 @@ K_DATE:        D A T E;
 K_TIME:        T I M E;
 K_GEO_DISTANCE:G E O '_' D I S T A N C E;
 
+K_NULLS:       N U L L S;
+K_FIRST:       F I R S T;
+K_LAST:        L A S T;
 K_NULL:        N U L L;
 K_NOT:         N O T;
 K_EXISTS:      E X I S T S;

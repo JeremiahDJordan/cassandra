@@ -49,6 +49,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
@@ -103,6 +104,7 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -183,6 +185,9 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String NULL_PREDICATE_UNSUPPORTED_BY_NODES_ERROR =
+    "%s is not supported while the query can contact nodes on a messaging version without it, because nodes %s do not support it";
+
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
@@ -245,9 +250,11 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing.
+     * gate. A null predicate, a negated analyzer match, NULLS FIRST or NULLS LAST (see {@link
+     * Expression#nullPredicateFeature}) also needs those nodes to support it (see {@link
+     * MessagingService#supportsNullPredicates}). At NODE_LOCAL only this node's own version counts; otherwise this
+     * doesn't know whether the query is sent to other nodes, so queries that only run locally are rejected too. A filter
+     * that matches no row is accepted, as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -263,6 +270,15 @@ public class RowFilter
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
         if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        feature = root.nullPredicateFeature();
+        if (feature != null)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsNullPredicates);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(NULL_PREDICATE_UNSUPPORTED_BY_NODES_ERROR, feature, unsupported));
+        }
     }
 
     /**
@@ -1439,7 +1455,7 @@ public class RowFilter
         private Index.Analyzer analyzer(ColumnMetadata def, Operator op, ByteBuffer value)
         {
             // an IN on an analyzed index is sent as a disjunction of analyzer matches, so an IN compares raw values
-            if (op == Operator.IN || indexRegistry == null)
+            if (op == Operator.IN || op.isNullPredicate() || indexRegistry == null)
                 return null;
 
             if (op == Operator.NEQ)
@@ -1600,6 +1616,24 @@ public class RowFilter
                     return feature;
             }
 
+            return null;
+        }
+
+        @Nullable
+        private String nullPredicateFeature()
+        {
+            for (Expression expression : expressions)
+            {
+                String feature = Expression.nullPredicateFeature(expression);
+                if (feature != null)
+                    return feature;
+            }
+            for (FilterElement child : children)
+            {
+                String feature = child.nullPredicateFeature();
+                if (feature != null)
+                    return feature;
+            }
             return null;
         }
 
@@ -2314,6 +2348,9 @@ public class RowFilter
             if (operator == Operator.NEQ && expression.analyzer() != null)
                 return "A != or NOT IN on an analyzed index";
 
+            if (operator.isNullPredicate() || operator == Operator.NOT_ANALYZER_MATCHES)
+                return nullPredicateFeature(expression);
+
             if (!operator.isDataStaxOnly())
                 return null;
 
@@ -2326,6 +2363,35 @@ public class RowFilter
                     return "ORDER BY BM25";
                 default:
                     return String.format("The %s operator", operator);
+            }
+        }
+
+        /**
+         * Returns a description of the given expression if only nodes whose messaging version {@link
+         * MessagingService#supportsNullPredicates} can deserialize it and evaluate it, or {@code null} otherwise. Other
+         * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value.
+         */
+        @Nullable
+        private static String nullPredicateFeature(Expression expression)
+        {
+            Operator operator = expression.operator();
+            if (operator == null)
+                return null;
+
+            switch (operator)
+            {
+                case IS_NULL:
+                    return "IS NULL";
+                case IS_NOT:
+                    return "IS NOT NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return "NOT (column : term)";
+                case ORDER_BY_ASC:
+                case ORDER_BY_DESC:
+                    NullPlacement nulls = NullPlacement.decode(expression.value);
+                    return nulls == NullPlacement.DEFAULT ? null : "ORDER BY with NULLS " + nulls;
+                default:
+                    return null;
             }
         }
 
@@ -2413,7 +2479,8 @@ public class RowFilter
          */
         public boolean requiresIndex()
         {
-            return operator.requiresIndex() && !(operator == Operator.ANALYZER_MATCHES && analyzer() != null);
+            return operator.requiresIndex() && !((operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES)
+                                                 && analyzer() != null);
         }
 
         /**
@@ -2433,7 +2500,7 @@ public class RowFilter
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
         {
             if (foundValue == null)
-                return false;
+                return operator == Operator.NOT_ANALYZER_MATCHES;
 
             try
             {
@@ -2597,7 +2664,8 @@ public class RowFilter
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
              * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
+             * for nodes below DS 22, which may evaluate it with other semantics, and the null predicates (see {@link
+             * #nullPredicateFeature}) for the nodes that don't support them. The coordinator normally rejects such
              * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
              * The read then fails for that replica, right away.
              * <p>
@@ -2622,6 +2690,13 @@ public class RowFilter
                     // DataStaxFeatureSupport#nodesNotSupporting), but it may not know the node's version yet, or
                     // the read may reach another datacenter
                     throw serializationRefused(version, "the LIKE operator needs DS 22");
+                }
+                else if (!MessagingService.supportsNullPredicates(version)
+                         && nullPredicateFeature(expression) != null
+                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
+                            != Config.NewFeaturePeerVersionCheck.none)
+                {
+                    throw serializationRefused(version, nullPredicateFeature(expression) + " needs DS 23");
                 }
             }
 
@@ -2718,7 +2793,7 @@ public class RowFilter
                         ByteBuffer value = ByteBufferUtil.readWithShortLength(in);
                         ANNOptions annOptions = operator == Operator.ANN ? ANNOptions.serializer.deserialize(in, version) : null;
                         // nodes below DS 10 compare the raw values of !=
-                        Index.Analyzer analyzer = operator == Operator.IN || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
+                        Index.Analyzer analyzer = operator == Operator.IN || operator.isNullPredicate() || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
                                                   ? null
                                                   : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
                         return new SimpleExpression(column, operator, value, analyzer, annOptions);
@@ -2822,9 +2897,9 @@ public class RowFilter
         @Override
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            // We support null conditions for LWT (in ColumnCondition) but not for RowFilter.
-            // TODO: we should try to merge both code someday.
             assert value != null;
+            if (operator.isNullPredicate())
+                return hasLiveValue(row, column, nowInSec) == (operator == Operator.IS_NOT);
 
             switch (operator)
             {
@@ -2861,6 +2936,7 @@ public class RowFilter
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
                 case ANALYZER_MATCHES:
+                case NOT_ANALYZER_MATCHES:
                 case ANN:
                 case BM25:
                     {
@@ -2879,6 +2955,23 @@ public class RowFilter
                     return !containsKey(metadata, partitionKey, row, nowInSec);
             }
             throw new AssertionError("Unsupported operator: " + operator);
+        }
+
+        public static boolean hasLiveValue(Row row, ColumnMetadata column, long nowInSec)
+        {
+            if (row == null || row.isStatic() != column.isStatic())
+                return false;
+            if (!column.isComplex())
+            {
+                Cell<?> cell = row.getCell(column);
+                return cell != null && cell.isLive(nowInSec);
+            }
+            ComplexColumnData data = row.getComplexColumnData(column);
+            if (data != null)
+                for (Cell<?> cell : data)
+                    if (cell.isLive(nowInSec))
+                        return true;
+            return false;
         }
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -2992,7 +3085,12 @@ public class RowFilter
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
-                    return String.format("ORDER BY %s %s", column.name.toCQLString(), operator);
+                    return String.format("ORDER BY %s %s%s", column.name.toCQLString(), operator, NullPlacement.decode(value).suffix());
+                case IS_NULL:
+                case IS_NOT:
+                    return column.name.toCQLString() + ' ' + operator + " NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return String.format("NOT (%s : %s)", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case LIKE_PREFIX:

@@ -129,7 +129,8 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                     // Each key costs an SSTable read, so check the query timeout before each one.
                     context.checkpoint();
                     Cell<?> cell = cells.read(key.partitionKey(), key.clustering());
-                    if (cell == null)
+                    // the ordered scan of the index doesn't have the values that aren't indexed either
+                    if (cell == null || !TypeUtil.indexesValue(cell.buffer(), indexContext.getValidator()))
                         return null;
                     // We encode the bytes to make sure they compare correctly.
                     ByteComparable byteComparable = encode(cell.buffer());

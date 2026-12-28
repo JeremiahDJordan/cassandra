@@ -99,6 +99,9 @@ public class OperatorTest
         for (Operator operator : Arrays.asList(Operator.EQ, Operator.ANALYZER_MATCHES))
             Assertions.assertThat(operator.isSatisfiedByAnalyzed(type, indexedTokens, queriedTokens)).isEqualTo(shouldBeSatisfied);
 
+        Assertions.assertThat(Operator.NOT_ANALYZER_MATCHES.isSatisfiedByAnalyzed(type, indexedTokens, queriedTokens))
+                  .isEqualTo(!shouldBeSatisfied);
+
         // test that EQ without an analyzer behaves as type-based identity
         Assertions.assertThat(Operator.EQ.isSatisfiedBy(type, leftOperand, rightOperand))
                   .isEqualTo(type.compareForCQL(leftOperand, rightOperand) == 0);
@@ -111,7 +114,7 @@ public class OperatorTest
         // test that all other operators don't support the analyzer
         for (Operator operator : Operator.values())
         {
-            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES)
+            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES)
                 continue;
 
             try
