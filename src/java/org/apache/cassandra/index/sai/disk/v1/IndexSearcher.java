@@ -132,7 +132,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                     if (cell == null)
                         return null;
                     // We encode the bytes to make sure they compare correctly.
-                    ByteComparable byteComparable = encode(cell.buffer());
+                    ByteComparable byteComparable = encode(indexContext.sortKey(cell.buffer()));
                     return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
                 },
                 Runnables.doNothing()

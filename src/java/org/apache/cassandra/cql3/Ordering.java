@@ -67,9 +67,16 @@ public class Ordering
     {
         public final ColumnMetadata column;
         private final Ordering.Direction direction;
+        private final boolean normalized;
 
         public SingleColumn(ColumnMetadata column, Ordering.Direction direction)
         {
+            this(column, direction, false);
+        }
+
+        private SingleColumn(ColumnMetadata column, Ordering.Direction direction, boolean normalized)
+        {
+            this.normalized = normalized;
             this.column = column;
             this.direction = direction;
         }
@@ -77,12 +84,14 @@ public class Ordering
         @Override
         public boolean hasNonClusteredOrdering()
         {
-            return !column.isClusteringColumn();
+            return normalized || !column.isClusteringColumn();
         }
 
         @Override
         public SingleRestriction toRestriction()
         {
+            if (normalized)
+                return new SingleColumnRestriction.OrderRestriction(column, direction == Direction.DESC ? Operator.NORMALIZED_DESC : Operator.NORMALIZED_ASC);
             return new SingleColumnRestriction.OrderRestriction(column, direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
         }
 
@@ -244,15 +253,23 @@ public class Ordering
         {
             final ColumnIdentifier column;
 
+            private final boolean normalized;
+
             SingleColumn(ColumnIdentifier column)
             {
+                this(column, false);
+            }
+
+            SingleColumn(ColumnIdentifier column, boolean normalized)
+            {
+                this.normalized = normalized;
                 this.column = column;
             }
 
             @Override
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
             {
-                return new Ordering.SingleColumn(table.getExistingColumn(column), direction);
+                return new Ordering.SingleColumn(table.getExistingColumn(column), direction, normalized);
             }
         }
 

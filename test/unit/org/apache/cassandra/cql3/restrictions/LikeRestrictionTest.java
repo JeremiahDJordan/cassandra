@@ -190,7 +190,7 @@ public class LikeRestrictionTest
         pattern.position(2).limit(6);
         ByteBuffer escape = UTF8Type.instance.decompose("?!?");
         escape.position(1).limit(2);
-        assertArrayEquals(expected("a_", S), SingleColumnRestriction.LikeRestriction.tokenize(pattern, escape));
+        assertArrayEquals(expected("a_", S), SingleColumnRestriction.LikeRestriction.tokenize(Operator.LIKE, pattern, escape));
         assertEquals(2, pattern.position());
         assertEquals(6, pattern.limit());
         assertEquals(1, escape.position());
@@ -201,7 +201,7 @@ public class LikeRestrictionTest
 
     private static int[] tokenize(String pattern, String escape)
     {
-        return SingleColumnRestriction.LikeRestriction.tokenize(UTF8Type.instance.decompose(pattern),
+        return SingleColumnRestriction.LikeRestriction.tokenize(Operator.LIKE, UTF8Type.instance.decompose(pattern),
                                                                 escape == null ? null : UTF8Type.instance.decompose(escape));
     }
 

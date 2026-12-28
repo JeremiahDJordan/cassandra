@@ -38,6 +38,24 @@ import static org.junit.Assert.assertTrue;
 public class LikePatternsTest
 {
     @Test
+    public void testNormalizeLiteralRuns()
+    {
+        ByteBuffer pattern = LikePatterns.normalize(utf8Buffer("A\\_B%％读_\\\\"),
+                                                    s -> s.replace("A_B", "a_b").replace('％', '%'));
+        CompiledAutomaton automaton = LikePatterns.forPatternOperator(Operator.LIKE_MATCHES, pattern, "body");
+        assertAccepts(automaton, "a_b%读😀\\", "a_bx%读a\\");
+        assertRejects(automaton, "axb%读a\\", "a_b读a\\", "a_b%读ab\\");
+    }
+
+    @Test
+    public void testNormalizeTrailingEscape()
+    {
+        assertThatThrownBy(() -> LikePatterns.normalize(utf8Buffer("ab\\"), s -> s))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("ends with an escape");
+    }
+
+    @Test
     public void likePrefixPattern()
     {
         CompiledAutomaton a = LikePatterns.patternAutomaton("abc%");

@@ -222,5 +222,10 @@ public class FacetTest extends SAITester
                        row("body", "Red shoes", 1L), row("body", "blue shoes", 1L), row("body", "red hat", 1L), row("body", null, 1L),
                        row("queries", "body : 'shoes'", 2L), row("queries", "body : 'blue shoes'", 1L));
         });
+
+        assertInvalidMessage("The condition brand TOKEN_LIKE 'a%' in a facet needs an index that supports it",
+                             "SELECT FACET(QUERIES (brand TOKEN_LIKE 'a%%')) FROM %s");
+        assertInvalidMessage("The condition NORMALIZED(brand) > 'a' in a facet needs an index that supports it",
+                             "SELECT FACET(QUERIES (NORMALIZED(brand) > 'a')) FROM %s");
     }
 }

@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.junit.After;
 import org.junit.Test;
@@ -40,9 +41,11 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +60,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class RowFilterPeerCompatibilityTest extends SAITester
 {
     private static final int APACHE_50 = MessagingService.VERSION_50;
+
+    // query -> the DataStax-only feature it uses
+    private static final String[][] ANALYZED_TERM_QUERIES = {
+        { "SELECT * FROM %s WHERE body TOKEN_LIKE 'Sh_e'", "The TOKEN_LIKE operator" },
+        { "SELECT * FROM %s WHERE NORMALIZED(name) >= 'A' AND NORMALIZED(name) < 'M'", "A range restriction on NORMALIZED" },
+        { "SELECT * FROM %s ORDER BY NORMALIZED(name) DESC LIMIT 5", "ORDER BY NORMALIZED" },
+    };
 
     private boolean previousNonStrict;
 
@@ -252,6 +262,73 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             }
         }
         assertThat(failures).isEmpty();
+    }
+
+    @Test
+    public void testAnalyzedTermOperators() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text)");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer':'standard'}");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai' WITH OPTIONS = {'case_sensitive':'false'}");
+
+        for (String[] query : ANALYZED_TERM_QUERIES)
+        {
+            RowFilter filter = rowFilter(query[0]);
+            assertThat(filter.dataStaxOnlyFeature()).isEqualTo(query[1]);
+            assertThatThrownBy(() -> serialize(filter, APACHE_50))
+                .isInstanceOf(IncompatibleMessagingVersionException.class)
+                .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
+            for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                assertThatThrownBy(() -> serialize(filter, version))
+                    .isInstanceOf(IncompatibleMessagingVersionException.class)
+                    .hasMessageContaining(query[1] + " needs DS 23");
+            }
+            byte[] bytes = serialize(filter, MessagingService.VERSION_DS_23);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter copy = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23, currentTableMetadata(), filter.needsReconciliation());
+                assertThat(copy.expressions()).isEqualTo(filter.expressions());
+                for (int i = 0; i < filter.expressions().size(); i++)
+                    assertThat(copy.expressions().get(i).analyzer().queriedTokens()).isEqualTo(filter.expressions().get(i).analyzer().queriedTokens());
+            }
+        }
+    }
+
+    @Test
+    public void testAnalyzedTermOperatorsWithPeers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text)");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer':'standard'}");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai' WITH OPTIONS = {'case_sensitive':'false'}");
+
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), peer);
+        StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer);
+        try
+        {
+            for (String[] query : ANALYZED_TERM_QUERIES)
+            {
+                MessagingService.instance().versions.set(peer, APACHE_50);
+                assertThatThrownBy(() -> rowFilter(query[0]))
+                    .isInstanceOf(InvalidRequestException.class)
+                    .hasMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    MessagingService.instance().versions.set(peer, version);
+                    assertThatThrownBy(() -> rowFilter(query[0]))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessageContaining(query[1] + " is not supported while the query can contact nodes on a messaging version without it");
+                }
+                MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                assertThat(rowFilter(query[0]).isEmpty()).isFalse();
+            }
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
     }
 
     /**

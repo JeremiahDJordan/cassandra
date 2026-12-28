@@ -148,7 +148,7 @@ public class TopKProcessor
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
-                            ByteBuffer value = row.getCell(expression.column()).buffer();
+                            ByteBuffer value = indexContext.sortKey(row.getCell(expression.column()).buffer());
                             rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
                         }
                         addPartitionRows(topK, rows, comparator);
@@ -233,7 +233,7 @@ public class TopKProcessor
         }
 
         Comparator<Triple<PartitionInfo, Row, ?>> comparator = Comparator.comparing(t -> (ByteBuffer) t.getRight(), indexContext.getValidator());
-        if (expression.operator() == Operator.ORDER_BY_DESC)
+        if (expression.operator().termOperator() == Operator.ORDER_BY_DESC)
             comparator = comparator.reversed();
         return comparator;
     }
@@ -362,10 +362,7 @@ public class TopKProcessor
     @Nullable
     private StorageAttachedIndex findOrderingIndexFor(SecondaryIndexManager sim, RowFilter.Expression e)
     {
-        if (e.operator() != Operator.ANN
-            && e.operator() != Operator.BM25
-            && e.operator() != Operator.ORDER_BY_ASC
-            && e.operator() != Operator.ORDER_BY_DESC)
+        if (!e.isOrderingExpression())
         {
             return null;
         }

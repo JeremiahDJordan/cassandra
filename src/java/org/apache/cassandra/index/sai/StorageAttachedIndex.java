@@ -61,6 +61,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
@@ -1752,22 +1753,41 @@ public class StorageAttachedIndex implements Index
     }
 
     @Override
-    public Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
-    {
-        if (operator == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, queriedValue))
-            return Optional.of(new PhraseQuery(indexContext, queriedValue));
-        return getAnalyzer(queriedValue);
-    }
-
-    @Override
     public Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
     {
         if (!indexContext.isAnalyzed())
             return Optional.empty();
 
-        // memoize the analyzed queried value, so we don't have to re-analyze it for every evaluated column value
-        List<ByteBuffer> queriedTokens = analyze(indexContext.getQueryAnalyzerFactory(), queriedValue);
+        return analyzerOf(analyze(indexContext.getQueryAnalyzerFactory(), queriedValue));
+    }
 
+    @Override
+    public Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        if (!indexContext.isAnalyzed())
+            return Optional.empty();
+
+        if (operator == Operator.TOKEN_LIKE)
+        {
+            AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
+            return analyzerOf(Collections.singletonList(LikePatterns.normalize(queriedValue, analyzer::normalize)));
+        }
+
+        if (operator.isNormalized())
+            return analyzerOf(analyze(indexContext.getAnalyzerFactory(), queriedValue));
+
+        if (operator == Operator.ANALYZER_MATCHES && PhraseQuery.isPhrase(indexContext, queriedValue))
+            return Optional.of(new PhraseQuery(indexContext, queriedValue));
+
+        return getAnalyzer(queriedValue);
+    }
+
+    /**
+     * @param queriedTokens the analyzed queried value, memoized so we don't have to re-analyze it for every evaluated
+     * column value
+     */
+    private Optional<Analyzer> analyzerOf(List<ByteBuffer> queriedTokens)
+    {
         return Optional.of(new Analyzer() {
             @Override
             public List<ByteBuffer> indexedTokens(ByteBuffer value)

@@ -43,6 +43,7 @@ import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
@@ -71,6 +72,7 @@ public final class TrieTopKResolver
 
     private final ReadCommand command;
     private final TableMetadata metadata;
+    private final IndexContext sortContext;
     private final ColumnMetadata sortColumn;
     private final boolean scored;
     private final boolean descending;
@@ -81,7 +83,8 @@ public final class TrieTopKResolver
     {
         this.command = command;
         this.metadata = command.metadata();
-        this.sortColumn = orderer.context.getDefinition();
+        this.sortContext = orderer.context;
+        this.sortColumn = sortContext.getDefinition();
         this.scored = orderer.isANN() || orderer.isBM25();
         this.descending = !orderer.isAscending();
         this.valueComparator = new TrieCellByteComparator(orderer.context.getValidator());
@@ -295,6 +298,8 @@ public final class TrieTopKResolver
                 ByteBuffer value = scored ? null : walk.readValue(sortIdx);
                 if (!scored && value == null)
                     continue;
+                if (!scored)
+                    value = sortContext.sortKey(value);
                 ResultRow last = first.size() < count ? null : first.peek();
                 if (last != null && compareRank(scored ? rsp.rowScores[index] : 0, value, last.score, last.valueSlice) > 0)
                     continue;
@@ -302,7 +307,7 @@ public final class TrieTopKResolver
                 if (scored)
                     row.setScore(rsp.rowScores[index], rsp.rowScoreTimestamps[index]);
                 else
-                    row.setRawValue(value, 0);
+                    row.setSortValue(value, 0);
                 if (last != null)
                 {
                     if (comparator.compare(row, last) > 0)
@@ -522,7 +527,7 @@ public final class TrieTopKResolver
         return -1;
     }
 
-    /// Lists the CQL rows of `rsp` in key order, with zero-copy value slice and timestamp of regular column
+    /// Lists the CQL rows of `rsp` in key order, with the sort key and timestamp of regular column
     /// `sortIdx` when `sortIdx >= 0`.
     private List<ResultRow> readRows(TrieReadResponse.TrieDataResponse rsp, int sortIdx)
     {
@@ -601,7 +606,7 @@ public final class TrieTopKResolver
                                     if (scored)
                                         row.setSortPresence(decoder.timestamp);
                                     else
-                                        row.setRawValue(decoder.valueSlice, decoder.timestamp);
+                                        row.setSortValue(sortContext.sortKey(decoder.valueSlice), decoder.timestamp);
                                 }
                             }
                         }
@@ -852,7 +857,7 @@ public final class TrieTopKResolver
             this.sortTimestamp = timestamp;
         }
 
-        void setRawValue(ByteBuffer valueSlice, long timestamp)
+        void setSortValue(ByteBuffer valueSlice, long timestamp)
         {
             this.hasSortValue = true;
             this.valueSlice = valueSlice;

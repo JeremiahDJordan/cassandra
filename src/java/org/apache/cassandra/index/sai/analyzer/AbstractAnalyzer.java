@@ -65,6 +65,12 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
         return 1;
     }
 
+    /** Normalize a pattern literal without tokenizing it. */
+    public String normalize(String literal)
+    {
+        return literal;
+    }
+
     /**
      * Call when tokenization is finished.  Used by the LuceneAnalyzer.
      */

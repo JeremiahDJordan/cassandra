@@ -422,7 +422,7 @@ public final class TrieSaiReadExecutor
                             partition.emitDeletions(namesFilter(metadata, clustering, false));
                             continue;
                         }
-                        ByteBuffer value = cell.buffer();
+                        ByteBuffer value = orderer.context.sortKey(cell.buffer());
                         float score = orderer.isANN() ? orderer.score(value) : 0f;
                         Scored candidate = new Scored(key, clustering, value, score, cell.timestamp());
                         if (limit <= 0)

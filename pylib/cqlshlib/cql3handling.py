@@ -1627,8 +1627,8 @@ def permission_completer(ctxt, _):
 cql_keywords_unlisted = set((
     'access', 'aggregates', 'ann', 'bm25', 'cast', 'cidrs', 'column', 'columnfamilies', 'datacenters', 'dropped',
     'duration', 'edge', 'escape', 'facet', 'false', 'geo_distance', 'group', 'hashed', 'identity', 'internals', 'label',
-    'like', 'masked', 'maxwritetime', 'offset', 'only', 'partition', 'per', 'queries', 'ranges', 'record',
-    'select_masked', 'tables', 'top', 'true', 'types', 'unmask', 'vector', 'vertex'
+    'like', 'masked', 'maxwritetime', 'normalized', 'offset', 'only', 'partition', 'per', 'queries', 'ranges', 'record',
+    'select_masked', 'tables', 'token_like', 'top', 'true', 'types', 'unmask', 'vector', 'vertex'
 ))
 
 

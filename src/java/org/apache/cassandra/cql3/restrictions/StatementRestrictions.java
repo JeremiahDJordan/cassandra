@@ -495,6 +495,14 @@ public class StatementRestrictions
                             throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, restriction.getFirstColumn());
                         }
                     }
+                    if ((relation.operator() == Operator.TOKEN_LIKE || relation.operator().isNormalized())
+                        && (!type.allowUseOfSecondaryIndices() || forView || indexRegistry == null
+                            || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    {
+                        if (relation.operator() == Operator.TOKEN_LIKE)
+                            throw invalidRequest("TOKEN_LIKE requires an analyzed text index on %s", restriction.getFirstColumn());
+                        throw invalidRequest("NORMALIZED requires a non-tokenizing normalized index on %s", restriction.getFirstColumn());
+                    }
                     if (relation.operator() == Operator.ANALYZER_MATCHES)
                     {
                         if (!type.allowUseOfSecondaryIndices())
@@ -872,6 +880,9 @@ public class StatementRestrictions
                         throw new InvalidRequestException(String.format("SAI based ordering on column %s of type %s is not supported",
                                                                         column,
                                                                         column.type.asCQL3Type()));
+                    if (restriction instanceof SingleColumnRestriction.OrderRestriction
+                        && ((SingleColumnRestriction.OrderRestriction) restriction).getDirection().isNormalized())
+                        throw invalidRequest("ORDER BY NORMALIZED requires a non-tokenizing normalized index on regular column %s", column);
                     if (ordering.expression instanceof Ordering.Bm25)
                         throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, column));
                     else

@@ -129,6 +129,11 @@ public final class SingleColumnRelation extends Relation
         return new SingleColumnRelation(entity, null, Operator.LIKE, pattern, null, escape);
     }
 
+    public static SingleColumnRelation createTokenLikeRelation(ColumnIdentifier entity, Term.Raw pattern, Term.Raw escape)
+    {
+        return new SingleColumnRelation(entity, null, Operator.TOKEN_LIKE, pattern, null, escape);
+    }
+
     public static SingleColumnRelation createNotInRelation(ColumnIdentifier entity, List<Term.Raw> inValues)
     {
         return new SingleColumnRelation(entity, null, Operator.NOT_IN, null, inValues);
@@ -184,6 +189,9 @@ public final class SingleColumnRelation extends Relation
 
         if (isIN() || relationType == Operator.NOT_IN)
             return String.format("%s %s %s", entityAsString, relationType, inValues == null ? value : Tuples.tupleToString(inValues));
+
+        if (relationType.isNormalized())
+            return String.format("NORMALIZED(%s) %s %s", entityAsString, relationType.termOperator(), value);
 
         if (escape != null)
             return String.format("%s %s %s ESCAPE %s", entityAsString, relationType, value, escape);
@@ -351,7 +359,7 @@ public final class SingleColumnRelation extends Relation
         if (mapKey == null)
         {
             Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
-            return SingleColumnRestriction.SliceRestriction.fromBound(columnDef, bound, inclusive, term);
+            return SingleColumnRestriction.SliceRestriction.fromBound(columnDef, bound, inclusive, term, relationType.isNormalized());
         }
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
         Term entryKey = toTerm(Collections.singletonList(receivers.get(0)), mapKey, table.keyspace, boundNames);

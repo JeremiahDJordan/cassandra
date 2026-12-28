@@ -432,12 +432,21 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the given messaging version is {@link #VERSION_DS_23} or a later one of the 5.0 family, which excludes
+     * {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}.
+     */
+    public static boolean supportsDataStax23Features(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
      * Whether the given messaging version supports trie table streaming and trie coordinator read verbs. DataStax 6.0
      * nodes don't.
      */
     public static boolean supportsTrieReads(int version)
     {
-        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+        return supportsDataStax23Features(version);
     }
 
     /**
@@ -446,7 +455,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean supportsSaiBlockCompression(int version)
     {
-        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+        return supportsDataStax23Features(version);
     }
 
     /**

@@ -1117,11 +1117,11 @@ class TestCqlshUserNameCompletion(BaseTestCase):
     def test_complete_in_alter_and_drop_user(self):
         # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
         # aren't plain identifiers or are keywords complete as string literals
-        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true'])
+        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true', 'normalized'])
         for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
             self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
                                   keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
-                                              "'true'"])
+                                              "'true'", "'normalized'"])
             # a single completion comes with what follows it, a space or the closing ;
             for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
                 completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)
