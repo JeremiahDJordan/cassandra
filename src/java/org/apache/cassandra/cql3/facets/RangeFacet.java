@@ -145,10 +145,16 @@ public final class RangeFacet extends ColumnFacet
         @Override
         void addValue(ByteBuffer value)
         {
+            addRows(value, 1);
+        }
+
+        @Override
+        public void addRows(ByteBuffer value, long rows)
+        {
             for (BoundRange range : ranges)
             {
                 if (range.contains(valueType, value))
-                    range.rows++;
+                    range.rows += rows;
             }
         }
 

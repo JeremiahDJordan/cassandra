@@ -620,6 +620,24 @@ public final class V10DictionaryReader implements Closeable
         return collector.count;
     }
 
+    public interface TermVisitor
+    {
+        /**
+         * @param postings the postings of the term, which are closed after the visit
+         */
+        void visit(byte[] term, PostingList postings) throws IOException;
+    }
+
+    /** Visits each term in order. */
+    public void visitTerms(TermVisitor visitor, QueryContext context) throws IOException
+    {
+        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context))
+        {
+            while (terms.advanceToNextTerm())
+                visitor.visit(terms.currentTermBytes, terms.currentPostings);
+        }
+    }
+
     private void collectRange(@Nullable byte[] lower,
                               boolean lowerInclusive,
                               @Nullable byte[] upper,
@@ -1111,6 +1129,7 @@ public final class V10DictionaryReader implements Closeable
         private int numCursorIdx;
         private int numEndIdx;
 
+        private byte[] currentTermBytes;
         private ByteComparable currentTerm;
         private PostingList currentPostings = PostingList.EMPTY;
 
@@ -1315,6 +1334,7 @@ public final class V10DictionaryReader implements Closeable
             FileUtils.closeQuietly(currentPostings);
             currentPostings = PostingList.EMPTY;
             V10BlockCodec.ensureSectionBLoaded(termsCursor, currentBlockPos, view);
+            currentTermBytes = termBytes;
             currentTerm = ByteComparable.preencoded(encodingVersion, termBytes);
             currentPostings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen,
                                                         view.entryCount, view.flags, entryIdx,

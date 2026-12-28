@@ -1023,6 +1023,11 @@ public class StatementRestrictions
         return filterRestrictions;
     }
 
+    public IndexHints indexHints()
+    {
+        return indexHints;
+    }
+
     /**
      * Returns the non-PK column that are restricted.  If includeNotNullRestrictions is true, columns that are restricted
      * by an IS NOT NULL restriction will be included, otherwise they will not be included (unless another restriction

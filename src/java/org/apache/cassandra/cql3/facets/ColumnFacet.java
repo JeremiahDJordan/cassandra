@@ -63,7 +63,7 @@ abstract class ColumnFacet extends Facet
     /**
      * Counts rows by the values of the column.
      */
-    static abstract class ColumnCounter extends Facet.Counter
+    static abstract class ColumnCounter extends Facet.Counter implements FacetValueCounter
     {
         private final ColumnMetadata column;
         private final AbstractType<?> type;
@@ -91,6 +91,18 @@ abstract class ColumnFacet extends Facet
          * Counts the current row for the given value, once if the row has it several times.
          */
         abstract void addValue(ByteBuffer value);
+
+        @Override
+        public ColumnMetadata column()
+        {
+            return column;
+        }
+
+        @Override
+        public void addNulls(long rows)
+        {
+            nullRows += rows;
+        }
 
         @Override
         void add(DecoratedKey key, ByteBuffer[] keyComponents, Row staticRow, @Nullable Row row, long nowInSec)

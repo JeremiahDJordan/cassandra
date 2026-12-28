@@ -75,7 +75,7 @@ import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOT
  * Executes literal (string, bytes, composite, frozen) {@link Expression} and {@link Orderer} queries
  * against a SAI format JA {@link V10DictionaryReader}.
  */
-public final class V10LiteralIndexSearcher extends IndexSearcher
+public final class V10LiteralIndexSearcher extends IndexSearcher implements V10CountingSearcher
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
     private static final int SCRATCH_TERM_LIMIT = 4096;
@@ -143,10 +143,25 @@ public final class V10LiteralIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
+    @Override
     public long count(Expression expression, QueryContext context) throws IOException
     {
         byte[] term = ByteBufferUtil.getArray(expression.lower.value.encoded);
         return reader.count(term, true, term, true, context);
+    }
+
+    @Override
+    public PostingList postings(Expression expression, QueryContext context) throws IOException
+    {
+        PostingList postings = searchPosting(expression, null, context);
+        return postings == null ? PostingList.EMPTY : postings;
+    }
+
+    @Override
+    public void visitValues(ValueVisitor visitor, QueryContext context) throws IOException
+    {
+        // the terms of the types that support counts are the values
+        reader.visitTerms((term, postings) -> visitor.visit(ByteBuffer.wrap(term), postings), context);
     }
 
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
