@@ -125,7 +125,10 @@ public class PostingListKeyRangeIterator extends KeyRangeIterator
             if (rowId == PostingList.END_OF_STREAM)
                 return endOfData();
 
-            return primaryKeyMap.primaryKeyFromRowId(rowId, searcherContext.minimumKey, searcherContext.maximumKey);
+            // only the rows that aren't static have a value of a regular column
+            return indexContext.getDefinition().isRegular()
+                   ? primaryKeyMap.primaryKeyFromRegularRowId(rowId, searcherContext.minimumKey, searcherContext.maximumKey)
+                   : primaryKeyMap.primaryKeyFromRowId(rowId, searcherContext.minimumKey, searcherContext.maximumKey);
         }
         catch (Throwable t)
         {

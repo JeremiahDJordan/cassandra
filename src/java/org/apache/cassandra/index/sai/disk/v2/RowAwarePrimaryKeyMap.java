@@ -208,7 +208,13 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
     public PrimaryKey primaryKeyFromRowId(long sstableRowId, PrimaryKey lowerBound, PrimaryKey upperBound)
     {
         return hasStaticColumns ? primaryKeyFromRowId(sstableRowId)
-                                : primaryKeyFactory.createWithSource(this, sstableRowId, lowerBound, upperBound);
+                                : primaryKeyFactory.createWithSource(this, sstableRowId, lowerBound, upperBound, false);
+    }
+
+    @Override
+    public PrimaryKey primaryKeyFromRegularRowId(long sstableRowId, PrimaryKey lowerBound, PrimaryKey upperBound)
+    {
+        return primaryKeyFactory.createWithSource(this, sstableRowId, lowerBound, upperBound, true);
     }
 
     private long skinnyExactRowIdOrInvertedCeiling(PrimaryKey key)
