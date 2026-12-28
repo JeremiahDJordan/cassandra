@@ -22,6 +22,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.LineStringType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -32,7 +33,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_GEO_MA
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
- * A condition on the place of a {@link PointType} column. The same code decides with and without an index.
+ * A condition on the place of a {@link PointType}, {@link LineStringType} or {@link PolygonType} column. The same code
+ * decides with and without an index.
  * <p>
  * Its {@link #serialized} form is sent to replicas: the code of the function and the arguments, numbers in big-endian
  * order and points as longitude and latitude.
@@ -42,12 +44,15 @@ public abstract class GeoPredicate
     public static final String GEO_DISTANCE = "GEO_DISTANCE";
     public static final String GEO_WITHIN = "GEO_WITHIN";
     public static final String GEO_WITHIN_BOX = "GEO_WITHIN_BOX";
+    public static final String GEO_INTERSECTS = "GEO_INTERSECTS";
+    public static final String GEO_CONTAINS = "GEO_CONTAINS";
 
-    // Codes 5 and 6 are reserved for GEO_INTERSECTS and GEO_CONTAINS.
     private static final byte DISTANCE_LT = 1;
     private static final byte DISTANCE_LTE = 2;
     private static final byte WITHIN_POLYGON = 3;
     private static final byte WITHIN_BOX = 4;
+    private static final byte INTERSECTS = 5;
+    private static final byte CONTAINS = 6;
     private static final byte NEAREST = 7;
 
     private final ByteBuffer serialized;
@@ -78,29 +83,50 @@ public abstract class GeoPredicate
      */
     public static GeoPredicate withinPolygon(ByteBuffer polygon)
     {
+        return polygon(WITHIN_POLYGON, GEO_WITHIN, polygon);
+    }
+
+    /**
+     * @param polygon a {@link PolygonType} value
+     */
+    public static GeoPredicate intersects(ByteBuffer polygon)
+    {
+        return polygon(INTERSECTS, GEO_INTERSECTS, polygon);
+    }
+
+    private static GeoPredicate polygon(byte code, String function, ByteBuffer polygon)
+    {
         int maxBytes = SAI_GEO_MAX_POLYGON_BYTES.getInt();
         if (polygon.remaining() > maxBytes)
-            throw invalidRequest("The polygon of %s is too large: %d bytes, the maximum is %d", GEO_WITHIN, polygon.remaining(), maxBytes);
-        GeoPolygon rings;
+            throw invalidRequest("The polygon of %s is too large: %d bytes, the maximum is %d", function, polygon.remaining(), maxBytes);
+        GeoShape rings;
         try
         {
-            rings = GeoPolygon.parse(polygon);
+            rings = GeoShape.parsePolygon(polygon);
         }
         catch (MarshalException e)
         {
-            throw invalidRequest("Invalid polygon of %s: %s", GEO_WITHIN, e.getMessage());
+            throw invalidRequest("Invalid polygon of %s: %s", function, e.getMessage());
         }
         if (rings.isEmpty())
-            throw invalidRequest("The polygon of %s must not be empty", GEO_WITHIN);
+            throw invalidRequest("The polygon of %s must not be empty", function);
         if (!rings.isValid())
-            throw invalidRequest("The polygon of %s must have longitudes between -180 and 180 degrees and latitudes between -90 and 90", GEO_WITHIN);
+            throw invalidRequest("The polygon of %s must have longitudes between -180 and 180 degrees and latitudes between -90 and 90", function);
         if (rings.hasEdgeOverHalfTheEarth())
             throw invalidRequest("The polygon of %s has an edge that spans more than 180 degrees of longitude. For an area " +
                                  "across the date line use two polygons, one on each side, with OR. For a wider area add " +
-                                 "a point in the middle of the edge", GEO_WITHIN);
+                                 "a point in the middle of the edge", function);
         ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + polygon.remaining());
-        serialized.put(WITHIN_POLYGON).put(polygon.duplicate()).flip();
-        return new Polygon(serialized, rings);
+        serialized.put(code).put(polygon.duplicate()).flip();
+        return new Polygon(serialized, rings, code == INTERSECTS);
+    }
+
+    /**
+     * @param point a {@link PointType} value
+     */
+    public static GeoPredicate contains(ByteBuffer point)
+    {
+        return ofPoint(CONTAINS, GEO_CONTAINS, point);
     }
 
     /**
@@ -127,9 +153,14 @@ public abstract class GeoPredicate
      */
     public static GeoPredicate nearest(ByteBuffer point)
     {
+        return ofPoint(NEAREST, GEO_DISTANCE, point);
+    }
+
+    private static GeoPredicate ofPoint(byte code, String function, ByteBuffer point)
+    {
         ByteBuffer serialized = ByteBuffer.allocate(Byte.BYTES + 2 * Double.BYTES);
-        serialized.put(NEAREST);
-        putPoint(serialized, point, GEO_DISTANCE);
+        serialized.put(code);
+        putPoint(serialized, point, function);
         serialized.flip();
         return deserialize(serialized);
     }
@@ -160,14 +191,20 @@ public abstract class GeoPredicate
                 checkArguments(GeoUtils.isValid(circle.longitude, circle.latitude) && circle.radius >= 0 && circle.radius <= Double.MAX_VALUE);
                 return circle;
             case WITHIN_POLYGON:
-                GeoPolygon rings = GeoPolygon.parse(in);
+            case INTERSECTS:
+                GeoShape rings = GeoShape.parsePolygon(in);
                 checkArguments(!rings.isEmpty() && rings.isValid());
-                return new Polygon(serialized, rings);
+                return new Polygon(serialized, rings, code == INTERSECTS);
             case WITHIN_BOX:
                 checkArguments(in.remaining() == 4 * Double.BYTES);
                 Box box = new Box(serialized, in.getDouble(), in.getDouble(), in.getDouble(), in.getDouble());
                 checkArguments(GeoUtils.isValid(box.west, box.south) && GeoUtils.isValid(box.east, box.north) && box.south <= box.north);
                 return box;
+            case CONTAINS:
+                checkArguments(in.remaining() == 2 * Double.BYTES);
+                Place place = new Place(serialized, in.getDouble(), in.getDouble());
+                checkArguments(GeoUtils.isValid(place.longitude, place.latitude));
+                return place;
             case NEAREST:
                 checkArguments(in.remaining() == 2 * Double.BYTES);
                 Nearest nearest = new Nearest(serialized, in.getDouble(), in.getDouble());
@@ -190,13 +227,26 @@ public abstract class GeoPredicate
     }
 
     /**
-     * Whether the given {@link PointType} value matches. A place that isn't on the earth never does.
+     * Whether the given value of a column matches. An empty shape and one with a point that isn't on the earth never do.
      */
-    public boolean matches(ByteBuffer point)
+    public boolean matches(AbstractType<?> type, ByteBuffer value)
     {
-        double longitude = GeoUtils.longitude(point);
-        double latitude = GeoUtils.latitude(point);
-        return GeoUtils.isValid(longitude, latitude) && matches(longitude, latitude);
+        if (type instanceof PointType)
+        {
+            double longitude = GeoUtils.longitude(value);
+            double latitude = GeoUtils.latitude(value);
+            return GeoUtils.isValid(longitude, latitude) && matches(longitude, latitude);
+        }
+        GeoShape shape = GeoShape.parse(value);
+        return shape.canMatch() && matches(shape);
+    }
+
+    /**
+     * Whether the given line or polygon matches.
+     */
+    protected boolean matches(GeoShape shape)
+    {
+        throw new MarshalException(function() + " is not supported on lines and polygons");
     }
 
     /**
@@ -214,7 +264,10 @@ public abstract class GeoPredicate
                       Math.min(180, GeoKeys.longitude(x2 + 1)), Math.min(90, GeoKeys.latitude(y2 + 1)));
     }
 
-    protected abstract AreaRelation relate(double west, double south, double east, double north);
+    /**
+     * How a box lies to the area that this matches.
+     */
+    public abstract AreaRelation relate(double west, double south, double east, double north);
 
     /**
      * Whether a place with the given key can match. Only {@link #matches} tells if it does.
@@ -295,7 +348,7 @@ public abstract class GeoPredicate
         }
 
         @Override
-        protected AreaRelation relate(double west, double south, double east, double north)
+        public AreaRelation relate(double west, double south, double east, double north)
         {
             if (haversine.lowerBound(west, south, east, north) > maxHaversine)
                 return AreaRelation.OUTSIDE;
@@ -325,12 +378,20 @@ public abstract class GeoPredicate
 
     private static final class Polygon extends GeoPredicate
     {
-        private final GeoPolygon rings;
+        private final GeoShape rings;
+        private final boolean intersects;
 
-        private Polygon(ByteBuffer serialized, GeoPolygon rings)
+        private Polygon(ByteBuffer serialized, GeoShape rings, boolean intersects)
         {
             super(serialized);
             this.rings = rings;
+            this.intersects = intersects;
+        }
+
+        @Override
+        protected boolean matches(GeoShape shape)
+        {
+            return intersects ? shape.intersects(rings) : shape.isWithin(rings);
         }
 
         @Override
@@ -340,17 +401,9 @@ public abstract class GeoPredicate
         }
 
         @Override
-        protected AreaRelation relate(double west, double south, double east, double north)
+        public AreaRelation relate(double west, double south, double east, double north)
         {
-            switch (rings.component().relate(west, east, south, north))
-            {
-                case CELL_OUTSIDE_QUERY:
-                    return AreaRelation.OUTSIDE;
-                case CELL_INSIDE_QUERY:
-                    return AreaRelation.INSIDE;
-                default:
-                    return AreaRelation.ON_EDGE;
-            }
+            return rings.relate(west, south, east, north);
         }
 
         @Override
@@ -364,7 +417,7 @@ public abstract class GeoPredicate
         @Override
         public String function()
         {
-            return GEO_WITHIN;
+            return intersects ? GEO_INTERSECTS : GEO_WITHIN;
         }
 
         @Override
@@ -372,7 +425,7 @@ public abstract class GeoPredicate
         {
             ByteBuffer polygon = serialized();
             polygon.get();
-            return String.format("%s(%s, %s)", GEO_WITHIN, column.toCQLString(), valueToCQLString(PolygonType.instance, polygon, redaction));
+            return String.format("%s(%s, %s)", function(), column.toCQLString(), valueToCQLString(PolygonType.instance, polygon, redaction));
         }
     }
 
@@ -401,7 +454,15 @@ public abstract class GeoPredicate
         }
 
         @Override
-        protected AreaRelation relate(double west, double south, double east, double north)
+        protected boolean matches(GeoShape shape)
+        {
+            // no line or polygon crosses the date line
+            return west <= east ? shape.isWithinBox(west, south, east, north)
+                                : shape.isWithinBox(west, south, 180, north) || shape.isWithinBox(-180, south, east, north);
+        }
+
+        @Override
+        public AreaRelation relate(double west, double south, double east, double north)
         {
             if (north < this.south || south > this.north)
                 return AreaRelation.OUTSIDE;
@@ -435,6 +496,51 @@ public abstract class GeoPredicate
         }
     }
 
+    private static final class Place extends GeoPredicate
+    {
+        private final double longitude;
+        private final double latitude;
+
+        private Place(ByteBuffer serialized, double longitude, double latitude)
+        {
+            super(serialized);
+            this.longitude = longitude;
+            this.latitude = latitude;
+        }
+
+        @Override
+        public boolean matches(double longitude, double latitude)
+        {
+            return longitude == this.longitude && latitude == this.latitude;
+        }
+
+        @Override
+        protected boolean matches(GeoShape shape)
+        {
+            return shape.contains(longitude, latitude);
+        }
+
+        @Override
+        public AreaRelation relate(double west, double south, double east, double north)
+        {
+            return longitude >= west && longitude <= east && latitude >= south && latitude <= north
+                   ? AreaRelation.ON_EDGE
+                   : AreaRelation.OUTSIDE;
+        }
+
+        @Override
+        public String function()
+        {
+            return GEO_CONTAINS;
+        }
+
+        @Override
+        public String toCQLString(ColumnIdentifier column, Redaction redaction)
+        {
+            return String.format("%s(%s, %s)", GEO_CONTAINS, column.toCQLString(), pointToCQLString(longitude, latitude, redaction));
+        }
+    }
+
     private static final class Nearest extends GeoPredicate
     {
         private final double longitude;
@@ -462,7 +568,7 @@ public abstract class GeoPredicate
         }
 
         @Override
-        protected AreaRelation relate(double west, double south, double east, double north)
+        public AreaRelation relate(double west, double south, double east, double north)
         {
             return AreaRelation.INSIDE;
         }

@@ -86,13 +86,21 @@ public class GeoExpressionSerializationTest
     @Test
     public void testPolygon() throws IOException
     {
-        assertSerialized(PREFIX + "4e" + "03" + "0103000000" + "01000000" + "04000000" +
+        String polygon = "0103000000" + "01000000" + "04000000" +
                          "0000000000000000" + "0000000000000000" +
                          "000000000000f03f" + "0000000000000000" +
                          "0000000000000000" + "000000000000f03f" +
-                         "0000000000000000" + "0000000000000000",
-                         GeoPredicate.withinPolygon(PolygonType.instance.fromString("POLYGON((0 0, 1 0, 0 1, 0 0))")),
-                         "GEO_WITHIN(loc, 'POLYGON ((0 0, 1 0, 0 1, 0 0))')");
+                         "0000000000000000" + "0000000000000000";
+        ByteBuffer value = PolygonType.instance.fromString("POLYGON((0 0, 1 0, 0 1, 0 0))");
+        assertSerialized(PREFIX + "4e" + "03" + polygon, GeoPredicate.withinPolygon(value), "GEO_WITHIN(loc, 'POLYGON ((0 0, 1 0, 0 1, 0 0))')");
+        assertSerialized(PREFIX + "4e" + "05" + polygon, GeoPredicate.intersects(value), "GEO_INTERSECTS(loc, 'POLYGON ((0 0, 1 0, 0 1, 0 0))')");
+    }
+
+    @Test
+    public void testContains() throws IOException
+    {
+        assertSerialized(PREFIX + "11" + "06" + "4013000000000000" + "404a000000000000",
+                         GeoPredicate.contains(point("POINT(4.75 52)")), "GEO_CONTAINS(loc, 'POINT (4.75 52)')");
     }
 
     @Test
@@ -134,6 +142,8 @@ public class GeoExpressionSerializationTest
         assertInvalidArguments("04" + longitude + latitude + longitude + outOfRange);
         assertInvalidArguments("07" + longitude + outOfRange);
         assertInvalidArguments("07" + longitude);
+        assertInvalidArguments("06" + longitude + outOfRange);
+        assertInvalidArguments("06" + longitude);
         // the second corner is south of the first one
         assertInvalidArguments("04" + longitude + latitude + longitude + longitude);
 
@@ -143,6 +153,7 @@ public class GeoExpressionSerializationTest
         String corner = "0000000000000000" + "0000000000000000";
         String triangle = "03" + "0103000000" + "01000000" + "04000000" + corners + corner;
         assertInvalidArguments(triangle + "00");
+        assertInvalidArguments("05" + triangle.substring(2) + "00");
         // the other byte order, which the type refuses, and one that doesn't exist
         String bigEndian = "00000003" + "00000001" + "00000004" +
                            "0000000000000000" + "0000000000000000" +

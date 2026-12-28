@@ -34,7 +34,7 @@ public final class GeoUtils
     private static final int WKB_HEADER_SIZE = Byte.BYTES + Integer.BYTES;
     private static final int WKB_POINT = 1;
     // added to the type of a geometry whose points have a measure after their coordinates
-    private static final int WKB_MEASURED = 2000;
+    static final int WKB_MEASURED = 2000;
     private static final int WKB_POINT_SIZE = WKB_HEADER_SIZE + 2 * Double.BYTES;
 
     private GeoUtils()

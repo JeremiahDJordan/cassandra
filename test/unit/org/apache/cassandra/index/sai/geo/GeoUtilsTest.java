@@ -88,7 +88,7 @@ public class GeoUtilsTest
     @Test
     public void testPolygonContains()
     {
-        GeoPolygon polygon = polygon("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 4 6, 6 6, 6 4, 4 4))");
+        GeoShape polygon = polygon("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 4 6, 6 6, 6 4, 4 4))");
         assertTrue(polygon.contains(1, 1));
         assertTrue(polygon.contains(5, 3.999));
         assertFalse(polygon.contains(5, 5));
@@ -108,7 +108,7 @@ public class GeoUtilsTest
     public void testPolygonContainsBesideCornersAndSlopes()
     {
         // the parallel of latitude 5 passes through corners on both sides and through the tip at (8, 5)
-        GeoPolygon polygon = polygon("POLYGON((0 5, 4 0, 8 5, 12 0, 16 5, 8 10, 0 5))");
+        GeoShape polygon = polygon("POLYGON((0 5, 4 0, 8 5, 12 0, 16 5, 8 10, 0 5))");
         assertFalse(polygon.contains(-1, 5));
         assertTrue(polygon.contains(3, 5));
         assertTrue(polygon.contains(12, 5));
@@ -123,14 +123,14 @@ public class GeoUtilsTest
     public void testPolygonContainsItsSlopingEdges()
     {
         // all of them have x = 3y, but the coordinates can't be multiplied without rounding
-        GeoPolygon polygon = polygon("POLYGON((0.18 0.06, 3 1, 0 1, 0.18 0.06))");
+        GeoShape polygon = polygon("POLYGON((0.18 0.06, 3 1, 0 1, 0.18 0.06))");
         assertTrue(polygon.contains(0.75, 0.25));
         assertFalse(polygon.contains(0.75, Math.nextDown(0.25)));
         assertTrue(polygon.contains(0.75, Math.nextUp(0.25)));
     }
 
-    private static GeoPolygon polygon(String text)
+    private static GeoShape polygon(String text)
     {
-        return GeoPolygon.parse(PolygonType.instance.fromString(text));
+        return GeoShape.parsePolygon(PolygonType.instance.fromString(text));
     }
 }

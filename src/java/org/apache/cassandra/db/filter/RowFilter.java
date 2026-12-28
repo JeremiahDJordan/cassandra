@@ -2471,7 +2471,7 @@ public class RowFilter
                 return null;
 
             if (expression.kind() == Kind.GEO)
-                return ((GeoExpression) expression).predicate.function() + " on a point column";
+                return ((GeoExpression) expression).predicate.function() + " on a geometric column";
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -3700,7 +3700,7 @@ public class RowFilter
     }
 
     /**
-     * A function of the place in a point column, such as GEO_WITHIN, or the distance the rows are ordered by.
+     * A function of the place in a geometric column, such as GEO_WITHIN, or the distance the rows are ordered by.
      */
     public static final class GeoExpression extends Expression
     {
@@ -3721,7 +3721,7 @@ public class RowFilter
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
-            return foundValue != null && foundValue.hasRemaining() && predicate.matches(foundValue);
+            return foundValue != null && foundValue.hasRemaining() && predicate.matches(column.type, foundValue);
         }
 
         @Override

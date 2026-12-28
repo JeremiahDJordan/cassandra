@@ -24,29 +24,20 @@ import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
- * {@code GEO_WITHIN(column, polygon)} or {@code GEO_WITHIN_BOX(column, southwest, northeast)}.
+ * {@code GEO_WITHIN(column, polygon)}, {@code GEO_WITHIN_BOX(column, southwest, northeast)},
+ * {@code GEO_INTERSECTS(column, polygon)} or {@code GEO_CONTAINS(column, point)}.
  */
-public final class GeoWithinRelation extends GeoRelation
+public final class GeoConditionRelation extends GeoRelation
 {
     private final GeoRestriction.Kind kind;
     private final List<Term.Raw> arguments;
 
-    private GeoWithinRelation(ColumnIdentifier entity, GeoRestriction.Kind kind, List<Term.Raw> arguments)
+    public GeoConditionRelation(ColumnIdentifier entity, GeoRestriction.Kind kind, List<Term.Raw> arguments)
     {
         super(entity);
         this.kind = kind;
         this.arguments = arguments;
         this.relationType = Operator.GEO;
-    }
-
-    public static GeoWithinRelation polygon(ColumnIdentifier entity, Term.Raw polygon)
-    {
-        return new GeoWithinRelation(entity, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon));
-    }
-
-    public static GeoWithinRelation box(ColumnIdentifier entity, Term.Raw southwest, Term.Raw northeast)
-    {
-        return new GeoWithinRelation(entity, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast));
     }
 
     @Override
@@ -64,7 +55,7 @@ public final class GeoWithinRelation extends GeoRelation
     @Override
     public Relation renameIdentifier(ColumnIdentifier from, ColumnIdentifier to)
     {
-        return entity.equals(from) ? new GeoWithinRelation(to, kind, arguments) : this;
+        return entity.equals(from) ? new GeoConditionRelation(to, kind, arguments) : this;
     }
 
     @Override
@@ -88,10 +79,10 @@ public final class GeoWithinRelation extends GeoRelation
         if (this == o)
             return true;
 
-        if (!(o instanceof GeoWithinRelation))
+        if (!(o instanceof GeoConditionRelation))
             return false;
 
-        GeoWithinRelation that = (GeoWithinRelation) o;
+        GeoConditionRelation that = (GeoConditionRelation) o;
         return kind == that.kind && entity.equals(that.entity) && arguments.equals(that.arguments);
     }
 }

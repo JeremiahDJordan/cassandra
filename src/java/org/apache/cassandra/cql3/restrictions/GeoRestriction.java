@@ -32,6 +32,7 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.LineStringType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.index.Index;
@@ -43,28 +44,49 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
- * The geo functions that restrict a {@link PointType} column, and the one it is ordered by. A row has to match all of
- * them.
+ * The geo functions that restrict a {@link PointType}, {@link LineStringType} or {@link PolygonType} column, and the one
+ * it is ordered by. A row has to match all of them.
  */
 public final class GeoRestriction extends SingleColumnRestriction
 {
     public enum Kind
     {
-        DISTANCE_LT(GeoPredicate.GEO_DISTANCE, new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
-        DISTANCE_LTE(GeoPredicate.GEO_DISTANCE, new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
-        WITHIN_POLYGON(GeoPredicate.GEO_WITHIN, new String[]{ "polygon" }, PolygonType.instance),
-        WITHIN_BOX(GeoPredicate.GEO_WITHIN_BOX, new String[]{ "southwest", "northeast" }, PointType.instance, PointType.instance),
-        NEAREST(GeoPredicate.GEO_DISTANCE, new String[]{ "point" }, PointType.instance);
+        DISTANCE_LT(GeoPredicate.GEO_DISTANCE, List.of(PointType.instance), new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
+        DISTANCE_LTE(GeoPredicate.GEO_DISTANCE, List.of(PointType.instance), new String[]{ "point", "radius" }, PointType.instance, DoubleType.instance),
+        WITHIN_POLYGON(GeoPredicate.GEO_WITHIN, List.of(PointType.instance, LineStringType.instance, PolygonType.instance), new String[]{ "polygon" }, PolygonType.instance),
+        WITHIN_BOX(GeoPredicate.GEO_WITHIN_BOX, List.of(PointType.instance, LineStringType.instance, PolygonType.instance), new String[]{ "southwest", "northeast" }, PointType.instance, PointType.instance),
+        INTERSECTS(GeoPredicate.GEO_INTERSECTS, List.of(LineStringType.instance, PolygonType.instance), new String[]{ "polygon" }, PolygonType.instance),
+        CONTAINS(GeoPredicate.GEO_CONTAINS, List.of(PolygonType.instance), new String[]{ "point" }, PointType.instance),
+        NEAREST(GeoPredicate.GEO_DISTANCE, List.of(PointType.instance), new String[]{ "point" }, PointType.instance);
 
         public final String function;
+        private final List<AbstractType<?>> columnTypes;
         private final String[] names;
         private final AbstractType<?>[] types;
 
-        Kind(String function, String[] names, AbstractType<?>... types)
+        Kind(String function, List<AbstractType<?>> columnTypes, String[] names, AbstractType<?>... types)
         {
             this.function = function;
+            this.columnTypes = columnTypes;
             this.names = names;
             this.types = types;
+        }
+
+        public boolean isSupportedOn(AbstractType<?> type)
+        {
+            return columnTypes.contains(type);
+        }
+
+        /**
+         * @return the types of {@link #isSupportedOn} for an error, such as "'LineStringType' and 'PolygonType'"
+         */
+        public String columnTypes()
+        {
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < columnTypes.size(); i++)
+                builder.append(i == 0 ? "" : i == columnTypes.size() - 1 ? " and " : ", ")
+                       .append('\'').append(columnTypes.get(i).getClass().getSimpleName()).append('\'');
+            return builder.toString();
         }
 
         public ColumnSpecification argument(ColumnMetadata column, int index)
@@ -83,6 +105,10 @@ public final class GeoRestriction extends SingleColumnRestriction
                     return GeoPredicate.withinPolygon(arguments.get(0));
                 case WITHIN_BOX:
                     return GeoPredicate.withinBox(arguments.get(0), arguments.get(1));
+                case INTERSECTS:
+                    return GeoPredicate.intersects(arguments.get(0));
+                case CONTAINS:
+                    return GeoPredicate.contains(arguments.get(0));
                 case NEAREST:
                     return GeoPredicate.nearest(arguments.get(0));
                 default:

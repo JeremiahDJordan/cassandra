@@ -862,7 +862,7 @@ public enum CassandraRelevantProperties
      */
     @Deprecated(since = "5.0.7")
     SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
-    /** The largest polygon of a GEO_WITHIN query, in bytes: 16 per corner. */
+    /** The largest polygon of a GEO_WITHIN or GEO_INTERSECTS query, in bytes: 16 per corner. */
     SAI_GEO_MAX_POLYGON_BYTES("cassandra.sai.geo.max_polygon_bytes", "65535"),
 
     /**

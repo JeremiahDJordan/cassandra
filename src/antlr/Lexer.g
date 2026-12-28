@@ -187,6 +187,8 @@ K_TIME:        T I M E;
 K_GEO_DISTANCE:G E O '_' D I S T A N C E;
 K_GEO_WITHIN:  G E O '_' W I T H I N;
 K_GEO_WITHIN_BOX: G E O '_' W I T H I N '_' B O X;
+K_GEO_INTERSECTS: G E O '_' I N T E R S E C T S;
+K_GEO_CONTAINS: G E O '_' C O N T A I N S;
 
 K_NULLS:       N U L L S;
 K_FIRST:       F I R S T;

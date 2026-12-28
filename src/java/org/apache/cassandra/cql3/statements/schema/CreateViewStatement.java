@@ -342,8 +342,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         List<Function> functions = new ArrayList<>();
         restrictions.addFunctionsTo(functions);
-        if (GeoFcts.isAnyIn(functions) || hasRestrictedPoint(whereClause.root(), table))
-            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of points", viewName);
+        if (GeoFcts.isAnyIn(functions) || hasRestrictedGeometry(whereClause.root(), table))
+            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of geometric types", viewName);
 
         List<ColumnIdentifier> nonRestrictedPrimaryKeyColumns =
             Lists.newArrayList(filter(primaryKeyColumns, name -> !restrictions.isRestricted(table.getColumn(name))));
@@ -363,16 +363,16 @@ public final class CreateViewStatement extends AlterSchemaStatement
         }
     }
 
-    private static boolean hasRestrictedPoint(WhereClause.ExpressionElement expression, TableMetadata table)
+    private static boolean hasRestrictedGeometry(WhereClause.ExpressionElement expression, TableMetadata table)
     {
         for (Relation relation : expression.relations())
         {
-            if (relation instanceof GeoRelation && ((GeoRelation) relation).isOnPoint(table))
+            if (relation instanceof GeoRelation && ((GeoRelation) relation).isOnGeometry(table))
                 return true;
         }
         for (WhereClause.ExpressionElement child : expression.operations())
         {
-            if (hasRestrictedPoint(child, table))
+            if (hasRestrictedGeometry(child, table))
                 return true;
         }
         return false;
