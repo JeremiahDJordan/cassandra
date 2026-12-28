@@ -16,10 +16,13 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.util.Map;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -44,6 +47,11 @@ public class OrdererTest extends VectorTester
         IndexContext textContext = SAITester.createIndexContext("col", UTF8Type.instance);
         orderer = new Orderer(textContext, Operator.BM25, UTF8Type.instance.decompose("sensitive"), ANNOptions.NONE);
         assertToString(orderer, "col BM25 OF ? DESC", "col BM25 OF 'sensitive' DESC");
+        orderer = new Orderer(textContext, Operator.BM25, UTF8Type.instance.decompose("sensitive"), ANNOptions.NONE,
+                              BM25Options.fromMap(Map.of("minimum_should_match", "75%")));
+        assertToString(orderer,
+                       "col BM25 OF ? DESC{'minimum_should_match': '75%'}",
+                       "col BM25 OF 'sensitive' DESC{'minimum_should_match': '75%'}");
 
         // Generic ORDER BY
         orderer = new Orderer(textContext, Operator.ORDER_BY_ASC, null, ANNOptions.NONE);

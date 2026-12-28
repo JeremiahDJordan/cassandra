@@ -34,6 +34,7 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
@@ -70,6 +71,7 @@ public class Orderer
     private final ANNOptions annOptions;
 
     // BM25 search parameter
+    public final BM25Options bm25Options;
     private List<ByteBuffer> queryTerms;
 
     // BM25 aggregated statistics
@@ -84,6 +86,12 @@ public class Orderer
      */
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
+        this(context, operator, term, annOptions, BM25Options.NONE);
+    }
+
+    public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options)
+    {
+        this.bm25Options = bm25Options;
         this.context = context;
         assert ORDER_BY_OPERATORS.contains(operator) : "Invalid operator for order by clause " + operator;
         this.operator = operator;
@@ -173,7 +181,7 @@ public class Orderer
         var index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
                                 .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
-        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions());
+        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options);
     }
 
     public static boolean isFilterExpressionOrderer(RowFilter.Expression expression)
@@ -194,7 +202,7 @@ public class Orderer
         if (isANN())
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
-            return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
+            return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction + bm25Options.toCQLString();
         return context.getColumnName() + ' ' + direction;
     }
 
@@ -225,6 +233,11 @@ public class Orderer
             throw new IllegalStateException("Cannot score non-vector index");
         var floatVector = vts.createFloatVector(TypeUtil.decomposeVector(context.getValidator(), otherVector));
         return context.getIndexWriterConfig().getSimilarityFunction().compare(getVectorTerm(), floatVector);
+    }
+
+    public int minimumShouldMatch()
+    {
+        return bm25Options.minimumShouldMatch(getQueryTerms().size());
     }
 
     public List<ByteBuffer> getQueryTerms()

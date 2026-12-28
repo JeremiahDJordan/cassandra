@@ -96,7 +96,8 @@ public class BM25Utils
         public static DocTF createFromDocument(PrimaryKey pk,
                                                Cell<?> cell,
                                                AbstractAnalyzer docAnalyzer,
-                                               Collection<ByteBuffer> queryTerms)
+                                               Collection<ByteBuffer> queryTerms,
+                                               int minimumShouldMatch)
         {
             if (cell == null)
                 return null;
@@ -119,8 +120,7 @@ public class BM25Utils
                 docAnalyzer.end();
             }
 
-            // Every query term must be present in the document
-            if (queryTerms.size() > frequencies.size())
+            if (frequencies.size() < minimumShouldMatch)
                 return null;
 
             return new EagerDocTF(pk, count, frequencies);

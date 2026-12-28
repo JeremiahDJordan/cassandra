@@ -148,6 +148,7 @@ abstract class AbstractReadQuery extends MonitorableImpl implements ReadQuery
             b.append(SelectOptions.INCLUDED_INDEXES, included)
              .append(SelectOptions.EXCLUDED_INDEXES, excluded)
              .append(SelectOptions.ANN_OPTIONS, rowFilter().annOptions().toCQLString())
+             .append(SelectOptions.BM25_OPTIONS, rowFilter().bm25Options.toCQLString())
              .append(SelectOptions.OPTIMIZER_OPTIONS, rowFilter().optimizerOptions.toCQLString());
         });
 

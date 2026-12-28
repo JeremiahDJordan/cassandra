@@ -406,8 +406,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages and
-     * serializes everything else as {@link #VERSION_DS_21}. So data that is written for storage, and the checks that
-     * need the same serialization on both sides, use this version.
+     * optional BM25 read parameters but keeps the stored data format of {@link #VERSION_DS_21}. Data written for
+     * storage and the checks that need the same serialization on both sides use this version.
      */
     public static int serializationVersion(int version)
     {
@@ -436,6 +436,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      * nodes don't.
      */
     public static boolean supportsTrieReads(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
+    /**
+     * Whether the given messaging version supports the {@code bm25_options} of a read that don't require all the query
+     * terms ({@link #VERSION_DS_23} in the 5.0 family, excluding {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}).
+     */
+    public static boolean supportsSaiBm25Options(int version)
     {
         return version >= VERSION_DS_23 && version < VERSION_DS_30;
     }

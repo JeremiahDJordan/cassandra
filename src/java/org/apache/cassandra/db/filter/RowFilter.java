@@ -189,9 +189,12 @@ public class RowFilter
     public static final String FROZEN_COLLECTION_ELEMENT_RESTRICTION =
     "A CONTAINS or CONTAINS KEY on a frozen collection that SAI filters";
 
+    private static final String BM25_OPTIONS_VERSION_ERROR = "Disjunctive bm25_options require messaging version DS 23 in the 5.0 family";
+
     public final FilterElement root;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    public final BM25Options bm25Options;
     // computed on first use, as reads ask for it for each partition
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
@@ -210,17 +213,25 @@ public class RowFilter
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
     {
-        this(root, needsReconciliation, true, indexHints, optimizerOptions);
+        this(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE);
     }
 
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
-                      OptimizerOptions optimizerOptions)
+                      OptimizerOptions optimizerOptions, BM25Options bm25Options)
     {
         this.root = root;
         this.needsReconciliation = needsReconciliation;
         this.relaxable = relaxable;
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
+        this.bm25Options = bm25Options;
+    }
+
+    public RowFilter withBM25Options(BM25Options options)
+    {
+        if (options == bm25Options || isUnsatisfiable())
+            return this;
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, options);
     }
 
     public static RowFilter none()
@@ -258,6 +269,10 @@ public class RowFilter
             || root.isUnsatisfiable()
             || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
+
+        if (bm25Options.isDisjunctive()
+            && !DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsSaiBm25Options).isEmpty())
+            throw new InvalidRequestException(BM25_OPTIONS_VERSION_ERROR);
 
         // going through the filter is cheaper than checking the peers
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
@@ -542,7 +557,7 @@ public class RowFilter
      */
     public RowFilter withoutReconciliation()
     {
-        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions, bm25Options) : this;
     }
 
     /**
@@ -579,7 +594,7 @@ public class RowFilter
             || mayHavePeersBelowDS10(keyspace, consistency))
             return this;
 
-        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions, bm25Options);
     }
 
     /**
@@ -597,7 +612,7 @@ public class RowFilter
             || !mayHavePeersBelowDS10(keyspace, consistency))
             return null;
 
-        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, bm25Options);
     }
 
     /**
@@ -1017,7 +1032,7 @@ public class RowFilter
         if (root.size() == 1)
             return RowFilter.none();
 
-        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     /**
@@ -1029,7 +1044,7 @@ public class RowFilter
         if (isEmpty())
             return this;
 
-        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     public boolean hasNonKeyExpression()
@@ -1080,7 +1095,7 @@ public class RowFilter
      */
     public RowFilter withoutDisjunctions()
     {
-        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     /**
@@ -1102,17 +1117,17 @@ public class RowFilter
             expressions.add(expression);
             conjunction = new FilterElement(false, expressions, root.children);
         }
-        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     public RowFilter restrictFirstLevel(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options);
     }
 
     public boolean isEmpty()
@@ -3569,27 +3584,36 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            out.writeBoolean(false); // Old "is for thrift" boolean
+            boolean hasBM25Options = filter.bm25Options.isDisjunctive();
+            if (hasBM25Options && !MessagingService.supportsSaiBm25Options(version))
+                throw serializationRefused(version, BM25_OPTIONS_VERSION_ERROR);
+
+            // Reuse the unused Thrift flag so default queries keep their wire representation.
+            out.writeBoolean(hasBM25Options);
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
+            if (hasBM25Options)
+                filter.bm25Options.serialize(out);
         }
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
         {
-            in.readBoolean(); // Unused
+            boolean hasBM25Options = in.readBoolean() && MessagingService.supportsSaiBm25Options(version);
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
-            return new RowFilter(operation, needsReconciliation, indexHints, optimizerOptions);
+            BM25Options bm25Options = hasBM25Options ? BM25Options.deserialize(in) : BM25Options.NONE;
+            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options);
         }
 
         public long serializedSize(RowFilter filter, int version)
         {
-            return 1 // unused boolean
+            return 1 // BM25 options flag
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
-                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version);
+                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
+                   + (filter.bm25Options.isDisjunctive() && MessagingService.supportsSaiBm25Options(version) ? Integer.BYTES : 0);
         }
     }
 }

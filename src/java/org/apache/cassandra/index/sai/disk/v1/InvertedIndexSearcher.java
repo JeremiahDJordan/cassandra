@@ -275,7 +275,7 @@ public class InvertedIndexSearcher extends IndexSearcher
         }
 
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
-        if (queryTerms.isEmpty())
+        if (queryTerms.isEmpty() || orderer.minimumShouldMatch() > queryTerms.size())
             return CloseableIterator.emptyIterator();
 
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
@@ -287,7 +287,7 @@ public class InvertedIndexSearcher extends IndexSearcher
             {
                 ByteBuffer term = queryTerms.get(i);
                 PostingList postings = termLookup.lookup(term, listener);
-                if (earlyExitOnMiss && (postings == null || postings.isEmpty()))
+                if (earlyExitOnMiss && orderer.minimumShouldMatch() == queryTerms.size() && (postings == null || postings.isEmpty()))
                 {
                     FileUtils.closeQuietly(postings);
                     return CloseableIterator.emptyIterator();
@@ -373,6 +373,8 @@ public class InvertedIndexSearcher extends IndexSearcher
 
             Iterator<BM25Utils.DocTF> documents;
             int termCount = postingLists.size();
+            if (orderer.minimumShouldMatch() > termCount)
+                return CloseableIterator.emptyIterator();
             if (termCount == 1)
             {
                 Map.Entry<ByteBuffer, PostingList> single = postingLists.entrySet().iterator().next();
@@ -388,8 +390,16 @@ public class InvertedIndexSearcher extends IndexSearcher
                     termSlots.put(entry.getKey(), Integer.valueOf(slot));
                     orderedLists[slot++] = entry.getValue();
                 }
-                IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
-                documents = multiTermDocumentsIterator(merged, termSlots, orderedLists, pkm, rowIdOffset, docLengthsReader, queryContext);
+                if (orderer.minimumShouldMatch() < termCount)
+                {
+                    documents = unionDocumentsIterator(orderer.minimumShouldMatch(), termSlots, orderedLists, pkm,
+                                                       rowIdOffset, docLengthsReader, queryContext);
+                }
+                else
+                {
+                    IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
+                    documents = multiTermDocumentsIterator(merged, termSlots, orderedLists, pkm, rowIdOffset, docLengthsReader, queryContext);
+                }
             }
 
             CloseableIterator<PrimaryKeyWithSortKey> scores = BM25Utils.computeScores(queryContext,
@@ -435,6 +445,64 @@ public class InvertedIndexSearcher extends IndexSearcher
                     int freq = postings.frequency();
                     int docLength = docLengthsReader.get(rowId);
                     return new SingleTermDocTF(pkm, segmentRowIdOffset + rowId, docLength, term, freq);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    private static Iterator<BM25Utils.DocTF> unionDocumentsIterator(int minimum,
+                                                                    Map<ByteBuffer, Integer> termSlots,
+                                                                    PostingList[] lists,
+                                                                    PrimaryKeyMap pkm,
+                                                                    long segmentRowIdOffset,
+                                                                    DocLengthsReader docLengthsReader,
+                                                                    QueryContext queryContext) throws IOException
+    {
+        int[] rows = new int[lists.length];
+        for (int i = 0; i < lists.length; i++)
+            rows[i] = lists[i].nextPosting();
+
+        return new AbstractIterator<BM25Utils.DocTF>()
+        {
+            @Override
+            protected BM25Utils.DocTF computeNext()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        queryContext.checkpoint();
+                        int rowId = PostingList.END_OF_STREAM;
+                        int matches = 0;
+                        for (int row : rows)
+                        {
+                            if (row < rowId)
+                            {
+                                rowId = row;
+                                matches = 1;
+                            }
+                            else if (row == rowId)
+                                matches++;
+                        }
+                        if (rowId == PostingList.END_OF_STREAM)
+                            return endOfData();
+
+                        int[] frequencies = matches >= minimum ? new int[lists.length] : null;
+                        for (int i = 0; i < lists.length; i++)
+                        {
+                            if (rows[i] != rowId)
+                                continue;
+                            if (frequencies != null)
+                                frequencies[i] = lists[i].frequency();
+                            rows[i] = lists[i].nextPosting();
+                        }
+                        if (frequencies != null)
+                            return new IndexedDocTF(pkm, segmentRowIdOffset + rowId, docLengthsReader.get(rowId), termSlots, frequencies);
+                    }
                 }
                 catch (IOException e)
                 {
@@ -497,6 +565,7 @@ public class InvertedIndexSearcher extends IndexSearcher
         }
 
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        int minimum = orderer.minimumShouldMatch();
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<PrimaryKey> keysIterator = keys.iterator();
         try (CellReader cells = sstable.cellReader(indexContext.getDefinition()))
@@ -511,7 +580,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                         PrimaryKey key = keysIterator.next();
                         queryContext.checkpoint();
                         Cell<?> cell = readColumn(cells, key);
-                        BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms);
+                        BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms, minimum);
                         if (document != null)
                             return document;
                     }

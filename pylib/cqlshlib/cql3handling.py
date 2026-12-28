@@ -770,7 +770,7 @@ syntax_rules += r'''
              ;
 <selectionFunctionArguments> ::= "(" ( <selector> ( "," <selector> )* )? ")"
                           ;
-<orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> )? ( "ASC" | "DESC" )?
+<orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> | "BM25" "OF" <term> )? ( "ASC" | "DESC" )?
                   ;
 <groupByClause> ::= [groupcol]=<cident>
                   | <functionName><groupByFunctionArguments>
@@ -787,6 +787,7 @@ syntax_rules += r'''
 <options> ::= <option> ( "AND" <option> )*
                   ;
 <option> ::= "ann_options" "=" <mapLiteral>
+           | "bm25_options" "=" <mapLiteral>
            | "included_indexes" "=" <identifiers>
            | "excluded_indexes" "=" <identifiersOrStars>
            ;
