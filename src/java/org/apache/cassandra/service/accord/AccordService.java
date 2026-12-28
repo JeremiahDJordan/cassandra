@@ -45,6 +45,7 @@ import org.agrona.collections.Long2LongHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.api.Key;
 import accord.api.ProtocolModifiers;
 import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
@@ -93,6 +94,7 @@ import accord.utils.Invariants;
 import accord.utils.Reduce;
 import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncChain;
+import accord.utils.async.AsyncChains;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 import accord.utils.async.Cancellable;
@@ -158,6 +160,7 @@ import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnUpdate;
 import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory;
 import org.apache.cassandra.service.consensus.migration.TableMigrationState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -185,6 +188,7 @@ import static accord.local.BootstrapReason.LOG_INCOMPLETE;
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.local.durability.DurabilityService.SyncRemote.All;
+import static accord.local.durability.DurabilityService.SyncRemote.NoRemote;
 import static accord.messages.SimpleReply.Ok;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
@@ -266,8 +270,17 @@ public class AccordService implements IAccordService, Shutdownable
         private MetadataChangeListener() {}
 
         @Override
+        public void notifyPreCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+        {
+            // once the epoch is committed Accord can execute a transaction in it
+            TableMigrationHistory.instance.update(next);
+        }
+
+        @Override
         public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
         {
+            // the history may have been started since the call before the commit
+            TableMigrationHistory.instance.update(next);
             while (true)
             {
                 Sink curSink = sink.get();
@@ -300,6 +313,7 @@ public class AccordService implements IAccordService, Shutdownable
         public void unsafeResetForTesting(ClusterMetadata metadata)
         {
             sink.set(Collector.EMPTY.update(metadata));
+            TableMigrationHistory.instance.reset();
         }
     }
 
@@ -640,6 +654,8 @@ public class AccordService implements IAccordService, Shutdownable
             List<TopologyUpdate> images = journal.loadTopologies();
             TopologyUpdate last = images.isEmpty() ? null : images.get(images.size() - 1);
             boolean initialiseCommandStores = last != null && !last.commandStores.isEmpty();
+            // needed to compute the writes of the transactions that are executed by the replay
+            TableMigrationHistory.instance.start(images.isEmpty() ? Epoch.EMPTY : Epoch.create(images.get(0).global.epoch()));
             if (initialiseCommandStores)
                 node.commandStores().initializeTopologyUnsafe(last);
 
@@ -1008,6 +1024,7 @@ public class AccordService implements IAccordService, Shutdownable
         // done, so TCM listener will only report epochs that are _at least_ min epoch.
         Topology topology = AccordTopology.createAccordTopology(metadata);
         topology().reportTopology(topology);
+        TableMigrationHistory.instance.truncateBefore(Epoch.create(topology().minEpoch()));
     }
 
 
@@ -1079,26 +1096,24 @@ public class AccordService implements IAccordService, Shutdownable
     @Override
     public AsyncChain<Void> syncKeysForMigration(TxnId minBound, Keys keys, SyncLocal syncLocal, SyncRemote syncRemote)
     {
-        if (keys.size() != 1)
-            return syncInternal(minBound, keys);
-
-        return KeyBarriers.find(node, minBound, keys.get(0).toUnseekable(), syncLocal, syncRemote).chain()
-                          .flatMap(found -> KeyBarriers.await(node, node.someExclusiveExecutor(), found, syncLocal, syncRemote))
-                          .flatMap(success -> {
-                              if (success)
-                                  return null;
-                              return syncInternal(minBound, keys);
-                          });
-    }
-
-    private AsyncChain<Void> syncInternal(Timestamp minBound, Keys keys)
-    {
         TxnId txnId = node.nextTxnId(minBound, keys, Write);
         return node.withEpochAtLeast(txnId.epoch(), null, () -> {
             Txn txn = new Txn.InMemory(Write, keys, TxnRead.createNoOpRead(keys), TxnQuery.UNSAFE_EMPTY, TxnUpdate.empty(), new TableMetadatasAndKeys(TableMetadatas.none(), keys));
             return CoordinateTransaction.coordinate(node, txnId, txn)
-                                        .mapToNull();
+                                        .flatMap(ignore -> awaitApplied(txnId, keys, syncLocal, syncRemote));
         });
+    }
+
+    // the coordinator has the result of a transaction before its replicas have applied it
+    private AsyncChain<Void> awaitApplied(TxnId txnId, Keys keys, SyncLocal syncLocal, SyncRemote syncRemote)
+    {
+        List<AsyncChain<Boolean>> applied = new ArrayList<>(keys.size());
+        for (Key key : keys)
+        {
+            KeyBarriers.Found barrier = new KeyBarriers.Found(txnId, key.toUnseekable(), NoLocal, NoRemote);
+            applied.add(KeyBarriers.await(node, node.someExclusiveExecutor(), barrier, syncLocal, syncRemote));
+        }
+        return AsyncChains.allOf(applied).mapToNull();
     }
 
     @Override

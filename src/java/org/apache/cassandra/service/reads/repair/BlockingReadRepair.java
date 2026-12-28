@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import com.codahale.metrics.Meter;
+import com.google.common.base.Throwables;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 
 import org.slf4j.Logger;
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -107,6 +109,9 @@ public class BlockingReadRepair<E extends Endpoints<E>, P extends ReplicaPlan.Fo
             }
             catch (ExecutionException e)
             {
+                if (e.getCause() instanceof RequestTimeoutException)
+                    return false;
+                Throwables.throwIfUnchecked(e.getCause());
                 throw new UncheckedExecutionException(e);
             }
         }
@@ -248,7 +253,8 @@ public class BlockingReadRepair<E extends Endpoints<E>, P extends ReplicaPlan.Fo
          * the two things into the same mechanism and we can't tell the origin of the writes needing read repair anyways.
          */
         TableMetadatasAndKeys tablesAndKeys = new TableMetadatasAndKeys(TableMetadatas.of(command.metadata()), keys);
-        Txn txn = new Txn.InMemory(Txn.Kind.Read, keys, TxnRead.createNoOpRead(keys), TxnQuery.NONE, repairUpdate, tablesAndKeys);
+        // the result is only computed once the mutations are written, so there is nothing left for its migration checks to prevent
+        Txn txn = new Txn.InMemory(Txn.Kind.Read, keys, TxnRead.createNoOpRead(keys), TxnQuery.UNSAFE_EMPTY, repairUpdate, tablesAndKeys);
         Future<TxnResult> repairFuture = Stage.ACCORD_MIGRATION.submit(() -> AccordService.instance().coordinate(command.metadata().epoch.getEpoch(), txn, ConsistencyLevel.ANY, requestTime));
 
         repairs.add(new PendingPartitionRepair()
@@ -265,6 +271,18 @@ public class BlockingReadRepair<E extends Endpoints<E>, P extends ReplicaPlan.Fo
                 {
                     return false;
                 }
+            }
+
+            @Override
+            public int blockFor()
+            {
+                return writePlan.writeQuorum();
+            }
+
+            @Override
+            public int waitingOn()
+            {
+                return writePlan.writeQuorum();
             }
 
             @Override
