@@ -223,13 +223,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                          allocatedBytes -> {
                                                              memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                              estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                             if (sensors != null)
+                                                             if (sensors != null && allocatedBytes > 0)
                                                                  sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                          },
                                                          allocatedBytes -> {
                                                              memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                              estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                             if (sensors != null)
+                                                             if (sensors != null && allocatedBytes > 0)
                                                                  sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                          });
         writeCount.increment();
@@ -271,13 +271,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                                },
+                                                            },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             });
         if (countWrite)
@@ -311,13 +311,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             });
         if (countWrite)
