@@ -496,11 +496,20 @@ public enum Operator
         {
             throw new UnsupportedOperationException();
         }
-    };
+    },
+    TOKEN_LIKE(107, LIKE_MATCHES),
+    NORMALIZED_LT(108, LT),
+    NORMALIZED_LTE(109, LTE),
+    NORMALIZED_GT(110, GT),
+    NORMALIZED_GTE(111, GTE),
+    NORMALIZED_ASC(112, ORDER_BY_ASC),
+    NORMALIZED_DESC(113, ORDER_BY_DESC);
+
     /**
      * The binary representation of this <code>Enum</code> value.
      */
     private final int b;
+    private final Operator termOperator;
 
     /**
      * Creates a new <code>Operator</code> with the specified binary representation.
@@ -508,7 +517,36 @@ public enum Operator
      */
     Operator(int b)
     {
+        this(b, null);
+    }
+
+    Operator(int b, Operator termOperator)
+    {
         this.b = b;
+        this.termOperator = termOperator;
+    }
+
+    /** The operator applied to index terms after normalization. */
+    public Operator termOperator()
+    {
+        return termOperator == null ? this : termOperator;
+    }
+
+    public boolean isNormalized()
+    {
+        return termOperator != null && this != TOKEN_LIKE;
+    }
+
+    public Operator normalizedSlice()
+    {
+        switch (this)
+        {
+            case LT: return NORMALIZED_LT;
+            case LTE: return NORMALIZED_LTE;
+            case GT: return NORMALIZED_GT;
+            case GTE: return NORMALIZED_GTE;
+            default: throw new IllegalArgumentException("Expected a slice, got " + this);
+        }
     }
 
     /**
@@ -563,7 +601,10 @@ public enum Operator
      * @param leftOperand the left operand of the comparison.
      * @param rightOperand the right operand of the comparison.
      */
-    public abstract boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand);
+    public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+    {
+        throw new UnsupportedOperationException(this + " requires an index with an analyzer");
+    }
 
     /**
      * Whether 2 index-analyzed values satisfy this operator (given the type they should be compared with).
@@ -574,6 +615,13 @@ public enum Operator
      */
     public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
     {
+        if (termOperator != null && !isOrderBy())
+        {
+            for (ByteBuffer term : leftTokens)
+                if (termOperator.isSatisfiedBy(type, term, rightTokens.get(0)))
+                    return true;
+            return false;
+        }
         throw new UnsupportedOperationException(this + " operation does not support analyzers");
     }
 
@@ -617,7 +665,7 @@ public enum Operator
      */
     public boolean isOrderBy()
     {
-        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC;
+        return this == ANN || this == BM25 || termOperator() == ORDER_BY_ASC || termOperator() == ORDER_BY_DESC;
     }
 
     @Override
@@ -661,6 +709,6 @@ public enum Operator
      */
     public boolean requiresIndex()
     {
-        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC || this == ANALYZER_MATCHES;
+        return isOrderBy() || this == ANALYZER_MATCHES || this == TOKEN_LIKE || isNormalized();
     }
 }

@@ -261,8 +261,21 @@ public class RowFilter
 
         // going through the filter is cheaper than checking the peers
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
-        if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
+        if (feature == null)
+            return;
+        if (mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        for (Expression expression : expressions())
+        {
+            Operator operator = expression.operator();
+            if (operator != null && (operator == Operator.TOKEN_LIKE || operator.isNormalized()))
+            {
+                if (!DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsSaiTermOperators).isEmpty())
+                    throw new InvalidRequestException("TOKEN_LIKE and NORMALIZED require nodes that support SAI term operators (DS 23)");
+                break;
+            }
+        }
     }
 
     /**
@@ -2324,6 +2337,14 @@ public class RowFilter
                     return "ORDER BY on a non-clustering column";
                 case BM25:
                     return "ORDER BY BM25";
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
+                    return "ORDER BY NORMALIZED";
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return "A range restriction on NORMALIZED";
                 default:
                     return String.format("The %s operator", operator);
             }
@@ -2413,7 +2434,7 @@ public class RowFilter
          */
         public boolean requiresIndex()
         {
-            return operator.requiresIndex() && !(operator == Operator.ANALYZER_MATCHES && analyzer() != null);
+            return operator.requiresIndex() && (operator.isOrderBy() || analyzer() == null);
         }
 
         /**
@@ -2427,7 +2448,7 @@ public class RowFilter
 
         public boolean isOrderingExpression()
         {
-            return operator == Operator.ANN || operator == Operator.BM25 || operator == Operator.ORDER_BY_ASC || operator == Operator.ORDER_BY_DESC;
+            return operator != null && operator.isOrderBy();
         }
 
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
@@ -2612,6 +2633,11 @@ public class RowFilter
                     String feature = dataStaxOnlyFeature(expression, !DseCompat.isPre40Layout(version));
                     if (feature != null)
                         throw incompatibleVersion(version, feature);
+                }
+                else if ((expression.operator == Operator.TOKEN_LIKE || expression.operator.isNormalized())
+                         && !MessagingService.supportsSaiTermOperators(version))
+                {
+                    throw serializationRefused(version, "TOKEN_LIKE and NORMALIZED need DS 23");
                 }
                 else if (expression.operator.isLike()
                          && !MessagingService.isDataStax22OrLater(version)
@@ -2856,6 +2882,11 @@ public class RowFilter
                             return isSatisfiedBy(column.type, foundValue);
                         }
                     }
+                case TOKEN_LIKE:
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
                 case LIKE_PREFIX:
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
@@ -2989,6 +3020,15 @@ public class RowFilter
                 case NOT_IN:
                     type = ListType.getInstance(type.freeze(), false);
                     break;
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
+                    return String.format("ORDER BY NORMALIZED(%s) %s", column.name.toCQLString(), operator.termOperator());
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return String.format("NORMALIZED(%s) %s %s", column.name.toCQLString(), operator.termOperator(),
+                                         truncateValue(type.toCQLString(value, redaction)));
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
@@ -3001,6 +3041,7 @@ public class RowFilter
                     return likeToCQLString("'%%%s'", type, redaction, true);
                 case LIKE_CONTAINS:
                     return likeToCQLString("'%%%s%%'", type, redaction, true);
+                case TOKEN_LIKE:
                 case LIKE_MATCHES:
                     // already a pattern, in the internal form of LikePatterns#ESCAPE
                     return likeToCQLString("'%s'", type, redaction, false);
@@ -3012,15 +3053,16 @@ public class RowFilter
 
         private String likeToCQLString(String pattern, AbstractType<?> type, Redaction redaction, boolean literal)
         {
+            String op = operator == Operator.TOKEN_LIKE ? "TOKEN_LIKE" : "LIKE";
             if (redaction.shouldRedact())
-                return String.format("%s LIKE ?", column.name.toCQLString());
+                return String.format("%s %s ?", column.name.toCQLString(), op);
 
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
             String stringValue = String.format(pattern, term);
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
-            return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
+            return String.format("%s %s %s%s", column.name.toCQLString(), op, truncateValue(stringValue), escape);
         }
 
         private static String truncateValue(String value)

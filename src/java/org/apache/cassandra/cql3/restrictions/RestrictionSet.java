@@ -428,10 +428,10 @@ public abstract class RestrictionSet implements Restrictions
                 Set<SingleRestriction> existingRestrictions = getRestrictions(newRestrictions, columnDefs);
 
                 // merge the new restriction into an existing one.  note that there is only ever a single
-                // restriction (per column), UNLESS one is ORDER BY BM25 and the other is MATCH.
+                // restriction (per column), UNLESS one is ORDER BY BM25 and the other is MATCH, or one is TOKEN_LIKE.
                 for (var existing : existingRestrictions)
                 {
-                    // shouldMerge exists for the BM25/MATCH case
+                    // shouldMerge exists for the BM25/MATCH and TOKEN_LIKE cases
                     if (existing.shouldMerge(restriction))
                     {
                         var merged = existing.mergeWith(restriction);

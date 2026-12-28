@@ -78,7 +78,7 @@ public class Expression
 
         public static Op valueOf(Operator operator)
         {
-            switch (operator)
+            switch (operator.termOperator())
             {
                 case EQ:
                     return EQ;

@@ -466,10 +466,12 @@ orderByClause[List<Ordering.Raw> orderings]
         Ordering.Direction direction = Ordering.Direction.ASC;
         Ordering.Raw.Expression expr = null;
     }
-    : c=cident
+    : ( K_NORMALIZED '(' c=cident ')' { expr = new Ordering.Raw.SingleColumn(c, true); }
+      | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
         )?
+      )
         (K_ASC | K_DESC { direction = Ordering.Direction.DESC; })?
     {
         if (expr == null)
@@ -1823,8 +1825,17 @@ relationType returns [Operator op]
     | ':'  { $op = Operator.ANALYZER_MATCHES; }
     ;
 
+normalizedRelationType returns [Operator op]
+    : '<'  { $op = Operator.NORMALIZED_LT; }
+    | '<=' { $op = Operator.NORMALIZED_LTE; }
+    | '>'  { $op = Operator.NORMALIZED_GT; }
+    | '>=' { $op = Operator.NORMALIZED_GTE; }
+    ;
+
 relation[WhereClause.Builder clauses]
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
+    | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
+    | name=cident K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createTokenLikeRelation(name, t, e)); }
     | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
@@ -2005,12 +2016,16 @@ vector_type returns [CQL3Type.Raw vt]
 username
     : IDENT
     | STRING_LITERAL
+    | K_TOKEN_LIKE
+    | K_NORMALIZED
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
     | STRING_LITERAL
+    | K_TOKEN_LIKE
+    | K_NORMALIZED
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
 
@@ -2089,6 +2104,8 @@ basic_unreserved_keyword returns [String str]
         | K_CALLED
         | K_INPUT
         | K_LIKE
+        | K_TOKEN_LIKE
+        | K_NORMALIZED
         | K_ESCAPE
         | K_PER
         | K_PARTITION

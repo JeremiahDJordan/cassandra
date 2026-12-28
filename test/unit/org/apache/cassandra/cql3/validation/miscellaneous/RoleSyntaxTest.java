@@ -111,6 +111,21 @@ public class RoleSyntaxTest extends CQLTester
     }
 
     @Test
+    public void unreservedKeywordNamesSyntaxTest() throws Throwable
+    {
+        for (String name : Arrays.asList("normalized", "token_like", "NORMALIZED", "Token_Like"))
+        {
+            assertValidSyntax(String.format("CREATE USER %s", name));
+            assertValidSyntax(String.format("CREATE USER IF NOT EXISTS %s WITH PASSWORD 'password' SUPERUSER", name));
+            assertValidSyntax(String.format("ALTER USER %s WITH PASSWORD 'password'", name));
+            assertValidSyntax(String.format("DROP USER IF EXISTS %s", name));
+            assertValidSyntax(String.format("CREATE ROLE %s", name));
+            assertValidSyntax(String.format("ADD IDENTITY %s TO ROLE %s", name, name));
+            assertValidSyntax(String.format("DROP IDENTITY %s", name));
+        }
+    }
+
+    @Test
     public void grantRevokePermissionsSyntaxTest() throws Throwable
     {
         for (String r1 : Arrays.asList("r1", "'r1'", "\"r1\"", "$$r1$$"))

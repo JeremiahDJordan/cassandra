@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.cql3;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
@@ -29,10 +30,46 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.assertj.core.api.Assertions;
 
 public class OperatorTest
 {
+    @Test
+    public void testAnalyzedTermOperatorCodes() throws IOException
+    {
+        Operator[] operators = { Operator.TOKEN_LIKE, Operator.NORMALIZED_LT, Operator.NORMALIZED_LTE, Operator.NORMALIZED_GT,
+                                 Operator.NORMALIZED_GTE, Operator.NORMALIZED_ASC, Operator.NORMALIZED_DESC };
+        int code = 107;
+        for (Operator operator : operators)
+        {
+            Assertions.assertThat(operator.getValue()).isEqualTo(code);
+            try (DataInputBuffer in = new DataInputBuffer(ByteBufferUtil.bytes(code), false))
+            {
+                Assertions.assertThat(Operator.readFrom(in)).isEqualTo(operator);
+            }
+            code++;
+        }
+    }
+
+    @Test
+    public void testAnalyzedTerms()
+    {
+        UTF8Type type = UTF8Type.instance;
+        List<ByteBuffer> terms = List.of(type.decompose("red"), type.decompose("shoe"));
+        List<ByteBuffer> pattern = List.of(type.decompose("s_oe"));
+        Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, terms, pattern)).isTrue();
+        Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, terms, List.of(type.decompose("r%e")))).isFalse();
+        Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, Collections.emptyList(), pattern)).isFalse();
+
+        List<ByteBuffer> bound = List.of(type.decompose("a"));
+        Assertions.assertThat(Operator.NORMALIZED_GTE.isSatisfiedByAnalyzed(type, bound, bound)).isTrue();
+        Assertions.assertThat(Operator.NORMALIZED_LT.isSatisfiedByAnalyzed(type, bound, bound)).isFalse();
+        Assertions.assertThat(Operator.NORMALIZED_GT.isSatisfiedByAnalyzed(type, List.of(type.decompose("ab")), bound)).isTrue();
+        Assertions.assertThat(Operator.NORMALIZED_LTE.isSatisfiedByAnalyzed(type, List.of(type.decompose("ab")), bound)).isFalse();
+    }
+
     @Test
     public void testAnalyzer()
     {
@@ -111,7 +148,8 @@ public class OperatorTest
         // test that all other operators don't support the analyzer
         for (Operator operator : Operator.values())
         {
-            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES)
+            if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.TOKEN_LIKE
+                || (operator.isNormalized() && !operator.isOrderBy()))
                 continue;
 
             try

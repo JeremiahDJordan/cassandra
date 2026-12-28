@@ -33,6 +33,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
@@ -43,6 +44,7 @@ import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
+import org.apache.cassandra.utils.Pair;
 
 public class Operation
 {
@@ -93,6 +95,27 @@ public class Operation
                 || (e.operator() == Operator.NEQ && e.analyzer() != null))
             {
                 perColumn.add(Expression.unindexed(indexContext, e));
+                continue;
+            }
+
+            // The row filter has normalized these terms with the indexing analyzer. The query analyzer may split them.
+            if (e.operator() == Operator.TOKEN_LIKE)
+            {
+                ByteBuffer pattern = e.analyzer().queriedTokens().get(0);
+                Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.forTokenPattern(pattern);
+                perColumn.add(new Expression(indexContext).add(specific.left, specific.right));
+                continue;
+            }
+            if (e.operator().isNormalized())
+            {
+                Expression previous = perColumn.isEmpty() ? null : Iterables.getLast(perColumn);
+                if (op != OperationType.AND || previous == null || !previous.context.equals(indexContext)
+                    || (!e.isOrderingExpression() && !previous.isLiteralTermRange()))
+                {
+                    previous = new Expression(indexContext);
+                    perColumn.add(previous);
+                }
+                previous.add(e.operator().termOperator(), e.analyzer().queriedTokens().get(0));
                 continue;
             }
 
@@ -286,7 +309,7 @@ public class Operation
 
     private static int getPriority(org.apache.cassandra.cql3.Operator op)
     {
-        switch (op)
+        switch (op.termOperator())
         {
             case EQ:
                 return 7;

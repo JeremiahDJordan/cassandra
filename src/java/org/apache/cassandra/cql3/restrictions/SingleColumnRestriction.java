@@ -364,25 +364,32 @@ public abstract class SingleColumnRestriction implements SingleRestriction
     {
         private final TermSlice slice;
         private final List<MarkerOrTerms> skippedValues; // values passed in NOT IN
+        private final boolean normalized; // whether the bounds apply to NORMALIZED(column)
 
-        private SliceRestriction(ColumnMetadata columnDef, TermSlice slice, List<MarkerOrTerms> skippedValues)
+        private SliceRestriction(ColumnMetadata columnDef, TermSlice slice, List<MarkerOrTerms> skippedValues, boolean normalized)
         {
             super(columnDef);
             assert slice != null;
             assert skippedValues != null;
             this.slice = slice;
             this.skippedValues = skippedValues;
+            this.normalized = normalized;
         }
 
         public static SliceRestriction fromBound(ColumnMetadata columnDef, Bound bound, boolean inclusive, Term term)
         {
+            return fromBound(columnDef, bound, inclusive, term, false);
+        }
+
+        public static SliceRestriction fromBound(ColumnMetadata columnDef, Bound bound, boolean inclusive, Term term, boolean normalized)
+        {
             TermSlice slice = TermSlice.newInstance(bound, inclusive, term);
-            return new SliceRestriction(columnDef, slice, Collections.emptyList());
+            return new SliceRestriction(columnDef, slice, Collections.emptyList(), normalized);
         }
 
         public static SliceRestriction fromSkippedValues(ColumnMetadata columnDef, MarkerOrTerms skippedValues)
         {
-            return new SliceRestriction(columnDef, TermSlice.UNBOUNDED, Collections.singletonList(skippedValues));
+            return new SliceRestriction(columnDef, TermSlice.UNBOUNDED, Collections.singletonList(skippedValues), false);
         }
 
         @Override
@@ -458,6 +465,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
             SingleColumnRestriction.SliceRestriction otherSlice = (SingleColumnRestriction.SliceRestriction) otherRestriction;
 
+            checkTrue(!hasAnyBound() || !otherSlice.hasAnyBound() || normalized == otherSlice.normalized,
+                      "Cannot mix raw and NORMALIZED bounds on %s", columnDef.name);
             checkFalse(hasBound(Bound.START) && otherSlice.hasBound(Bound.START),
                        "More than one restriction was found for the start bound on %s", columnDef.name);
 
@@ -467,7 +476,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             List<MarkerOrTerms> newSkippedValues = new ArrayList<>(skippedValues.size() + otherSlice.skippedValues.size());
             newSkippedValues.addAll(skippedValues);
             newSkippedValues.addAll(otherSlice.skippedValues);
-            return new SliceRestriction(columnDef,  slice.merge(otherSlice.slice), newSkippedValues);
+            return new SliceRestriction(columnDef, slice.merge(otherSlice.slice), newSkippedValues, normalized || otherSlice.normalized);
+        }
+
+        private boolean hasAnyBound()
+        {
+            return hasBound(Bound.START) || hasBound(Bound.END);
         }
 
         @Override
@@ -479,7 +493,10 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             for (Bound b : Bound.values())
                 if (hasBound(b))
-                    filter.add(columnDef, slice.getIndexOperator(b), slice.bound(b).bindAndGet(options));
+                {
+                    Operator operator = slice.getIndexOperator(b);
+                    filter.add(columnDef, normalized ? operator.normalizedSlice() : operator, slice.bound(b).bindAndGet(options));
+                }
 
             for (MarkerOrTerms markerOrTerms : skippedValues)
             {
@@ -491,6 +508,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         protected boolean isSupportedBy(Index index)
         {
+            if (normalized)
+            {
+                for (Bound bound : Bound.values())
+                    if (hasBound(bound) && !index.supportsExpression(columnDef, slice.getIndexOperator(bound).normalizedSlice()))
+                        return false;
+                return skippedValues.isEmpty() || index.supportsExpression(columnDef, Operator.NEQ);
+            }
             boolean supportsSlice = slice.isSupportedBy(columnDef, index);
             boolean supportsNeq = index.supportsExpression(columnDef, Operator.NEQ);
             return  supportsSlice || !skippedValues.isEmpty() && supportsNeq;
@@ -1082,7 +1106,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean isLIKE()
         {
-            return true;
+            return operator != Operator.TOKEN_LIKE;
         }
 
         @Override
@@ -1106,7 +1130,20 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             ByteBuffer pattern = value.bindAndGet(options);
             if (pattern == null || pattern == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                throw invalidRequest("Invalid null or unset value for LIKE on column %s", columnDef.name);
+                throw invalidRequest("Invalid null or unset value for %s on column %s", operator, columnDef.name);
+
+            if (operator == Operator.TOKEN_LIKE)
+            {
+                int[] tokens = tokenize(operator, pattern, bindEscape(options));
+                ByteBuffer internal = toPattern(tokens, 0, tokens.length);
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, internal);
+                checkTrue(expression.analyzer() != null, "TOKEN_LIKE requires an analyzed index on %s", columnDef.name);
+                ByteBuffer normalized = expression.analyzer().queriedTokens().get(0);
+                if (!normalized.hasRemaining() || (normalized.remaining() == 1 && normalized.get(normalized.position()) == '%'))
+                    throw invalidRequest("TOKEN_LIKE value can't be empty.");
+                LikePatterns.forPatternOperator(operator, normalized, columnDef.name);
+                return;
+            }
 
             Pair<Operator, ByteBuffer> operation = makeSpecific(pattern, bindEscape(options));
 
@@ -1167,11 +1204,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
             ByteBuffer bound = escape.bindAndGet(options);
             if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                throw invalidRequest("Invalid null or unset ESCAPE for LIKE on column %s", columnDef.name);
+                throw invalidRequest("Invalid null or unset ESCAPE for %s on column %s", operator, columnDef.name);
             String escapeChar = UTF8Type.instance.compose(bound);
             if (escapeChar.codePointCount(0, escapeChar.length()) != 1)
-                throw invalidRequest("ESCAPE for LIKE on column %s must be a single character, got '%s'",
-                                     columnDef.name, escapeChar);
+                throw invalidRequest("ESCAPE for %s on column %s must be a single character, got '%s'",
+                                     operator, columnDef.name, escapeChar);
             return bound;
         }
 
@@ -1200,6 +1237,24 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         protected boolean isSupportedBy(Index index)
         {
             return index.supportsExpression(columnDef, operator);
+        }
+
+        private static boolean isTokenLike(SingleRestriction restriction)
+        {
+            return restriction instanceof LikeRestriction && ((LikeRestriction) restriction).operator == Operator.TOKEN_LIKE;
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            // Each pattern may match a different token of the same value.
+            return operator != Operator.TOKEN_LIKE || !(isTokenLike(other) || other.isAnalyzerMatches());
+        }
+
+        /** Select the term lookup, prefix scan or automaton for a normalized pattern in internal form. */
+        public static Pair<Operator, ByteBuffer> forTokenPattern(ByteBuffer pattern)
+        {
+            return makeSpecific(pattern, ByteBufferUtil.bytes(String.valueOf(LikePatterns.ESCAPE)));
         }
 
         @VisibleForTesting
@@ -1238,7 +1293,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @VisibleForTesting
         public static Pair<Operator, ByteBuffer> makeSpecific(ByteBuffer value, @Nullable ByteBuffer escape)
         {
-            int[] tokens = tokenize(value, escape);
+            int[] tokens = tokenize(Operator.LIKE, value, escape);
             int end = tokens.length;
             int beginIndex = 0;
             while (beginIndex < end && tokens[beginIndex] == ANY_STRING)
@@ -1271,10 +1326,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         /**
          * Splits a LIKE pattern into its wildcards ({@link #ANY_STRING}, {@link #ANY_CHAR}) and literal bytes
          * (0 to 255), resolving the escapes. {@code '%'}, {@code '_'} and the escape character are whole UTF-8
-         * characters, so comparing bytes never matches part of a multibyte character.
+         * characters, so comparing bytes never matches part of a multibyte character. The operator is only used in
+         * error messages.
          */
         @VisibleForTesting
-        static int[] tokenize(ByteBuffer value, @Nullable ByteBuffer escape)
+        static int[] tokenize(Operator operator, ByteBuffer value, @Nullable ByteBuffer escape)
         {
             int[] tokens = new int[value.remaining()];
             int count = 0;
@@ -1285,7 +1341,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 {
                     i += escape.remaining();
                     if (i >= value.limit())
-                        throw invalidRequest("LIKE pattern can't end with its escape character");
+                        throw invalidRequest("%s pattern can't end with its escape character", operator);
                     if (value.get(i) == '%' || value.get(i) == '_')
                     {
                         tokens[count++] = value.get(i++);
@@ -1298,7 +1354,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                     }
                     else
                     {
-                        throw invalidRequest("The escape character of a LIKE pattern must be followed by '%', '_' or itself");
+                        throw invalidRequest("The escape character of a %s pattern must be followed by '%%', '_' or itself", operator);
                     }
                     continue;
                 }
@@ -1394,7 +1450,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             this.otherRestriction = otherRestriction;
             this.direction = direction;
 
-            if (direction != Operator.ORDER_BY_ASC && direction != Operator.ORDER_BY_DESC)
+            if (direction.termOperator() != Operator.ORDER_BY_ASC && direction.termOperator() != Operator.ORDER_BY_DESC)
                 throw new IllegalArgumentException("Ordering restriction must be ASC or DESC");
         }
 
@@ -1452,6 +1508,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction);
             var mergedOtherRestriction = this.otherRestriction.doMergeWith(otherSingleColumnRestriction);
             return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction);
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return otherRestriction == null || otherRestriction.shouldMerge(other);
         }
 
         @Override
@@ -1640,12 +1702,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions, nor an IN of them, with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //
             // (Note that because ORDER BY is processed before WHERE, we only need this check in the BM25 class)
-            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction);
+            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTokenLike(other);
         }
     }
 
@@ -1752,6 +1814,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public boolean isAnalyzerMatches()
         {
             return true;
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return !LikeRestriction.isTokenLike(other);
         }
 
         List<Term> getValues()

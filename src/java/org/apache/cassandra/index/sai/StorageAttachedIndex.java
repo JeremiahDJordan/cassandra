@@ -61,6 +61,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
@@ -1691,11 +1692,26 @@ public class StorageAttachedIndex implements Index
     @Override
     public Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
     {
+        return getAnalyzer(Operator.ANALYZER_MATCHES, queriedValue);
+    }
+
+    @Override
+    public Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
         if (!indexContext.isAnalyzed())
             return Optional.empty();
 
         // memoize the analyzed queried value, so we don't have to re-analyze it for every evaluated column value
-        List<ByteBuffer> queriedTokens = analyze(indexContext.getQueryAnalyzerFactory(), queriedValue);
+        List<ByteBuffer> queriedTokens;
+        if (operator == Operator.TOKEN_LIKE)
+        {
+            AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
+            queriedTokens = Collections.singletonList(LikePatterns.normalize(queriedValue, analyzer::normalize));
+        }
+        else if (operator.isNormalized())
+            queriedTokens = analyze(indexContext.getAnalyzerFactory(), queriedValue);
+        else
+            queriedTokens = analyze(indexContext.getQueryAnalyzerFactory(), queriedValue);
 
         return Optional.of(new Analyzer() {
             @Override

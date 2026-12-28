@@ -565,6 +565,11 @@ public interface Index
         return Optional.empty();
     }
 
+    default Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        return getAnalyzer(queriedValue);
+    }
+
     /**
      * Class representing a transformation of the indexed values done by the index.
      * </p>

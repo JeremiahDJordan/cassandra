@@ -125,6 +125,12 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     }
 
     @Override
+    public String normalize(String literal)
+    {
+        return analyzer.normalize("field", literal).utf8ToString();
+    }
+
+    @Override
     public boolean transformValue()
     {
         return true;

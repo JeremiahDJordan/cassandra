@@ -449,6 +449,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return version >= VERSION_DS_23 && version < VERSION_DS_30;
     }
 
+    public static boolean supportsSaiTermOperators(int version)
+    {
+        return version >= VERSION_DS_23 && version < VERSION_DS_30;
+    }
+
     /**
      * Whether this node and {@code endpoint} both speak a messaging version that {@link #supportsTrieReads}. An endpoint
      * whose version isn't known doesn't.
