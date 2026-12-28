@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -30,6 +31,7 @@ import org.apache.lucene.util.SloppyMath;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertTrue;
 
 public class GeoDistanceAccuracyTest extends VectorTester
@@ -97,6 +99,40 @@ public class GeoDistanceAccuracyTest extends VectorTester
                    observedRecall > MIN_EXPECTED_RECALL);
         assertTrue("False positive rate should be less than " + MAX_EXPECTED_FALSE_POSITIVE_RATE + " but found " + observedFalsePositiveAccuracy,
                    observedFalsePositiveAccuracy < MAX_EXPECTED_FALSE_POSITIVE_RATE);
+    }
+
+    @Test
+    public void testSmallDistancesAfterFlush()
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        setMaxBruteForceRows(0);
+
+        List<float[]> vectors = IntStream.range(0, 5000).mapToObj(i -> createRandomNYCVector()).collect(Collectors.toList());
+        insertVectors(vectors);
+        flush();
+
+        assertThat(recallAroundVectors(vectors, 150, 200)).isGreaterThan(0.95);
+    }
+
+    private void insertVectors(List<float[]> vectors)
+    {
+        for (int pk = 0; pk < vectors.size(); pk++)
+            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", pk, vector(vectors.get(pk)));
+    }
+
+    // The searches are around stored vectors, so that each has a result
+    private double recallAroundVectors(List<float[]> vectors, int distanceInMeters, int searches)
+    {
+        long expected = 0;
+        long actual = 0;
+        for (int i = 0; i < searches; i++)
+        {
+            float[] searchVector = vectors.get(getRandom().nextIntBetween(0, vectors.size() - 1));
+            expected += vectors.stream().filter(v -> isWithinDistance(v, searchVector, distanceInMeters)).count();
+            actual += execute("SELECT pk FROM %s WHERE GEO_DISTANCE(val, ?) < " + distanceInMeters, vector(searchVector)).size();
+        }
+        return actual / (double) expected;
     }
 
     @Test
