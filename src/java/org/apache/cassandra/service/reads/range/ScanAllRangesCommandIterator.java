@@ -82,7 +82,6 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         // get all replicas to contact
         Set<InetAddressAndPort> replicasToQuery = null;
         ConsistencyLevel consistencyLevel = null;
-        ReplicatedRanges allRanges = new ReplicatedRanges();
         Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
         while (replicaPlans.hasNext())
         {
@@ -90,17 +89,23 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
                 replicasToQuery = new HashSet<>();
 
             ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
             consistencyLevel = replicaPlan.consistencyLevel();
-            allRanges.add(replicaPlan.range());
-            for (InetAddressAndPort endpoint : replicaPlan.readCandidates().endpoints())
-                replicatedRanges.computeIfAbsent(endpoint, e -> new ReplicatedRanges()).add(replicaPlan.range());
+            // There can be tens of thousands of ranges, so this avoids Endpoints#endpoints(), which builds a map
+            EndpointsForRange contacts = replicaPlan.contacts();
+            for (int i = 0; i < contacts.size(); i++)
+                replicasToQuery.add(contacts.endpoint(i));
+            EndpointsForRange candidates = replicaPlan.readCandidates();
+            for (int i = 0; i < candidates.size(); i++)
+                replicatedRanges.computeIfAbsent(candidates.endpoint(i), e -> new ReplicatedRanges()).add(replicaPlan.range());
         }
 
         if (replicasToQuery == null || replicasToQuery.isEmpty())
             return EmptyIterators.partition();
 
         // A node may still have data of ranges that it doesn't replicate anymore, so it has to know those it does
+        ReplicatedRanges allRanges = new ReplicatedRanges();
+        allRanges.add(command.dataRange().keyRange());
+        replicatedRanges.keySet().retainAll(replicasToQuery);
         replicatedRanges.values().removeIf(allRanges::equals);
         replicatedRanges.forEach(command::validateReplicatedRanges);
 

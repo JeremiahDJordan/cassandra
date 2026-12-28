@@ -83,11 +83,6 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
      */
     private static final String REPLICATED_RANGES_PARAM = "sai.topk.token_ranges";
 
-    /**
-     * The receiver needs the whole header of a message, with its parameters, in the first frame.
-     */
-    private static final int MAX_REPLICATED_RANGES_BYTES = OutboundConnections.LARGE_MESSAGE_THRESHOLD / 2;
-
     protected final Slices requestedSlices;
 
     /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, ReplicatedRanges)}. */
@@ -564,9 +559,9 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     public void validateReplicatedRanges(InetAddressAndPort node, ReplicatedRanges ranges)
     {
         int size = ranges.serializedSize(metadata().partitioner);
-        if (size > MAX_REPLICATED_RANGES_BYTES)
+        if (size > OutboundConnections.MAX_CUSTOM_PARAM_SIZE)
             throw new InvalidRequestException(String.format("Node %s replicates too many separate token ranges for a query that is ordered by an index. " +
-                                                            "They take %d bytes, and at most %d can be sent", node, size, MAX_REPLICATED_RANGES_BYTES));
+                                                            "They take %d bytes, and at most %d can be sent", node, size, OutboundConnections.MAX_CUSTOM_PARAM_SIZE));
     }
 
     /**
