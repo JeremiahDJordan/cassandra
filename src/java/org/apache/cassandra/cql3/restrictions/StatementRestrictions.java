@@ -504,7 +504,7 @@ public class StatementRestrictions
                             throw invalidRequest("TOKEN_LIKE requires an analyzed text index on %s", restriction.getFirstColumn());
                         throw invalidRequest("NORMALIZED requires a non-tokenizing normalized index on %s", restriction.getFirstColumn());
                     }
-                    if (relation.operator() == Operator.ANALYZER_MATCHES || relation.operator() == Operator.NOT_ANALYZER_MATCHES)
+                    if (relation.operator().isAnalyzerMatch())
                     {
                         if (!type.allowUseOfSecondaryIndices())
                         {

@@ -282,12 +282,6 @@ public class RowFilterPeerCompatibilityTest extends SAITester
             assertThatThrownBy(() -> serialize(filter, APACHE_50))
                 .isInstanceOf(IncompatibleMessagingVersionException.class)
                 .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
-            for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
-            {
-                assertThatThrownBy(() -> serialize(filter, version))
-                    .isInstanceOf(IncompatibleMessagingVersionException.class)
-                    .hasMessageContaining(query[1] + " needs DS 23");
-            }
             byte[] bytes = serialize(filter, MessagingService.VERSION_DS_23);
             try (DataInputBuffer in = new DataInputBuffer(bytes))
             {
@@ -378,13 +372,14 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     /**
-     * IS NULL, IS NOT NULL, NOT (column : term), NULLS FIRST and NULLS LAST are only sent to nodes on DS 23, which read
-     * them back, unless new_feature_peer_version_check is none.
+     * The restrictions and orderings that need DS 23 are only sent to nodes on that version, which read them back, unless
+     * new_feature_peer_version_check is none.
      */
     @Test
-    public void testNullPredicatesForNodesBelowDS23() throws Throwable
+    public void testDataStax23Features() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(name) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -394,6 +389,9 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
         queries.put("SELECT * FROM %s ORDER BY n NULLS FIRST LIMIT 1", "ORDER BY with NULLS FIRST");
         queries.put("SELECT * FROM %s ORDER BY n DESC NULLS LAST LIMIT 1", "ORDER BY with NULLS LAST");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_LIKE 'x%%'", "The TOKEN_LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NORMALIZED(name) >= 'a'", "A range restriction on NORMALIZED");
+        queries.put("SELECT * FROM %s ORDER BY NORMALIZED(name) LIMIT 1", "ORDER BY NORMALIZED");
 
         Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         try
