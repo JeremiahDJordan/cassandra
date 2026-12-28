@@ -24,10 +24,12 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -58,6 +60,39 @@ public class TokenMetadataTest
         tmd = StorageService.instance.getTokenMetadata();
         tmd.updateNormalToken(token(ONE), InetAddressAndPort.getByName("127.0.0.1"));
         tmd.updateNormalToken(token(SIX), InetAddressAndPort.getByName("127.0.0.6"));
+    }
+
+    /**
+     * The ring changes after it was copied and before the copy is cached.
+     */
+    @Test
+    public void testCachedOnlyTokenMapWithConcurrentChange() throws Exception
+    {
+        InetAddressAndPort added = InetAddressAndPort.getByName("127.0.0.7");
+        AtomicReference<Thread> change = new AtomicReference<>();
+        TokenMetadata metadata = new TokenMetadata()
+        {
+            @Override
+            public TokenMetadata cloneOnlyTokenMap()
+            {
+                TokenMetadata copy = super.cloneOnlyTokenMap();
+                Thread thread = new Thread(() -> updateNormalToken(token("7"), added));
+                if (change.compareAndSet(null, thread))
+                {
+                    thread.start();
+                    // the change can also have to wait until the copy is cached
+                    Uninterruptibles.joinUninterruptibly(thread, 1, TimeUnit.SECONDS);
+                }
+                return copy;
+            }
+        };
+        metadata.updateNormalToken(token(SIX), InetAddressAndPort.getByName("127.0.0.6"));
+
+        metadata.cachedOnlyTokenMap();
+        change.get().join();
+
+        assertEquals(added, metadata.cachedOnlyTokenMap().getEndpoint(token("7")));
+        assertEquals(metadata.getRingVersion(), metadata.cachedOnlyTokenMap().getRingVersion());
     }
 
     private static void testRingIterator(ArrayList<Token> ring, String start, boolean includeMin, String... expected)
