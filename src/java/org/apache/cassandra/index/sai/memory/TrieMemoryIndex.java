@@ -29,6 +29,7 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -378,11 +379,17 @@ public class TrieMemoryIndex extends MemoryIndex
                 {
                     Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iterator.next();
                     PrimaryKeys primaryKeys = entry.getValue();
-                    if (primaryKeys.isEmpty())
+                    Iterator<PkWithFrequency> pkIterator = primaryKeys.iterator();
+                    if (!pkIterator.hasNext())
                         continue;
 
-                    var pairs = new ArrayList<PkWithFrequency>(primaryKeys.size());
-                    Iterators.addAll(pairs, primaryKeys.iterator());
+                    PkWithFrequency first = pkIterator.next();
+                    if (!pkIterator.hasNext())
+                        return Pair.create(entry.getKey(), Collections.singletonList(first));
+
+                    List<PkWithFrequency> pairs = new ArrayList<>();
+                    pairs.add(first);
+                    Iterators.addAll(pairs, pkIterator);
                     return Pair.create(entry.getKey(), pairs);
                 }
                 return endOfData();
@@ -448,6 +455,12 @@ public class TrieMemoryIndex extends MemoryIndex
         return primaryKeysHeapAllocations.longValue();
     }
 
+    @VisibleForTesting
+    long unusedReservedOnHeapMemory()
+    {
+        return data.unusedReservedOnHeapMemory();
+    }
+
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, @Nullable Expression filter)
     {
@@ -480,11 +493,12 @@ public class TrieMemoryIndex extends MemoryIndex
     {
         final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
         final PrimaryKeys primaryKeys = data.get(prefix);
-        if (primaryKeys == null || primaryKeys.keys().isEmpty())
-        {
+        if (primaryKeys == null)
             return KeyRangeIterator.empty();
-        }
-        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(primaryKeys.keys()), keyRange);
+        final SortedSet<PrimaryKey> keys = primaryKeys.keys();
+        if (keys.isEmpty())
+            return KeyRangeIterator.empty();
+        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(keys), keyRange);
     }
 
     /**
@@ -719,16 +733,21 @@ public class TrieMemoryIndex extends MemoryIndex
 
             public void add(PrimaryKeys primaryKeys)
             {
-                if (primaryKeys.isEmpty())
+                SortedSet<PrimaryKey> keys = primaryKeys.keys();
+                Iterator<PrimaryKey> it = keys.iterator();
+                if (!it.hasNext())
                     return;
 
-                int size = primaryKeys.size();
-                SortedSet<PrimaryKey> keys = primaryKeys.keys();
-                if (size == 1)
-                    keySets.add(keys.first());
-                else
-                    keySets.add(new SortedSetKeyRangeIterator(keys, min, max, size));
+                PrimaryKey first = it.next();
+                if (!it.hasNext())
+                {
+                    keySets.add(first);
+                    count++;
+                    return;
+                }
 
+                int size = Math.max(2, keys.size());
+                keySets.add(new SortedSetKeyRangeIterator(keys, min, max, size));
                 count += size;
             }
 
