@@ -18,6 +18,7 @@
 package org.apache.cassandra.net;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
@@ -183,9 +184,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
         }
         catch (IncompatibleSchemaException e)
         {
-            callbacks.onFailedDeserialize(size, header, e);
-            noSpamLogger.info("{} incompatible schema encountered while deserializing a message", this, e);
-            ClusterMetadataService.instance().fetchLogFromPeerAsync(header.from, header.epoch);
+            onIncompatibleSchema(size, header, e);
         }
         catch (CMSIdentifierMismatchException e)
         {
@@ -197,9 +196,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
         }
         catch (Throwable t)
         {
-            JVMStabilityInspector.inspectThrowable(t);
-            callbacks.onFailedDeserialize(size, header, t);
-            logger.error("{} unexpected exception caught while deserializing a message", id(), t);
+            onUnexpectedException(size, header, t);
         }
         finally
         {
@@ -214,6 +211,29 @@ public class InboundMessageHandler extends AbstractMessageHandler
 
         if (null != message)
             dispatch(new ProcessSmallMessage(message, size));
+    }
+
+    /**
+     * This node may be behind the sender, so it catches up with the metadata that the sender had
+     */
+    private void onIncompatibleSchema(int size, Header header, IncompatibleSchemaException e)
+    {
+        callbacks.onFailedDeserialize(size, header, e);
+        noSpamLogger.info("{} incompatible schema encountered while deserializing a message", this, e);
+        ClusterMetadataService.instance().fetchLogFromPeerAsync(header.from, header.epoch);
+    }
+
+    private void onUnexpectedException(int size, Header header, Throwable t)
+    {
+        if (t instanceof UncheckedIOException && t.getCause() instanceof IncompatibleSchemaException)
+        {
+            onIncompatibleSchema(size, header, (IncompatibleSchemaException) t.getCause());
+            return;
+        }
+
+        JVMStabilityInspector.inspectThrowable(t);
+        callbacks.onFailedDeserialize(size, header, t);
+        logger.error("{} unexpected exception caught while deserializing a message", id(), t);
     }
 
     // for various reasons, it's possible for a large message to be contained in a single frame
@@ -399,9 +419,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
             }
             catch (IncompatibleSchemaException e)
             {
-                callbacks.onFailedDeserialize(size, header, e);
-                noSpamLogger.info("{} incompatible schema encountered while deserializing a message", InboundMessageHandler.this, e);
-                ClusterMetadataService.instance().fetchLogFromPeerAsync(header.from, header.epoch);
+                onIncompatibleSchema(size, header, e);
             }
             catch (CMSIdentifierMismatchException e)
             {
@@ -413,9 +431,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
             }
             catch (Throwable t)
             {
-                JVMStabilityInspector.inspectThrowable(t);
-                callbacks.onFailedDeserialize(size, header, t);
-                logger.error("{} unexpected exception caught while deserializing a message", id(), t);
+                onUnexpectedException(size, header, t);
             }
             finally
             {
