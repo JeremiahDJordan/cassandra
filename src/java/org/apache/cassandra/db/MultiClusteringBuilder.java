@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.NavigableSet;
 import java.util.TreeSet;
@@ -464,10 +465,10 @@ public class MultiClusteringBuilder
         if (clusterings.get(0) == ClusteringElements.ROOT)
             return ImmutableList.of(ByteBufferUtil.EMPTY_BYTE_BUFFER);
 
-        // Use a TreeSet here to return the values in comparator sorted order
-        TreeSet<ByteBuffer> set = comparator.size() == 1
-                ? new TreeSet<>(comparator.subtype(0))
-                : new TreeSet<>(CompositeType.getInstance(comparator.subtypes()));
+        // Use a TreeSet here to return the values in comparator sorted order. Values that are equal in different bytes,
+        // as the decimals 1.1 and 1.10, are different partitions.
+        AbstractType<?> type = comparator.size() == 1 ? comparator.subtype(0) : CompositeType.getInstance(comparator.subtypes());
+        TreeSet<ByteBuffer> set = new TreeSet<>(type.thenComparing(Comparator.naturalOrder()));
 
         for (ClusteringElements c: clusterings)
             set.add(c.values.size() == 1 ? c.values.get(0) : toComposite(c.values));
