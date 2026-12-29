@@ -85,7 +85,12 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
         for (GossipDigest gDigest : gDigestList)
         {
             InetAddressAndPort addr = gDigest.getEndpoint();
-            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, gDigest.getMaxVersion());
+            int maxVersion = gDigest.getMaxVersion();
+            // the version is one of an earlier generation, as the endpoint has restarted since the peer got our digest
+            EndpointState current = Gossiper.instance.getEndpointStateForEndpoint(addr);
+            if (current != null && current.getHeartBeatState().getGeneration() > gDigest.getGeneration())
+                maxVersion = HeartBeatState.EMPTY_VERSION;
+            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, maxVersion);
             if (localEpStatePtr != null)
                 deltaEpStateMap.put(addr, localEpStatePtr);
         }
