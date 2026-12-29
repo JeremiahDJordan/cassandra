@@ -277,6 +277,40 @@ public class TrieSaiReadTest extends SAITester
         assertTopKParity("SELECT pk, ck FROM %s ORDER BY v BM25 OF 'apple' LIMIT 3", 3);
     }
 
+    /// The filter needs the values of the column to order by, also if it is not selected.
+    @Test
+    public void testTopKFilteredByUnselectedSortColumn() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, body text, v vector<float, 2>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+                createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'similarity_function': 'euclidean' }");
+                String insert = "INSERT INTO %s (pk, ck, body, v) VALUES (?, ?, ?, ?)";
+                execute(insert, 1, 1, "red shoe", vector(0f, 0f));
+                execute(insert, 1, 2, "red shorts for running", vector(0f, 0.00001f));
+                execute(insert, 2, 1, "red hat", vector(0f, 0.00002f));
+                execute(insert, 2, 2, "blue shoe", vector(0f, 1f));
+                flush();
+
+                for (String columns : Arrays.asList("pk, ck", "pk, ck, body, v"))
+                {
+                    String select = "SELECT " + columns + " FROM %s WHERE ";
+                    assertTopKParity(select + "body : 'shoe' ORDER BY body BM25 OF 'red' LIMIT 1", 1);
+                    assertTopKParity(select + "GEO_DISTANCE(v, [0, 0]) < 100 ORDER BY v ANN OF [0, 0] LIMIT 3", 3);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
     @Test
     public void testFilteredReads() throws Throwable
     {

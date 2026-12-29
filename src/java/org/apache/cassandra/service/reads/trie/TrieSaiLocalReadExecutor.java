@@ -105,7 +105,7 @@ final class TrieSaiLocalReadExecutor
                                                                   singlePartition, key, null, this.view, null, false, returnsInOrder, use, schemaVersion);
             this.inspectedStatics = new boolean[ctx.staticByIdx.length];
             this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
-            boolean areInspectedFetched = true;
+            boolean areInspectedQueried = true;
             boolean inspectsStatics = false;
             for (ColumnMetadata column : inspectedColumns)
             {
@@ -114,9 +114,11 @@ final class TrieSaiLocalReadExecutor
                     continue;
                 (column.isStatic() ? inspectedStatics : inspectedRegulars)[idx] = true;
                 inspectsStatics |= column.isStatic();
-                areInspectedFetched &= command.columnFilter().fetches(column) && command.columnFilter().newTester(column) == null;
+                // The values of columns that are fetched but not queried are skipped when an sstable is read.
+                areInspectedQueried &= command.columnFilter().fetches(column) && command.columnFilter().fetchedColumnIsQueried(column)
+                                       && command.columnFilter().newTester(column) == null;
             }
-            this.columnFilter = areInspectedFetched ? command.columnFilter() : ColumnFilter.all(metadata);
+            this.columnFilter = areInspectedQueried ? command.columnFilter() : ColumnFilter.all(metadata);
             this.readsStatics = inspectsStatics || !ctx.fetchedStatics.isEmpty();
         }
 
