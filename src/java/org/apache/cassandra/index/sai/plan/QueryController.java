@@ -165,6 +165,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private final PrimaryKey.Factory keyFactory;
     private final PrimaryKey firstPrimaryKey;
+    private final ClusteringIndexFilter pagingFilter;
 
     private final NavigableSet<Clustering<?>> nextClusterings;
 
@@ -248,7 +249,23 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         this.keyInFilters = QueryView.Builder.isSingleKey(mergeRange) ? new QueryView.KeyInFilters((DecoratedKey) mergeRange.left) : null;
 
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
-        this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
+        DataRange firstRange = ranges.get(0);
+        if (firstRange instanceof DataRange.Paging && mergeRange.inclusiveLeft() && mergeRange.left instanceof DecoratedKey)
+        {
+            DecoratedKey startKey = (DecoratedKey) mergeRange.left;
+            Clustering<?> lastReturned = ((DataRange.Paging) firstRange).getLastReturned();
+            this.pagingFilter = firstRange.clusteringIndexFilter(startKey);
+            // The seek is inclusive. The paging filter decides whether to return the boundary row.
+            // Static index iterators round the seek down to the static row of the partition.
+            this.firstPrimaryKey = indexFeatureSet.isRowAware() && metadata().hasClustering() && !command.isReversed() && !lastReturned.isEmpty()
+                                   ? keyFactory.create(startKey, lastReturned)
+                                   : keyFactory.createTokenOnly(startKey.getToken());
+        }
+        else
+        {
+            this.pagingFilter = null;
+            this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
+        }
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
         var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(ranges),
                                                  avgCellsPerRow(),
@@ -1731,7 +1748,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     public boolean selects(PrimaryKey key)
     {
         return !key.hasClustering() ||
-               command.clusteringIndexFilter(key.partitionKey()).selects(key.clustering());
+               clusteringIndexFilter(key.partitionKey()).selects(key.clustering());
+    }
+
+    private ClusteringIndexFilter clusteringIndexFilter(DecoratedKey key)
+    {
+        return pagingFilter != null && key.equals(mergeRange.left) ? pagingFilter : command.clusteringIndexFilter(key);
     }
 
     @Nullable
@@ -1745,7 +1767,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     // key to avoid having to (potentially) call selects twice
     private ClusteringIndexFilter makeFilter(PrimaryKey key)
     {
-        ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(key.partitionKey());
+        ClusteringIndexFilter clusteringIndexFilter = clusteringIndexFilter(key.partitionKey());
 
         if (!key.hasClustering())
             return clusteringIndexFilter;
@@ -1768,7 +1790,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                cfs.metadata().hasClustering() && (firstKey.hasClustering() || cfs.metadata().hasStaticColumns()) :
         "PrimaryKey " + firstKey + " clustering does not match table. There should be a clustering of size " + cfs.metadata().comparator.size();
 
-        ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(firstKey.partitionKey());
+        ClusteringIndexFilter clusteringIndexFilter = clusteringIndexFilter(firstKey.partitionKey());
         if (!cfs.metadata().hasClustering() || !firstKey.hasClustering())
         {
             return clusteringIndexFilter;
