@@ -102,6 +102,11 @@ public final class SegmentCursor implements KeySource
     /** Whether {@link #findNext} has found that no key is greater than the last target. */
     private boolean isAfterLastKey;
     private byte[] key;
+    /** What {@link #keyAt} has returned last, and for which key. */
+    private byte[] lastKey;
+    private long lastStart = -1;
+    private int lastIndex;
+    private int lastFrom;
     /** Has the arrays above when they aren't in use, {@code null} as long as nothing was read or since {@link #release}. */
     @Nullable
     private Buffers buffers;
@@ -619,7 +624,7 @@ public final class SegmentCursor implements KeySource
     /**
      * Goes to the block if it isn't the current one, else the cursor stays where it is.
      *
-     * @return a key of the block, from one of its bytes on
+     * @return a key of the block, from one of its bytes on. It must not be changed
      */
     byte[] keyAt(long start, int index, int from) throws IOException
     {
@@ -630,8 +635,23 @@ public final class SegmentCursor implements KeySource
             openBlock(start);
         }
         readTo(index);
-        byte[] bytes = new byte[lengthOf[index] - from];
-        copyKey(index, from, bytes, from);
+        int length = lengthOf[index];
+        byte[] bytes = new byte[length - from];
+        int same = from;
+        if (lastStart == start && lastFrom == from && lastIndex < entries)
+        {
+            // all keys from one to the other start with this, so a walk needn't look for it in the entries before them
+            same = Math.min(length, lengthOf[lastIndex]);
+            for (int i = Math.min(index, lastIndex) + 1; i <= Math.max(index, lastIndex); i++)
+                same = Math.min(same, sharedOf[i]);
+            same = Math.max(same, from);
+            System.arraycopy(lastKey, 0, bytes, 0, same - from);
+        }
+        copyKey(index, same, bytes, from);
+        lastStart = start;
+        lastIndex = index;
+        lastFrom = from;
+        lastKey = bytes;
         return bytes;
     }
 
