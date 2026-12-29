@@ -18,14 +18,13 @@
 
 package org.apache.cassandra.service.reads.range;
 
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
+
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterators;
 
-import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
@@ -58,6 +57,9 @@ import org.apache.cassandra.utils.CloseableIterator;
 public class ScanAllRangesCommandIterator extends RangeCommandIterator
 {
     private final Keyspace keyspace;
+    /** Null as long as they have to be found range by range. */
+    @Nullable
+    private FullRangeContacts contacts;
 
     ScanAllRangesCommandIterator(Keyspace keyspace, CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                  PartitionRangeReadCommand command,
@@ -72,41 +74,48 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         this.keyspace = keyspace;
     }
 
+    ScanAllRangesCommandIterator(Keyspace keyspace,
+                                 FullRangeContacts contacts,
+                                 PartitionRangeReadCommand command,
+                                 ReadCoordinator readCoordinator,
+                                 Dispatcher.RequestTime requestTime,
+                                 QueryInfoTracker.ReadTracker readTracker)
+    {
+        this(keyspace, CloseableIterator.wrap(Iterators.singletonIterator(plan(keyspace, contacts, command))), command, readCoordinator, contacts.rangeCount, requestTime, readTracker);
+        this.contacts = contacts;
+    }
+
+    private static ReplicaPlan.ForRangeRead plan(Keyspace keyspace, FullRangeContacts contacts, PartitionRangeReadCommand command)
+    {
+        return ReplicaPlans.forFullRangeRead(keyspace, contacts.consistencyLevel, command.dataRange().keyRange(), contacts.endpoints, contacts.rangeCount);
+    }
+
     @Override
     protected PartitionIterator sendNextRequests()
     {
-        // get all replicas to contact
-        Set<InetAddressAndPort> replicasToQuery = null;
-        ConsistencyLevel consistencyLevel = null;
-        ReplicatedRanges allRanges = new ReplicatedRanges();
-        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
-        while (replicaPlans.hasNext())
+        ReplicaPlan.ForRangeRead plan;
+        if (contacts == null)
         {
-            if (replicasToQuery == null)
-                replicasToQuery = new HashSet<>();
-
-            ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
-            consistencyLevel = replicaPlan.consistencyLevel();
-            allRanges.add(replicaPlan.range());
-            for (InetAddressAndPort endpoint : replicaPlan.readCandidates().endpoints())
-                replicatedRanges.computeIfAbsent(endpoint, e -> new ReplicatedRanges()).add(replicaPlan.range());
+            contacts = FullRangeContacts.create(replicaPlans, command, totalRangeCount);
+            if (contacts.endpoints.isEmpty())
+                return EmptyIterators.partition();
+            plan = plan(keyspace, contacts, command);
+        }
+        else
+        {
+            plan = replicaPlans.next();
         }
 
-        if (replicasToQuery == null || replicasToQuery.isEmpty())
-            return EmptyIterators.partition();
-
         // A node may still have data of ranges that it doesn't replicate anymore, so it has to know those it does
-        replicatedRanges.values().removeIf(allRanges::equals);
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = contacts.replicatedRanges;
         replicatedRanges.forEach(command::validateReplicatedRanges);
 
-        ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, totalRangeCount);
         ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(plan);
         DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver = new DataResolver<>(ReadCoordinator.DEFAULT, command, sharedReplicaPlan, NoopReadRepair.instance, requestTime, false, readTracker);
         ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler = new ReadCallback<>(resolver, command, sharedReplicaPlan, requestTime);
 
         int nodes = 0;
-        for (InetAddressAndPort endpoint : replicasToQuery)
+        for (InetAddressAndPort endpoint : contacts.endpoints)
         {
             Tracing.trace("Enqueuing request to {}", endpoint);
             ReplicatedRanges ranges = replicatedRanges.get(endpoint);

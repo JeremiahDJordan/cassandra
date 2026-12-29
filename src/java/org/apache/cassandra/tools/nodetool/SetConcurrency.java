@@ -53,11 +53,12 @@ public class SetConcurrency extends AbstractCommand
         {
             probe.setConcurrency(args.get(0), corePoolSize, maximumPoolSize);
         }
-        catch (IllegalArgumentException e)
+        catch (IllegalArgumentException | UnsupportedOperationException e)
         {
             String message = e.getMessage() != null ? e.getMessage() : "invalid pool size";
             probe.output().out.println("Unable to set concurrency: " + message);
-            throw e;
+            // nodetool prints a stack trace for other exceptions
+            throw new IllegalArgumentException(message, e);
         }
     }
 }

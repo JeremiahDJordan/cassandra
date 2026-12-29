@@ -28,10 +28,13 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
@@ -52,6 +55,7 @@ import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.RangesByEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
+import org.apache.cassandra.locator.RingReplicas;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -91,6 +95,8 @@ public class ReplicaGroups
     public final ImmutableList<Range<Token>> ranges;
     public final ImmutableList<VersionedEndpoints.ForRange> endpoints;
 
+    private volatile Optional<RingReplicas> ringReplicas;
+
     private ReplicaGroups(Map<Range<Token>, VersionedEndpoints.ForRange> replicaGroups)
     {
         ImmutableList.Builder<Range<Token>> rangesBuilder = ImmutableList.builderWithExpectedSize(replicaGroups.size());
@@ -121,6 +127,28 @@ public class ReplicaGroups
     public List<Range<Token>> sortedRanges()
     {
         return ImmutableList.sortedCopyOf(Range::compareTo, ranges);
+    }
+
+    /**
+     * @return these groups for queries that look at every range, or null if they don't have that form
+     */
+    @Nullable
+    public RingReplicas ringReplicas()
+    {
+        Optional<RingReplicas> current = ringReplicas;
+        if (current != null)
+            return current.orElse(null);
+
+        // While one query numbers the replicas, the others plan range by range.
+        synchronized (this)
+        {
+            if (ringReplicas != null)
+                return ringReplicas.orElse(null);
+            ringReplicas = Optional.empty();
+        }
+        RingReplicas created = RingReplicas.create(this);
+        ringReplicas = Optional.ofNullable(created);
+        return created;
     }
 
     @VisibleForTesting

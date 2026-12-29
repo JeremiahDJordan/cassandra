@@ -28,7 +28,7 @@ import org.apache.cassandra.utils.AbstractGuavaIterator;
 
 /**
  * Range iterators contain primary keys, in sorted order, with no duplicates.  They also
- * know their minimum and maximum keys, and an upper bound on the number of keys they contain.
+ * know their minimum and maximum keys, and an estimate of the number of keys they contain.
  */
 public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey> implements Closeable
 {
@@ -71,7 +71,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     }
 
     /**
-     * @return an upper bound on the number of keys that can be returned by this iterator.
+     * @return an estimate of the number of keys of this iterator, which is positive if it can return keys.
      */
     public final long getMaxKeys()
     {
@@ -342,9 +342,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         if (b == null) return a;
 
         int cmp = a.compareTo(b);
-        if (cmp == 0)
-            return wider(a, b);
-        return cmp > 0 ? b : a;
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? b : a;
     }
 
     private static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
@@ -353,24 +351,17 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         if (b == null) return a;
 
         int cmp = a.compareTo(b);
-        if (cmp == 0)
-            return wider(a, b);
-        return cmp > 0 ? a : b;
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? a : b;
     }
 
     /**
-     * The wider of two keys that compare equal, a bound of all the keys it equals: a token-only key is wider than a
-     * key without a clustering, which is wider than a row key. Returns the first one if they are as wide.
+     * A key without a clustering or partition key equals all keys of its partition or token, so as a bound it includes
+     * keys that an equal, more specific key doesn't.
      */
-    private static PrimaryKey wider(PrimaryKey a, PrimaryKey b)
+    private static PrimaryKey lessSpecific(PrimaryKey a, PrimaryKey b)
     {
-        return width(b) > width(a) ? b : a;
-    }
-
-    private static int width(PrimaryKey key)
-    {
-        if (key.isTokenOnly())
-            return 2;
-        return key.hasClustering() ? 0 : 1;
+        if (a.isTokenOnly() || b.isTokenOnly())
+            return a.isTokenOnly() ? a : b;
+        return a.hasClustering() ? b : a;
     }
 }

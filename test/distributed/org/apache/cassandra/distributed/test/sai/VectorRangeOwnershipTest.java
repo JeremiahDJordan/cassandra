@@ -18,15 +18,27 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.net.InetSocketAddress;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -35,7 +47,17 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundConnections;
+import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -43,6 +65,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCommit;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseCommits;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * ANN queries of the whole ring while nodes have data of ranges that they don't replicate anymore.
@@ -109,13 +132,82 @@ public class VectorRangeOwnershipTest extends TestBaseImpl
         }
     }
 
+    /**
+     * The receiver has to find the whole header of a large message in its first frame, which holds less with compression.
+     */
+    @Test
+    public void testLargestRangesInLargeMessage() throws Throwable
+    {
+        try (Cluster cluster = cluster(2))
+        {
+            createAndPopulate(cluster, 1);
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ADD s text"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(s) USING 'sai'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+            String query = withKeyspace("SELECT k FROM %s.t WHERE s = '" + "x".repeat(OutboundConnections.LARGE_MESSAGE_THRESHOLD) + "' ORDER BY v ANN OF [1, 1] LIMIT 10");
+            InetSocketAddress receiver = cluster.get(2).broadcastAddress();
+            cluster.get(1).runOnInstance(() -> {
+                SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(query, ClientState.forInternalCalls());
+                PartitionRangeReadCommand command = (PartitionRangeReadCommand) select.getQuery(QueryOptions.DEFAULT, FBUtilities.nowInSeconds());
+                InetAddressAndPort to = InetAddressAndPort.getByAddress(receiver);
+                int count = 1;
+                while (isAllowed(command, to, ranges(count + 1)))
+                    count++;
+                Message<ReadCommand> message;
+                Tracing.instance.newSession(ClientState.forInternalCalls(), Tracing.TraceType.QUERY);
+                try
+                {
+                    message = command.createMessage(Dispatcher.RequestTime.forImmediateExecution(), ranges(count));
+                }
+                finally
+                {
+                    Tracing.instance.stopSession();
+                }
+                Map<String, byte[]> params = new HashMap<>(message.header.customParams());
+                params.put("other", new byte[3000]);
+                message = message.withParam(ParamType.CUSTOM_MAP, params);
+                assertTrue(message.serializedSize(MessagingService.current_version) > OutboundConnections.LARGE_MESSAGE_THRESHOLD);
+
+                try
+                {
+                    MessagingService.instance().sendWithResult(message, to).get(1, TimeUnit.MINUTES);
+                }
+                catch (Exception e)
+                {
+                    throw new AssertionError("No answer with " + count + " ranges", e);
+                }
+            });
+        }
+    }
+
+    private static ReplicatedRanges ranges(int count)
+    {
+        ReplicatedRanges ranges = new ReplicatedRanges();
+        for (int i = 0; i < count; i++)
+            ranges.add(new Range<>(new Murmur3Partitioner.LongToken(4L * i).maxKeyBound(), new Murmur3Partitioner.LongToken(4L * i + 2).maxKeyBound()));
+        return ranges;
+    }
+
+    private static boolean isAllowed(PartitionRangeReadCommand command, InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        try
+        {
+            command.validateReplicatedRanges(node, ranges);
+            return true;
+        }
+        catch (InvalidRequestException e)
+        {
+            return false;
+        }
+    }
+
     private static Cluster cluster(int nodes) throws Throwable
     {
         return Cluster.build(nodes)
                       .withDataDirCount(1)
                       .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
                       .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
-                      .withConfig(config -> config.with(GOSSIP, NETWORK))
+                      .withConfig(config -> config.with(GOSSIP, NETWORK).set("internode_compression", "all"))
                       .start();
     }
 

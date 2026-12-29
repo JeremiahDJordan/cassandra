@@ -16,7 +16,9 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -53,7 +55,9 @@ import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
+import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -169,6 +173,49 @@ public class GossipMetadataPublisherTest
             ClusterMetadata published = publisher.runBlocking(p -> p.publish(null, () -> {}));
             DataPlacements settled = published.placementsAllSettledForNode(published.directory.peerId(peer1));
             assertTrue(settled.get(keyspace.params.replication).reads.ranges.stream().anyMatch(range -> range.right.equals(token(target))));
+        }
+    }
+
+    @Test
+    public void testPlacementsAfterAddressChange()
+    {
+        KeyspaceMetadata keyspace = KeyspaceMetadata.create("ks", KeyspaceParams.simple(2));
+        publisher.runBlocking(p -> p.publish(new DistributedSchema(Keyspaces.of(keyspace)), () -> {}));
+        assertReplicas(keyspace, peer1, peer2);
+
+        states.put(peer3, states.remove(peer2));
+        publisher.runBlocking(p -> p.publish(null, () -> {}));
+        assertReplicas(keyspace, peer1, peer3);
+    }
+
+    /** The old rack no longer counts even while gossip still has the replaced node's state. */
+    @Test
+    public void testPlacementsAfterReplacementInOtherRack() throws Exception
+    {
+        InetAddressAndPort replacement = InetAddressAndPort.getByName("127.0.0.5");
+        states.put(peer2, normalState(new UUID(0, 2), 20, "rack2", 1));
+        states.put(peer3, normalState(new UUID(0, 3), 30, "rack3", 1));
+        KeyspaceMetadata keyspace = KeyspaceMetadata.create("ks", KeyspaceParams.nts("dc1", 3));
+        publisher.runBlocking(p -> p.publish(new DistributedSchema(Keyspaces.of(keyspace)), () -> {}));
+        assertReplicas(keyspace, peer1, peer2, peer3);
+
+        states.put(replacement, normalState(new UUID(0, 4), 30, "rack2", 2));
+        publisher.runBlocking(p -> p.publish(null, () -> {}));
+        assertReplicas(keyspace, peer1, peer2, replacement);
+
+        states.remove(peer3);
+        publisher.runBlocking(p -> p.publish(null, () -> {}));
+        assertReplicas(keyspace, peer1, peer2, replacement);
+    }
+
+    private static void assertReplicas(KeyspaceMetadata keyspace, InetAddressAndPort... replicas)
+    {
+        DataPlacement placement = ClusterMetadata.current().placement(keyspace.params.replication);
+        Set<InetAddressAndPort> expected = Set.of(replicas);
+        for (ReplicaGroups groups : List.of(placement.reads, placement.writes))
+        {
+            assertFalse(groups.ranges.isEmpty());
+            groups.endpoints.forEach(endpoints -> assertEquals(expected, endpoints.get().endpoints()));
         }
     }
 
@@ -386,11 +433,21 @@ public class GossipMetadataPublisherTest
 
     private static EndpointState normalState(UUID hostId, long token, int messagingVersion)
     {
-        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
+        return normalState(hostId, token, messagingVersion, "rack1", 1);
+    }
+
+    private static EndpointState normalState(UUID hostId, long token, String rack, int generation)
+    {
+        return normalState(hostId, token, MessagingService.current_version, rack, generation);
+    }
+
+    private static EndpointState normalState(UUID hostId, long token, int messagingVersion, String rack, int generation)
+    {
+        EndpointState state = new EndpointState(new HeartBeatState(generation, 0));
         Token t = token(token);
         state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
         state.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));
-        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
+        state.addApplicationState(ApplicationState.RACK, vvf.rack(rack));
         state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion());
         state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(messagingVersion));
         state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(t)));

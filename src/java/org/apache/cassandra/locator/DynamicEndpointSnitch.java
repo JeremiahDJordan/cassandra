@@ -209,6 +209,21 @@ public class DynamicEndpointSnitch implements NodeProximity, LatencySubscribers.
         return false;
     }
 
+    /**
+     * @return the current score of each of the given nodes
+     */
+    double[] scores(List<Replica> nodes)
+    {
+        HashMap<InetAddressAndPort, Double> scores = this.scores;
+        double[] scoresOfNodes = new double[nodes.size()];
+        for (int i = 0; i < scoresOfNodes.length; i++)
+        {
+            Double score = scores.get(nodes.get(i).endpoint());
+            scoresOfNodes[i] = score == null ? defaultStore(nodes.get(i).endpoint()) : score;
+        }
+        return scoresOfNodes;
+    }
+
     private static double defaultStore(InetAddressAndPort target)
     {
         return USE_SEVERITY ? getSeverity(target) : 0.0;

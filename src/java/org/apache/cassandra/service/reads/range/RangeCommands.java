@@ -83,6 +83,13 @@ public class RangeCommands
         Tracing.trace("Computing ranges to query");
 
         Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        if (command.isTopK())
+        {
+            FullRangeContacts contacts = FullRangeContacts.createForWholeRing(command, keyspace, consistencyLevel);
+            if (contacts != null)
+                return new ScanAllRangesCommandIterator(keyspace, contacts, command, readCoordinator, requestTime, readTracker);
+        }
+
         ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
                                                                    command.indexQueryPlan(),
                                                                    keyspace,

@@ -66,6 +66,12 @@ public class OutboundConnections
     public static final int LARGE_MESSAGE_THRESHOLD = OTCP_LARGE_MESSAGE_THRESHOLD.getInt()
     - max(max(LegacyLZ4Constants.HEADER_LENGTH, HEADER_AND_TRAILER_LENGTH), FrameEncoderLZ4.HEADER_AND_TRAILER_LENGTH);
 
+    /**
+     * How large the custom parameter of a message can be. The receiver needs the whole header in the first frame of a large
+     * message, where the other parts of the header take some space, too.
+     */
+    public static final int MAX_CUSTOM_PARAM_SIZE = OutboundConnection.LargeMessageDelivery.DEFAULT_BUFFER_SIZE - (4 << 10);
+
     private final Condition metricsReady = newOneTimeCondition();
     private volatile InternodeOutboundMetrics metrics;
     private final Limit reserveCapacity;

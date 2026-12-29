@@ -60,7 +60,7 @@ public class ReplicatedRangesTest
             assertThat(sizeOfRanges(Murmur3Partitioner.instance, 4, replicaCount)).isLessThan(100);
             assertThat(sizeOfRanges(Murmur3Partitioner.instance, 256, replicaCount)).isLessThan(16 * 258);
             assertThat(sizeOfRanges(Murmur3Partitioner.instance, 1536, replicaCount)).isLessThan(16 * 1538)
-                                                                                     .isLessThan(OutboundConnections.LARGE_MESSAGE_THRESHOLD / 2);
+                                                                                     .isLessThan(OutboundConnections.MAX_CUSTOM_PARAM_SIZE);
         }
     }
 
