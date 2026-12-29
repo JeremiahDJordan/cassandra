@@ -94,8 +94,8 @@ public class Orderer
     public final BM25Options bm25Options;
     private volatile List<ByteBuffer> queryTerms;
 
-    // BM25 aggregated statistics
-    public final DocBm25Stats bm25stats = new DocBm25Stats();
+    // BM25 aggregated statistics of the latest search, as a command can be executed more than once
+    public volatile DocBm25Stats bm25stats = new DocBm25Stats();
 
     /**
      * Create an orderer for the given index context, operator, and term.

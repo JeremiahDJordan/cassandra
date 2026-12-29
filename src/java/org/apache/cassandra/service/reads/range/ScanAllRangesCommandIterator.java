@@ -28,7 +28,9 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.EmptyIterators;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
@@ -42,12 +44,14 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * A custom {@link RangeCommandIterator} that queries all replicas required by consistency level at once with data range
@@ -90,8 +94,15 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         Set<InetAddressAndPort> replicasToQuery = plan.get().contacts().endpoints();
         Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = plan.replicatedRanges(replicasToQuery);
         replicatedRanges.forEach(command::validateReplicatedRanges);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         for (InetAddressAndPort endpoint : replicasToQuery)
-            handler.send(endpoint, replicatedRanges.get(endpoint));
+        {
+            if (!endpoint.equals(self))
+                handler.send(endpoint, replicatedRanges.get(endpoint));
+        }
+        // the messages come first, as they are made from the same command
+        if (replicasToQuery.contains(self))
+            handler.send(self, replicatedRanges.get(self));
 
         rangesQueried += plan.get().vnodeCount();
         batchesRequested++;
@@ -127,6 +138,15 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         {
             Tracing.trace("Enqueuing request to {}", endpoint);
             PartitionRangeReadCommand command = ScanAllRangesCommandIterator.this.command;
+            // the handler of the message refuses a read of a table that isn't ready
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) && Keyspace.openAndGetStore(command.metadata()).isReadyToServeData())
+            {
+                // a copy, as a trie read that falls back to this one has executed the command
+                PartitionRangeReadCommand local = command.withReplicatedRanges(ranges);
+                Stage.READ.execute(new StorageProxy.LocalReadRunnable(local, this, requestTime));
+                return;
+            }
+
             Message<ReadCommand> message = ranges == null
                                            ? command.createMessage(false, requestTime)
                                            : command.createMessage(requestTime, ranges);

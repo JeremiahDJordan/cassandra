@@ -86,7 +86,7 @@ public class ScanAllRangesCommandIteratorTest extends CQLTester
         String table = createTable(keyspace, "CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
         createIndex(keyspace, "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM " + keyspace + '.' + table + " ORDER BY v ANN OF [1, 1] LIMIT 3");
-        new TokenUpdater().withTokens("127.0.0.1", 100).withTokens("127.0.0.2", 200).withTokens("127.0.0.3", 300).update();
+        new TokenUpdater().withTokens("127.0.0.2", 100).withTokens("127.0.0.3", 200).withTokens("127.0.0.4", 300).update();
         ReplicaPlanIterator plans = new ReplicaPlanIterator(command.dataRange().keyRange(), null, Keyspace.open(keyspace), ConsistencyLevel.ONE);
         iterator = new ScanAllRangesCommandIterator(plans, command, plans.size(), Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP);
         rows = iterator.sendNextRequests();

@@ -106,6 +106,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -1619,6 +1620,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     termAndExpressions.add(Pair.create(term, termExpression));
                 }
 
+                DocBm25Stats stats = new DocBm25Stats();
                 // If any sstable index was written before Version.ED it lacks a serialized totalTermCount,
                 // so the global avgDocLength cannot be computed reliably. Flag this so that every segment
                 // falls back to computing its own local average from the DOC_LENGTHS data.
@@ -1626,24 +1628,25 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 {
                     if (!index.getVersion().onOrAfter(Version.ED))
                     {
-                        orderer.bm25stats.setHasOldFormatIndex();
+                        stats.setHasOldFormatIndex();
                         break;
                     }
                 }
 
                 for (MemtableIndex index : view.memtableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.estimateMatchingRowsCount(termExpression));
+                    stats.add(index.getRowCount(),
+                              index.getApproximateTermCount(),
+                              termAndExpressions,
+                              termExpression -> index.estimateMatchingRowsCount(termExpression));
                 for (SSTableIndex index : view.sstableIndexes)
-                    orderer.bm25stats.add(index.getRowCount(),
-                                          index.getApproximateTermCount(),
-                                          termAndExpressions,
-                                          termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
+                    stats.add(index.getRowCount(),
+                              index.getApproximateTermCount(),
+                              termAndExpressions,
+                              termExpression -> index.getMatchingRowsCount(termExpression, mergeRange, queryContext));
                 // No documents indexed, the iterator will be empty
-                if (orderer.bm25stats.getDocCount() == 0)
+                if (stats.getDocCount() == 0)
                     return CloseableIterator.emptyIterator();
+                orderer.bm25stats = stats;
             }
 
             for (MemtableIndex index : view.memtableIndexes)

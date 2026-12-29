@@ -121,8 +121,11 @@ public class TopKReplicaFailureTest extends TestBaseImpl
 
     static void ignoreFailures(Cluster cluster)
     {
-        cluster.setUncaughtExceptionsFilter(e -> e.getClass().getSimpleName().equals("IndexNotAvailableException")
-                                                 || e.getClass().getSimpleName().equals("QueryReferencingTooManyIndexesException"));
+        cluster.setUncaughtExceptionsFilter(e -> {
+            // that of the coordinator's own part is a cause
+            String failure = (e.getCause() == null ? e : e.getCause()).getClass().getSimpleName();
+            return failure.equals("IndexNotAvailableException") || failure.equals("QueryReferencingTooManyIndexesException");
+        });
     }
 
     static void createTable(Cluster cluster, String keyspace)
