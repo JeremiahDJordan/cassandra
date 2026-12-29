@@ -1334,6 +1334,29 @@ public class TextSegmentTest
     }
 
     /**
+     * The rows of a filter aren't asked for when no row of the segment is good enough.
+     */
+    @Test
+    public void testFilterOfASegmentWithoutAGoodRow() throws Exception
+    {
+        int rows = 20_000;
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "x y" + " z".repeat(row % 5))))
+        {
+            int[] kept = IntStream.range(0, rows).filter(row -> row % 5 == 0).toArray();
+            for (String text : List.of("x", "x y"))
+            {
+                RankedText ranked = ranked(query(text, false, false), false, segment);
+                float best = hits(segment.ranked(ranked, null, arrays).best(1, null, null, new WorstScore(), UNLIMITED)).get(0).score;
+                Filter filter = new Filter(0, rows, kept);
+                WorstScore ofOthers = new WorstScore();
+                ofOthers.raise(1.001f * best);
+                assertThat(hits(segment.ranked(ranked, null, arrays).best(10, filter, null, ofOthers, UNLIMITED))).as(text).isEmpty();
+                assertThat(filter.isListed).as(text).isFalse();
+            }
+        }
+    }
+
+    /**
      * The search in windows of rows finds the rows and scores of {@link TextScorer}, also if many have the same score, with filters that keep a few rows or nearly all.
      */
     @Test

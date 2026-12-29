@@ -53,8 +53,8 @@ final class TextSearch implements RankedSegment
     private static final int MAX_SHORT_LISTS_OF_FILTER = 8;
     /** A filter that keeps fewer leads the search, with a look-up of all words for each of its rows. */
     private static final int ROWS_FOR_ONE_OF_LIST = 64;
-    /** A filter that keeps more is only asked for the rows with a good score. */
-    private static final int ROWS_FOR_ONE_OF_FILTER = 3;
+    /** The part of the rows for which a filter is read before the words. When it costs more, it is only asked for the rows with a good score. */
+    private static final double PART_FOR_FILTER = 2.0 / 3;
     /**
      * The lists of rows that are read side by side, each with {@link SearchLimit#BYTES_OF_AN_OPEN_LIST}. With more terms they are read one after the
      * other, for the rows of the filter or for all.
@@ -248,7 +248,7 @@ final class TextSearch implements RankedSegment
             searchRows(candidates, end, filter, words, new OpenLists(reader, terms <= work.maxOpenLists()), reader, best);
         }
         else
-            searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) / ROWS_FOR_ONE_OF_FILTER), words, reader, computed, best);
+            searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) * PART_FOR_FILTER), words, reader, computed, best);
         arrays.finish();
         reader.spend();
     }

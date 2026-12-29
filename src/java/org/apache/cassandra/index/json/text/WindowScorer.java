@@ -333,9 +333,10 @@ final class WindowScorer
     private final TextSearch.BestRows best;
     @Nullable
     private final RowFilter filter;
-    /** The rows that the filter can keep, or {@code null} if it is only asked at the end. */
+    private final boolean asksFirst;
+    /** The rows that the filter can keep, or {@code null} until there is a block that is good enough, as it may collect them. */
     @Nullable
-    private final RowIterator allowed;
+    private RowIterator allowed;
     private int nextAllowed = -1;
     private final TextReader reader;
     private final int window;
@@ -358,12 +359,12 @@ final class WindowScorer
     /**
      * @param asksFirst whether the rows of the filter are read before the entries of the words. Otherwise it is only asked for the rows that are good enough
      */
-    WindowScorer(List<OpenWord> words, boolean isAll, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount) throws IOException
+    WindowScorer(List<OpenWord> words, boolean isAll, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount)
     {
         this.words = words.toArray(new OpenWord[0]);
         this.isAll = isAll;
         this.filter = filter;
-        this.allowed = asksFirst ? filter.rows() : null;
+        this.asksFirst = asksFirst;
         this.best = best;
         this.reader = reader;
         this.limits = new double[words.size() + 1];
@@ -590,11 +591,11 @@ final class WindowScorer
      */
     private boolean allow(int from, int end) throws IOException
     {
+        Arrays.fill(inFilter, 0, wordsOfBits, 0);
         if (nextAllowed < from)
             nextAllowed = allowed.advance(from);
         if (nextAllowed >= end)
             return false;
-        Arrays.fill(inFilter, 0, wordsOfBits, 0);
         nextAllowed = allowed.mark(inFilter, from, end, nextAllowed);
         reader.step(wordsOfBits * SearchSteps.ENTRY);
         long any = 0;
@@ -603,9 +604,17 @@ final class WindowScorer
         return any != 0;
     }
 
+    private void askFilter(int from, int end) throws IOException
+    {
+        if (!asksFirst || allowed != null)
+            return;
+        allowed = filter.rows();
+        allow(from, end);
+    }
+
     private boolean isAllowed(int place)
     {
-        return allowed == null || (inFilter[place / Long.SIZE] & 1L << place) != 0;
+        return !asksFirst || (inFilter[place / Long.SIZE] & 1L << place) != 0;
     }
 
     /**
@@ -645,12 +654,13 @@ final class WindowScorer
         }
     }
 
-    private void addEntries(ShortLists lists, int from, int end, double needed)
+    private void addEntries(ShortLists lists, int from, int end, double needed) throws IOException
     {
         int first = from >> lists.shift;
         int last = end - 1 >> lists.shift;
         if (lists.limit(from, end - 1) <= needed)
             return;
+        askFilter(from, end);
         for (int i = lists.starts[first]; i < lists.starts[last + 1]; i++)
         {
             int place = lists.rows[i] - from;
@@ -683,6 +693,7 @@ final class WindowScorer
                 next = last + 1;
                 continue;
             }
+            askFilter(from, end);
             int row = term.row < next ? entries.advance(next) : term.row;
             while (row <= last)
             {
@@ -692,7 +703,7 @@ final class WindowScorer
                 int first = entries.advanceInCurrentBlock(row) - 1;
                 int i = first;
                 int size = 0;
-                if (allowed == null)
+                if (!asksFirst)
                 {
                     for (; i < limit && rowsOfBlock[i] <= last; i++)
                         kept[size++] = i;
