@@ -26,6 +26,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.utils.Closeable;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -70,38 +71,51 @@ public class EpochAwareDebounce implements Closeable
         while (true)
         {
             EpochAwareFuture running = currentFuture.get();
-            // Someone else is about to install a new future
-            if (running == SENTINEL)
-                continue;
 
             // The inflight future is sufficient, or we are shutting down the debouncer
             if ((running != null && !running.future.isDone() && running.epoch.isEqualOrAfter(epoch)) || running == CLOSED)
                 return running.future;
 
-            if (currentFuture.compareAndSet(running, SENTINEL))
-            {
-                Future<ClusterMetadata> cmFuture = fetchFunction.get();
-                cmFuture.addListener(() -> inflight.asMap().remove(epoch));
-                EpochAwareFuture promise = new EpochAwareFuture(epoch, cmFuture);
-                EpochAwareFuture current = currentFuture.compareAndExchange(SENTINEL, promise);
-                // we have to explicitly check here as close() unconditionally sets currentFuture
-                if (current == CLOSED)
-                    return CLOSED.future;
+            // installed before we fetch, so that nobody else has to wait for us
+            AsyncPromise<ClusterMetadata> promise = new AsyncPromise<>();
+            if (!currentFuture.compareAndSet(running, new EpochAwareFuture(epoch, promise)))
+                continue;
 
-                inflight.put(epoch, cmFuture);
-                return cmFuture;
+            inflight.put(epoch, promise);
+            promise.addListener(() -> inflight.asMap().remove(epoch, promise));
+            // close() may not have seen it
+            if (currentFuture.get() == CLOSED)
+                promise.cancel(true);
+
+            try
+            {
+                Future<ClusterMetadata> fetched = fetchFunction.get();
+                fetched.addCallback((metadata, failure) -> {
+                    if (failure == null) promise.trySuccess(metadata);
+                    else if (fetched.isCancelled()) promise.cancel(true);
+                    else promise.tryFailure(failure);
+                });
+                promise.addListener(() -> {
+                    if (promise.isCancelled())
+                        fetched.cancel(true);
+                });
             }
+            catch (Throwable t)
+            {
+                promise.tryFailure(t);
+                throw t;
+            }
+            return promise;
         }
     }
 
-    private static final EpochAwareFuture SENTINEL = new EpochAwareFuture(Epoch.EMPTY, null);
     private static final EpochAwareFuture CLOSED = new EpochAwareFuture(Epoch.EMPTY, ImmediateFuture.cancelled());
 
     @Override
     public void close()
     {
         EpochAwareFuture future = currentFuture.getAndSet(CLOSED);
-        if (future != null && future != SENTINEL && future != CLOSED)
+        if (future != null && future != CLOSED)
             future.future.cancel(true);
         for (Future<ClusterMetadata> toCancel : inflight.asMap().values())
             toCancel.cancel(true);
