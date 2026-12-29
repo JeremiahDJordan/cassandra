@@ -1,0 +1,153 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.query;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import org.junit.Test;
+
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+public class TextOperandsTest
+{
+    private static final TextPaths PATHS = new TextPaths(List.of(new TextPaths.Definition("title", "standard", null),
+                                                                 new TextPaths.Definition("a.b", "standard", null),
+                                                                 new TextPaths.Definition("a&.b", "standard", null),
+                                                                 new TextPaths.Definition("body", "english", null)));
+
+    private static QueryExpression parse(String expression) throws InvalidExpressionException
+    {
+        return QueryExpressionParser.parseStatement(ByteBufferUtil.bytes(expression), 1000, PATHS);
+    }
+
+    private static void assertInvalid(String expression, String message)
+    {
+        assertThatThrownBy(() -> parse(expression)).as(expression).isInstanceOf(InvalidExpressionException.class).hasMessageContaining(message);
+    }
+
+    private static List<String> words(TextQuery query)
+    {
+        return query.words().stream()
+                    .map(word -> word.terms().stream().map(term -> new String(term, StandardCharsets.UTF_8)).collect(Collectors.joining("|")))
+                    .collect(Collectors.toList());
+    }
+
+    private static TextQuery match(String condition) throws InvalidExpressionException
+    {
+        Filter filter = parse("{\"filter\": " + condition + '}').filter();
+        assertThat(filter.kind()).isEqualTo(Filter.Kind.TEXT);
+        return ((Filter.TextMatch) filter).query();
+    }
+
+    private static TextQuery search(String sort) throws InvalidExpressionException
+    {
+        SortOrder order = parse("{\"sort\": " + sort + '}').sort();
+        assertThat(order.isDescending()).isFalse();
+        return order.search();
+    }
+
+    @Test
+    public void testMatch() throws Exception
+    {
+        TextQuery query = match("{\" a.b,title \": {\"$match\": \"Red SHOES red\"}}");
+        assertThat(words(query)).containsExactly("red", "shoes", "red");
+        assertThat(query.isAll()).isTrue();
+        assertThat(query.pathCount()).isEqualTo(2);
+        assertThat(query.path(0)).isEqualTo(1);
+        assertThat(query.path(1)).isEqualTo(0);
+
+        query = match("{\"a&.b\": {\"$match\": {\"query\": \"red\", \"matchCriteria\": \"any\", \"prefix\": false}}}");
+        assertThat(query.isAll()).isFalse();
+        assertThat(query.path(0)).isEqualTo(2);
+        assertThat(query.words().get(0).pattern()).isNull();
+
+        query = match("{\"title\": {\"$match\": {\"query\": \"runing sho\", \"fuzzy\": {}, \"prefix\": true}}}");
+        assertThat(query.words().get(0).pattern().matches("running")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("sunning")).isFalse();
+        assertThat(query.words().get(1).pattern().matches("shoes")).isTrue();
+        assertThat(match("{\"$not\": {\"$not\": {\"title\": {\"$match\": \"red\"}}}}").isAll()).isTrue();
+    }
+
+    @Test
+    public void testInvalidMatch()
+    {
+        for (String operand : List.of("null", "1", "true", "[]", "{}", "[\"red\"]", "{\"matchCriteria\": \"any\"}", "{\"$date\": 1}"))
+            assertInvalid("{\"filter\": {\"title\": {\"$match\": " + operand + "}}}", "Neither a string nor an object with a query");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": 1}}}}", "Not a string");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"matchCriteria\": \"ALL\"}}}}", "Neither \"any\" nor \"all\"");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"path\": \"title\"}}}}", "Unknown key");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"prefix\": 1}}}}", "Not a boolean");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"minimumShouldMatch\": 1}}}}", "does not support");
+        for (String fuzzy : List.of("true", "{\"maxEdits\": 0}", "{\"maxEdits\": 3}", "{\"maxEdits\": 1.5}", "{\"maxEdits\": \"1\"}", "{\"prefixLength\": 21}",
+                                    "{\"prefixLength\": -1}", "{\"maxExpansions\": 10}", "{\"edits\": 1}"))
+            assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"fuzzy\": " + fuzzy + "}}}}", "");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": \"a\", \"$exists\": true}}}", "$match must be the only operator");
+        assertInvalid("{\"filter\": {\"$not\": {\"title\": {\"$match\": \"a\"}}}}", "$match can't be negated");
+        assertInvalid("{\"filter\": {\"title, title\": {\"$match\": \"a\"}}}", "Repeated path");
+        assertInvalid("{\"filter\": {\"title,\": {\"$match\": \"a\"}}}", "Empty path");
+        assertInvalid("{\"filter\": {\"a&\": {\"$match\": \"a\"}}}", "ampersand");
+        assertInvalid("{\"filter\": {\"title, body\": {\"$match\": \"a\"}}}", "different query analyzers");
+        for (String path : List.of("a", "a.b.c", "_id", "$lexical"))
+            assertInvalid("{\"filter\": {\"" + path + "\": {\"$match\": \"a\"}}}", '\'' + path + '\'');
+    }
+
+    @Test
+    public void testSearch() throws Exception
+    {
+        TextQuery query = search("{\"a.b\": \"red shoes\"}");
+        assertThat(words(query)).containsExactly("red", "shoes");
+        assertThat(query.isAll()).isFalse();
+        assertThat(query.path(0)).isEqualTo(1);
+        assertThat(query.weight(0)).isEqualTo(1);
+
+        assertThat(search("{\"$search\": {\"query\": \"red\", \"path\": \"title\"}}").pathCount()).isEqualTo(1);
+        assertThat(search("{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"a.b\"]}}").pathCount()).isEqualTo(2);
+        query = search("{\"$search\": {\"query\": \"red\", \"path\": {\"title\": 3, \"a&.b\": 0.5}, \"matchCriteria\": \"all\", \"fuzzy\": {}, \"maxExpansions\": 7}}");
+        assertThat(query.isAll()).isTrue();
+        assertThat(query.weight(0)).isEqualTo(3);
+        assertThat(query.weight(1)).isEqualTo(0.5f);
+        assertThat(query.path(1)).isEqualTo(2);
+        assertThat(query.maxExpansions(query.words().get(0))).isEqualTo(7);
+    }
+
+    @Test
+    public void testInvalidSearch() throws Exception
+    {
+        for (String operand : List.of("\"red\"", "1", "{}", "{\"path\": \"title\"}"))
+            assertInvalid("{\"sort\": {\"$search\": " + operand + "}}", "Not an object with a query and a path");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\"}}}", "No path");
+        for (String path : List.of("1", "[]", "{}", "[1]", "{\"title\": \"1\"}", "{\"title\": 0}", "{\"title\": 101}", "[\"title\", \"title\"]", "\"other\"", "\"\""))
+            assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": " + path + "}}}", "");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"boost\": 1}}}", "does not support a boost");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "a sort on several paths");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"fuzzy\": {}, \"maxExpansions\": 201}}}", "from 1 to 200");
+        TextQuery query = search("{\"$search\": {\"query\": \"green red\", \"path\": \"title\", \"fuzzy\": {}, \"prefix\": true, \"maxExpansions\": 1000}}");
+        assertThat(query.maxExpansions(query.words().get(0))).isEqualTo(200);
+        assertThat(query.maxExpansions(query.words().get(1))).isEqualTo(1000);
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"maxExpansions\": 7}}}", "Only for fuzzy and prefix");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1001}}}", "");
+        assertInvalid("{\"sort\": {\"other\": \"red\"}}", "'other'");
+        assertInvalid("{\"sort\": {\"title\": \"" + "a ".repeat(513) + "\"}}", "512");
+    }
+}

@@ -1,0 +1,638 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.json.text;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeSet;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.index.json.CheckedInput;
+import org.apache.cassandra.index.json.pattern.Expansions;
+import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
+import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.pattern.Words;
+import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.utils.ByteArrayUtil;
+
+/**
+ * The words that a client searches for, as {@link TextPaths#query} finds them in its text. Without a word it matches no
+ * document.
+ */
+public final class TextQuery
+{
+    public static final int MAX_WORDS = 512;
+    /** With a second form of each. */
+    static final int MAX_FORMS = 2 * MAX_WORDS;
+    public static final int MAX_PATHS = 16;
+    /** With a second one for each path. */
+    static final int MAX_FIELDS = 2 * MAX_PATHS;
+    public static final float MIN_WEIGHT = 0.01f;
+    public static final float MAX_WEIGHT = 100;
+    public static final int MAX_PREFIX_LENGTH = 20;
+    /** For the start of a word. */
+    public static final int MAX_EXPANSIONS = 1000;
+    /** Of a ranked search, which has a list of rows open for each word that it searches for at each path. */
+    public static final int MAX_LISTS = 8000;
+    private static final int MAX_EXPANSIONS_OF_FUZZY = 200;
+    private static final int DEFAULT_EXPANSIONS_OF_FUZZY = 50;
+    /** The start of a word matches many more words than one with typing errors. */
+    private static final int DEFAULT_EXPANSIONS_OF_PREFIX = 200;
+
+    public static final IVersionedSerializer<TextQuery> serializer = new Serializer();
+
+    /**
+     * How the words of a query are looked for.
+     */
+    public static final class Options
+    {
+        final boolean isAll;
+        final int maxEdits;
+        final int prefixLength;
+        final boolean hasPrefix;
+        /** 0 for the default, which each kind of word has for itself. */
+        final int maxExpansions;
+
+        /**
+         * @param isAll whether a document needs all words, each at one of the paths, or any of them
+         * @param maxEdits up to which another word stands for one of the query, 0 for none
+         * @param prefixLength the first characters that such a word has in common with it
+         * @param hasPrefix whether the last word of the query can be the start of a word. A single letter after another word is left out
+         * @param maxExpansions the words that stand for one of the query in a ranked search. In a filter all of them do.
+         * {@code null} for the default
+         */
+        public Options(boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
+        {
+            check("number of edits", maxEdits, 0, StringPattern.MAX_EDITS);
+            check("length of the prefix", prefixLength, 0, MAX_PREFIX_LENGTH);
+            if (maxExpansions != null)
+                check("number of expansions", maxExpansions, 1, hasPrefix ? MAX_EXPANSIONS : MAX_EXPANSIONS_OF_FUZZY);
+            this.isAll = isAll;
+            this.maxEdits = maxEdits;
+            this.prefixLength = prefixLength;
+            this.hasPrefix = hasPrefix;
+            this.maxExpansions = maxExpansions == null ? 0 : maxExpansions;
+        }
+
+        private static void check(String what, int value, int min, int max) throws InvalidTextQueryException
+        {
+            if (value < min || value > max)
+                throw new InvalidTextQueryException("The " + what + " of a text search must be from " + min + " to " + max);
+        }
+    }
+
+    private enum Kind
+    {
+        EXACT, FUZZY, PREFIX
+    }
+
+    /**
+     * One word, with the others that the analyzer gives at its place. Each of them stands for the word, and so do the words
+     * of the index that match its pattern.
+     * <p>
+     * The last word of a query with a prefix is there in two forms when only some of the paths have a second field for typing,
+     * as this field has other words. The second form {@link #isAlternative} then.
+     */
+    public static final class Word
+    {
+        private final List<byte[]> terms;
+        private final Kind kind;
+        private final int maxEdits;
+        private final int prefixLength;
+        /** A bit for each path of the query where the word is looked for. */
+        private final long places;
+        private final boolean isAlternative;
+        /** Made when it is first asked for. */
+        private volatile StringPattern pattern;
+
+        private Word(List<byte[]> terms, Kind kind, int maxEdits, int prefixLength, long places, boolean isAlternative)
+        {
+            TreeSet<byte[]> sorted = new TreeSet<>(Arrays::compareUnsigned);
+            sorted.addAll(terms);
+            this.terms = Collections.unmodifiableList(new ArrayList<>(sorted));
+            this.kind = kind;
+            this.maxEdits = maxEdits;
+            this.prefixLength = prefixLength;
+            this.places = places;
+            this.isAlternative = isAlternative;
+        }
+
+        /**
+         * @param i the number of a path of the query
+         * @return whether the word is looked for there
+         */
+        public boolean isAt(int i)
+        {
+            return (places >>> i & 1) != 0;
+        }
+
+        /**
+         * @return whether it stands for the same word as the one before it, so that a document needs only one of them
+         */
+        public boolean isAlternative()
+        {
+            return isAlternative;
+        }
+
+        boolean isSame(Word other)
+        {
+            if (places != other.places || isAlternative != other.isAlternative)
+                return false;
+            if (kind != other.kind || maxEdits != other.maxEdits || prefixLength != other.prefixLength || terms.size() != other.terms.size())
+                return false;
+            for (int i = 0; i < terms.size(); i++)
+            {
+                if (!Arrays.equals(terms.get(i), other.terms.get(i)))
+                    return false;
+            }
+            return true;
+        }
+
+        /**
+         * A word with a digit, as a part number, is another one after an edit.
+         *
+         * @param before the terms of the word before it in the query, if there is one
+         * @return {@code null} for a start of a word that says too little beside another word, and would match a large part of all words
+         */
+        @Nullable
+        static Word of(List<byte[]> terms, Options options, boolean isLast, @Nullable List<byte[]> before, long places, boolean isAlternative)
+        {
+            Kind kind = Kind.EXACT;
+            if (terms.size() == 1)
+            {
+                String word = new String(terms.get(0), StandardCharsets.UTF_8);
+                int characters = word.codePointCount(0, word.length());
+                boolean hasDigit = false;
+                for (int i = 0; i < word.length(); i += Character.charCount(word.codePointAt(i)))
+                    hasDigit |= Character.isDigit(word.codePointAt(i));
+                if (options.hasPrefix && isLast && before != null && characters == 1 && !isWordOfItsOwn(word.codePointAt(0), before))
+                    return null;
+                if (options.hasPrefix && isLast)
+                    kind = Kind.PREFIX;
+                else if (options.maxEdits > 0 && !hasDigit && characters <= StringPattern.MAX_WORD_CHARACTERS)
+                    kind = Kind.FUZZY;
+            }
+            return new Word(terms, kind, options.maxEdits, options.prefixLength, places, isAlternative);
+        }
+
+        /**
+         * @return whether a single character says as much as a word does, in scripts that write a word or a syllable with each, or if the analyzer cuts the text into such
+         */
+        private static boolean isWordOfItsOwn(int character, List<byte[]> before)
+        {
+            switch (Character.UnicodeScript.of(character))
+            {
+                case HAN:
+                case HIRAGANA:
+                case KATAKANA:
+                case HANGUL:
+                    return true;
+                default:
+                    for (byte[] term : before)
+                    {
+                        if (RankedText.characters(ByteBuffer.wrap(term)) > 1)
+                            return false;
+                    }
+                    return true;
+            }
+        }
+
+        /**
+         * @return whether there is a {@link #pattern}, without making it
+         */
+        boolean hasPattern()
+        {
+            return kind != Kind.EXACT;
+        }
+
+        /**
+         * @return {@code null} when only the terms stand for the word. If there is a pattern, there is one term
+         */
+        @Nullable
+        public StringPattern pattern()
+        {
+            if (kind == Kind.EXACT)
+                return null;
+            StringPattern result = pattern;
+            if (result == null)
+            {
+                String word = new String(terms.get(0), StandardCharsets.UTF_8);
+                result = kind == Kind.PREFIX ? StringPattern.startingWith(word) : StringPattern.fuzzy(word, maxEdits, prefixLength);
+                pattern = result;
+            }
+            return result;
+        }
+
+        /**
+         * @return the best terms that match the pattern
+         */
+        List<Expansion> expansions(List<Words> sources, int limit, LimitedWords.Steps steps) throws IOException
+        {
+            List<Words> limited = new ArrayList<>(sources.size());
+            for (Words words : sources)
+                limited.add(new LimitedWords(words, steps));
+            List<Expansion> expansions = Expansions.best(pattern(), limited, limit);
+            steps.spend();
+            return expansions;
+        }
+
+        void serialize(DataOutputPlus out) throws IOException
+        {
+            out.writeByte(kind.ordinal());
+            out.writeBoolean(isAlternative);
+            out.writeUnsignedVInt(places);
+            out.writeUnsignedVInt32(maxEdits);
+            out.writeUnsignedVInt32(prefixLength);
+            out.writeUnsignedVInt32(terms.size());
+            for (byte[] term : terms)
+                ByteArrayUtil.writeWithVIntLength(term, out);
+        }
+
+        long serializedSize()
+        {
+            long size = 1 + TypeSizes.sizeof(isAlternative) + TypeSizes.sizeofUnsignedVInt(places) + TypeSizes.sizeofUnsignedVInt(maxEdits) + TypeSizes.sizeofUnsignedVInt(prefixLength)
+                        + TypeSizes.sizeofUnsignedVInt(terms.size());
+            for (byte[] term : terms)
+                size += ByteArrayUtil.serializedSizeWithVIntLength(term);
+            return size;
+        }
+
+        /**
+         * The bytes can come from a client, in a paging state.
+         */
+        static Word deserialize(DataInputPlus in) throws IOException
+        {
+            int ordinal = in.readUnsignedByte();
+            check(ordinal < Kind.values().length);
+            Kind kind = Kind.values()[ordinal];
+            boolean isAlternative = in.readBoolean();
+            long places = in.readUnsignedVInt();
+            int maxEdits = CheckedInput.readNumber(in, StringPattern.MAX_EDITS);
+            int prefixLength = CheckedInput.readNumber(in, MAX_PREFIX_LENGTH);
+            int count = CheckedInput.readCount(in, MAX_TERMS_OF_WORD);
+            check(kind == Kind.EXACT ? count > 0 : count == 1);
+            List<byte[]> terms = new ArrayList<>(count);
+            for (int i = 0; i < count; i++)
+                terms.add(readTerm(in));
+            if (kind == Kind.FUZZY)
+            {
+                String word = new String(terms.get(0), StandardCharsets.UTF_8);
+                check(!word.isEmpty() && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS);
+            }
+            return new Word(terms, kind, maxEdits, prefixLength, places, isAlternative);
+        }
+
+        private boolean isIn(TextDocument.Text text)
+        {
+            for (byte[] term : terms)
+            {
+                if (text.frequency(term) > 0)
+                    return true;
+            }
+            StringPattern pattern = pattern();
+            if (pattern == null)
+                return false;
+            for (byte[] word : text.unsorted())
+            {
+                if (pattern.matches(word))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
+         * @return each once, in the order of the bytes
+         */
+        public List<byte[]> terms()
+        {
+            return terms;
+        }
+    }
+
+    private static final int MAX_TERMS_OF_WORD = 1024;
+    /** A filter can keep one of a thousand, and they still fill a page. */
+    static final int MANY_ROWS_OF_SHORT_WORDS = 1 << 17;
+
+    private final int[] paths;
+    private final float[] weights;
+    private final List<Word> words;
+    private final boolean isAll;
+    /** 0 for the default. */
+    private final int maxExpansions;
+    /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
+    private final double shareOfDefaults;
+
+    TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
+    {
+        this.paths = paths;
+        this.weights = weights;
+        this.words = Collections.unmodifiableList(words);
+        this.isAll = isAll;
+        this.maxExpansions = maxExpansions;
+        long ofTerms = 0;
+        long ofPatterns = 0;
+        for (Word word : words)
+        {
+            ofTerms += word.kind == Kind.EXACT ? (long) word.terms.size() * Long.bitCount(word.places) : 0;
+            ofPatterns += word.kind == Kind.EXACT ? 0 : (long) defaultExpansions(word) * Long.bitCount(word.places);
+        }
+        shareOfDefaults = Math.min(1, Math.max(0, MAX_LISTS - ofTerms) / (double) Math.max(1, ofPatterns));
+    }
+
+    private static int defaultExpansions(Word word)
+    {
+        return word.kind == Kind.PREFIX ? DEFAULT_EXPANSIONS_OF_PREFIX : DEFAULT_EXPANSIONS_OF_FUZZY;
+    }
+
+    /**
+     * @return the number of paths that are searched. A second field of a path is one of them
+     */
+    public int pathCount()
+    {
+        return paths.length;
+    }
+
+    /**
+     * @return the place in the {@link TextPaths} of a path that is searched
+     */
+    public int path(int i)
+    {
+        return paths[i];
+    }
+
+    public float weight(int i)
+    {
+        return weights[i];
+    }
+
+    /**
+     * @return in the order of the text; one that it has twice is there twice
+     */
+    public List<Word> words()
+    {
+        return words;
+    }
+
+    public boolean isAll()
+    {
+        return isAll;
+    }
+
+    /**
+     * @return the most lists of rows that a ranked search can need: the words that can stand for those of the query, each at
+     * the paths where it is looked for
+     */
+    public long maxLists()
+    {
+        long lists = 0;
+        for (Word word : words)
+            lists += (long) (word.kind == Kind.EXACT ? word.terms.size() : maxExpansions(word)) * Long.bitCount(word.places);
+        return lists;
+    }
+
+    /**
+     * @param word one of the query
+     * @return how many words can stand for it in a ranked search
+     */
+    public int maxExpansions(Word word)
+    {
+        if (maxExpansions == 0)
+            return Math.max(1, (int) (defaultExpansions(word) * shareOfDefaults));
+        return word.kind == Kind.PREFIX ? maxExpansions : Math.min(maxExpansions, MAX_EXPANSIONS_OF_FUZZY);
+    }
+
+    /**
+     * The rows with the best scores are found soon if a word that somebody is typing stands alone, so all words that begin with it can count in a ranked search, unless the
+     * query gives a number.
+     *
+     * @param maxSteps for all words in the segments of a node, if a search can have to look at each of them
+     */
+    public boolean countsAllWords(TextStatistics statistics, long maxSteps)
+    {
+        for (int i = 0; i < words.size(); i++)
+        {
+            if (statistics.isStopped(i))
+                return false;
+        }
+        return isStartOfWord() && (statistics.stepsOfAllWords() <= maxSteps || hasManyRowsOfShortWords(statistics));
+    }
+
+    /**
+     * @return whether the words that are hardly longer than what was typed have so many rows that these fill a page before all others are looked at, as in any text. None of the
+     * numbers of orders is so short.
+     */
+    private boolean hasManyRowsOfShortWords(TextStatistics statistics)
+    {
+        long rows = 0;
+        for (int i = 0; i < words.size(); i++)
+        {
+            int most = RankedText.characters(ByteBuffer.wrap(words.get(i).terms().get(0))) + TextSearch.LETTERS_AFTER_START[0];
+            for (Map.Entry<byte[], long[]> term : statistics.terms(i).entrySet())
+            {
+                for (long count : term.getValue())
+                    rows += RankedText.characters(ByteBuffer.wrap(term.getKey())) <= most ? count : 0;
+            }
+        }
+        return rows >= MANY_ROWS_OF_SHORT_WORDS;
+    }
+
+    /**
+     * @return whether the counts of the words are stored for what somebody has typed, see {@link StartCounts}
+     */
+    public boolean hasStoredCounts()
+    {
+        if (!isStartOfWord())
+            return false;
+        for (int i = 0; i < words.size(); i++)
+        {
+            if (!StartCounts.canHave(words.get(i).terms().get(0)))
+                return false;
+        }
+        return true;
+    }
+
+    private boolean isStartOfWord()
+    {
+        if (maxExpansions != 0 || words.isEmpty())
+            return false;
+        for (int i = 0; i < words.size(); i++)
+        {
+            if (words.get(i).kind != Kind.PREFIX || i > 0 && !words.get(i).isAlternative())
+                return false;
+        }
+        return true;
+    }
+
+    public boolean matches(@Nullable TextDocument document)
+    {
+        if (document == null || words.isEmpty())
+            return false;
+        for (int i = 0; i < words.size(); )
+        {
+            boolean isFound = false;
+            do
+                isFound |= hasWord(document, words.get(i++));
+            while (i < words.size() && words.get(i).isAlternative());
+            if (isFound != isAll)
+                return !isAll;
+        }
+        return isAll;
+    }
+
+    public boolean hasPatterns()
+    {
+        for (Word word : words)
+        {
+            if (word.pattern() != null)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @param held by the query in the segment, to which the words are added
+     * @return the words of a segment that stand for one of the query at the paths where it is looked for. A term that has no pattern is there
+     * whether the segment has it or not
+     */
+    List<byte[]> termsIn(TextIndex index, Word word, HeldTerms held) throws IOException
+    {
+        if (word.pattern() == null)
+        {
+            held.addTerms(word.terms.size() * Long.bitCount(word.places));
+            return word.terms;
+        }
+
+        List<Words> sources = new ArrayList<>(paths.length);
+        for (int i = 0; i < paths.length; i++)
+        {
+            if (word.isAt(i))
+                sources.add(index.wordList(paths[i]));
+        }
+        List<byte[]> terms = new ArrayList<>();
+        for (Expansion expansion : word.expansions(sources, Integer.MAX_VALUE, new LimitedWords.Steps(held)))
+            terms.add(expansion.word);
+        return terms;
+    }
+
+    /**
+     * @return the number of rows of a segment that have a word that stands for one of the query, more than once for a row
+     * that has several
+     */
+    long documentsIn(TextIndex index, TextIndex.WordCounts counts, Word word, SearchLimit work) throws IOException
+    {
+        long documents = 0;
+        for (int i = 0; i < paths.length; i++)
+        {
+            int path = paths[i];
+            if (!word.isAt(i))
+                continue;
+            if (word.pattern() == null)
+            {
+                for (byte[] term : word.terms)
+                {
+                    work.spend(SearchSteps.LOOKUP);
+                    documents += counts.documents(path, term);
+                }
+                continue;
+            }
+            LimitedWords.Steps steps = new LimitedWords.Steps(work, false);
+            documents += Expansions.documents(word.pattern(), new LimitedWords(index.wordList(path), steps));
+            steps.spend();
+        }
+        return documents;
+    }
+
+    static byte[] readTerm(DataInputPlus in) throws IOException
+    {
+        return CheckedInput.readBytes(in, TextPaths.MAX_WORD_BYTES);
+    }
+
+    static void check(boolean isValid) throws IOException
+    {
+        if (!isValid)
+            throw new IOException("Not a text search");
+    }
+
+    private boolean hasWord(TextDocument document, Word word)
+    {
+        for (int i = 0; i < paths.length; i++)
+        {
+            TextDocument.Text text = word.isAt(i) ? document.text(paths[i]) : null;
+            if (text != null && word.isIn(text))
+                return true;
+        }
+        return false;
+    }
+
+    private static final class Serializer implements IVersionedSerializer<TextQuery>
+    {
+        @Override
+        public void serialize(TextQuery query, DataOutputPlus out, int version) throws IOException
+        {
+            out.writeBoolean(query.isAll);
+            out.writeUnsignedVInt32(query.maxExpansions);
+            out.writeUnsignedVInt32(query.paths.length);
+            for (int i = 0; i < query.paths.length; i++)
+            {
+                out.writeUnsignedVInt32(query.paths[i]);
+                out.writeFloat(query.weights[i]);
+            }
+            out.writeUnsignedVInt32(query.words.size());
+            for (Word word : query.words)
+                word.serialize(out);
+        }
+
+        @Override
+        public TextQuery deserialize(DataInputPlus in, int version) throws IOException
+        {
+            boolean isAll = in.readBoolean();
+            int maxExpansions = CheckedInput.readNumber(in, MAX_EXPANSIONS);
+            int[] paths = new int[CheckedInput.readCount(in, MAX_FIELDS)];
+            float[] weights = new float[paths.length];
+            for (int i = 0; i < paths.length; i++)
+            {
+                paths[i] = CheckedInput.readNumber(in, Short.MAX_VALUE);
+                weights[i] = in.readFloat();
+            }
+            int wordCount = CheckedInput.readCount(in, MAX_FORMS);
+            List<Word> words = new ArrayList<>(wordCount);
+            for (int i = 0; i < wordCount; i++)
+                words.add(Word.deserialize(in));
+            return new TextQuery(paths, weights, words, isAll, maxExpansions);
+        }
+
+        @Override
+        public long serializedSize(TextQuery query, int version)
+        {
+            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
+                        + TypeSizes.sizeofUnsignedVInt(query.paths.length) + TypeSizes.sizeofUnsignedVInt(query.words.size());
+            for (int i = 0; i < query.paths.length; i++)
+                size += TypeSizes.sizeofUnsignedVInt(query.paths[i]) + TypeSizes.sizeof(query.weights[i]);
+            for (Word word : query.words)
+                size += word.serializedSize();
+            return size;
+        }
+    }
+}

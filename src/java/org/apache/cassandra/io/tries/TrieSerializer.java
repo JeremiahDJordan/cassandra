@@ -19,8 +19,39 @@ package org.apache.cassandra.io.tries;
 
 import java.io.IOException;
 
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.SizedInts;
+
 public interface TrieSerializer<VALUE, DEST>
 {
+    TrieSerializer<Long, DataOutputPlus> LONG_SERIALIZER = new TrieSerializer<Long, DataOutputPlus>()
+    {
+        @Override
+        public int sizeofNode(SerializationNode<Long> node, long nodePosition)
+        {
+            Long payload = node.payload();
+            return TrieNode.typeFor(node, nodePosition).sizeofNode(node)
+                   + (payload == null ? 0 : SizedInts.nonZeroSize(payload));
+        }
+
+        @Override
+        public void write(DataOutputPlus dest, SerializationNode<Long> node, long nodePosition) throws IOException
+        {
+            TrieNode type = TrieNode.typeFor(node, nodePosition);
+            Long payload = node.payload();
+            if (payload != null)
+            {
+                int payloadBits = SizedInts.nonZeroSize(payload);
+                type.serialize(dest, node, payloadBits, nodePosition);
+                SizedInts.write(dest, payload, payloadBits);
+            }
+            else
+            {
+                type.serialize(dest, node, 0, nodePosition);
+            }
+        }
+    };
+
     int sizeofNode(SerializationNode<VALUE> node, long nodePosition);
 
     // Only called after all children's serializedPositions have been set.

@@ -26,6 +26,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 
 import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.index.sai.disk.json.words.V10UpperTrie.DfaLiveTable;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
@@ -63,6 +64,9 @@ public final class StringPattern
     private final Automaton automaton;
     /** The same with the same states. */
     private final ByteRunAutomaton run;
+    /** Of {@link #run}, made when it is first asked for. */
+    @Nullable
+    private volatile DfaLiveTable liveTable;
     private final byte[] prefix;
     /** A single literal with optional wildcards at the ends, or null for an automaton. */
     @Nullable
@@ -450,6 +454,21 @@ public final class StringPattern
     public boolean isOneString()
     {
         return isOneString;
+    }
+
+    /**
+     * @return the automaton for a walk through a dictionary on disk, or {@code null} if this has none or one with too many states
+     */
+    @Nullable
+    public DfaLiveTable liveTable()
+    {
+        DfaLiveTable table = liveTable;
+        if (table == null && run != null)
+        {
+            table = DfaLiveTable.forAutomaton(run);
+            liveTable = table;
+        }
+        return table;
     }
 
     /**

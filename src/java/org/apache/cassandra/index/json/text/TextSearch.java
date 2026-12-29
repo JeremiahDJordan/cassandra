@@ -1,0 +1,1271 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.json.text;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.IntToDoubleFunction;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.SparseFixedBitSet;
+
+/**
+ * Searches one segment: the score is a sum over the words, of each the best term.
+ * <p>
+ * A filter with few rows leads the search: the score of each of them is computed as far as it can be good enough.
+ * Otherwise {@link WindowScorer} skips blocks that have no row with a score that is good enough. In both cases
+ * the filter is asked last whether a row matches.
+ */
+final class TextSearch implements RankedSegment
+{
+    /** Of these rows so many are looked at together. The first ones are fewer, so that a score that is good enough is soon known. */
+    static final int CHUNK = 1 << 16;
+    private static final int FIRST_CHUNK = 1 << 10;
+    /** For a term in more rows the lengths of rows beside each other are read together. */
+    private static final int ROWS_FOR_ONE_OF_FREQUENT_TERM = 32;
+    /** A longer list has blocks with their best scores. */
+    private static final int ENTRIES_OF_SHORT_LIST = Bp128.BLOCK_SIZE;
+    private static final int MAX_ENTRIES_OF_SHORT_LISTS = 1 << 16;
+    /** Of a word whose rows are looked up for those of a filter. */
+    private static final int MAX_SHORT_LISTS_OF_FILTER = 8;
+    /** A filter that keeps fewer leads the search, with a look-up of all words for each of its rows. */
+    private static final int ROWS_FOR_ONE_OF_LIST = 64;
+    /** A filter that keeps more is only asked for the rows with a good score. */
+    private static final int ROWS_FOR_ONE_OF_FILTER = 3;
+    /**
+     * The lists of rows that are read side by side, each with {@link SearchLimit#BYTES_OF_AN_OPEN_LIST}. With more terms they are read one after the
+     * other, for the rows of the filter or for all.
+     */
+    static final int MAX_OPEN_TERMS = 8192;
+    /** For a word of a filter. The lists of more terms are read for a window of rows at a time. */
+    private static final int MAX_OPEN_TERMS_OF_WORD = 6;
+
+    /** That begin with some letters, before the rows of a narrow filter are marked for the others. */
+    private static final int WORDS_BEFORE_MARKS = 32;
+    /** That a search holds at a time of those that begin with some letters. */
+    private static final int MAX_WAITING_WORDS = MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
+
+    /** More than any word has. */
+    static final int MAX_LETTERS = TextPaths.MAX_WORD_BYTES;
+    /** By so many letters at most the words are longer that are searched together. */
+    static final int[] LETTERS_AFTER_START = { 2, 6, MAX_LETTERS };
+
+    /** More than what the part of a term is rounded up by, and an error of a sum of doubles. */
+    static final double ROUNDING = 0x1p-30;
+
+    private final TextSegment segment;
+    private final RankedText ranked;
+    /** That the filter can keep, ascending, or {@code null} for all. */
+    @Nullable
+    private final int[] rows;
+    private final SearchArrays arrays;
+    /** The candidates of a narrow filter, also for the walk over the rows before a page. */
+    @Nullable
+    private FixedBitSet candidates;
+
+    TextSearch(TextSegment segment, RankedText ranked, @Nullable int[] rows, SearchArrays arrays)
+    {
+        this.segment = segment;
+        this.ranked = ranked;
+        this.rows = rows;
+        this.arrays = arrays;
+    }
+
+    @Override
+    public ScoredRows best(int limit, @Nullable RowFilter filter, @Nullable After after, WorstScore worst, SearchLimit work)
+    throws IOException
+    {
+        int first = filter == null ? 0 : filter.firstRow();
+        int end = filter == null ? segment.rows() : Math.min(filter.endRow(), segment.rows());
+        BestRows best = new BestRows(limit, after, worst);
+        if (first < end)
+        {
+            try (TextInput.Chunks chunks = TextInput.chunksOfSearch())
+            {
+                segment.checked(() -> {
+                    search(first, end, filter, best, work);
+                    return end;
+                });
+            }
+            finally
+            {
+                candidates = null;
+                work.release(this);
+            }
+        }
+        return best.rows();
+    }
+
+    /**
+     * A term that the segment has.
+     */
+    private static final class FoundTerm
+    {
+        private final int path;
+        private final float weight;
+        private final V10SectionB.Entry entry;
+
+        private FoundTerm(int path, float weight, V10SectionB.Entry entry)
+        {
+            this.path = path;
+            this.weight = weight;
+            this.entry = entry;
+        }
+    }
+
+    private void search(int first, int end, @Nullable RowFilter filter, BestRows best, SearchLimit work) throws IOException
+    {
+        TextReader reader = segment.reader(end, work, SearchSteps.RANKED_ENTRY);
+        if (!ranked.isOfAllStartedWords())
+        {
+            search(lookedUpTerms(Math.nextDown(best.needed()), reader, work), first, end, filter, best, reader, new HashMap<>(), work);
+            return;
+        }
+        Map<Long, float[]> computed = new HashMap<>();
+        if (best.after != null)
+        {
+            // a row can have a better word that puts it before the page, and a worse one that is found first
+            RowsBefore before = new RowsBefore(best.after, first, end);
+            boolean isNarrow = filter != null && filter.costOfRows() <= (end - first) / ROWS_FOR_ONE_OF_LIST;
+            boolean isSearched = searchStartedWords(first, end, isNarrow ? filter : null, before, reader, computed, work);
+            if (isNarrow && isSearched)
+                filter.startAgain();
+            best.before = before;
+        }
+        searchStartedWords(first, end, filter, best, reader, computed, work);
+    }
+
+    /**
+     * @return whether the segment has a word that can make a row good enough
+     */
+    private boolean searchStartedWords(int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work) throws IOException
+    {
+        // Most of the best rows have one of the shortest words, and then few of the longer ones can still be good enough. After other segments that is known before.
+        boolean isInParts = best.needed() == 0;
+        // the shortest words often fill the page, so that a filter that collects its rows again does that once at most for the others
+        boolean isCheapToStartAgain = filter == null || filter.isCheapToStartAgain();
+        boolean isSearched = false;
+        StartedTerms started = new StartedTerms(reader, first, end, filter, work);
+        for (int longer : LETTERS_AFTER_START)
+        {
+            if (longer < MAX_LETTERS && (!isInParts || longer > LETTERS_AFTER_START[0] && !isCheapToStartAgain))
+                continue;
+            for (List<FoundTerm> found = started.next(longer, best); !found.isEmpty(); found = started.next(longer, best))
+            {
+                if (isSearched)
+                {
+                    best.startAgain();
+                    if (filter != null)
+                        filter.startAgain();
+                }
+                isSearched = true;
+                // what is read of these lists isn't needed for the next words
+                TextInput.ListChunks chunks = new TextInput.ListChunks();
+                chunks.startRead();
+                try
+                {
+                    search(List.of(found), first, end, filter, best, reader, computed, work);
+                }
+                finally
+                {
+                    chunks.endRead();
+                    chunks.close();
+                }
+            }
+            if (!started.hasLonger())
+                break;
+        }
+        return isSearched;
+    }
+
+    private void search(List<List<FoundTerm>> all, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
+    throws IOException
+    {
+        List<List<FoundTerm>> words = new ArrayList<>();
+        int terms = 0;
+        long entries = 0;
+        long matching = ranked.isAll() ? segment.rows() : 0;
+        for (List<FoundTerm> found : all)
+        {
+            long ofWord = 0;
+            for (FoundTerm term : found)
+                ofWord += term.entry.docFreq;
+            entries += ofWord;
+            terms += found.size();
+            if (!found.isEmpty())
+                words.add(found);
+            else if (ranked.isAll())
+                return;
+            matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
+        }
+        if (words.isEmpty())
+            return;
+        // the terms after one that isn't good enough aren't either
+        if (words.size() == 1)
+            words.get(0).sort((left, right) -> Float.compare(right.weight, left.weight));
+
+        long matchingInRange = matching * (end - first) / segment.rows();
+        long cost = filter == null ? Long.MAX_VALUE : filter.costOfRows();
+        // through the chunk cache the caller asks, in all segments at once
+        if (!segment.ahead().isCached())
+            askFor(words, first, end, Math.min(cost, matchingInRange));
+        // each row of the list is looked up in all terms
+        boolean isListCheap = cost <= Math.min((end - first) / ROWS_FOR_ONE_OF_LIST, (end - first) / terms);
+        // or else all entries of the terms of a word cost less
+        if (words.size() == 1 && terms > 1)
+            isListCheap &= cost * terms <= entries;
+        int openLists = 0;
+        for (List<FoundTerm> word : words)
+            openLists += openLists(word);
+        boolean areTooMany = openLists > work.maxOpenLists();
+        arrays.start();
+        if (isListCheap || areTooMany && cost <= end - first)
+            searchRows(filter.rows(), end, filter, words, reader, best);
+        else if (areTooMany)
+            searchRows(allRows(first, end), end, filter, words, reader, best);
+        else
+            searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) / ROWS_FOR_ONE_OF_FILTER), words, reader, computed, best);
+        arrays.finish();
+        reader.spend();
+    }
+
+    /**
+     * @return how many lists of a word stay open. The short ones of many are read at once
+     */
+    private static int openLists(List<FoundTerm> word)
+    {
+        int open = 0;
+        int entries = 0;
+        for (FoundTerm found : word)
+        {
+            boolean isRead = word.size() > MAX_SHORT_LISTS_OF_FILTER && found.entry.docFreq <= ENTRIES_OF_SHORT_LIST && entries <= MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
+            entries += isRead ? found.entry.docFreq : 0;
+            open += isRead ? 0 : 1;
+        }
+        return open;
+    }
+
+    /**
+     * @return by word of the query, the terms that the segment has and that can make a row good enough
+     */
+    private List<List<FoundTerm>> lookedUpTerms(double needed, TextReader reader, SearchLimit work) throws IOException
+    {
+        List<List<RankedText.Term>> all = ranked.termsIn(segment, rows, work, null);
+        List<List<FoundTerm>> foundOfAll = new ArrayList<>(all.size());
+        double limit = 0;
+        for (List<RankedText.Term> word : all)
+            limit += limitOf(word);
+        for (List<RankedText.Term> word : all)
+        {
+            List<FoundTerm> found = new ArrayList<>();
+            double ofOthers = limit - limitOf(word);
+            for (RankedText.Term term : word)
+            {
+                // the best rows of other segments are better than any that has this term as the best one of the word
+                if (ofOthers + term.weight() + ROUNDING < needed)
+                    continue;
+                reader.step(word.size() == 1 ? SearchSteps.LOOKUP : SearchSteps.JUMP);
+                V10SectionB.Entry entry = reader.find(term.path(), term.bytes());
+                if (entry != null)
+                    found.add(new FoundTerm(term.path(), term.weight(), entry));
+            }
+            foundOfAll.add(found);
+            if (found.isEmpty() && ranked.isAll())
+                break;
+        }
+        return foundOfAll;
+    }
+
+    /**
+     * What somebody types, at one path.
+     */
+    private static final class TypedStart
+    {
+        private final int path;
+        private final byte[] bytes;
+        private final int characters;
+        /** By characters of the word, 0 for the start itself. */
+        private final IntToDoubleFunction weights;
+
+        private TypedStart(int path, byte[] bytes, IntToDoubleFunction weights)
+        {
+            this.path = path;
+            this.bytes = bytes;
+            this.characters = RankedText.characters(ByteBuffer.wrap(bytes));
+            this.weights = weights;
+        }
+
+        /**
+         * @param longer by so many characters than the start
+         */
+        private float weight(int longer)
+        {
+            return (float) weights.applyAsDouble(longer == 0 ? 0 : characters + longer);
+        }
+    }
+
+    /**
+     * The same for a single word that somebody is typing. The words that begin with it lie side by side, with the places of their rows. A longer one weighs less.
+     */
+    private final class StartedTerms
+    {
+        private final TextReader reader;
+        private final int end;
+        @Nullable
+        private final RowFilter filter;
+        private final long costOfRows;
+        private final SearchLimit work;
+        /** After so many more words the rows of the filter are marked. */
+        private int wordsBeforeMarks = Integer.MAX_VALUE;
+        private final List<TypedStart> starts = new ArrayList<>();
+        /** Those that were found and not given. The last one weighs the most. */
+        private final List<FoundTerm> waiting = new ArrayList<>();
+        /** The words with more characters after the start than the first number, and at most the second one, are looked for. */
+        private int given = -1;
+        private int longest = -1;
+        /** The start that the walk is at, and the last word that it has found there. */
+        private int current;
+        @Nullable
+        private ByteBuffer last;
+        private boolean hasOthers = true;
+        /** Whether the filter keeps so few rows that these are looked up in all lists. */
+        private boolean areRowsLookedUp;
+
+        private StartedTerms(TextReader reader, int first, int end, @Nullable RowFilter filter, SearchLimit work) throws IOException
+        {
+            this.work = work;
+            this.end = end;
+            this.filter = filter;
+            this.costOfRows = filter == null ? Long.MAX_VALUE : filter.costOfRows();
+            this.reader = reader;
+            // a short list has less than one of these rows on average
+            if (filter != null && costOfRows <= (end - first) / ENTRIES_OF_SHORT_LIST && filter.isCheapToStartAgain())
+                wordsBeforeMarks = WORDS_BEFORE_MARKS;
+            ranked.visitStarts((path, start, weights) -> starts.add(new TypedStart(path, start, weights)));
+        }
+
+        private boolean keep(@Nullable V10SectionB.Entry entry, LimitedWords.Steps steps, int cost) throws IOException
+        {
+            if (candidates == null && wordsBeforeMarks-- == 0)
+                markCandidates();
+            if (entry == null || candidates != null && !reader.mayMatch(entry, candidates))
+            {
+                steps.add(cost);
+                return false;
+            }
+            steps.addMatch(cost);
+            return true;
+        }
+
+        /**
+         * The filter still tests the rows that can get into the page.
+         */
+        private void markCandidates() throws IOException
+        {
+            // not with what is held for the segment, which the filter releases when it starts again
+            if (!work.tryHold(TextSearch.this, TextSearch.this, (long) FixedBitSet.bits2words(end) * Long.BYTES))
+                return;
+            FixedBitSet marked = new FixedBitSet(end);
+            filter.startAgain();
+            RowIterator rows = filter.rows();
+            for (int row = rows.next(); row < end; row = rows.next())
+                marked.set(row);
+            filter.startAgain();
+            candidates = marked;
+        }
+
+        private boolean hasLonger()
+        {
+            return hasOthers;
+        }
+
+        /**
+         * @param longer by so many characters than the start the words are at most
+         * @return those that can make a row good enough and weren't given before, or none if there are no more
+         */
+        private List<FoundTerm> next(int longer, BestRows best) throws IOException
+        {
+            double needed = Math.nextDown(best.needed());
+            if (longer > longest)
+            {
+                given = longest;
+                longest = longer;
+                current = 0;
+                hasOthers = false;
+            }
+            if (waiting.isEmpty())
+                walk(needed);
+            // the lists of all these words together would be too many
+            int maxLists = areRowsLookedUp ? Integer.MAX_VALUE : work.maxOpenLists();
+            int maxEntries = areRowsLookedUp ? Integer.MAX_VALUE : MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
+            int lists = 0;
+            int entriesOfShortLists = 0;
+            List<FoundTerm> found = new ArrayList<>();
+            while (!waiting.isEmpty() && lists < maxLists && entriesOfShortLists < maxEntries)
+            {
+                FoundTerm heaviest = waiting.remove(waiting.size() - 1);
+                if (heaviest.weight + ROUNDING < needed)
+                {
+                    waiting.clear();
+                    // there can be others after these
+                    return found.isEmpty() && current < starts.size() ? next(longer, best) : found;
+                }
+                found.add(heaviest);
+                if (heaviest.entry.docFreq > ENTRIES_OF_SHORT_LIST)
+                    lists++;
+                else
+                    entriesOfShortLists += heaviest.entry.docFreq;
+            }
+            return found;
+        }
+
+        /**
+         * Goes on until there are no more words or enough of them.
+         */
+        private void walk(double needed) throws IOException
+        {
+            LimitedWords.Steps steps = LimitedWords.Steps.ofStartedWords(work);
+            long entries = 0;
+            for (; current < starts.size() && waiting.size() < MAX_WAITING_WORDS; current++)
+            {
+                TypedStart start = starts.get(current);
+                ByteBuffer after = last;
+                last = null;
+                int most = longest;
+                while (most >= 0 && start.weight(most) + ROUNDING < needed)
+                    most--;
+                if (most <= given)
+                    continue;
+                // the word itself weighs the most, so it is often the only one after a few segments
+                if (most == 0)
+                {
+                    // it was the first one
+                    if (after != null)
+                        continue;
+                    V10SectionB.Entry itself = reader.find(start.path, start.bytes);
+                    if (keep(itself, steps, SearchSteps.LOOKUP))
+                        waiting.add(new FoundTerm(start.path, start.weight(0), itself));
+                    continue;
+                }
+                WordsOfStart words = new WordsOfStart(segment.wordList(start.path), start.bytes, most, steps);
+                for (int longer = words.next(after); longer >= 0; longer = words.next(null))
+                {
+                    if (longer <= given)
+                        continue;
+                    V10SectionB.Entry entry = words.entry();
+                    if (!keep(entry, steps, SearchSteps.MATCH))
+                        continue;
+                    waiting.add(new FoundTerm(start.path, start.weight(longer), entry));
+                    entries += entry.docFreq;
+                    if (waiting.size() < MAX_WAITING_WORDS)
+                        continue;
+                    last = words.word();
+                    break;
+                }
+                // those that are too long now are so later as well
+                hasOthers |= most == longest && words.hasLonger();
+                if (last != null)
+                    break;
+            }
+            steps.spend();
+            steps.checkIsNotStopped();
+            waiting.sort((left, right) -> Float.compare(left.weight, right.weight));
+            areRowsLookedUp = costOfRows <= entries / Math.max(1, waiting.size());
+        }
+    }
+
+    private void askFor(List<List<FoundTerm>> words, int first, int end, long matching) throws IOException
+    {
+        TextAhead.Search ahead = segment.ahead().new Search();
+        long[] entries = new long[segment.pathCount()];
+        for (List<FoundTerm> word : words)
+        {
+            for (FoundTerm found : word)
+            {
+                ahead.addList(found.entry);
+                entries[found.path] += found.entry.docFreq;
+            }
+        }
+        ahead.askForLists();
+        for (int path = 0; path < entries.length; path++)
+        {
+            if (entries[path] > 0)
+                ahead.askForLengths(path, first, end, segment.rows(), Math.min(entries[path], matching));
+        }
+    }
+
+    /**
+     * @return more than what the word can add to a score
+     */
+    private static double limitOf(List<RankedText.Term> word)
+    {
+        double limit = 0;
+        for (RankedText.Term term : word)
+            limit = Math.max(limit, term.weight() + ROUNDING);
+        return limit;
+    }
+
+    private void searchWindows(int first, int end, @Nullable RowFilter filter, boolean asksFirst, List<List<FoundTerm>> words, TextReader reader, Map<Long, float[]> computed, BestRows best)
+    throws IOException
+    {
+        List<WindowScorer.OpenWord> open = new ArrayList<>(words.size());
+        TextLengths.PathLengths[] lengths = new TextLengths.PathLengths[segment.pathCount()];
+        for (List<FoundTerm> word : words)
+        {
+            List<WindowScorer.OpenTerm> terms = new ArrayList<>(word.size());
+            // a row of the filter has to be found in all lists, whatever they add, but not in one after the other if there are many
+            WindowScorer.ShortLists shortLists = word.size() > (asksFirst ? MAX_SHORT_LISTS_OF_FILTER : 1) ? new WindowScorer.ShortLists() : null;
+            TextLengths.Reader[] lengthsOfShort = new TextLengths.Reader[shortLists == null ? 0 : segment.pathCount()];
+            for (FoundTerm found : word)
+            {
+                int path = found.path;
+                if (shortLists != null && found.entry.docFreq <= ENTRIES_OF_SHORT_LIST && shortLists.size() <= MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST)
+                {
+                    if (lengthsOfShort[path] == null || !lengthsOfShort[path].isForAnyOrder())
+                    {
+                        release(lengthsOfShort[path]);
+                        lengthsOfShort[path] = reader.lengths(path);
+                    }
+                    addEntries(found, first, end, shortLists, lengthsOfShort[path], reader);
+                    continue;
+                }
+                boolean isFrequent = found.entry.docFreq >= segment.rows() / ROWS_FOR_ONE_OF_FREQUENT_TERM;
+                if (isFrequent && lengths[path] == null)
+                    lengths[path] = reader.pathLengths(path);
+                TextLengths.PathLengths ofPath = isFrequent ? lengths[path] : null;
+                terms.add(new WindowScorer.OpenTerm(ranked, path, found.weight,
+                                                    reader.entries(found.entry),
+                                                    ofPath != null ? null : reader.lengths(path),
+                                                    ofPath, found.entry.docFreq,
+                                                    computed, reader));
+            }
+            for (TextLengths.Reader ofPath : lengthsOfShort)
+                release(ofPath);
+            if (shortLists != null && shortLists.size() > 0)
+                shortLists.order(segment.rows());
+            else
+                shortLists = null;
+            open.add(new WindowScorer.OpenWord(terms, shortLists));
+        }
+        new WindowScorer(open, ranked.isAll(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
+    }
+
+    private static void release(@Nullable TextLengths.Reader lengths)
+    {
+        if (lengths != null)
+            lengths.release();
+    }
+
+    private void addEntries(FoundTerm found, int first, int end, WindowScorer.ShortLists lists, TextLengths.Reader lengths, TextReader reader) throws IOException
+    {
+        // most words of a long list of words are in one row
+        if (found.entry.kind == V10SectionB.Entry.KIND_SINGLETON)
+        {
+            int row = found.entry.singletonRow;
+            reader.step(SearchSteps.RANKED_ENTRY);
+            if (row >= first && row < end)
+                lists.add(row, ranked.part(found.path, found.weight, 1, lengths.length(row)));
+            return;
+        }
+        TextReader.Rows entries = reader.countedRows(found.entry, true);
+        try
+        {
+            for (int row = first == 0 ? entries.next() : entries.advance(first); row < end; row = entries.next())
+                lists.add(row, ranked.part(found.path, found.weight, entries.frequency(), lengths.length(row)));
+        }
+        finally
+        {
+            entries.release();
+        }
+    }
+
+    /**
+     * Computes the scores of some rows, for one term after the other. The words that can add the most come first, and a row
+     * is dropped when all others can't make its score good enough. So most rows need no look at the frequent words.
+     */
+    private void searchRows(RowIterator all, int end, @Nullable RowFilter filter, List<List<FoundTerm>> words,
+                            TextReader reader, BestRows best) throws IOException
+    {
+        words.sort((left, right) -> Float.compare(largestWeight(right), largestWeight(left)));
+        // what a word and the ones after it can add at most
+        double[] limits = new double[words.size() + 1];
+        for (int i = words.size() - 1; i >= 0; i--)
+            limits[i] = limits[i + 1] + largestWeight(words.get(i)) + 0x1p-31;
+
+        int chunk = FIRST_CHUNK;
+        int next = all.next();
+        while (next < end)
+        {
+            arrays.makeRoomForRows(chunk);
+            int[] rows = arrays.rows;
+            double[] scores = arrays.sums;
+            float[] parts = arrays.parts;
+            int size = 0;
+            for (; next < end && size < chunk; next = all.next())
+            {
+                rows[size++] = next;
+                reader.step(SearchSteps.ENTRY);
+            }
+            boolean isFull = size == chunk;
+            // a row has no score until it has a word
+            Arrays.fill(scores, 0, size, 0);
+            double needed = Math.nextDown(best.needed());
+            for (int word = 0; word < words.size() && size > 0; word++)
+            {
+                for (FoundTerm term : words.get(word))
+                {
+                    // the terms of a word that is alone are in the order of their weights
+                    if (words.size() == 1 && term.weight + ROUNDING <= needed)
+                        break;
+                    addParts(term, rows, size, parts, reader);
+                }
+                int kept = 0;
+                for (int i = 0; i < size; i++)
+                {
+                    double score = scores[i] + parts[i];
+                    boolean hasWord = parts[i] != 0;
+                    parts[i] = 0;
+                    if (!hasWord && ranked.isAll() || score + limits[word + 1] <= needed)
+                        continue;
+                    rows[kept] = rows[i];
+                    scores[kept++] = score;
+                }
+                size = kept;
+            }
+            for (int i = 0; i < size; i++)
+            {
+                if (scores[i] > 0 && best.canHave(rows[i], (float) scores[i]) && (filter == null || filter.matches(rows[i])))
+                    best.add(rows[i], (float) scores[i]);
+            }
+            if (isFull && chunk < CHUNK)
+                chunk *= 2;
+        }
+    }
+
+    private static float largestWeight(List<FoundTerm> word)
+    {
+        float largest = 0;
+        for (FoundTerm found : word)
+            largest = Math.max(largest, found.weight);
+        return largest;
+    }
+
+    /**
+     * @param parts of the rows, 0 for one that has no term of the word so far
+     */
+    private void addParts(FoundTerm found, int[] rows, int size, float[] parts, TextReader reader) throws IOException
+    {
+        int path = found.path;
+        TextReader.Rows matches = reader.countedRows(found.entry, true);
+        TextLengths.Reader lengths = reader.lengths(path);
+        try
+        {
+            for (int i = 0; i < size; )
+            {
+                int match = matches.row() < rows[i] ? matches.advance(rows[i]) : matches.row();
+                if (match == rows[i])
+                {
+                    parts[i] = Math.max(parts[i], ranked.part(path, found.weight, matches.frequency(), lengths.length(match)));
+                    i++;
+                }
+                else
+                {
+                    i = firstFrom(match, rows, i + 1, size);
+                }
+            }
+        }
+        finally
+        {
+            matches.release();
+            lengths.release();
+        }
+    }
+
+    /**
+     * Looks near the start first, as the rows of both lists are often close.
+     *
+     * @return the first place from the given one on whose row is not before this one, or the size
+     */
+    static int firstFrom(int row, int[] rows, int from, int size)
+    {
+        int low = from;
+        int step = 1;
+        int high = from;
+        while (high < size && rows[high] < row)
+        {
+            low = high + 1;
+            high += step;
+            step <<= 1;
+        }
+        high = Math.min(high, size);
+        while (low < high)
+        {
+            int middle = (low + high) >>> 1;
+            if (rows[middle] < row)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        return low;
+    }
+
+    private static RowIterator allRows(int first, int end)
+    {
+        return new RowIterator()
+        {
+            private int row = first - 1;
+
+            @Override
+            public int next()
+            {
+                return advance(row + 1);
+            }
+
+            @Override
+            public int advance(int target)
+            {
+                row = target;
+                return row < end ? row : END;
+            }
+        };
+    }
+
+    /**
+     * @return the rows of a filter, which can be closed before the end of a search
+     */
+    static RowIterator rows(TextSegment segment, TextQuery query, SearchLimit work) throws IOException
+    {
+        // of a mapped file it has only a place
+        if (segment.bytesOfReader() == 0)
+            return openRows(segment, query, work);
+        TextInput.ListChunks chunks = new TextInput.ListChunks();
+        RowIterator rows;
+        chunks.startRead();
+        try
+        {
+            rows = openRows(segment, query, work);
+        }
+        catch (Throwable t)
+        {
+            chunks.endRead();
+            chunks.close();
+            throw t;
+        }
+        chunks.endRead();
+        return new RowIterator()
+        {
+            @Override
+            public int next() throws IOException
+            {
+                chunks.startRead();
+                try
+                {
+                    return rows.next();
+                }
+                finally
+                {
+                    chunks.endRead();
+                }
+            }
+
+            @Override
+            public int advance(int row) throws IOException
+            {
+                chunks.startRead();
+                try
+                {
+                    return rows.advance(row);
+                }
+                finally
+                {
+                    chunks.endRead();
+                }
+            }
+
+            @Override
+            public void close()
+            {
+                chunks.close();
+            }
+        };
+    }
+
+    private static RowIterator openRows(TextSegment segment, TextQuery query, SearchLimit work) throws IOException
+    {
+        boolean isOneList = query.words().size() == 1 && query.words().get(0).pattern() == null && query.words().get(0).terms().size() == 1
+                            && query.pathCount() == 1;
+        HeldTerms held = new HeldTerms(segment, query, work);
+        TextReader reader = segment.reader(held, isOneList ? SearchSteps.ENTRY : SearchSteps.ENTRY_OF_SEVERAL);
+        TextAhead.Search ahead = segment.ahead().new Search();
+        List<CostedRows> words = new ArrayList<>();
+        for (int next = 0; next < query.words().size(); )
+        {
+            List<V10SectionB.Entry> terms = new ArrayList<>();
+            do
+                addTerms(segment, query, query.words().get(next++), reader, held, terms, ahead);
+            while (next < query.words().size() && (!query.isAll() || query.words().get(next).isAlternative()));
+            ahead.askForLists();
+            if (terms.isEmpty())
+                return NO_ROWS;
+            if (terms.size() > MAX_OPEN_TERMS_OF_WORD)
+            {
+                RowsOfTerms windowed = new RowsOfTerms(reader, terms, held);
+                words.add(new CostedRows(windowed, windowed.cost()));
+            }
+            else
+            {
+                words.add(openLists(reader, terms, held));
+            }
+        }
+        if (words.isEmpty())
+            return NO_ROWS;
+
+        RowIterator matches = words.size() == 1 ? words.get(0).iterator : new AllRows(words);
+        return new RowIterator()
+        {
+            @Override
+            public int next() throws IOException
+            {
+                return segment.checked(matches::next);
+            }
+
+            @Override
+            public int advance(int row) throws IOException
+            {
+                return segment.checked(() -> matches.advance(row));
+            }
+        };
+    }
+
+    private static void addTerms(TextSegment segment, TextQuery query, TextQuery.Word word, TextReader reader,
+                                 HeldTerms held, List<V10SectionB.Entry> terms, TextAhead.Search ahead) throws IOException
+    {
+        for (byte[] bytes : query.termsIn(segment, word, held))
+        {
+            for (int i = 0; i < query.pathCount(); i++)
+            {
+                if (!word.isAt(i))
+                    continue;
+                reader.step(SearchSteps.LOOKUP);
+                V10SectionB.Entry entry = reader.find(query.path(i), bytes);
+                if (entry == null)
+                    continue;
+                terms.add(entry);
+                ahead.addList(entry);
+            }
+        }
+    }
+
+    private static CostedRows openLists(TextReader reader, List<V10SectionB.Entry> terms, HeldTerms held) throws IOException
+    {
+        if (terms.size() == 1)
+        {
+            V10SectionB.Entry only = terms.get(0);
+            held.addList(only);
+            TextReader.Rows list = reader.countedRows(only, false);
+            return new CostedRows(list, list.cost());
+        }
+        TextReader.Rows[] lists = new TextReader.Rows[terms.size()];
+        long cost = 0;
+        for (int i = 0; i < terms.size(); i++)
+        {
+            V10SectionB.Entry entry = terms.get(i);
+            held.addList(entry);
+            lists[i] = reader.countedRows(entry, false);
+            cost += entry.docFreq;
+        }
+        return new CostedRows(new AnyRows(lists), Math.min(cost, reader.maxDoc()));
+    }
+
+    private static final class CostedRows
+    {
+        private final RowIterator iterator;
+        private final long cost;
+
+        private CostedRows(RowIterator iterator, long cost)
+        {
+            this.iterator = iterator;
+            this.cost = cost;
+        }
+    }
+
+    /**
+     * Disjunction of a small number of ascending row iterators.
+     */
+    static final class AnyRows implements RowIterator
+    {
+        private final TextReader.Rows[] lists;
+        private int row = -1;
+
+        AnyRows(TextReader.Rows[] lists)
+        {
+            this.lists = lists;
+        }
+
+        int row()
+        {
+            return row;
+        }
+
+        @Override
+        public int next() throws IOException
+        {
+            return row == END ? END : advance(row + 1);
+        }
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            int min = END;
+            for (int i = 0; i < lists.length; i++)
+            {
+                TextReader.Rows list = lists[i];
+                int r = list.row();
+                if (r < target)
+                    r = target == r + 1 ? list.next() : list.advance(target);
+                if (r < min)
+                    min = r;
+            }
+            row = min;
+            return min;
+        }
+    }
+
+    /**
+     * Leapfrog conjunction of ascending row iterators, led by the lowest-cost child.
+     */
+    private static final class AllRows implements RowIterator
+    {
+        private final RowIterator[] lists;
+        private final int[] current;
+        private int row = -1;
+
+        private AllRows(List<CostedRows> children)
+        {
+            children.sort(Comparator.comparingLong(c -> c.cost));
+            this.lists = new RowIterator[children.size()];
+            this.current = new int[children.size()];
+            Arrays.fill(this.current, -1);
+            for (int i = 0; i < children.size(); i++)
+                this.lists[i] = children.get(i).iterator;
+        }
+
+        @Override
+        public int next() throws IOException
+        {
+            return row == END ? END : advance(row + 1);
+        }
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            int candidate = current[0] < target ? (target == current[0] + 1 ? lists[0].next() : lists[0].advance(target)) : current[0];
+            current[0] = candidate;
+            while (candidate != END)
+            {
+                boolean matched = true;
+                for (int i = 1; i < lists.length; i++)
+                {
+                    int found = current[i];
+                    if (found < candidate)
+                    {
+                        found = candidate == found + 1 ? lists[i].next() : lists[i].advance(candidate);
+                        current[i] = found;
+                    }
+                    if (found != candidate)
+                    {
+                        if (found == END)
+                        {
+                            row = END;
+                            return END;
+                        }
+                        candidate = lists[0].advance(found);
+                        current[0] = candidate;
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched)
+                {
+                    row = candidate;
+                    return candidate;
+                }
+            }
+            row = END;
+            return END;
+        }
+    }
+
+    static final RowIterator NO_ROWS = new RowIterator()
+    {
+        @Override
+        public int next()
+        {
+            return END;
+        }
+
+        @Override
+        public int advance(int row)
+        {
+            return END;
+        }
+    };
+
+    /**
+     * The best rows so far. Rows come in their order, so of two with one score the first is the better one.
+     */
+    static class BestRows
+    {
+        private final int limit;
+        @Nullable
+        private final After after;
+        private final WorstScore worst;
+        /** Those that come before the page, if a row can be found again with a better score. */
+        @Nullable
+        private RowsBefore before;
+        /** How often the rows were gone through before. A row that is there can be found again with a better score. */
+        private int passes;
+        /** The last row of this pass that was looked at. */
+        private int passed;
+        /** A heap with the worst row first. */
+        private float[] scores;
+        private int[] rows;
+        private int size;
+
+        private BestRows(int limit, @Nullable After after, WorstScore worst)
+        {
+            this.limit = limit;
+            this.after = after;
+            this.worst = worst;
+            this.scores = new float[Math.min(limit, 64)];
+            this.rows = new int[scores.length];
+        }
+
+        void startAgain()
+        {
+            passes++;
+            passed = -1;
+        }
+
+        /**
+         * @return the lowest score that a row still needs
+         */
+        float needed()
+        {
+            // of two with one score the first is the better one
+            return Math.max(worst.get(), size < limit ? 0 : passes == 0 || passed > rows[0] ? Math.nextUp(scores[0]) : scores[0]);
+        }
+
+        boolean canHave(int row, float score)
+        {
+            passed = row;
+            if (before != null)
+                return score >= needed() && !before.has(row);
+            return score >= needed() && (after == null || score < after.score() || score == after.score() && after.isAfter(row));
+        }
+
+        void add(int row, float score)
+        {
+            if (!canHave(row, score) || passes > 0 && isKnown(row, score))
+                return;
+            if (size < limit)
+            {
+                if (size == scores.length)
+                {
+                    int capacity = (int) Math.min(limit, 2L * size);
+                    scores = Arrays.copyOf(scores, capacity);
+                    rows = Arrays.copyOf(rows, capacity);
+                }
+                int place = size++;
+                while (place > 0 && isWorse(score, row, (place - 1) >>> 1))
+                {
+                    scores[place] = scores[(place - 1) >>> 1];
+                    rows[place] = rows[(place - 1) >>> 1];
+                    place = (place - 1) >>> 1;
+                }
+                scores[place] = score;
+                rows[place] = row;
+            }
+            else
+            {
+                replace(0, row, score);
+            }
+            if (size == limit)
+                worst.raise(scores[0]);
+        }
+
+        /**
+         * @return whether the row needn't be added, as it is there, now with the better score
+         */
+        private boolean isKnown(int row, float score)
+        {
+            for (int i = 0; i < size; i++)
+            {
+                if (rows[i] != row)
+                    continue;
+                if (score > scores[i])
+                    replace(i, row, score);
+                if (size == limit)
+                    worst.raise(scores[0]);
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * @param place of a row that is worse than this one
+         */
+        private void replace(int place, int row, float score)
+        {
+            for (int child = 2 * place + 1; child < size; child = 2 * place + 1)
+            {
+                if (child + 1 < size && isWorse(scores[child + 1], rows[child + 1], child))
+                    child++;
+                if (isWorse(score, row, child))
+                    break;
+                scores[place] = scores[child];
+                rows[place] = rows[child];
+                place = child;
+            }
+            scores[place] = score;
+            rows[place] = row;
+        }
+
+        private boolean isWorse(float score, int row, int place)
+        {
+            return isWorse(score, row, scores[place], rows[place]);
+        }
+
+        private static boolean isWorse(float score, int row, float other, int rowOfOther)
+        {
+            return score < other || score == other && row > rowOfOther;
+        }
+
+        private ScoredRows rows()
+        {
+            float lowest = worst.get();
+            // the worst one goes to the end each time
+            int all = size;
+            while (size > 0)
+            {
+                float score = scores[0];
+                int row = rows[0];
+                size--;
+                replace(0, rows[size], scores[size]);
+                scores[size] = score;
+                rows[size] = row;
+            }
+            int count = all;
+            while (count > 0 && scores[count - 1] < lowest)
+                count--;
+            int end = count;
+            return new ScoredRows()
+            {
+                private int current = -1;
+
+                @Override
+                public boolean next()
+                {
+                    return ++current < end;
+                }
+
+                @Override
+                public int row()
+                {
+                    return rows[current];
+                }
+
+                @Override
+                public float score()
+                {
+                    return scores[current];
+                }
+
+                @Override
+                public void close()
+                {
+                }
+            };
+        }
+    }
+
+    /**
+     * Marks the rows that come before a page, as each of them has its best word then. Whether the filter lets them through doesn't matter.
+     */
+    private static final class RowsBefore extends BestRows
+    {
+        private final After page;
+        private final int first;
+        private final int size;
+        /** Often a few, so not a bit for each row. */
+        @Nullable
+        private SparseFixedBitSet marks;
+        /** Whether the rows from here on with the score of the page are on it. */
+        private boolean isAtPage;
+
+        private RowsBefore(After page, int first, int end)
+        {
+            super(0, null, new WorstScore());
+            this.isAtPage = page.isAfter(first);
+            this.page = page;
+            this.first = first;
+            this.size = end - first;
+        }
+
+        @Override
+        void startAgain()
+        {
+            isAtPage = page.isAfter(first);
+        }
+
+        @Override
+        float needed()
+        {
+            return isAtPage ? Math.nextUp(page.score()) : page.score();
+        }
+
+        @Override
+        boolean canHave(int row, float score)
+        {
+            isAtPage = isAtPage || page.isAfter(row);
+            return score > page.score() || score == page.score() && !page.isAfter(row);
+        }
+
+        @Override
+        void add(int row, float score)
+        {
+            if (!canHave(row, score))
+                return;
+            if (marks == null)
+                marks = new SparseFixedBitSet(size);
+            marks.set(row - first);
+        }
+
+        private boolean has(int row)
+        {
+            return marks != null && marks.get(row - first);
+        }
+    }
+}

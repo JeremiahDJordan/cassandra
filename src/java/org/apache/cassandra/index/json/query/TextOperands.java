@@ -1,0 +1,256 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.query;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.index.json.model.EscapedPaths;
+import org.apache.cassandra.index.json.model.JsonValue;
+import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
+import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
+import org.apache.cassandra.index.json.model.JsonValue.Kind;
+import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
+import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.ValuePath;
+import org.apache.cassandra.index.json.text.InvalidTextQueryException;
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
+
+/**
+ * Reads the operands that search for words: that of {@code $match} in a filter, and those of a sort by score.
+ */
+final class TextOperands
+{
+    static final String MATCH = "$match";
+    static final String SEARCH = "$search";
+
+    private static final String QUERY = "query";
+    private static final String PATH = "path";
+    private static final String MATCH_CRITERIA = "matchCriteria";
+    private static final String FUZZY = "fuzzy";
+    private static final String PREFIX = "prefix";
+    private static final String MAX_EDITS = "maxEdits";
+    private static final String PREFIX_LENGTH = "prefixLength";
+    private static final String MAX_EXPANSIONS = "maxExpansions";
+    private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
+    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS);
+    private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH);
+    private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score",
+                                                                       "minimumShouldMatch", "a least number of words");
+
+    private static final int DEFAULT_MAX_EDITS = 2;
+    private static final int DEFAULT_PREFIX_LENGTH = 1;
+
+    private final TextPaths paths;
+
+    TextOperands(TextPaths paths)
+    {
+        this.paths = paths;
+    }
+
+    /**
+     * @param name the list of paths before the operator
+     * @param position of the operand in the expression
+     */
+    Filter match(String name, JsonValue operand, ValuePath position, boolean isNegated) throws InvalidExpressionException
+    {
+        if (isNegated)
+            throw InvalidExpressionException.at(position, MATCH + " can't be negated");
+
+        Map<String, Float> weights = new LinkedHashMap<>();
+        for (String path : name.split(",", -1))
+            addPath(weights, path.trim(), 1, position);
+        if (operand.kind() == Kind.STRING)
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, null, position));
+
+        ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
+        return new Filter.TextMatch(name, query(members, weights, false, position));
+    }
+
+    /**
+     * The order {@code {<path>: <words>}}.
+     */
+    SortOrder shortSearch(String path, JsonValue text, ValuePath position) throws InvalidExpressionException
+    {
+        Map<String, Float> weights = new LinkedHashMap<>();
+        addPath(weights, path, 1, position);
+        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, null, position));
+    }
+
+    SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
+    {
+        ObjectValue members = members(operand, SEARCH_KEYS, "Not an object with a " + QUERY + " and a " + PATH, position);
+        JsonValue path = members.get(PATH);
+        if (path == null)
+            throw InvalidExpressionException.at(position, "No " + PATH);
+
+        Map<String, Float> weights = new LinkedHashMap<>();
+        ValuePath pathPosition = position.member(PATH);
+        switch (path.kind())
+        {
+            case STRING:
+                addPath(weights, ((TextValue) path).text(), 1, pathPosition);
+                break;
+            case ARRAY:
+                for (int i = 0; i < path.size(); i++)
+                    addPath(weights, text(((ArrayValue) path).element(i), pathPosition.element(i)), 1, pathPosition.element(i));
+                break;
+            case OBJECT:
+                for (int i = 0; i < path.size(); i++)
+                {
+                    String name = ((ObjectValue) path).name(i);
+                    addPath(weights, name, weight(((ObjectValue) path).value(i), pathPosition.member(name)), pathPosition.member(name));
+                }
+                break;
+            default:
+                throw InvalidExpressionException.at(pathPosition, "Neither a path nor an array of paths nor an object with their weights");
+        }
+        TextQuery search = query(members, weights, true, position);
+        // the defaults are lowered, down to one word for each
+        if (members.get(MAX_EXPANSIONS) != null && search.maxLists() > TextQuery.MAX_LISTS)
+            throw InvalidExpressionException.at(position, "The words that are searched for, times the paths, are more than " + TextQuery.MAX_LISTS +
+                                                          ". Use fewer words or paths, or a smaller " + MAX_EXPANSIONS);
+        return new SortOrder(search);
+    }
+
+    private static ObjectValue members(JsonValue operand, Set<String> keys, String error, ValuePath position) throws InvalidExpressionException
+    {
+        if (operand.kind() != Kind.OBJECT || ((ObjectValue) operand).get(QUERY) == null)
+            throw InvalidExpressionException.at(position, error);
+        ObjectValue members = (ObjectValue) operand;
+        checkKeys(members, keys, position);
+        return members;
+    }
+
+    private static void checkKeys(ObjectValue members, Set<String> keys, ValuePath position) throws InvalidExpressionException
+    {
+        for (int i = 0; i < members.size(); i++)
+        {
+            String name = members.name(i);
+            if (UNSUPPORTED_KEYS.containsKey(name))
+                throw QueryExpressionParser.unsupported(UNSUPPORTED_KEYS.get(name), position.member(name));
+            if (!keys.contains(name))
+                throw InvalidExpressionException.at(position.member(name), "Unknown key");
+        }
+    }
+
+    private TextQuery query(ObjectValue members, Map<String, Float> weights, boolean isRanked, ValuePath position)
+    throws InvalidExpressionException
+    {
+        JsonValue criteria = members.get(MATCH_CRITERIA);
+        boolean isAll = !isRanked;
+        if (criteria != null)
+        {
+            String text = criteria.kind() == Kind.STRING ? ((TextValue) criteria).text() : "";
+            isAll = text.equals("all");
+            if (!isAll && !text.equals("any"))
+                throw InvalidExpressionException.at(position.member(MATCH_CRITERIA), "Neither \"any\" nor \"all\"");
+        }
+
+        JsonValue prefix = members.get(PREFIX);
+        if (prefix != null && prefix.kind() != Kind.BOOLEAN)
+            throw InvalidExpressionException.at(position.member(PREFIX), "Not a boolean");
+
+        int maxEdits = 0;
+        int prefixLength = 0;
+        JsonValue fuzzy = members.get(FUZZY);
+        if (fuzzy != null)
+        {
+            ValuePath fuzzyPosition = position.member(FUZZY);
+            if (fuzzy.kind() != Kind.OBJECT)
+                throw InvalidExpressionException.at(fuzzyPosition, "Not an object");
+            ObjectValue options = (ObjectValue) fuzzy;
+            checkKeys(options, FUZZY_KEYS, fuzzyPosition);
+            maxEdits = integer(options, MAX_EDITS, DEFAULT_MAX_EDITS, fuzzyPosition);
+            if (maxEdits == 0)
+                throw InvalidExpressionException.at(fuzzyPosition.member(MAX_EDITS), "Neither 1 nor 2");
+            prefixLength = integer(options, PREFIX_LENGTH, DEFAULT_PREFIX_LENGTH, fuzzyPosition);
+        }
+
+        boolean hasPrefix = prefix != null && ((BooleanValue) prefix).value();
+        if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
+            throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
+        return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, hasPrefix,
+                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), position);
+    }
+
+    private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix,
+                            @Nullable Integer maxExpansions, ValuePath position) throws InvalidExpressionException
+    {
+        try
+        {
+            return paths.query(text, Collections.unmodifiableMap(weights),
+                               new TextQuery.Options(isAll, maxEdits, prefixLength, hasPrefix, maxExpansions));
+        }
+        catch (InvalidTextQueryException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    private static int integer(ObjectValue members, String name, int defaultValue, ValuePath position) throws InvalidExpressionException
+    {
+        JsonValue value = members.get(name);
+        if (value == null)
+            return defaultValue;
+        Number number = value.kind() == Kind.NUMBER ? ((NumberValue) value).canonical() : null;
+        if (!(number instanceof Long) || (Long) number < 0 || (Long) number > Integer.MAX_VALUE)
+            throw InvalidExpressionException.at(position.member(name), "Not an integer of 0 or more");
+        return number.intValue();
+    }
+
+    private static void addPath(Map<String, Float> weights, String name, float weight, ValuePath position) throws InvalidExpressionException
+    {
+        String path;
+        try
+        {
+            List<String> segments = EscapedPaths.split(name);
+            if (segments.contains("*"))
+                throw InvalidExpressionException.at(position, "A path of a search can't have a wildcard");
+            path = EscapedPaths.join(segments);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+        if (path.isEmpty())
+            throw InvalidExpressionException.at(position, "Empty path");
+        if (weights.put(path, weight) != null)
+            throw InvalidExpressionException.at(position, "Repeated path");
+    }
+
+    private static String text(JsonValue value, ValuePath position) throws InvalidExpressionException
+    {
+        if (value.kind() != Kind.STRING)
+            throw InvalidExpressionException.at(position, "Not a string");
+        return ((TextValue) value).text();
+    }
+
+    private static float weight(JsonValue value, ValuePath position) throws InvalidExpressionException
+    {
+        Number number = value.kind() == Kind.NUMBER ? ((NumberValue) value).canonical() : null;
+        if (number == null)
+            throw InvalidExpressionException.at(position, "Not a number");
+        return number.floatValue();
+    }
+}

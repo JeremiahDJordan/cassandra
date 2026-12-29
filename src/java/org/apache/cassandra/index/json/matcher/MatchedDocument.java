@@ -1,0 +1,68 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.matcher;
+
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
+import org.apache.cassandra.index.json.text.TextDocument;
+import org.apache.cassandra.index.json.text.TextPaths;
+
+/**
+ * A parsed document that is cut into words when they are first asked for, and once. Used by one thread.
+ */
+public final class MatchedDocument
+{
+    private final ObjectValue root;
+    private final TextPaths textPaths;
+    private boolean isAnalyzed;
+    @Nullable
+    private TextDocument text;
+
+    public MatchedDocument(ObjectValue root, TextPaths textPaths)
+    {
+        this.root = root;
+        this.textPaths = textPaths;
+    }
+
+    public ObjectValue root()
+    {
+        return root;
+    }
+
+    /**
+     * @return the words at the analyzed paths, {@code null} when there is none
+     */
+    @Nullable
+    public TextDocument text()
+    {
+        if (!isAnalyzed)
+        {
+            text = textPaths.document(root);
+            isAnalyzed = true;
+        }
+        return text;
+    }
+
+    /**
+     * @return the words that the texts were cut into, 0 if nothing has asked for them
+     */
+    public int analyzedWords()
+    {
+        return isAnalyzed && text != null ? text.length() : 0;
+    }
+}

@@ -1,0 +1,287 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.text;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import javax.annotation.Nullable;
+
+import com.google.common.primitives.Ints;
+
+/**
+ * The rows in memory that have any of the terms which stand for one word of a query.
+ * <p>
+ * A few terms are moved from row to row together. With many of them, most don't have a given row, so each term is read by
+ * itself for a block of rows.
+ */
+final class MemoryWord
+{
+    private static final int MIN_TERMS_FOR_BLOCKS = 4;
+    private static final int MIN_BLOCK = 128;
+    private static final int MAX_BLOCK = 4096;
+
+    /**
+     * Of all words of a search. They are spent while the words are moved, as many rows can go by before one is found.
+     */
+    static final class Steps
+    {
+        private static final int MAX_UNSPENT = 4096;
+
+        private final SearchLimit work;
+        private long unspent;
+
+        Steps(SearchLimit work)
+        {
+            this.work = work;
+        }
+
+        private void add(long steps)
+        {
+            unspent += steps;
+            if (unspent >= MAX_UNSPENT)
+                spend();
+        }
+
+        void spend()
+        {
+            int spent = Ints.saturatedCast(unspent);
+            unspent = 0;
+            work.spend(spent);
+        }
+    }
+
+    private static final class Term
+    {
+        private final MemoryText.Rows rows;
+        private final int path;
+        private final float weight;
+
+        private Term(MemoryText.Rows rows, int path, float weight)
+        {
+            this.rows = rows;
+            this.path = path;
+            this.weight = weight;
+        }
+    }
+
+    private final MemoryText text;
+    /** Those that have rows left. */
+    private final List<Term> terms = new ArrayList<>();
+    private final int rows;
+    @Nullable
+    private final RankedText ranked;
+    private final int stepsOfEntry;
+    private final Steps steps;
+    private int row = -1;
+    /** No row with a lower part is wanted. */
+    private float needed;
+    private boolean hasWeakTerms;
+    /** By row from the first one of the block, what the word adds to its score, or 0 if it doesn't have the word. */
+    @Nullable
+    private float[] parts;
+    private int firstOfBlock;
+    private int endOfBlock;
+
+    /**
+     * @param rows the number of rows that the search sees
+     * @param ranked {@code null} for a search without a score
+     * @param stepsOfEntry when a list of rows moves to one of its entries
+     * @param steps of the search
+     */
+    MemoryWord(MemoryText text, int rows, @Nullable RankedText ranked, int stepsOfEntry, Steps steps)
+    {
+        this.text = text;
+        this.rows = rows;
+        this.ranked = ranked;
+        this.stepsOfEntry = stepsOfEntry;
+        this.steps = steps;
+    }
+
+    void add(int path, byte[] term, float weight)
+    {
+        MemoryText.Rows found = text.rowsOf(path, term, rows);
+        if (found != null)
+            terms.add(new Term(found, path, weight));
+    }
+
+    void add(int path, MemoryText.Rows ofTerm, float weight)
+    {
+        terms.add(new Term(ofTerm, path, weight));
+    }
+
+    /**
+     * @return about how many rows have the word, not less
+     */
+    long expectedRows()
+    {
+        long expected = 0;
+        for (Term term : terms)
+            expected += term.rows.expectedRows();
+        return Math.min(rows, expected);
+    }
+
+    int row()
+    {
+        return row;
+    }
+
+    /**
+     * For a word that is alone. The terms that can't reach the part are left out from the next block of rows on.
+     */
+    void needsPart(float part)
+    {
+        hasWeakTerms |= part > needed;
+        needed = Math.max(needed, part);
+    }
+
+    private void dropWeakTerms()
+    {
+        if (!hasWeakTerms)
+            return;
+        hasWeakTerms = false;
+        terms.removeIf(term -> term.weight + TextSearch.ROUNDING < needed);
+    }
+
+    /**
+     * @return the first row from the target on, the current one if that is not before it
+     */
+    int advance(int target)
+    {
+        if (row >= target)
+            return row;
+        if (parts != null || terms.size() >= MIN_TERMS_FOR_BLOCKS)
+            return row = advanceInBlocks(target);
+        return row = moveTerms(target);
+    }
+
+    /**
+     * @return the first row from the target on that one of the terms has
+     */
+    private int moveTerms(int target)
+    {
+        int first = RowIterator.END;
+        int left = 0;
+        int count = terms.size();
+        for (int i = 0; i < count; i++)
+        {
+            Term term = terms.get(i);
+            MemoryText.Rows ofTerm = term.rows;
+            int next = ofTerm.row();
+            if (next < target)
+            {
+                next = ofTerm.advance(target);
+                steps.add(stepsOfEntry + ofTerm.takeSteps());
+            }
+            if (next == RowIterator.END)
+                continue;
+            terms.set(left++, term);
+            first = Math.min(first, next);
+        }
+        terms.subList(left, count).clear();
+        return first;
+    }
+
+    private int advanceInBlocks(int target)
+    {
+        for (int next = target; next < endOfBlock; next++)
+        {
+            if (parts[next - firstOfBlock] != 0)
+                return next;
+        }
+        dropWeakTerms();
+        int first = moveTerms(Math.max(target, endOfBlock));
+        if (first != RowIterator.END)
+            readBlock(first);
+        return first;
+    }
+
+    /**
+     * Blocks get longer while the search asks for rows near each other, and shorter when a filter passes over many.
+     */
+    private void readBlock(int first)
+    {
+        int length = MIN_BLOCK;
+        if (parts != null)
+            length = first - endOfBlock < parts.length ? Math.min(MAX_BLOCK, 2 * parts.length) : Math.max(MIN_BLOCK, parts.length / 2);
+        if (parts != null && length == parts.length)
+            Arrays.fill(parts, 0);
+        else
+            parts = new float[length];
+        firstOfBlock = first;
+        endOfBlock = Math.min(rows, first + length);
+        for (int i = 0; i < terms.size(); i++)
+        {
+            Term term = terms.get(i);
+            int entries = 0;
+            for (int next = term.rows.row(); next < endOfBlock; next = term.rows.next())
+            {
+                parts[next - first] = Math.max(parts[next - first], part(term, next));
+                entries++;
+            }
+            steps.add(SearchSteps.ENTRY + (long) entries * stepsOfEntry);
+        }
+    }
+
+    private float part(Term term, int row)
+    {
+        return ranked == null ? 1 : ranked.part(term.path, term.weight, term.rows.frequency(), text.encodedLength(term.path, row));
+    }
+
+    /**
+     * @return what the word adds to the score of the current row
+     */
+    float part()
+    {
+        if (parts != null)
+            return parts[row - firstOfBlock];
+        float best = 0;
+        for (int i = 0; i < terms.size(); i++)
+        {
+            Term term = terms.get(i);
+            if (term.rows.row() == row)
+                best = Math.max(best, part(term, row));
+        }
+        return best;
+    }
+
+    /**
+     * @param isAll whether a row needs every word
+     * @return the first row from the target on that has the words, to which those that have it are moved
+     */
+    static int advance(List<MemoryWord> words, boolean isAll, int target)
+    {
+        if (!isAll)
+        {
+            int first = RowIterator.END;
+            for (int i = 0; i < words.size(); i++)
+                first = Math.min(first, words.get(i).advance(target));
+            return first;
+        }
+        int row = target;
+        for (int i = 0; i < words.size(); i++)
+        {
+            int next = words.get(i).advance(row);
+            if (next == RowIterator.END)
+                return next;
+            if (next > row && i > 0)
+                i = -1;
+            row = next;
+        }
+        return words.isEmpty() ? RowIterator.END : row;
+    }
+}

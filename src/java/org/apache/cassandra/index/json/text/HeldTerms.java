@@ -1,0 +1,84 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.json.text;
+
+import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
+import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+
+/**
+ * What a query holds while it looks for its rows in one segment, on disk or in memory.
+ */
+final class HeldTerms
+{
+    /** About what a term takes before its list is opened. */
+    private static final int BYTES_OF_TERM = 300;
+
+    final SearchLimit work;
+    private final TextIndex segment;
+    private final TextQuery query;
+    private long bytes;
+
+    HeldTerms(TextIndex segment, TextQuery query, SearchLimit work)
+    {
+        this.segment = segment;
+        this.query = query;
+        this.work = work;
+    }
+
+    void addTerms(int terms)
+    {
+        add((long) BYTES_OF_TERM * terms);
+    }
+
+    /**
+     * Counts the memory of an open posting cursor and the file chunks it can hold when not mapped.
+     * Singletons and inline lists hold no chunk in the rows file.
+     */
+    void addList(V10SectionB.Entry entry)
+    {
+        add(bytesOfList(entry, true));
+    }
+
+    /**
+     * @param hasOwnCursors false for a list that is read with the cursor of others, which then reads its skip directory too
+     */
+    long bytesOfList(V10SectionB.Entry entry, boolean hasOwnCursors)
+    {
+        long listBytes = SearchLimit.BYTES_OF_AN_OPEN_LIST;
+        int ofReader = segment.bytesOfReader();
+        if (ofReader > 0 && entry.isExternal())
+        {
+            listBytes += ofReader;
+            if (hasOwnCursors && V10PostingList.usesSeparateDirCursor(entry, ofReader))
+                listBytes += ofReader;
+        }
+        int pagePart = segment.bytesOfPagePart();
+        if (pagePart > 0 && entry.isExternal())
+            listBytes += V10PostingList.dirWindowBytes(entry, pagePart);
+        return listBytes;
+    }
+
+    void addWordReader(int readers)
+    {
+        add(SearchLimit.BYTES_OF_A_WORD_READER + (long) readers * segment.bytesOfReader());
+    }
+
+    void add(long more)
+    {
+        bytes += more;
+        work.hold(segment, query, bytes);
+    }
+}
