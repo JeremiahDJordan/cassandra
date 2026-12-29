@@ -347,6 +347,8 @@ final class WindowScorer
     private final long[] found;
     private final long[] foundOfWord;
     private final long[] inFilter;
+    /** Of a block of a list, the places of the rows that the filter keeps. */
+    private final int[] kept = new int[Bp128.BLOCK_SIZE];
     /** The rows that still can be good enough, with what they have so far. */
     private final int[] rows;
     private final double[] sums;
@@ -666,7 +668,8 @@ final class WindowScorer
     private void addEntries(OpenTerm term, int from, int end, double needed, boolean isOnly) throws IOException
     {
         V10PostingList entries = term.entries;
-        int count = 0;
+        int read = 0;
+        int dropped = 0;
         int blocks = 0;
         for (int next = Math.max(from, term.next()); next < end; next = Math.max(next, term.next()))
         {
@@ -681,29 +684,57 @@ final class WindowScorer
                 continue;
             }
             int row = term.row < next ? entries.advance(next) : term.row;
-            for (; row <= last; row = entries.next())
+            while (row <= last)
             {
-                count++;
-                int place = row - from;
-                if (!isAllowed(place))
-                    continue;
-                term.row = row;
-                float part = term.part();
-                if (isOnly)
+                int[] rowsOfBlock = entries.currentBlockRows();
+                int limit = entries.currentBlockRowLimit();
+                // the list stands on this row, so its place is one before
+                int first = entries.advanceInCurrentBlock(row) - 1;
+                int i = first;
+                int size = 0;
+                if (allowed == null)
                 {
-                    found[place / Long.SIZE] |= 1L << place;
-                    scores[place] += part;
+                    for (; i < limit && rowsOfBlock[i] <= last; i++)
+                        kept[size++] = i;
                 }
                 else
                 {
-                    foundOfWord[place / Long.SIZE] |= 1L << place;
-                    partsOfWord[place] = Math.max(partsOfWord[place], part);
+                    // without a branch for each row
+                    for (; i < limit && rowsOfBlock[i] <= last; i++)
+                    {
+                        kept[size] = i;
+                        int place = rowsOfBlock[i] - from;
+                        size += (int) (inFilter[place / Long.SIZE] >>> place) & 1;
+                    }
+                }
+                for (int j = 0; j < size; j++)
+                    add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAt(kept[j]), term.lengthOf(rowsOfBlock[kept[j]])), isOnly);
+                read += size;
+                dropped += i - first - size;
+                if (i < limit)
+                    row = entries.advance(rowsOfBlock[i]);
+                else
+                {
+                    entries.advance(rowsOfBlock[limit - 1]);
+                    row = entries.next();
                 }
             }
             term.row = row;
-            count++;
+            read++;
         }
-        reader.step(blocks * SearchSteps.ENTRY + count * SearchSteps.RANKED_ENTRY);
+        reader.step((blocks + dropped) * SearchSteps.ENTRY + read * SearchSteps.RANKED_ENTRY);
+    }
+
+    private void add(int place, float part, boolean isOnly)
+    {
+        if (isOnly)
+        {
+            found[place / Long.SIZE] |= 1L << place;
+            scores[place] += part;
+            return;
+        }
+        foundOfWord[place / Long.SIZE] |= 1L << place;
+        partsOfWord[place] = Math.max(partsOfWord[place], part);
     }
 
     private void addParts(ShortLists lists, int size)

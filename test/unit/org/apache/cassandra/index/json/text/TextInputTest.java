@@ -1269,6 +1269,87 @@ public class TextInputTest
     }
 
     /**
+     * One reader gives the lengths of rows in any order, whether a path is in all rows, in some or in none.
+     */
+    @Test
+    public void testLengthsInAnyOrder() throws Exception
+    {
+        int rows = 5000;
+        TextPaths paths = Texts.paths("whitespace", "all", "allOfOneLength", "few", "fewOfOneLength", "none");
+        TextBatch batch = new TextBatch(paths);
+        TextDocument[] docs = new TextDocument[rows];
+        for (int row = 0; row < rows; row++)
+        {
+            String few = row % 5 == 0 ? ", \"few\": \"x" + " y".repeat(random.nextInt(9)) + "\", \"fewOfOneLength\": \"x y\"" : "";
+            docs[row] = Texts.document(paths, "{\"all\": \"x" + " y".repeat(random.nextInt(9)) + "\", \"allOfOneLength\": \"x y\"" + few + '}');
+            batch.add(row, docs[row]);
+        }
+        SearchLimit unlimited = steps -> {};
+        SegmentFiles files = new SegmentFiles();
+        TextSegmentWriter.write(files, paths, rows, CheckedSources.of(List.of(batch), unlimited), List.of(row -> row), unlimited);
+        try (TextSegment segment = TextSegment.open(files, paths);
+             TextInput.Chunks chunks = TextInput.chunksOfSearch())
+        {
+            TextReader reader = segment.reader(rows, unlimited, 0);
+            for (int path = 0; path < 5; path++)
+            {
+                TextLengths.Reader lengths = reader.lengths(path);
+                for (int i = 0; i < 3 * rows; i++)
+                {
+                    // each row, from the last one on and then at random
+                    int row = i < rows ? rows - 1 - i : random.nextInt(rows);
+                    TextDocument.Text text = docs[row].text(path);
+                    assertThat(lengths.length(row)).as("path %d, row %d", path, row).isEqualTo(text == null ? 0 : text.encodedLength());
+                }
+            }
+        }
+    }
+
+    /**
+     * A search that is stopped while it looks up the rows of a filter in open lists gives back what it holds of the chunk cache.
+     */
+    @Test
+    public void testStoppedSearchWithOpenLists() throws Exception
+    {
+        int rows = 40_000;
+        TextPaths paths = Texts.paths("whitespace", "a", "b");
+        TextBatch batch = new TextBatch(paths);
+        for (int row = 0; row < rows; row++)
+            batch.add(row, Texts.document(paths, "{\"a\": \"x" + " y".repeat(random.nextInt(4)) + '"' + (row % 5 == 0 ? ", \"b\": \"x" + " z".repeat(random.nextInt(4)) + '"' : "") + '}'));
+        SearchLimit unlimited = steps -> {};
+        SegmentFiles files = new SegmentFiles();
+        TextSegmentWriter.write(files, paths, rows, CheckedSources.of(List.of(batch), unlimited), List.of(row -> row), unlimited);
+        try (TextSegment segment = TextSegment.open(files, paths))
+        {
+            TextQuery query = paths.query("x y z", Map.of("a", 1f, "b", 1f), Texts.words(false));
+            RankedText ranked = RankedText.of(query, TextStatistics.of(query, List.of(segment), unlimited), false);
+            SearchArrays arrays = new SearchArrays();
+            TenthRow filter = new TenthRow(rows, rows / 100, () -> {});
+            long[] all = new long[1];
+            List<Integer> expected = found(segment.ranked(ranked, null, arrays).best(20, filter, null, new WorstScore(), steps -> all[0] += steps));
+            assertThat(expected).hasSize(20);
+            for (int i = 0; i < 20; i++)
+            {
+                long[] left = { all[0] * i / 20 };
+                long[] held = new long[1];
+                assertThatIllegalStateException().isThrownBy(() -> segment.ranked(ranked, null, arrays).best(20, filter, null, new WorstScore(), steps -> {
+                    left[0] -= steps;
+                    if (left[0] >= 0)
+                        return;
+                    cache.clear();
+                    held[0] = BufferPools.forChunkCache().usedSizeInBytes();
+                    throw new IllegalStateException("enough");
+                }));
+                if (way == Way.CACHED && i > 10)
+                    assertThat(held[0]).as("stopped after %d of 20 parts", i).isPositive();
+                cache.clear();
+                assertThat(BufferPools.forChunkCache().usedSizeInBytes()).as("stopped after %d of 20 parts", i).isZero();
+            }
+            assertThat(found(segment.ranked(ranked, null, arrays).best(20, filter, null, new WorstScore(), unlimited))).isEqualTo(expected);
+        }
+    }
+
+    /**
      * Multi-block external posting lists whose skip directory lies on another page lazily open a second cursor
      * and release both cursors on {@link V10PostingList#release()} and {@link TextInput.Chunks#close()}.
      * Multi-block lists fitting within one page keep a single cursor.

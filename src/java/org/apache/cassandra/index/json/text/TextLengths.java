@@ -173,19 +173,11 @@ final class TextLengths implements Closeable
     }
 
     /**
-     * Per-list reader of encoded 1-byte lengths for ascending rows.
+     * Reader of encoded 1-byte lengths, best for ascending rows.
      */
     interface Reader
     {
         byte length(int row) throws IOException;
-
-        /**
-         * @return whether the rows can come in any order
-         */
-        default boolean isForAnyOrder()
-        {
-            return true;
-        }
 
         default void release()
         {
@@ -472,6 +464,7 @@ final class TextLengths implements Closeable
     {
         private final SparseRows rows;
         private int pos;
+        private int last = -1;
 
         private SparseReader(IndexInput rowInput, @Nullable IndexInput lenInput, PathMeta meta)
         {
@@ -481,16 +474,11 @@ final class TextLengths implements Closeable
         @Override
         public byte length(int target) throws IOException
         {
-            pos = rows.findAtOrAfter(pos, target);
+            pos = rows.findAtOrAfter(target < last ? 0 : pos, target);
+            last = target;
             if (pos >= rows.count() || rows.rowAt(pos) != target)
                 return 0;
             return rows.lengthAt(pos);
-        }
-
-        @Override
-        public boolean isForAnyOrder()
-        {
-            return false;
         }
 
         @Override

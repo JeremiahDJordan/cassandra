@@ -1240,6 +1240,100 @@ public class TextSegmentTest
     }
 
     /**
+     * A filter that keeps every second row begins and ends beside the borders of blocks of entries and of windows.
+     */
+    @Test
+    public void testEverySecondRowAtTheBordersOfBlocks() throws Exception
+    {
+        int block = 128;
+        int window = 4096;
+        int rows = 3 * window + 300;
+        Random random = new Random(4);
+        // one word is in all rows, so its blocks have the borders of the rows
+        String[] texts = IntStream.range(0, rows).mapToObj(row -> "x" + " x".repeat(random.nextInt(3)) + (row % 3 == 0 ? "" : " y") + " z".repeat(random.nextInt(9))).toArray(String[]::new);
+        try (TextSegment segment = segment(Stream.of(texts)))
+        {
+            for (boolean isAll : new boolean[]{ false, true })
+            {
+                for (String text : List.of("x", "y", "x y"))
+                {
+                    RankedText ranked = ranked(query(text, isAll, false), false, segment);
+                    TextScorer scorer = new TextScorer(ranked);
+                    float[] scores = new float[rows];
+                    for (int row = 0; row < rows; row++)
+                        scores[row] = scorer.score(Texts.document(paths, "{\"a\": \"" + texts[row] + "\"}"));
+                    for (int first : new int[]{ 0, 1, block - 1, block, block + 1, window - 1, window, window + 1 })
+                    {
+                        for (int end : new int[]{ first + block, first + window - 1, first + window, first + window + 1, 2 * window, 2 * window + 1, rows })
+                        {
+                            for (int kept = 0; kept < 2; kept++)
+                            {
+                                int rest = kept;
+                                int[] keptRows = IntStream.range(first, end).filter(row -> row % 2 == rest).toArray();
+                                List<Hit> all = IntStream.of(keptRows)
+                                                         .filter(row -> !Float.isNaN(scores[row]))
+                                                         .mapToObj(row -> new Hit(row, scores[row]))
+                                                         .sorted()
+                                                         .collect(Collectors.toList());
+                                for (int limit : new int[]{ 10, rows })
+                                {
+                                    Filter filter = new Filter(first, end, keptRows, keptRows, (end - first) / 4);
+                                    assertThat(hits(segment.ranked(ranked, null, arrays).best(limit, filter, null, new WorstScore(), UNLIMITED)))
+                                              .as("%s, all: %s, rows %d to %d, the best %d", text, isAll, first, end, limit).isEqualTo(all.subList(0, Math.min(limit, all.size())));
+                                    assertThat(filter.isListed).isTrue();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The rows of a filter are looked up in one group after the other, and for each word again from the first row of the group on.
+     */
+    @Test
+    public void testManyRowsOfAFilterInAPathOfSomeRows() throws Exception
+    {
+        int rows = 20_000;
+        for (boolean isInFew : new boolean[]{ true, false })
+        {
+            Random random = new Random(6);
+            TextBatch batch = new TextBatch(paths);
+            TextDocument[] docs = new TextDocument[rows];
+            for (int row = 0; row < rows; row++)
+            {
+                docs[row] = Texts.document(paths, row % 7 == 0 == isInFew ? "{\"b\": \"x" + " y".repeat(random.nextInt(4)) + " z".repeat(random.nextInt(9)) + "\"}" : "{\"a\": \"x\"}");
+                batch.add(row, docs[row]);
+            }
+            int[] kept = IntStream.range(0, rows).filter(row -> random.nextInt(3) > 0).toArray();
+            try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
+            {
+                for (String text : List.of("x", "x x", "y x y", "x y z x"))
+                {
+                    for (SearchLimit work : List.of(UNLIMITED, ONE_OPEN_LIST))
+                    {
+                        RankedText ranked = ranked(paths.query(text, Map.of("b", 1f), Texts.words(false)), false, segment);
+                        TextScorer scorer = new TextScorer(ranked);
+                        List<Hit> all = IntStream.of(kept)
+                                                 .mapToObj(row -> new Hit(row, scorer.score(docs[row])))
+                                                 .filter(hit -> !Float.isNaN(hit.score))
+                                                 .sorted()
+                                                 .collect(Collectors.toList());
+                        for (int limit : new int[]{ 10, rows })
+                        {
+                            Filter filter = new Filter(0, rows, kept, kept, rows / 100);
+                            assertThat(hits(segment.ranked(ranked, null, arrays).best(limit, filter, null, new WorstScore(), work)))
+                                      .as("%s, in few: %s, the best %d", text, isInFew, limit).isEqualTo(all.subList(0, Math.min(limit, all.size())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * The search in windows of rows finds the rows and scores of {@link TextScorer}, also if many have the same score, with filters that keep a few rows or nearly all.
      */
     @Test

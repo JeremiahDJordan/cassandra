@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntToDoubleFunction;
@@ -241,10 +242,11 @@ final class TextSearch implements RankedSegment
             openLists += openLists(word);
         boolean areTooMany = openLists > work.maxOpenLists();
         arrays.start();
-        if (isListCheap || areTooMany && cost <= end - first)
-            searchRows(filter.rows(), end, filter, words, reader, best);
-        else if (areTooMany)
-            searchRows(allRows(first, end), end, filter, words, reader, best);
+        if (isListCheap || areTooMany)
+        {
+            RowIterator candidates = cost <= end - first ? filter.rows() : allRows(first, end);
+            searchRows(candidates, end, filter, words, new OpenLists(reader, terms <= work.maxOpenLists()), reader, best);
+        }
         else
             searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) / ROWS_FOR_ONE_OF_FILTER), words, reader, computed, best);
         arrays.finish();
@@ -517,6 +519,53 @@ final class TextSearch implements RankedSegment
     }
 
     /**
+     * What a search by rows goes through for one group of rows after the other. With too many terms it is opened again for each group, and else the end of the search
+     * gives it back.
+     */
+    private final class OpenLists
+    {
+        private final TextReader reader;
+        private final boolean staysOpen;
+        private final Map<FoundTerm, TextReader.Rows> entries = new IdentityHashMap<>();
+        private final TextLengths.Reader[] lengths = new TextLengths.Reader[segment.pathCount()];
+
+        private OpenLists(TextReader reader, boolean staysOpen)
+        {
+            this.reader = reader;
+            this.staysOpen = staysOpen;
+        }
+
+        private TextReader.Rows entries(FoundTerm term) throws IOException
+        {
+            TextReader.Rows open = entries.get(term);
+            if (open == null)
+            {
+                open = reader.countedRows(term.entry, true);
+                if (staysOpen)
+                    entries.put(term, open);
+            }
+            return open;
+        }
+
+        private TextLengths.Reader lengths(int path)
+        {
+            if (!staysOpen)
+                return reader.lengths(path);
+            if (lengths[path] == null)
+                lengths[path] = reader.lengths(path);
+            return lengths[path];
+        }
+
+        private void release(TextReader.Rows ofTerm, TextLengths.Reader ofPath)
+        {
+            if (staysOpen)
+                return;
+            ofTerm.release();
+            ofPath.release();
+        }
+    }
+
+    /**
      * @return more than what the word can add to a score
      */
     private static double limitOf(List<RankedText.Term> word)
@@ -543,11 +592,8 @@ final class TextSearch implements RankedSegment
                 int path = found.path;
                 if (shortLists != null && found.entry.docFreq <= ENTRIES_OF_SHORT_LIST && shortLists.size() <= MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST)
                 {
-                    if (lengthsOfShort[path] == null || !lengthsOfShort[path].isForAnyOrder())
-                    {
-                        release(lengthsOfShort[path]);
+                    if (lengthsOfShort[path] == null)
                         lengthsOfShort[path] = reader.lengths(path);
-                    }
                     addEntries(found, first, end, shortLists, lengthsOfShort[path], reader);
                     continue;
                 }
@@ -605,7 +651,7 @@ final class TextSearch implements RankedSegment
      * Computes the scores of some rows, for one term after the other. The words that can add the most come first, and a row
      * is dropped when all others can't make its score good enough. So most rows need no look at the frequent words.
      */
-    private void searchRows(RowIterator all, int end, @Nullable RowFilter filter, List<List<FoundTerm>> words,
+    private void searchRows(RowIterator all, int end, @Nullable RowFilter filter, List<List<FoundTerm>> words, OpenLists lists,
                             TextReader reader, BestRows best) throws IOException
     {
         words.sort((left, right) -> Float.compare(largestWeight(right), largestWeight(left)));
@@ -639,7 +685,7 @@ final class TextSearch implements RankedSegment
                     // the terms of a word that is alone are in the order of their weights
                     if (words.size() == 1 && term.weight + ROUNDING <= needed)
                         break;
-                    addParts(term, rows, size, parts, reader);
+                    addParts(term, rows, size, parts, lists);
                 }
                 int kept = 0;
                 for (int i = 0; i < size; i++)
@@ -675,11 +721,11 @@ final class TextSearch implements RankedSegment
     /**
      * @param parts of the rows, 0 for one that has no term of the word so far
      */
-    private void addParts(FoundTerm found, int[] rows, int size, float[] parts, TextReader reader) throws IOException
+    private void addParts(FoundTerm found, int[] rows, int size, float[] parts, OpenLists lists) throws IOException
     {
         int path = found.path;
-        TextReader.Rows matches = reader.countedRows(found.entry, true);
-        TextLengths.Reader lengths = reader.lengths(path);
+        TextReader.Rows matches = lists.entries(found);
+        TextLengths.Reader lengths = lists.lengths(path);
         try
         {
             for (int i = 0; i < size; )
@@ -698,8 +744,7 @@ final class TextSearch implements RankedSegment
         }
         finally
         {
-            matches.release();
-            lengths.release();
+            lists.release(matches, lengths);
         }
     }
 
