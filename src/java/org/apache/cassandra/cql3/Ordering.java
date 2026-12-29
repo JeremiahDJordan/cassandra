@@ -27,6 +27,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -175,6 +176,15 @@ public class Ordering
         {
             boolean defaultValue = version.onOrAfter(Version.ED);
             return CassandraRelevantProperties.SAI_ANN_USE_SYNTHETIC_SCORE.getBoolean(defaultValue);
+        }
+
+        /**
+         * @param vectors a regular column
+         * @return the column by which the coordinator sorts the rows of the replicas
+         */
+        public static ColumnMetadata sortedColumn(ColumnMetadata vectors)
+        {
+            return useSyntheticScore(Version.current(vectors.ksName)) ? ColumnMetadata.syntheticScoreColumn(vectors, FloatType.instance) : vectors;
         }
 
         @Override

@@ -427,11 +427,28 @@ public abstract class AbstractJsonIndex implements Index
     {
         JsonExpression expression = expression(command);
         SortOrder sort = expression.query().sort();
-        if (sort != null && command.rowFilter().hasANN())
+        // a sort by $vector is in the filter as well, as the order of the vector index
+        if (sort != null && annExpressions(command.rowFilter()) > (sort.vector() == null ? 0 : 1))
             throw new InvalidRequestException(JsonExpression.TWO_ORDERS);
         validateRestrictions(command);
         if (sort != null && sort.vector() != null)
             validateVector(expression, sort, command.limits());
+    }
+
+    private static int annExpressions(RowFilter filter)
+    {
+        int count = 0;
+        for (RowFilter.Expression expression : filter.root().expressions())
+        {
+            if (expression.operator() == Operator.ANN)
+                count++;
+        }
+        return count;
+    }
+
+    static String needsVectorIndex(String order, ColumnMetadata vectors)
+    {
+        return order + " needs a StorageAttachedIndex on the column " + vectors.name;
     }
 
     private void validateVector(JsonExpression expression, SortOrder sort, DataLimits limits)
@@ -439,7 +456,7 @@ public abstract class AbstractJsonIndex implements Index
         String order = expression.isOrderedByStatement() ? "An ORDER BY with ANN OF" : "A sort by $vector";
         VectorColumn target = VectorColumn.of(baseCfs.metadata(), expression.orderColumn().name.toString(), baseCfs.indexManager);
         if (target == null)
-            throw new InvalidRequestException(order + " needs a StorageAttachedIndex on the column " + expression.orderColumn().name);
+            throw new InvalidRequestException(needsVectorIndex(order, expression.orderColumn()));
         target.validate(sort.vector());
         if (limits.count() > MAX_VECTOR_LIMIT)
             throw new InvalidRequestException(order + " needs a LIMIT of at most " + MAX_VECTOR_LIMIT);

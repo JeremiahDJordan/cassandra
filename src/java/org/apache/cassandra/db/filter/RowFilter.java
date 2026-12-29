@@ -261,7 +261,8 @@ public class RowFilter
      */
     public RowFilter forFacets()
     {
-        if (customExpression == null || root.size() != 1)
+        // the order by a vector that the expression has is in the filter as well
+        if (customExpression == null || root.size() != (customExpression.isOrdered() && hasANN() ? 2 : 1))
             return this;
         CustomExpression selection = customExpression.forFacets();
         return selection == customExpression ? this : with(new FilterElement(false, List.of(selection), List.of()), needsReconciliation, relaxable);
@@ -1656,7 +1657,9 @@ public class RowFilter
 
         public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
-            add(CustomExpression.build(metadata, targetIndex, value));
+            CustomExpression expression = CustomExpression.build(metadata, targetIndex, value);
+            add(expression);
+            expression.addOrdering(this);
         }
 
         /**
@@ -4003,6 +4006,13 @@ public class RowFilter
         public boolean restricts(ColumnMetadata column)
         {
             return false;
+        }
+
+        /**
+         * Adds the order by the similarity to a vector that the value of this expression has, if it has one.
+         */
+        protected void addOrdering(Builder filter)
+        {
         }
 
         /**

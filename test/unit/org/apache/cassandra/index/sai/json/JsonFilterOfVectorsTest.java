@@ -33,7 +33,9 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.PartitionPosition;
@@ -254,6 +256,48 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     }
 
     /**
+     * The vector in the text of the expression gives the same answer as the one in ORDER BY.
+     */
+    @Test
+    public void testVectorInExpression() throws Throwable
+    {
+        createTableWithIndexes(JsonIndex.class);
+        for (int i = 0; i < 1000; i++)
+        {
+            writeDocument("c" + i, i % 20);
+            writeVector("c" + i, randomVector());
+            if (i == 600)
+                flush();
+        }
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))
+        {
+            String[] partitions = { "", "id = 'c7' AND ", "id IN ('c3', 'c4', 'c5', 'c23', 'c900', 'none') AND " };
+            for (String filter : new String[]{ "{}", "{\"kind\": 3}", "{\"kind\": {\"$lt\": 15}}" })
+            {
+                for (String partition : partitions)
+                {
+                    for (String columns : new String[]{ "id", "*", "id, doc", "id, embedding" })
+                    {
+                        float[] query = randomVector();
+                        String select = "SELECT " + columns + " FROM %s WHERE " + partition + "expr(" + index + ", ?)";
+                        String text = "{\"filter\": " + filter + ", \"sort\": {\"$vector\": " + java.util.Arrays.toString(query) + "}}";
+                        UntypedResultSet expected = execute(select + " ORDER BY embedding ANN OF ? LIMIT 10", "{\"filter\": " + filter + '}', cqlVector(query));
+                        UntypedResultSet result = execute(select + " LIMIT 10", text);
+                        assertThat(result.metadata()).isEqualTo(expected.metadata());
+                        assertThat(getRows(result)).isDeepEqualTo(getRows(expected));
+                        assertThat(getRows(QueryProcessor.executeInternal(formatQuery(select + " LIMIT 10"), text))).isDeepEqualTo(getRows(expected));
+                    }
+                }
+            }
+        }
+        String text = "{\"sort\": {\"$vector\": " + java.util.Arrays.toString(randomVector()) + "}}";
+        assertInvalidMessage("The query has two orders", select(5), text, cqlVector(randomVector()));
+        assertInvalidMessage("LIMIT", "SELECT id FROM %s WHERE expr(" + index + ", ?)", text);
+        assertInvalidMessage("LIMIT", "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1001", text);
+        assertInvalidMessage(SelectStatement.TOPK_AGGREGATION_ERROR, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?) LIMIT 5", text);
+    }
+
+    /**
      * Many of the nearest entries are of vectors that were overwritten.
      */
     @Test
@@ -436,6 +480,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
                 float[] query = randomVector();
                 String vec = Arrays.toString(query);
                 String filterExpr = "{\"filter\": " + filter + '}';
+                String vectorExpr = "{\"filter\": " + filter + ", \"sort\": {\"$vector\": " + vec + "}}";
 
                 DatabaseDescriptor.setTrieReadPathEnabled(false);
                 Object[][] expectedIds = getRows(execute(select(10), filterExpr, cqlVector(query)));
@@ -456,6 +501,11 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
                 assertThat(getRows(execute("SELECT id, score() FROM %s WHERE expr(" + index + ", ?) ORDER BY embedding ANN OF ? LIMIT 10", filterExpr, cqlVector(query)))).isDeepEqualTo(expectedScores);
                 assertRowsNet(executeNet("SELECT id, score() FROM %s WHERE expr(" + index + ", '" + filterExpr + "') ORDER BY embedding ANN OF " + vec + " LIMIT 10"), expectedScores);
                 assertRowsNet(executeNet("SELECT id, doc FROM %s WHERE expr(" + index + ", '" + filterExpr + "') ORDER BY embedding ANN OF " + vec + " LIMIT 10"), expectedDocs);
+
+                assertThat(getRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", vectorExpr))).isDeepEqualTo(expectedIds);
+                assertRowsNet(executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + vectorExpr + "') LIMIT 10"), expectedIds);
+                assertThat(getRows(execute("SELECT id, score() FROM %s WHERE expr(" + index + ", ?) LIMIT 10", vectorExpr))).isDeepEqualTo(expectedScores);
+                assertRowsNet(executeNet("SELECT id, score() FROM %s WHERE expr(" + index + ", '" + vectorExpr + "') LIMIT 10"), expectedScores);
             }
 
             try (WithProperties named = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))

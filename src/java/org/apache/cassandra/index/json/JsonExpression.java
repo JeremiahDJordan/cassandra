@@ -26,6 +26,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -33,6 +34,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -324,6 +326,19 @@ public final class JsonExpression extends RowFilter.CustomExpression
     {
         String name = parsed().orderedColumn;
         return VectorColumn.target(table, name != null ? name : getTargetIndex().options.get(AbstractJsonIndex.VECTOR_COLUMN_OPTION));
+    }
+
+    @Override
+    protected void addOrdering(RowFilter.Builder filter)
+    {
+        SortOrder sort = query().sort();
+        if (sort == null || sort.vector() == null || !CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean())
+            return;
+        ColumnMetadata vectors = orderColumn();
+        if (vectorColumn.apply(parsed().orderedColumn) == null)
+            throw new InvalidRequestException(AbstractJsonIndex.needsVectorIndex("A sort by $vector", vectors));
+        ANNOptions options = sort.candidates() == 0 ? ANNOptions.NONE : ANNOptions.create(sort.candidates(), null);
+        filter.addANNExpression(vectors, ((VectorType<?>) vectors.type).decomposeAsFloat(sort.vector()), options);
     }
 
     @Override

@@ -143,6 +143,7 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.plan.FacetIndexCount;
@@ -981,6 +982,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictionsFilter, table, state);
         authorizeCustomExpressions(rowFilter, state);
+        boolean hasIndexBasedOrdering = restrictions.hasIndexBasedOrdering();
+        if (!hasIndexBasedOrdering && rowFilter.hasANN())
+        {
+            // the value of a custom expression has the order
+            hasIndexBasedOrdering = true;
+            columnFilter = withOrderOfExpression(columnFilter, rowFilter, indexRegistry, state);
+        }
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         if (restrictions.hasIndexBasedOrdering() && rowFilter.scalarOrdering() != null)
@@ -1016,7 +1024,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         // The replicas return the rows of a top-K query in the order of their keys, so a limit on their size could leave out
         // the best ones. It is applied to the result, see limitPageWeight.
-        if (restrictions.hasIndexBasedOrdering())
+        if (hasIndexBasedOrdering)
             dataLimits = dataLimits.withBytesLimit(NO_LIMIT);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
@@ -1041,7 +1049,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkScoreOfExpression(rowFilter, state);
 
         // Handle additional validation for topK queries
-        if (restrictions.hasIndexBasedOrdering())
+        if (hasIndexBasedOrdering)
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -1127,7 +1135,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      */
     private void checkOrderingWithoutIndex(ReadQuery query)
     {
-        checkFalse(!parameters.orderings.isEmpty() && !query.rowFilter().hasOrdering() && hasIndexQueryPlan(query),
+        checkFalse(!parameters.orderings.isEmpty() && !restrictions.hasIndexBasedOrdering() && hasIndexQueryPlan(query),
                    ORDER_BY_WITH_INDEX_MESSAGE);
     }
 
@@ -1151,6 +1159,35 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private static boolean usesIndexWithoutPartitionKeyIN(ReadQuery query)
     {
         return query.indexQueryPlan() != null && !query.indexQueryPlan().supportsPartitionKeyIN();
+    }
+
+    /**
+     * The coordinator merges the rows of the replicas by a column that isn't in the prepared selection, and that the
+     * client doesn't get. It doesn't need the columns of the expression, which the replicas test.
+     */
+    private ColumnFilter withOrderOfExpression(ColumnFilter columnFilter, RowFilter rowFilter, IndexRegistry indexRegistry, ClientState state)
+    {
+        Index index = indexRegistry.getIndex(rowFilter.customExpression.getTargetIndex());
+        for (RowFilter.Expression expression : rowFilter.root().expressions())
+        {
+            if (expression.operator() != Operator.ANN)
+                continue;
+            if (index == null)
+                throw IndexRestrictions.indexNotFound(rowFilter.customExpression.getTargetIndex().name, table);
+            Integer candidates = expression.annOptions().rerankK;
+            if (candidates != null)
+                Guardrails.annRerankKMaxValue.guard(candidates, "candidates", false, state);
+
+            ColumnFilter.Builder builder = columnFilter.isWildcard() ? ColumnFilter.selectionBuilder() : ColumnFilter.allRegularColumnsBuilder(table, false);
+            for (ColumnMetadata column : columnFilter.isWildcard() ? table.regularAndStaticColumns() : columnFilter.queriedColumns())
+            {
+                if (columnFilter.isWildcard() || selection.getColumns().contains(column) || !index.dependsOn(column))
+                    builder.add(column, columnFilter);
+            }
+            builder.add(Ordering.Ann.sortedColumn(expression.column()));
+            return builder.build();
+        }
+        return columnFilter;
     }
 
     /**
