@@ -89,6 +89,10 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
             InetAddressAndPort addr = gDigest.getEndpoint();
             // reply everything regardless of heartbeat if remote is asking about me, adding the flag check so we have the ability to rollback to OSS behavior
             int maxVersion = sendAllOwnStates && FBUtilities.getBroadcastAddressAndPort().equals(addr) ? HeartBeatState.EMPTY_VERSION : gDigest.getMaxVersion();
+            // the version is one of an earlier generation, as the endpoint has restarted since the peer got our digest
+            EndpointState current = Gossiper.instance.getEndpointStateForEndpoint(addr);
+            if (current != null && current.getHeartBeatState().getGeneration() > gDigest.getGeneration())
+                maxVersion = HeartBeatState.EMPTY_VERSION;
             EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, maxVersion);
             if (localEpStatePtr != null)
                 deltaEpStateMap.put(addr, localEpStatePtr);
