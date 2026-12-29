@@ -109,6 +109,8 @@ public class TestProcessor implements Processor
         waitPredicates.add((e) -> {
             if (predicate.test(e))
             {
+                // onMatch can lead to an unpause
+                pause();
                 onMatch.run();
                 return true;
             }
@@ -130,7 +132,6 @@ public class TestProcessor implements Processor
         {
             if (iter.next().test(transform))
             {
-                pause();
                 iter.remove();
                 paused = true;
             }
