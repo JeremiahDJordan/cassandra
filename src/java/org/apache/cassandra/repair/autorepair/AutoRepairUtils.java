@@ -78,6 +78,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.metrics.AutoRepairMetricsManager;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -801,14 +802,16 @@ public class AutoRepairUtils
             return true;
         }
 
+        // one copy of the ring, so that the ranges of the node are among those of the ring
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata().cloneOnlyTokenMap();
         // For each replication strategy, determine if host being repaired is a replica of the local node.
         for (Map.Entry<AbstractReplicationStrategy, List<String>> entry : replicationStrategies.entrySet())
         {
             AbstractReplicationStrategy replicationStrategy = entry.getKey();
-            EndpointsByRange endpointsByRange = replicationStrategy.getRangeAddresses(StorageService.instance.getTokenMetadata().cachedOnlyTokenMap());
+            EndpointsByRange endpointsByRange = replicationStrategy.getRangeAddresses(metadata);
 
             // get ranges of the eligible address for the given replication strategy.
-            RangesAtEndpoint rangesAtEndpoint = StorageService.instance.getReplicas(replicationStrategy, eligibleBroadcastAddress);
+            RangesAtEndpoint rangesAtEndpoint = replicationStrategy.getAddressReplicas(metadata, eligibleBroadcastAddress);
             for (Replica replica : rangesAtEndpoint)
             {
                 // get the endpoints involved in this range.
