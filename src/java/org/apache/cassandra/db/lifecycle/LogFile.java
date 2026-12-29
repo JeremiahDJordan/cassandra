@@ -49,6 +49,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LogRecord.Type;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -323,7 +324,7 @@ final class LogFile implements AutoCloseable
                 return;
             }
 
-            if (isDeletionCutOff(record, existingFiles))
+            if (isDeletionCutOff(record, existingFiles) || isIndexBuiltLater(record, existingFiles))
                 return;
 
             record.setError(String.format("Unexpected files detected for sstable [%s]: " +
@@ -354,6 +355,22 @@ final class LogFile implements AutoCloseable
                 return false;
         }
         return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= truncateMillis(record.updateTime);
+    }
+
+    /**
+     * An index build can go on after a record that has the time of an index file or the TOC, and write newer ones. The
+     * number of an sstable can be used again, so files with one can also be those of another sstable that was restored.
+     */
+    private static boolean isIndexBuiltLater(LogRecord record, List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA && Descriptor.fromFile(file).id instanceof SequenceBasedSSTableId)
+                return false;
+        }
+        long recorded = truncateMillis(record.updateTime);
+        return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= recorded
+               && truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.ALL_BUT_STATS)) > recorded;
     }
 
     /**

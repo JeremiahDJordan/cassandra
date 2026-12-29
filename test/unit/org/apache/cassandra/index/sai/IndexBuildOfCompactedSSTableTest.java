@@ -28,12 +28,10 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assume.assumeFalse;
 
 public class IndexBuildOfCompactedSSTableTest extends SAITester
 {
@@ -44,8 +42,6 @@ public class IndexBuildOfCompactedSSTableTest extends SAITester
     @Test
     public void testLeftoversOfCompactionDuringBuild() throws Throwable
     {
-        // the other modes write records that an earlier major version can check, with the time of the TOC
-        assumeFalse(StorageCompatibilityMode.onDisk().isBefore(6));
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
         disableCompaction(KEYSPACE, currentTable());
         String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));

@@ -69,6 +69,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -1306,6 +1307,17 @@ public class LogTransactionTest extends AbstractTransactionalTest
         testLeftoversWithIndexFiles(sstable -> {},
                                     sstable -> write(sstable, 60, INDEX_FILE, Components.TOC),
                                     false, true);
+        // the build had written some of its files before
+        for (boolean isOldRecord : new boolean[]{ false, true })
+        {
+            testLeftoversWithIndexFiles(sstable ->
+                                        {
+                                            write(sstable, -70, INDEX_FILE);
+                                            write(sstable, -60, Components.TOC);
+                                        },
+                                        sstable -> write(sstable, 60, INDEX_FILE, Components.TOC),
+                                        isOldRecord, true);
+        }
     }
 
     /**
@@ -1343,13 +1355,26 @@ public class LogTransactionTest extends AbstractTransactionalTest
                                     false, false);
     }
 
-    /**
-     * The times of the files are kept, but that of the TOC.
-     */
     @Test
     public void testOlderSSTableRestoredAfterTheRecord() throws IOException
     {
         testLeftoversWithIndexFiles(sstable -> {},
+                                    sstable ->
+                                    {
+                                        for (Component component : sstable.components())
+                                            write(sstable, -7200, component);
+                                    },
+                                    false, false);
+    }
+
+    /**
+     * Another sstable with the same number, of which the TOC is newer than the record.
+     */
+    @Test
+    public void testOtherSSTableRestoredAfterTheRecord() throws IOException
+    {
+        testLeftoversWithIndexFiles(new SequenceBasedSSTableId(0),
+                                    sstable -> {},
                                     sstable ->
                                     {
                                         for (Component component : sstable.components())
@@ -1429,9 +1454,14 @@ public class LogTransactionTest extends AbstractTransactionalTest
      */
     private static void testLeftoversWithIndexFiles(Consumer<SSTableReader> beforeTheRecord, Consumer<SSTableReader> afterTheRecord, boolean isOldRecord, boolean isAccepted) throws IOException
     {
+        testLeftoversWithIndexFiles(new UUIDBasedSSTableId(TimeUUID.Generator.nextTimeUUID()), beforeTheRecord, afterTheRecord, isOldRecord, isAccepted);
+    }
+
+    private static void testLeftoversWithIndexFiles(SSTableId id, Consumer<SSTableReader> beforeTheRecord, Consumer<SSTableReader> afterTheRecord, boolean isOldRecord, boolean isAccepted) throws IOException
+    {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables().toCanonical();
-        SSTableReader sstableOld = sstable(dataFolder, cfs, 0, 128);
+        SSTableReader sstableOld = sstable(dataFolder, cfs, id, 0, 128);
         SSTableReader sstableNew = sstable(dataFolder, cfs, 1, 128);
         for (Component component : sstableOld.components())
             write(sstableOld, -3600, component);
@@ -1490,7 +1520,6 @@ public class LogTransactionTest extends AbstractTransactionalTest
      */
     private static void testStopWhileFilesAreDeleted(Consumer<List<File>> order) throws IOException
     {
-        assumeNoTimeOfIndexFiles();
         int deleted = 0;
         AtomicInteger left = new AtomicInteger(1);
         for (; left.get() > 0; deleted++)
@@ -1832,7 +1861,12 @@ public class LogTransactionTest extends AbstractTransactionalTest
 
     private static SSTableReader sstable(File dataFolder, ColumnFamilyStore cfs, int generation, int size) throws IOException
     {
-        Descriptor descriptor = new Descriptor(dataFolder, cfs.getKeyspaceName(), cfs.getTableName(), new SequenceBasedSSTableId(generation), DatabaseDescriptor.getSelectedSSTableFormat());
+        return sstable(dataFolder, cfs, new SequenceBasedSSTableId(generation), generation, size);
+    }
+
+    private static SSTableReader sstable(File dataFolder, ColumnFamilyStore cfs, SSTableId id, int generation, int size) throws IOException
+    {
+        Descriptor descriptor = new Descriptor(dataFolder, cfs.getKeyspaceName(), cfs.getTableName(), id, DatabaseDescriptor.getSelectedSSTableFormat());
         if (BigFormat.isSelected())
         {
             Set<Component> components = ImmutableSet.of(Components.DATA, Components.PRIMARY_INDEX, Components.FILTER, Components.TOC, Components.STATS);

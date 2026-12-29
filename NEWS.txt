@@ -1439,7 +1439,7 @@ Upgrading
       its index files and its table of contents, as an index build can write them later. If a node stops in a compaction,
       an earlier 5.0 release can refuse to start with the logs it finds. Before going back to one, stop the node and look
       for files named *_txn_*.log in its data directories. If there are any, complete them with this release's
-      sstableutil --cleanup <keyspace> <table>. The other modes write the logs as before.
+      sstableutil --cleanup <keyspace> <table>, and check that they are gone. The other modes write the logs as before.
 
 5.0.9
 =====
