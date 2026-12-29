@@ -24,6 +24,7 @@ import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -250,7 +251,10 @@ public class HostReplacementTest extends TestBaseImpl
         TokenSupplier even = TokenSupplier.evenlyDistributedTokens(2);
         try (Cluster cluster = Cluster.build(2)
                                       .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
-                                                        .set("entire_sstable_stream_digest_validation_enabled", true))
+                                                        .set("entire_sstable_stream_digest_validation_enabled", true)
+                                                        // with BTI the sender reads Data.db through the partition index
+                                                        // when it plans the stream, and fails before the receiver can
+                                                        .set("sstable", Map.of("selected_format", "big")))
                                       .withTokenSupplier(node -> even.token(node == 3 ? 2 : node))
                                       .start())
         {
