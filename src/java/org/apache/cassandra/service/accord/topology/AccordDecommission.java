@@ -352,6 +352,9 @@ public class AccordDecommission
         Future<DurabilityResults> applied = null;
         while (true)
         {
+            // a node that has joined since the others retired an epoch only knows from a peer
+            WatermarkCollector.fetchAndReportWatermarksAsync(topology).awaitThrowUncheckedOnInterrupt(DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos(), NANOSECONDS);
+
             // sync points that were started before a replica was marked keep waiting for it
             SortedArrayList<Node.Id> currentStale = ClusterMetadata.current().accordNodeInfos.stale();
             if (applied == null || !currentStale.equals(stale))
