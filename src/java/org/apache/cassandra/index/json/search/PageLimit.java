@@ -68,7 +68,7 @@ public final class PageLimit implements SearchLimit
 
     final long expiresAtNanos;
     /** When 80% of the time are over and the search has run for half of it, or {@link Long#MAX_VALUE}. */
-    private final long lateAtNanos;
+    private long lateAtNanos;
     private final long maxSteps;
     private final long maxStepsOnCounts;
     /** Without those to read and judge the rows, which are of all words together. */
@@ -184,6 +184,21 @@ public final class PageLimit implements SearchLimit
         long timeout = Math.min(DatabaseDescriptor.getRangeRpcTimeout(NANOSECONDS), DatabaseDescriptor.getReadRpcTimeout(NANOSECONDS));
         return new PageLimit(Long.MAX_VALUE, createdAtNanos < 0 ? Long.MAX_VALUE : lateAtNanos(createdAtNanos + timeoutNanos, startedAtNanos, timeoutNanos), 0, maxSteps(timeout), 1, 1, Integer.MAX_VALUE,
                              ". A path with $like can be added to pattern_paths, and more conditions help");
+    }
+
+    long remainingNanos()
+    {
+        return expiresAtNanos == Long.MAX_VALUE ? Long.MAX_VALUE : expiresAtNanos - nanoTime();
+    }
+
+    /** The time for which a ranked search waited for a place says nothing about its cost. */
+    void start()
+    {
+        if (remainingNanos() <= 0)
+            throw new AbortedOperationException();
+        if (expiresAtNanos != Long.MAX_VALUE)
+            lateAtNanos = lateAtNanos(expiresAtNanos, nanoTime(), DatabaseDescriptor.getRangeRpcTimeout(NANOSECONDS));
+        spend(0);
     }
 
     private static long lateAtNanos(long expiresAtNanos, long startedAtNanos, long timeoutNanos)

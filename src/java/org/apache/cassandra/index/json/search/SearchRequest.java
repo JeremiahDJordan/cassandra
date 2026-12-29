@@ -90,9 +90,10 @@ public final class SearchRequest
     final long maxRowBytes;
     /** Whether to send digests even for hits with rows, for comparison with another replica. */
     final boolean needsDigests;
+    final boolean mayRefuse;
 
     SearchRequest(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after,
-                  @Nullable RankedText rankedText, int fewRows, long foundWords, long page, long usedSteps, BitSet rangesWithRows, long maxRowBytes, boolean needsDigests)
+                  @Nullable RankedText rankedText, int fewRows, long foundWords, long page, long usedSteps, BitSet rangesWithRows, long maxRowBytes, boolean needsDigests, boolean mayRefuse)
     {
         this.command = command;
         this.ranges = ranges;
@@ -105,6 +106,7 @@ public final class SearchRequest
         this.rangesWithRows = rangesWithRows;
         this.maxRowBytes = maxRowBytes;
         this.needsDigests = needsDigests;
+        this.mayRefuse = mayRefuse;
     }
 
     /**
@@ -145,6 +147,7 @@ public final class SearchRequest
             out.writeUnsignedVInt(request.page);
             out.writeUnsignedVInt(request.usedSteps);
             out.writeBoolean(request.needsDigests);
+            out.writeBoolean(request.mayRefuse);
             out.writeUnsignedVInt(request.maxRowBytes - ALL_ROWS);
             if (request.maxRowBytes > 0)
                 ByteArrayUtil.writeWithVIntLength(request.rangesWithRows.toByteArray(), out);
@@ -171,9 +174,10 @@ public final class SearchRequest
             long page = in.readUnsignedVInt();
             long usedSteps = in.readUnsignedVInt();
             boolean needsDigests = in.readBoolean();
+            boolean mayRefuse = in.readBoolean();
             long maxRowBytes = in.readUnsignedVInt() + ALL_ROWS;
             BitSet rangesWithRows = maxRowBytes > 0 ? BitSet.valueOf(CheckedInput.readBytes(in, (ranges.size() + 7) >>> 3)) : new BitSet();
-            return new SearchRequest(command, ranges, after, rankedText, fewRows, foundWords, page, usedSteps, rangesWithRows, maxRowBytes, needsDigests);
+            return new SearchRequest(command, ranges, after, rankedText, fewRows, foundWords, page, usedSteps, rangesWithRows, maxRowBytes, needsDigests, mayRefuse);
         }
 
         @Override
@@ -189,6 +193,7 @@ public final class SearchRequest
                         + TypeSizes.sizeofUnsignedVInt(request.usedSteps)
                         + TypeSizes.BOOL_SIZE
                         + TypeSizes.sizeof(request.needsDigests)
+                        + TypeSizes.sizeof(request.mayRefuse)
                         + TypeSizes.sizeofUnsignedVInt(request.maxRowBytes - ALL_ROWS);
             boolean named = NamedPartitions.areNamed(request.ranges);
             for (AbstractBounds<PartitionPosition> range : request.ranges)

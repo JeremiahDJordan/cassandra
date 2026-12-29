@@ -21,6 +21,7 @@ import java.util.function.Supplier;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.monitoring.MonitorableImpl;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -69,7 +70,9 @@ final class MonitoredSearch extends MonitorableImpl
      */
     void end()
     {
-        // this ends it as one that has timed out if its time is over
+        // A coordinator can stop the search at the deadline before the sampled clock has reached it.
+        if (!QueryContext.DISABLE_TIMEOUT && work.remainingNanos() <= 0)
+            abort();
         if (isInProgress())
             complete();
     }

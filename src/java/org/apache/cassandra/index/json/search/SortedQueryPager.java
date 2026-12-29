@@ -207,8 +207,8 @@ public final class SortedQueryPager implements QueryPager
             return PartitionIterators.concat(Collections.emptyList());
 
         Function<QueryInfoTracker.ReadTracker, PartitionIterator> read = readTracker -> {
-            PageRequests requests = prepare(consistency, requestTime, readTracker, false);
             List<ReplicaPlan.ForRangeRead> plans = partitions == null ? allReplicaPlans(command, consistency) : partitions.plans(command, consistency);
+            PageRequests requests = prepare(consistency, requestTime, readTracker, false, plans);
             return fetchPage(pageSize, consistency, plans, requests, requestTime, false);
         };
         return group == null ? StorageProxy.getRangeSlice(command, consistency, requestTime, clientState, read)
@@ -254,7 +254,7 @@ public final class SortedQueryPager implements QueryPager
                                                                                                              command.dataRange().keyRange(), self, 1))
                                                : partitions.plansOf(self, command);
         Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
-        PageRequests requests = prepare(ConsistencyLevel.ONE, requestTime, QueryInfoTracker.ReadTracker.NOOP, true);
+        PageRequests requests = prepare(ConsistencyLevel.ONE, requestTime, QueryInfoTracker.ReadTracker.NOOP, true, plans);
         return fetchPage(pageSize, ConsistencyLevel.ONE, plans, requests, requestTime, true);
     }
 
@@ -268,9 +268,13 @@ public final class SortedQueryPager implements QueryPager
     /**
      * Gets the weights of the words of a search for the first page, and for a later one the words that its state can't show.
      */
-    private PageRequests prepare(ConsistencyLevel consistency, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker, boolean isLocal)
+    private PageRequests prepare(ConsistencyLevel consistency, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker,
+                                 boolean isLocal, List<ReplicaPlan.ForRangeRead> plans)
     {
         PageRequests requests = new PageRequests(group == null ? command : group.queries.get(0), requestTime, readTracker);
+        // Even a search over part of the ring asks for the statistics of the whole ring.
+        if (search != null && !isLocal && (partitions != null || command.dataRange().startKey().isMinimum() && command.dataRange().stopKey().isMinimum()))
+            requests.checkSpare(plans);
         // a search without a word finds nothing
         if (search != null && search.words().isEmpty())
             isExhausted = true;
@@ -451,7 +455,7 @@ public final class SortedQueryPager implements QueryPager
                            boolean isLocal)
         {
             this.consistency = consistency;
-            this.nearest = requests.startPage(plans);
+            this.nearest = requests.startPage(plans, search != null && !isLocal);
             this.requests = requests;
             setPlans(isLocal ? nearest : RackPlans.of(nearest, consistency));
             this.requestTime = requestTime;

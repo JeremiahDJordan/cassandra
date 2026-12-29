@@ -93,7 +93,7 @@ public class ReplicaWithoutIndexTest extends JsonCQLTester
         PartitionRangeReadCommand filtered = received(filter);
         assertThatThrownBy(() -> findsRows(filtered)).isInstanceOf(IndexNotAvailableException.class);
         PartitionRangeReadCommand command = received(sort);
-        SearchRequest sorted = new SearchRequest(command, Collections.singletonList(command.dataRange().keyRange()), null, null, NarrowSearch.NOT_FEW, SearchRequest.UNKNOWN_WORDS, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false);
+        SearchRequest sorted = new SearchRequest(command, Collections.singletonList(command.dataRange().keyRange()), null, null, NarrowSearch.NOT_FEW, SearchRequest.UNKNOWN_WORDS, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false, false);
         assertThatThrownBy(() -> ReplicaSearch.searchByPath(sorted, FBUtilities.getBroadcastAddressAndPort(), 0, Long.MAX_VALUE)).isInstanceOf(IndexNotAvailableException.class);
     }
 

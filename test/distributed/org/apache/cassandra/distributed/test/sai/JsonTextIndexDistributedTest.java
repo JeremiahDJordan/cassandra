@@ -25,9 +25,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -1256,22 +1253,18 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
     }
 
     /**
-     * A request whose time ends before the search has begun is in the log as one that has timed out.
+     * A request whose time ends during the search is in the log as one that has timed out.
      */
     @Test
-    public void testSearchesThatTimeOutWhileTheyWait() throws Exception
+    public void testSearchesThatTimeOutWhileRunning()
     {
         String search = createScanningRows();
-        ExecutorService executor = Executors.newSingleThreadExecutor();
         long[] marks = cluster.stream().mapToLong(node -> node.logs().mark()).toArray();
         long timeout = cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS));
         try
         {
             setHeld(true);
-            Future<Integer> first = executor.submit(() -> size(select(1, search, ConsistencyLevel.ALL, 100)));
-            waitForHeldSearches(3);
-            // shorter than a search waits for its place
-            cluster.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(100)));
+            cluster.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(1000)));
             assertThatThrownBy(() -> select(1, search, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("timed out");
             String tableName = lastTable();
             await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
@@ -1290,15 +1283,11 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
                 }
                 assertThat(found).isPositive();
             });
-            cluster.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(timeout)));
-            setHeld(false);
-            assertThat(first.get()).isEqualTo(6);
         }
         finally
         {
             setHeld(false);
             cluster.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(timeout)));
-            executor.shutdown();
         }
     }
 

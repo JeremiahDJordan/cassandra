@@ -27,6 +27,8 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -47,6 +49,7 @@ import org.apache.cassandra.index.json.TextModel;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
 import org.apache.cassandra.index.json.search.SearchScoresTest;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,7 +61,6 @@ import static org.awaitility.Awaitility.await;
 public class JsonTextIndexRacksTest extends JsonIndexTestBase
 {
     private static final String TABLE = "racks.t";
-    private static final String TOO_MANY = "INDEX_TOO_MANY_SEARCHES";
 
     private static Cluster threeRacks;
     private static WithProperties rackProperties;
@@ -208,6 +210,8 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
             search(cluster, 2, search, ConsistencyLevel.QUORUM);
             assertThat(asked).isEqualTo(ofFirst);
 
+            assertRetryAfterFailureAndRefusal(cluster, ofFirst, search, model, rows);
+
             // the other rack is whole
             int down = ofFirst.iterator().next();
             Set<Integer> others = ofFirst.contains(1) ? Set.of(4, 5, 6) : Set.of(1, 2, 3);
@@ -216,6 +220,89 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
             ClusterUtils.awaitRingStatus(cluster.get(coordinator), cluster.get(down), "Down");
             model.assertPage("one node down", rows, null, 500, search(cluster, coordinator, search));
             assertThat(asked).isEqualTo(others);
+            assertWaitsForCountsOutsideTheRange(cluster, coordinator, down);
+        }
+    }
+
+    /**
+     * A node fails and another of the same rack refuses the counts. The other rack has every row.
+     */
+    private void assertRetryAfterFailureAndRefusal(Cluster cluster, Set<Integer> rack, TextModel.Search search, TextModel model, List<Row> rows) throws Exception
+    {
+        cluster.setUncaughtExceptionsFilter(e -> ScanningJsonIndex.FAILURE.equals(e.getMessage()));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            for (int busy : rack)
+            {
+                int before = turnedAway(cluster);
+                Future<Integer> held = hold(cluster, executor, busy);
+                try
+                {
+                    for (int node : rack)
+                    {
+                        if (node != busy)
+                            cluster.get(node).runOnInstance(() -> ScanningJsonIndex.failingStatistics.set(1));
+                    }
+                    model.assertPage("one rack busy or failed", rows, null, 500, search(cluster, busy, search));
+                    assertThat(turnedAway(cluster)).isGreaterThan(before);
+                }
+                finally
+                {
+                    cluster.get(busy).runOnInstance(() -> ScanningJsonIndex.isHeld = false);
+                    assertThat(held.get()).isPositive();
+                    cluster.forEach(node -> node.runOnInstance(() -> ScanningJsonIndex.failingStatistics.set(0)));
+                }
+            }
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * The token of the query has both replicas, but another range has just one for the counts.
+     */
+    private static void assertWaitsForCountsOutsideTheRange(Cluster cluster, int coordinator, int down) throws Exception
+    {
+        int[] keys = cluster.get(coordinator).callOnInstance(() -> {
+            int[] found = { -1, -1, -1 };
+            for (int i = 0; i < 180 && (found[0] < 0 || found[1] < 0); i++)
+            {
+                int[] replicas = StorageService.instance.getNaturalReplicasForToken("racks", "t", "k" + i).stream()
+                                               .mapToInt(replica -> replica.endpoint().addressBytes[3]).toArray();
+                if (replicas[0] == down || replicas[1] == down)
+                {
+                    found[0] = i;
+                    found[2] = replicas[0] == down ? replicas[1] : replicas[0];
+                }
+                else
+                    found[1] = i;
+            }
+            return found;
+        });
+        assertThat(keys).doesNotContain(-1);
+        int busy = keys[2];
+        String query = "SELECT id FROM " + TABLE + " WHERE token(id) = token(?) AND expr(t_idx, '{\"sort\": {\"title\": \"red blue shoe wool coat\"}}') LIMIT 10";
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            int before = cluster.get(busy).callOnInstance(() -> (int) JsonSearchMetrics.turnedAway.getCount());
+            cluster.get(busy).runOnInstance(() -> ScanningJsonIndex.isHeld = true);
+            Future<Object[][]> first = executor.submit(() -> cluster.get(coordinator).coordinator().execute(query, ConsistencyLevel.ONE, "k" + keys[0]));
+            await().until(() -> cluster.get(busy).callOnInstance(() -> ScanningJsonIndex.heldSearches.get()) == 1);
+            Future<Object[][]> next = executor.submit(() -> cluster.get(coordinator).coordinator().execute(query, ConsistencyLevel.ONE, "k" + keys[1]));
+            assertThatThrownBy(() -> next.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            cluster.get(busy).runOnInstance(() -> ScanningJsonIndex.isHeld = false);
+            assertThat(first.get()).hasNumberOfRows(1);
+            assertThat(next.get()).hasNumberOfRows(1);
+            assertThat(cluster.get(busy).callOnInstance(() -> (int) JsonSearchMetrics.turnedAway.getCount())).isEqualTo(before);
+        }
+        finally
+        {
+            cluster.get(busy).runOnInstance(() -> ScanningJsonIndex.isHeld = false);
+            executor.shutdownNow();
         }
     }
 
@@ -257,6 +344,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
                 assertAsked(cluster, coordinator, prefix, ConsistencyLevel.ALL, Set.of(1, 2, 3, 4));
             }
             assertAsked(cluster, 3, new TextModel.Search("shoe", Map.of("title", 1.0), false, 0, 0, false), ConsistencyLevel.EACH_QUORUM, Set.of(3), Set.of(4));
+            assertWaitsForReplica(cluster, ConsistencyLevel.EACH_QUORUM);
         }
     }
 
@@ -380,6 +468,129 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
     }
 
     /**
+     * Each range needs its only replica, even when it takes longer to get a place than to try another rack.
+     */
+    @Test
+    public void testWaitForTheOnlyReplica() throws Exception
+    {
+        try (Cluster cluster = Cluster.build()
+                                      .withSubnet(3)
+                                      .withRacks(1, 1, 1)
+                                      .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK))
+                                      .start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE racks WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}");
+            cluster.schemaChange("CREATE TABLE " + TABLE + ' ' + JsonTableModel.COLUMNS);
+            cluster.schemaChange("CREATE CUSTOM INDEX t_idx ON " + TABLE + " (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, "racks", "t_idx");
+            for (int i = 0; i < 20; i++)
+                cluster.get(1).coordinator().execute("INSERT INTO " + TABLE + " (id, doc) VALUES (?, '{\"title\": \"shoe\"}')", ConsistencyLevel.ALL, "k" + i);
+
+            assertWaitsForReplica(cluster, ConsistencyLevel.ONE);
+        }
+        assertWaitsForReplica(threeRacks, ConsistencyLevel.ALL);
+    }
+
+    private static void assertWaitsForReplica(Cluster cluster, ConsistencyLevel consistency) throws Exception
+    {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            int before = turnedAway(cluster);
+            Future<Integer> held = hold(cluster, executor, 1);
+            Future<Integer> next = executor.submit(() -> count(cluster, cluster.size(), "shoe", consistency));
+            try
+            {
+                assertThatThrownBy(() -> next.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            }
+            finally
+            {
+                release(cluster, held);
+            }
+            assertThat(next.get(1, TimeUnit.MINUTES)).isEqualTo(20);
+            assertThat(turnedAway(cluster)).isEqualTo(before);
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * A later page needs either the words of its hashes or only the hits when its weights are complete.
+     */
+    @Test
+    public void testWaitOnAnotherPage() throws Exception
+    {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            for (boolean needsWords : new boolean[]{ true, false })
+            {
+                TextModel.Search search = needsWords ? new TextModel.Search("zorb", Map.of("title", 1.0), false, 0, 0, true, 5)
+                                                     : new TextModel.Search("shoe", Map.of("title", 1.0), false, 0, 0, false);
+                String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 20";
+                ConsistencyLevel consistency = needsWords ? ConsistencyLevel.ONE : ConsistencyLevel.ALL;
+                Object[] first = SortedJsonQueryTester.page(threeRacks, 1, query, consistency, 1, null);
+                assertThat(first[1]).isNotNull();
+                int before = turnedAway(threeRacks);
+                Future<Integer> held = hold(threeRacks, executor, 1, 2, 3);
+                Future<Object[]> next = executor.submit(() -> SortedJsonQueryTester.page(threeRacks, 2, query, consistency, 1, (byte[]) first[1]));
+                try
+                {
+                    assertThatThrownBy(() -> next.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+                }
+                finally
+                {
+                    release(threeRacks, held);
+                }
+                assertThat((List<?>) next.get()[0]).hasSize(1).isNotEqualTo(first[0]);
+                assertThat(turnedAway(threeRacks)).isEqualTo(before);
+            }
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * The coordinator fails to read its hits. Both possible replacements are busy.
+     */
+    @Test
+    public void testWaitForReplacement() throws Exception
+    {
+        threeRacks.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setDynamicBadnessThreshold(Double.MAX_VALUE)));
+        String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": {\"title\": \"shoe\"}}') LIMIT 20";
+        Object[] first = SortedJsonQueryTester.page(threeRacks, 1, query, ConsistencyLevel.ONE, 1, null);
+        assertThat(first[1]).isNotNull();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            int before = turnedAway(threeRacks);
+            Future<Integer> held = hold(threeRacks, executor, 2, 3);
+            Future<Object[]> next;
+            try
+            {
+                threeRacks.get(1).runOnInstance(() -> ScanningJsonIndex.entriesUntilFailure.set(0));
+                next = executor.submit(() -> SortedJsonQueryTester.page(threeRacks, 1, query, ConsistencyLevel.ONE, 1, (byte[]) first[1]));
+                assertThatThrownBy(() -> next.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            }
+            finally
+            {
+                threeRacks.get(1).runOnInstance(() -> ScanningJsonIndex.entriesUntilFailure.set(Integer.MAX_VALUE));
+                release(threeRacks, held);
+            }
+            assertThat((List<?>) next.get()[0]).hasSize(1).isNotEqualTo(first[0]);
+            assertThat(turnedAway(threeRacks)).isEqualTo(before);
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
      * A search goes to other racks when a node has too many, and asks twice at most.
      * Sorts by a path are not limited by the ranked search cap.
      */
@@ -409,8 +620,6 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
                         int before = turnedAway(threeRacks);
                         assertThat(count(threeRacks, coordinator, "shoe", ConsistencyLevel.LOCAL_QUORUM)).isEqualTo(20);
                         assertThat(turnedAway(threeRacks)).isEqualTo(before);
-                        // which needs all nodes
-                        assertTurnedAway(threeRacks, coordinator, ConsistencyLevel.ALL, 1);
                     }
                 }
                 finally
@@ -420,15 +629,22 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
             }
 
             Future<Integer> held = hold(threeRacks, executor, 1, 2, 3);
+            long timeout = threeRacks.get(1).callOnInstance(() -> DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS));
             try
             {
+                threeRacks.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(2000)));
                 for (int coordinator = 1; coordinator <= 3; coordinator++)
                 {
                     for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
                     {
                         threeRacks.get(coordinator).runOnInstance(SearchScoresTest::reset);
                         searches(threeRacks);
-                        assertTurnedAway(threeRacks, coordinator, consistency, 2);
+                        int before = turnedAway(threeRacks);
+                        int node = coordinator;
+                        long start = System.nanoTime();
+                        assertThatThrownBy(() -> count(threeRacks, node, "shoe", consistency)).hasMessageContaining("INDEX_TOO_MANY_SEARCHES");
+                        assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(900));
+                        assertThat(turnedAway(threeRacks) - before).isEqualTo(2);
                         assertThat(searches(threeRacks)).as("%s at node %d", consistency, coordinator).isZero();
                     }
                     assertThat(threeRacks.get(coordinator).coordinator()
@@ -439,6 +655,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
             }
             finally
             {
+                threeRacks.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(timeout)));
                 release(threeRacks, held);
             }
             for (int coordinator = 1; coordinator <= 3; coordinator++)
@@ -462,13 +679,6 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
     {
         TextModel.Search search = new TextModel.Search(words, Map.of("title", 1.0), false, 0, 0, false);
         return cluster.get(coordinator).coordinator().execute("SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 100", consistency).length;
-    }
-
-    private static void assertTurnedAway(Cluster cluster, int coordinator, ConsistencyLevel consistency, int times)
-    {
-        int before = turnedAway(cluster);
-        assertThatThrownBy(() -> count(cluster, coordinator, "shoe", consistency)).hasMessageContaining(TOO_MANY);
-        assertThat(turnedAway(cluster) - before).as("%s at node %d", consistency, coordinator).isEqualTo(times);
     }
 
     private static int turnedAway(Cluster cluster)

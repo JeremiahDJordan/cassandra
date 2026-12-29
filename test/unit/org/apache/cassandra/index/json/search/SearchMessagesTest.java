@@ -103,7 +103,14 @@ public class SearchMessagesTest extends JsonCQLTester
             assertThat(ranked.hasChosenWords(1)).isTrue();
 
             for (RankedText weights : new RankedText[]{ ranked, ranked.withOtherWords() })
-                check(new SearchRequest(command, Collections.singletonList(range), place, weights, 20, 4, 7, 300, BitSet.valueOf(new long[]{ 1 }), 5000, true), SearchRequest.serializer);
+            {
+                for (boolean mayRefuse : new boolean[]{ false, true })
+                {
+                    SearchRequest request = new SearchRequest(command, Collections.singletonList(range), place, weights, 20, 4, 7, 300,
+                                                              BitSet.valueOf(new long[]{ 1 }), 5000, true, mayRefuse);
+                    assertThat(check(request, SearchRequest.serializer).mayRefuse).isEqualTo(mayRefuse);
+                }
+            }
             check(new SearchBatch(Collections.singletonList(new SearchBatch.Hit(place, ByteBufferUtil.bytes("digest"), null)), true, 300), SearchBatch.serializer);
             RowsRequest rows = check(new RowsRequest(command, List.of(place.key, place.key), 7, 300), RowsRequest.serializer);
             assertThat(rows.keys).containsExactly(place.key, place.key);
@@ -117,8 +124,8 @@ public class SearchMessagesTest extends JsonCQLTester
             for (StatisticsRequest.Question question : StatisticsRequest.Question.values())
             {
                 RankedText known = question == StatisticsRequest.Question.WORDS ? ranked : null;
-                check(new StatisticsRequest(command, true, question, known, null, 7, 300), StatisticsRequest.serializer);
-                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), 7, 300), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, null, 7, 300, true), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), 7, 300, false), StatisticsRequest.serializer);
             }
             check(new StatisticsAnswer(300, 5, statistics, null), StatisticsAnswer.serializer);
             check(new StatisticsAnswer(300, 0, null, chosenWords()), StatisticsAnswer.serializer);

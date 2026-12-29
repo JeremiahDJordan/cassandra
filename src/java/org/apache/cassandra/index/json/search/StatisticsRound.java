@@ -220,7 +220,7 @@ class StatisticsRound
         }
         catch (ReadFailureException e)
         {
-            if (isLocal || !requests.canAskOthers())
+            if (!requests.canAskOthers())
                 throw e;
             Tracing.trace("A node has too many searches, asking others for the {}", question);
             failures.putAll(e.failureReasonByEndpoint);
@@ -517,6 +517,9 @@ class StatisticsRound
             return Collections.emptyList();
         try
         {
+            // Only one node may know a word of the paging state. Failures in earlier rounds can have used up the spare.
+            if (question == Question.WORDS || !failures.isEmpty())
+                requests.clearSpare();
             long[] before = new long[nodes.size()];
             List<Future<StatisticsAnswer>> asked = new ArrayList<>(nodes.size());
             List<StatisticsAnswer> answers = new ArrayList<>(nodes.size());
@@ -535,7 +538,7 @@ class StatisticsRound
                     continue;
                 }
                 before[i] = requests.usedSteps(node);
-                StatisticsRequest request = new StatisticsRequest(command, countRows, question, ranked, named, requests.page, before[i]);
+                StatisticsRequest request = new StatisticsRequest(command, countRows, question, ranked, named, requests.page, before[i], requests.mayRefuse(deadline));
                 answers.add(null);
                 asked.add(requests.send(node, Verb.JSON_STATISTICS_REQ, request, () -> request.execute(node, approxTime.now(), deadline)));
                 sent++;

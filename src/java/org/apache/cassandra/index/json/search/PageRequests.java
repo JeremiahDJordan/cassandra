@@ -56,7 +56,6 @@ import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
-import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 
@@ -144,6 +143,7 @@ final class PageRequests
     /** That the client has asked for. */
     private final ReadCommand command;
     private final Dispatcher.RequestTime requestTime;
+    private boolean hasSpare;
     final QueryInfoTracker.ReadTracker readTracker;
     @Nullable
     private final RequestSensors sensors = RequestTracker.instance.get();
@@ -171,6 +171,25 @@ final class PageRequests
         this.readTracker = readTracker;
     }
 
+    // A refusal also excludes the node from the page. EACH_QUORUM needs a spare in the same datacenter.
+    void checkSpare(List<ReplicaPlan.ForRangeRead> plans)
+    {
+        hasSpare = !plans.isEmpty();
+        for (ReplicaPlan.ForRangeRead plan : plans)
+            hasSpare &= plan.consistencyLevel() != ConsistencyLevel.EACH_QUORUM && plan.readCandidates().size() > plan.contacts().size();
+    }
+
+    void clearSpare()
+    {
+        hasSpare = false;
+    }
+
+    /** Leave time after the wait for the coordinator to ask other nodes. */
+    boolean mayRefuse(long deadline)
+    {
+        return hasSpare && deadline - approxTime.now() > MILLISECONDS.toNanos(2 * NodeSearches.MAX_WAIT_MILLIS);
+    }
+
     /**
      * @return requests for another way to the same page, with what the nodes are known to have used
      */
@@ -183,24 +202,24 @@ final class PageRequests
     }
 
     /**
-     * A node with too many searches says nothing about the others, so a page is asked for once more. There has to be time for them to let it wait as well.
+     * A node with too many searches says nothing about the others, so a page is asked for once more.
      *
      * @return whether to ask {@link #again}, which fails at once if it needs a node that has just refused a search
      */
     synchronized boolean canAskOthers()
     {
-        long deadline = requestTime.computeDeadline(DatabaseDescriptor.getRangeRpcTimeout(NANOSECONDS));
-        return isTurnedAway(refusal) && first == null
-               && deadline - approxTime.now() > MILLISECONDS.toNanos(2 * NodeSearches.MAX_WAIT_MILLIS);
+        return isTurnedAway(refusal) && first == null && hasSpare;
     }
 
     /**
      * The page can ask twice even when the statistics had to ask twice.
      */
-    List<ReplicaPlan.ForRangeRead> startPage(List<ReplicaPlan.ForRangeRead> plans)
+    List<ReplicaPlan.ForRangeRead> startPage(List<ReplicaPlan.ForRangeRead> plans, boolean isText)
     {
         List<ReplicaPlan.ForRangeRead> nearest = withoutRefusal(plans);
         first = null;
+        if (isText)
+            checkSpare(nearest);
         return nearest;
     }
 

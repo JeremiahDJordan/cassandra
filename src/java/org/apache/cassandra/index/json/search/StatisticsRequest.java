@@ -91,9 +91,10 @@ public final class StatisticsRequest
     private final long page;
     /** What the replica has used for this page before. */
     private final long usedSteps;
+    private final boolean mayRefuse;
 
     StatisticsRequest(PartitionRangeReadCommand command, boolean countRows, Question question, @Nullable RankedText ranked,
-                      @Nullable NamedPartitions partitions, long page, long usedSteps)
+                      @Nullable NamedPartitions partitions, long page, long usedSteps, boolean mayRefuse)
     {
         this.command = command;
         this.countRows = countRows;
@@ -102,6 +103,7 @@ public final class StatisticsRequest
         this.partitions = partitions;
         this.page = page;
         this.usedSteps = usedSteps;
+        this.mayRefuse = mayRefuse;
     }
 
     /**
@@ -111,8 +113,8 @@ public final class StatisticsRequest
     {
         PageLimit work = PageLimit.ofStatistics(expiresAtNanos, usedSteps);
         MonitoredSearch monitored = new MonitoredSearch(command::name, question.name().toLowerCase(Locale.ROOT), false, work, coordinator, createdAtNanos);
-        Future<ReplicaAnswer<StatisticsAnswer>> answer = NodeSearches.instance.submitRanked(coordinator, page, work, 1, () -> ReplicaAnswer.of(() -> answer(work, coordinator), command.isTrackingWarnings(),
-                                                                                                                                             new StatisticsAnswer(usedSteps, 0, null, null)));
+        Future<ReplicaAnswer<StatisticsAnswer>> answer = NodeSearches.instance.submitRanked(coordinator, page, work, 1, mayRefuse, () -> ReplicaAnswer.of(() -> answer(work, coordinator), command.isTrackingWarnings(),
+                                                                                                                                                        new StatisticsAnswer(usedSteps, 0, null, null)));
         answer.addListener(monitored::end);
         return answer;
     }
@@ -185,6 +187,7 @@ public final class StatisticsRequest
                 request.partitions.writeTo(out);
             out.writeUnsignedVInt(request.page);
             out.writeUnsignedVInt(request.usedSteps);
+            out.writeBoolean(request.mayRefuse);
         }
 
         @Override
@@ -195,7 +198,7 @@ public final class StatisticsRequest
             boolean countRows = question.isAboutCounts() && in.readBoolean();
             RankedText ranked = question == Question.WORDS ? RankedText.stateSerializer.deserialize(in, version) : null;
             NamedPartitions partitions = in.readBoolean() ? NamedPartitions.readFrom(in) : null;
-            return new StatisticsRequest(command, countRows, question, ranked, partitions, in.readUnsignedVInt(), in.readUnsignedVInt());
+            return new StatisticsRequest(command, countRows, question, ranked, partitions, in.readUnsignedVInt(), in.readUnsignedVInt(), in.readBoolean());
         }
 
         @Override
@@ -206,7 +209,7 @@ public final class StatisticsRequest
                    + (request.question == Question.WORDS ? RankedText.stateSerializer.serializedSize(request.ranked, version) : 0)
                    + TypeSizes.sizeof(request.partitions != null)
                    + (request.partitions == null ? 0 : request.partitions.size())
-                   + TypeSizes.sizeofUnsignedVInt(request.page) + TypeSizes.sizeofUnsignedVInt(request.usedSteps);
+                   + TypeSizes.sizeofUnsignedVInt(request.page) + TypeSizes.sizeofUnsignedVInt(request.usedSteps) + TypeSizes.sizeof(request.mayRefuse);
         }
     }
 }

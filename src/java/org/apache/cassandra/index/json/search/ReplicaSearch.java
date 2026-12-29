@@ -107,7 +107,7 @@ final class ReplicaSearch
             work = new PageLimit(expiresAtNanos, request.usedSteps);
         MonitoredSearch monitored = new MonitoredSearch(request.command::name, "hits", true, work, coordinator, createdAtNanos);
         boolean isLocal = coordinator.equals(FBUtilities.getBroadcastAddressAndPort());
-        Future<ReplicaAnswer<SearchBatch>> search = NodeSearches.instance.submitRanked(coordinator, request.page, work, places, () -> answer(request, work, isLocal));
+        Future<ReplicaAnswer<SearchBatch>> search = NodeSearches.instance.submitRanked(coordinator, request.page, work, places, request.mayRefuse, () -> answer(request, work, isLocal));
         search.addListener(monitored::end);
         return search;
     }

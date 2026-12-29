@@ -476,7 +476,7 @@ final class SortedPage
             before[batches.size()] = requests.usedSteps(list.node);
             SearchRequest request = new SearchRequest(command.withUpdatedLimit(DataLimits.cqlLimits(list.batchHits)), bounds,
                                                       list.passed == null ? start : list.passed, expression.rankedText(), fewRows, foundWords, requests.page, before[batches.size()],
-                                                      withRows, isOneReplica ? SearchRequest.ALL_ROWS : list.rowBytes, needsDigests);
+                                                      withRows, isOneReplica ? SearchRequest.ALL_ROWS : list.rowBytes, needsDigests, requests.mayRefuse(deadline));
             list.batchHits = Math.min(2 * list.batchHits, MAX_BATCH_HITS);
             Future<SearchBatch> batch = requests.send(list.node, Verb.JSON_SEARCH_REQ, request, () -> search(request, deadline));
             batches.add(batch);
@@ -876,6 +876,7 @@ final class SortedPage
         Set<InetAddressAndPort> contacts = new HashSet<>(range.plan.contacts().endpoints());
         contacts.remove(endpoint);
         contacts.add(spare.endpoint());
+        requests.clearSpare();
         range.plan = range.plan.withContacts(range.plan.readCandidates().keep(contacts));
         requests.readTracker.onReplicaPlan(range.plan);
         for (Candidate candidate : range.candidates.values())

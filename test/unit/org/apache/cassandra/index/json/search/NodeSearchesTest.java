@@ -36,10 +36,12 @@ import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -53,7 +55,7 @@ public class NodeSearchesTest extends JsonCQLTester
     private static Throwable failure(long page, PageLimit work)
     {
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        Future<String> search = NodeSearches.instance.submitRanked(self, page, work, 1, () -> {
+        Future<String> search = NodeSearches.instance.submitRanked(self, page, work, 1, true, () -> {
             work.spend(1);
             return "found";
         });
@@ -81,7 +83,7 @@ public class NodeSearchesTest extends JsonCQLTester
 
     private static <T> Future<T> submit(NodeSearches searches, long page, int places, Supplier<T> search)
     {
-        return searches.submitRanked(FBUtilities.getBroadcastAddressAndPort(), page, new PageLimit(Long.MAX_VALUE, 0), places, search);
+        return searches.submitRanked(FBUtilities.getBroadcastAddressAndPort(), page, new PageLimit(Long.MAX_VALUE, 0), places, true, search);
     }
 
     private static String await(CountDownLatch latch)
@@ -154,6 +156,71 @@ public class NodeSearchesTest extends JsonCQLTester
     }
 
     /**
+     * The hits of an earlier read get a place before the counts of a later read that already waits.
+     * A read without a deadline also gets its turn ahead of reads with time to spare.
+     */
+    @Test
+    public void testOrderOfWaitingReads() throws Exception
+    {
+        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 1);
+        CountDownLatch isEnded = new CountDownLatch(1);
+        try
+        {
+            NodeSearches searches = new NodeSearches(executor);
+            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+            Future<String> first = submit(searches, 1, () -> await(isEnded));
+            List<String> order = new ArrayList<>();
+            long timeout = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS);
+            long now = approxTime.now();
+            long later = now + 2 * timeout;
+            Future<Boolean> counts = searches.submitRanked(self, 2, PageLimit.ofStatistics(later, 0), 1, false, () -> order.add("counts"));
+            Future<Boolean> unlimited = searches.submitRanked(self, 3, new PageLimit(Long.MAX_VALUE, 0), 1, false, () -> order.add("unlimited"));
+            Future<Boolean> hits = searches.submitRanked(self, 5, new PageLimit(now + timeout * 3 / 4, 0), 1, false, () -> order.add("hits"));
+            Future<Boolean> tied = searches.submitRanked(self, 4, PageLimit.ofStatistics(later, 0), 1, false, () -> order.add("tied"));
+            isEnded.countDown();
+            assertThat(first.get(1, TimeUnit.MINUTES)).isEqualTo("found");
+            for (Future<Boolean> search : List.of(counts, unlimited, hits, tied))
+                assertThat(search.get(1, TimeUnit.MINUTES)).isTrue();
+            assertThat(order).containsExactly("hits", "unlimited", "counts", "tied");
+        }
+        finally
+        {
+            isEnded.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * Stopping the first search in the queue lets the next search use the free place.
+     */
+    @Test
+    public void testStopWhileWaitingForTheOnlyReplica() throws Exception
+    {
+        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 2);
+        CountDownLatch isEnded = new CountDownLatch(1);
+        try
+        {
+            NodeSearches searches = new NodeSearches(executor);
+            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+            Future<String> first = submit(searches, 1, () -> await(isEnded));
+            Future<String> stopped = searches.submitRanked(self, 2, new PageLimit(Long.MAX_VALUE, 0), 2, false, () -> "stopped");
+            Future<String> next = searches.submitRanked(self, 3, new PageLimit(Long.MAX_VALUE, 0), 1, false, () -> "next");
+            assertThat(next.awaitUninterruptibly(2 * NodeSearches.MAX_WAIT_MILLIS, TimeUnit.MILLISECONDS)).isFalse();
+            searches.stop(self, 2);
+            assertThat(next.get(1, TimeUnit.MINUTES)).isEqualTo("next");
+            assertThat(stopped.cause()).isInstanceOf(AbortedOperationException.class);
+            assertThat(first.isDone()).isFalse();
+            isEnded.countDown();
+            assertThat(first.get(1, TimeUnit.MINUTES)).isEqualTo("found");
+        }
+        finally
+        {
+            isEnded.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    /**
      * A search that ends starts the next one, whose warnings go to the client that waits for it.
      */
     @Test
@@ -198,19 +265,25 @@ public class NodeSearchesTest extends JsonCQLTester
             InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
             Future<String> stopped = submit(searches, 2, () -> "found");
             searches.stop(self, 2);
-            Future<String> late = searches.submitRanked(self, 3, new PageLimit(approxTime.now() + TimeUnit.MILLISECONDS.toNanos(100), 0), 1, () -> "found");
-            for (Future<String> search : List.of(stopped, late))
+            long deadline = approxTime.now() + TimeUnit.MILLISECONDS.toNanos(100);
+            Future<String> late = searches.submitRanked(self, 3, new PageLimit(approxTime.now(), 0), 1, false, () -> "found");
+            Future<String> withSpare = searches.submitRanked(self, 5, new PageLimit(deadline, 0), 1, true, () -> "found");
+            for (Future<String> search : List.of(stopped, late, withSpare))
             {
                 assertThat(search.awaitUninterruptibly(1, TimeUnit.MINUTES)).isTrue();
                 assertThat(search.cause()).isInstanceOf(AbortedOperationException.class);
             }
             assertThat(JsonSearchMetrics.turnedAway.getCount()).isEqualTo(turnedAway);
 
-            Future<String> refused = submit(searches, 4, () -> "found");
-            assertThat(refused.awaitUninterruptibly(1, TimeUnit.MINUTES)).isTrue();
-            assertThat(refused.cause()).isInstanceOf(TooManySearchesException.class);
-            assertThat(JsonSearchMetrics.turnedAway.getCount()).isEqualTo(turnedAway + 1);
+            long left = Math.min(DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS), DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.NANOSECONDS)) / 4;
+            assertTurnedAway(searches.submitRanked(self, 6, new PageLimit(approxTime.now() + left, 0), 1, false, () -> "found"));
+            assertTurnedAway(submit(searches, 4, () -> "found"));
+            assertThat(JsonSearchMetrics.turnedAway.getCount()).isEqualTo(turnedAway + 2);
+
+            // The statistics have taken more than half the time, but a place becomes free shortly after.
+            Future<String> hits = searches.submitRanked(self, 7, new PageLimit(approxTime.now() + left, 0), 1, false, () -> "hits");
             isEnded.countDown();
+            assertThat(hits.get(1, TimeUnit.MINUTES)).isEqualTo("hits");
             assertThat(first.get(1, TimeUnit.MINUTES)).isEqualTo("found");
         }
         finally
@@ -234,9 +307,67 @@ public class NodeSearchesTest extends JsonCQLTester
         long timeout = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS);
         long now = approxTime.now();
         PageLimit nearlyOver = new PageLimit(now + timeout / 100 * 18, now - timeout / 100 * 82, PageLimit.maxSteps() / 2);
-        assertThat(failure(-5, nearlyOver)).isInstanceOf(SearchTooExpensiveException.class);
+        // It has spent most of its time waiting for a place.
+        assertThat(failure(-5, nearlyOver)).isNull();
+        assertThat(JsonSearchMetrics.endedLate.getCount()).isEqualTo(late);
+
+        // Another search has actually run that long.
+        PageLimit running = new PageLimit(now + timeout / 100 * 18, now - timeout / 100 * 82, PageLimit.maxSteps() / 2);
+        AsyncPromise<String> answer = new AsyncPromise<>();
+        NodeSearches.complete(answer, () -> {
+            running.spend(1);
+            return "found";
+        });
+        assertThat(answer.cause()).isInstanceOf(SearchTooExpensiveException.class);
         assertThat(JsonSearchMetrics.endedByLimit.getCount()).isEqualTo(byLimit + 1);
         assertThat(JsonSearchMetrics.endedLate.getCount()).isEqualTo(late + 1);
+    }
+
+    @Test
+    public void testWaitWithDifferentTimeouts()
+    {
+        long range = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS);
+        long transport = DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.MILLISECONDS);
+        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 1);
+        CountDownLatch isEnded = new CountDownLatch(1);
+        try
+        {
+            NodeSearches searches = new NodeSearches(executor);
+            submit(searches, 1, () -> await(isEnded));
+            for (boolean shorterRange : new boolean[]{ true, false })
+            {
+                DatabaseDescriptor.setRangeRpcTimeout(shorterRange ? 4000 : 10000);
+                DatabaseDescriptor.setNativeTransportTimeout(shorterRange ? 10000 : 4000, TimeUnit.MILLISECONDS);
+                long start = System.nanoTime();
+                PageLimit work = new PageLimit(approxTime.now() + TimeUnit.SECONDS.toNanos(3), 0);
+                Future<String> search = searches.submitRanked(FBUtilities.getBroadcastAddressAndPort(), shorterRange ? 2 : 3, work, 1, false, () -> "found");
+                assertTurnedAway(search);
+                assertThat(System.nanoTime() - start).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(900));
+            }
+        }
+        finally
+        {
+            isEnded.countDown();
+            executor.shutdownNow();
+            DatabaseDescriptor.setRangeRpcTimeout(range);
+            DatabaseDescriptor.setNativeTransportTimeout(transport, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    public void testEndAtTheDeadline()
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        long now = approxTime.now();
+        MonitoredSearch late = new MonitoredSearch(() -> "late", "hits", true, new PageLimit(now, 0), self, now);
+        late.end();
+        assertThat(late.isAborted()).isEqualTo(!QueryContext.DISABLE_TIMEOUT);
+        for (long deadline : new long[]{ Long.MAX_VALUE, now + Long.MAX_VALUE })
+        {
+            MonitoredSearch search = new MonitoredSearch(() -> "search", "hits", true, new PageLimit(deadline, 0), self, now);
+            search.end();
+            assertThat(search.isCompleted()).isTrue();
+        }
     }
 
     private static void assertTurnedAway(Future<String> search)
@@ -291,7 +422,7 @@ public class NodeSearchesTest extends JsonCQLTester
 
             InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
             PageLimit work = new PageLimit(Long.MAX_VALUE, 0);
-            Future<String> stopped = searches.submitRanked(self, 5, work, 3, () -> {
+            Future<String> stopped = searches.submitRanked(self, 5, work, 3, true, () -> {
                 while (true)
                     work.spend(0);
             });
@@ -382,7 +513,7 @@ public class NodeSearchesTest extends JsonCQLTester
         TextQuery query = AbstractJsonIndex.expression(command).query().sort().search();
         AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         RankedText ranked = RankedText.of(query, json.statistics(query, null, steps -> {}), isNarrow);
-        return ReplicaSearch.places(new SearchRequest(command, List.of(command.dataRange().keyRange()), null, hasOtherWords ? ranked.withOtherWords() : ranked, rows, foundWords, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false));
+        return ReplicaSearch.places(new SearchRequest(command, List.of(command.dataRange().keyRange()), null, hasOtherWords ? ranked.withOtherWords() : ranked, rows, foundWords, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false, false));
     }
 
     /**

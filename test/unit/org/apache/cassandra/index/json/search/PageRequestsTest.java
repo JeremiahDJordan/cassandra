@@ -16,15 +16,24 @@
 
 package org.apache.cassandra.index.json.search;
 
+import java.net.UnknownHostException;
+import java.util.List;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.LocalReadSizeTooLargeException;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
+import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -41,12 +50,19 @@ public class PageRequestsTest extends CQLTester
      * A page is asked for again when a node was full, but not when the read of one was too large.
      */
     @Test
-    public void testFullNodeBesideAReadThatIsTooLarge()
+    public void testFullNodeBesideAReadThatIsTooLarge() throws UnknownHostException
     {
         createTable("CREATE TABLE %s (id int PRIMARY KEY, doc text)");
         ReadCommand command = parseReadCommand("SELECT * FROM %s");
         command.trackWarnings();
         InetAddressAndPort node = FBUtilities.getBroadcastAddressAndPort();
+        Token token = getCurrentColumnFamilyStore().getPartitioner().getMinimumToken();
+        Range<Token> ring = new Range<>(token, token);
+        Replica replica = Replica.fullReplica(node, ring);
+        Replica spare = Replica.fullReplica(InetAddressAndPort.getByName("127.0.0.2"), ring);
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ReplicaPlan.ForRangeRead plan = new ReplicaPlan.ForRangeRead(keyspace, keyspace.getReplicationStrategy(), ConsistencyLevel.ONE, Range.makeRowRange(ring),
+                                                                     EndpointsForRange.of(replica, spare), EndpointsForRange.of(replica), 1);
         for (boolean isTooLarge : new boolean[]{ false, true })
         {
             PageRequests requests = new PageRequests(command, Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP);
@@ -61,6 +77,8 @@ public class PageRequestsTest extends CQLTester
                 MessageParams.add(ParamType.LOCAL_READ_SIZE_FAIL, 1000L);
                 throw new LocalReadSizeTooLargeException("too large");
             }, true, "nothing"));
+            assertThat(requests.canAskOthers()).isFalse();
+            requests.checkSpare(List.of(plan));
             assertThat(requests.canAskOthers()).isEqualTo(!isTooLarge);
             if (isTooLarge)
                 assertThatThrownBy(() -> requests.checkRefusal(ConsistencyLevel.ALL, 1, 3)).isInstanceOfSatisfying(ReadSizeAbortException.class, e -> assertThat(e.received).isEqualTo(1));
