@@ -34,7 +34,9 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
@@ -143,6 +145,7 @@ public class RowFilterTest
                                               .addRegularColumn("r", Int32Type.instance)
                                               .addRegularColumn("t", UTF8Type.instance)
                                               .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
+                                              .addRegularColumn("m", MapType.getInstance(DecimalType.instance, Int32Type.instance, true))
                                               .addRegularColumn("fs", SetType.getInstance(Int32Type.instance, false))
                                               .offline()
                                               .build();
@@ -180,5 +183,16 @@ public class RowFilterTest
         RowFilter.Expression frozenEqTwo = new RowFilter.SimpleExpression(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         filter = filter.withNewExpressions(ImmutableList.of(frozenEqOne, frozenEqTwo));
         assertFalse(filter.isMutableIntersection());
+
+        ColumnMetadata m = metadata.getColumn(new ColumnIdentifier("m", true));
+        filter = RowFilter.create(true);
+        filter.addMapEquality(m, DecimalType.instance.fromString("1.0"), Operator.NEQ, ByteBufferUtil.bytes(1));
+        filter.addMapEquality(m, DecimalType.instance.fromString("1.00"), Operator.NEQ, ByteBufferUtil.bytes(5));
+        assertTrue(filter.isMutableIntersection());
+        assertFalse(filter.isStrict());
+        assertFalse(filter.isMutableCellIntersection());
+
+        filter.addMapEquality(m, DecimalType.instance.fromString("2.0"), Operator.NEQ, ByteBufferUtil.bytes(5));
+        assertTrue(filter.isMutableCellIntersection());
     }
 }
