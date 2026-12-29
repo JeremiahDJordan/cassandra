@@ -30,6 +30,9 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntPredicate;
 
 import org.agrona.collections.Int2IntHashMap;
 import org.junit.After;
@@ -71,6 +74,7 @@ import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -386,6 +390,224 @@ public class V10Bm25WandTest
                         assertScores(iter, expected.subList(Math.min(7, expected.size()), expected.size()));
                         assertThat(iter.hasNext()).isFalse();
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testZipfianDisjunctionMaxScoreParityAndSkipping() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 16_384;
+        String[] vocab = {
+            "stop0", "stop1", "stop2", "stop3", "stop4",
+            "med0", "med1", "med2", "med3",
+            "rare0", "rare1", "rare_inline", "rare_single"
+        };
+        int[] stopProbs = { 700, 620, 560, 510, 460 };
+        int[] medProbs = { 180, 120, 80, 50 };
+        int[] lengths = new int[numDocs];
+        List<Integer>[] rows = newLists(vocab.length);
+        List<Integer>[] frequencies = newLists(vocab.length);
+        Random random = new Random(20261229L);
+
+        // Place moderate matches early, rising matches mid-segment, and the highest-scoring rows at the end
+        // to exercise threshold growth, repartitioning, and superblock-cache invalidation.
+        for (int row = 0; row < numDocs; row++)
+        {
+            boolean earlyStrong = row < 20;
+            boolean midStrong = row % 2048 == 17;
+            boolean lateElite = row >= numDocs - 20;
+            boolean boosted = earlyStrong || midStrong || lateElite;
+            int len;
+            if (lateElite)
+                len = 8 + (row % 7);
+            else if (midStrong)
+                len = 20 + (row / 2048);
+            else if (earlyStrong)
+                len = 40 + random.nextInt(15);
+            else if (row % 199 == 0)
+                len = 1_500 + random.nextInt(2_500);
+            else
+                len = 70 + random.nextInt(220);
+            lengths[row] = len;
+
+            for (int t = 0; t < stopProbs.length; t++)
+            {
+                if (boosted || random.nextInt(1000) < stopProbs[t])
+                {
+                    rows[t].add(row);
+                    int tf = lateElite ? 4 : (boosted ? 2 : (random.nextInt(16) == 0 ? 2 : 1));
+                    frequencies[t].add(tf);
+                }
+            }
+            for (int m = 0; m < medProbs.length; m++)
+            {
+                int t = stopProbs.length + m;
+                if (boosted || random.nextInt(1000) < medProbs[m])
+                {
+                    rows[t].add(row);
+                    int tf = lateElite ? 4 : (boosted ? 2 : 1);
+                    frequencies[t].add(tf);
+                }
+            }
+            if (boosted || row % 41 == 3)
+            {
+                rows[9].add(row);
+                frequencies[9].add(lateElite ? 4 : (boosted ? 2 : 1));
+            }
+            if (boosted || row % 103 == 5)
+            {
+                rows[10].add(row);
+                frequencies[10].add(lateElite ? 4 : (boosted ? 2 : 1));
+            }
+            if (boosted || row % 613 == 11)
+            {
+                rows[11].add(row);
+                frequencies[11].add(lateElite ? 3 : (boosted ? 2 : 1));
+            }
+            if (row == 12_345)
+            {
+                rows[12].add(row);
+                frequencies[12].add(4);
+            }
+        }
+
+        long total = Arrays.stream(lengths).asLongStream().sum();
+        int[] query12 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+        int[] query13 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
+        IntPredicate inFilter = row -> row % 100 == 7 || row == 12_345
+                                       || (row < 20 && row % 2 == 0)
+                                       || (row >= numDocs - 20 && row % 2 == 0);
+        List<PrimaryKey> onePercentKeys = new ArrayList<>();
+        for (int row = 0; row < numDocs; row++)
+        {
+            if (inFilter.test(row))
+                onePercentKeys.add(KDTreeIndexBuilder.TEST_PRIMARY_KEY_MAP.primaryKeyFromRowId(row));
+        }
+
+        withSearcher(vocab, rows, frequencies, lengths, CompressionParams.lz4(4096), (ctx, searcher) -> {
+            for (int[] query : new int[][]{ query12, query13 })
+            {
+                for (int minimum = 1; minimum <= 3; minimum++)
+                {
+                    BM25Options options = BM25Options.fromMap(Map.of("minimum_should_match", Integer.toString(minimum)));
+                    Orderer orderer = buildOrderer(ctx, vocab, query, rows, numDocs, total, options);
+                    List<ScoredRow> expected = computeExactOracle(query, rows, frequencies, lengths, numDocs, total, minimum);
+                    assertThat(expected.size()).isGreaterThan(100);
+                    assertThat(expected.get(0).rowId).isGreaterThanOrEqualTo(numDocs - 20);
+
+                    V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                    try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 10, stats))
+                    {
+                        assertScores(iter, expected.subList(0, 10));
+                        assertThat(stats.passes).isEqualTo(1);
+                        assertThat(stats.totalBlocks).isGreaterThan(400L);
+                        assertThat(stats.blocksDecoded)
+                            .as("MaxScore should skip most stopword blocks (minimum=%d, decoded=%d, total=%d)",
+                                minimum, stats.blocksDecoded, stats.totalBlocks)
+                            .isLessThan(stats.totalBlocks / 4);
+                        assertThat(stats.docLenReads)
+                            .as("MaxScore should avoid docLen reads on non-competitive rows (minimum=%d, docLenReads=%d)",
+                                minimum, stats.docLenReads)
+                            .isLessThan(numDocs / 8);
+
+                        // Refill past top-10 and verify exact parity across all remaining rows.
+                        assertScores(iter, expected.subList(10, expected.size()));
+                        assertThat(iter.hasNext()).isFalse();
+                        assertThat(stats.passes).isGreaterThan(1);
+                    }
+
+                    // Verify sparse 1% filter parity and block skipping.
+                    List<ScoredRow> filteredExpected = new ArrayList<>();
+                    for (ScoredRow sr : expected)
+                    {
+                        if (inFilter.test(sr.rowId))
+                            filteredExpected.add(sr);
+                    }
+                    V10Bm25Scorer.Stats filterStats = new V10Bm25Scorer.Stats();
+                    try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 10, onePercentKeys, filterStats))
+                    {
+                        int top = Math.min(10, filteredExpected.size());
+                        assertScores(iter, filteredExpected.subList(0, top));
+                        assertThat(filterStats.blocksDecoded)
+                            .as("Filtered MaxScore should skip most blocks (minimum=%d, decoded=%d, total=%d)",
+                                minimum, filterStats.blocksDecoded, filterStats.totalBlocks)
+                            .isLessThan(filterStats.totalBlocks / 4);
+                        assertScores(iter, filteredExpected.subList(top, filteredExpected.size()));
+                        assertThat(iter.hasNext()).isFalse();
+                        assertThat(filterStats.docLenReads).isLessThanOrEqualTo((long) filteredExpected.size() * filterStats.passes);
+                    }
+
+                    // Also verify exact parity when limit exceeds the high-scoring filtered subset.
+                    try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 20, onePercentKeys, null))
+                    {
+                        assertScores(iter, filteredExpected);
+                        assertThat(iter.hasNext()).isFalse();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDisjunctiveCancellationDuringRefill() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 8192;
+        String[] vocab = { "alpha", "beta" };
+        int[] query = { 0, 1 };
+        int[] lengths = new int[numDocs];
+        List<Integer>[] rows = newLists(vocab.length);
+        List<Integer>[] frequencies = newLists(vocab.length);
+        for (int row = 0; row < numDocs; row++)
+        {
+            lengths[row] = row < 16 ? 10 : 120 + (row % 30);
+            rows[0].add(row);
+            frequencies[0].add(row < 16 ? 3 : 1);
+            rows[1].add(row);
+            frequencies[1].add(row < 16 ? 3 : 1);
+        }
+        long total = Arrays.stream(lengths).asLongStream().sum();
+        List<PrimaryKey> sparseKeys = new ArrayList<>();
+        for (int row = 0; row < numDocs; row++)
+        {
+            if (row < 10 || row % 128 == 5)
+                sparseKeys.add(KDTreeIndexBuilder.TEST_PRIMARY_KEY_MAP.primaryKeyFromRowId(row));
+        }
+
+        withSearcher(vocab, rows, frequencies, lengths, null, (ctx, searcher) -> {
+            BM25Options options = BM25Options.fromMap(Map.of("operator", "OR"));
+            Orderer orderer = buildOrderer(ctx, vocab, query, rows, numDocs, total, options);
+
+            for (List<PrimaryKey> filterKeys : Arrays.asList(null, sparseKeys))
+            {
+                AtomicBoolean armed = new AtomicBoolean(false);
+                AtomicInteger checkpointsAfterArm = new AtomicInteger(0);
+                QueryContext abortingContext = new QueryContext()
+                {
+                    @Override
+                    public void checkpoint()
+                    {
+                        if (armed.get() && checkpointsAfterArm.incrementAndGet() >= 3)
+                            throw new AbortedOperationException();
+                    }
+                };
+                V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, abortingContext, 5, filterKeys, stats))
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        assertThat(iter.hasNext()).isTrue();
+                        iter.next();
+                    }
+                    long decodedAfterPass1 = stats.blocksDecoded;
+                    armed.set(true);
+                    assertThatThrownBy(iter::hasNext).isInstanceOf(AbortedOperationException.class);
+                    assertThat(checkpointsAfterArm.get()).isEqualTo(3);
+                    assertThat(stats.blocksDecoded - decodedAfterPass1).isLessThan(16L);
                 }
             }
         });

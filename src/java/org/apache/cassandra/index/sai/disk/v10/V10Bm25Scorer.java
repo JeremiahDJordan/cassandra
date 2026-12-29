@@ -43,7 +43,7 @@ import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 /**
- * Block-Max WAND / Block-Max AND top-K BM25 scorer for SAI format JA segments.
+ * MaxScore / Block-Max AND top-K BM25 scorer for SAI format JA segments.
  * <p>
  * Computes exact {@link BM25Utils#termScore(int, int, double, double)} scores while skipping
  * factor-8 coarse skip nodes, 128-row blocks, non-lead frequency payloads, and {@link DocLengthsReader}
@@ -209,6 +209,12 @@ public final class V10Bm25Scorer
         private final double[] termWindowUpper;
         private final double[] suffixUpper;
         private final int[] matchedFreqs;
+        private final double[] prefixGlobalUpper;
+        private final double[] prefixLocalUpper;
+        private final TermCursor[] matchedCursors;
+        private final int[] matchedTfs;
+        private double scratchCoarseUpper;
+        private int rangeSteps;
 
         // Current sorted batch ready to emit in (score DESC, rowId ASC) order
         private int[] batchRowIds;
@@ -290,9 +296,14 @@ public final class V10Bm25Scorer
                 }
             }
             this.anyCoarseLevels = hasCoarse;
-            this.termWindowUpper = singleTerm ? null : new double[termCount];
-            this.suffixUpper = singleTerm ? null : new double[termCount];
-            this.matchedFreqs = singleTerm ? null : new int[termCount];
+            boolean isDisjunction = !singleTerm && minimumShouldMatch < termCount;
+            this.termWindowUpper = singleTerm || isDisjunction ? null : new double[termCount];
+            this.suffixUpper = singleTerm || isDisjunction ? null : new double[termCount];
+            this.matchedFreqs = singleTerm || isDisjunction ? null : new int[termCount];
+            this.prefixGlobalUpper = isDisjunction ? new double[termCount] : null;
+            this.prefixLocalUpper = isDisjunction ? new double[termCount] : null;
+            this.matchedCursors = isDisjunction ? new TermCursor[termCount] : null;
+            this.matchedTfs = isDisjunction ? new int[termCount] : null;
         }
 
         void fillInitialBatch() throws IOException
@@ -561,24 +572,39 @@ public final class V10Bm25Scorer
         }
 
         /**
-         * Each window ends at the first block boundary, so every term bound holds up to that row.
-         * Skip uncompetitive windows before decoding postings. Within a window the first prefix
-         * that can meet both the score and term count determines the WAND pivot.
+         * Scores disjunctive and minimum-should-match queries with MaxScore partitioning and cross-block
+         * block-max skipping. Non-essential terms whose combined upper bound cannot beat the threshold
+         * never drive candidate rows or clamp block boundaries; they are probed lazily from highest upper
+         * bound down only for rows that remain competitive.
          */
         private void scoreDisjunction(@Nullable TopKHeap heap, @Nullable FullDrainCollector fullDrain) throws IOException
         {
             TermCursor[] active = new TermCursor[cursors.length];
             int count = 0;
-            for (TermCursor cursor : cursors)
+            for (int i = 0; i < cursors.length; i++)
             {
-                if (cursor.init(stats))
-                    active[count++] = cursor;
+                TermCursor cursor = cursors[i];
                 if (stats != null && cursor.external != null)
                     stats.totalBlocks += cursor.blockCount;
+                if (cursor.init(stats))
+                {
+                    cursor.ensureGlobalUpper(normLenTerm);
+                    active[count++] = cursor;
+                }
             }
+            if (count < minimumShouldMatch)
+                return;
+
+            boolean prune = heap != null && heap.isFull();
+            float lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+            int firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+            if (firstGlobalEss >= count)
+                return;
 
             int target = 0;
             int lastFailedSbEnd = -1;
+            rangeSteps = 0;
+
             while (count >= minimumShouldMatch)
             {
                 queryContext.checkpoint();
@@ -591,123 +617,568 @@ public final class V10Bm25Scorer
                         return;
                 }
 
-                int end = PostingList.END_OF_STREAM;
-                for (int i = 0; i < count; )
+                boolean removedAny = false;
+                int newCount = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (active[i].exhausted)
+                        removedAny = true;
+                    else
+                        active[newCount++] = active[i];
+                }
+                prune = heap != null && heap.isFull();
+                if (removedAny)
+                {
+                    count = newCount;
+                    if (count < minimumShouldMatch)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                }
+                else if (prune && heap.threshold() > lastPartitionThresh)
+                {
+                    lastPartitionThresh = heap.threshold();
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, true);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                }
+
+                int minEssBlockEnd = PostingList.END_OF_STREAM;
+                boolean essRemoved = false;
+                for (int i = firstGlobalEss; i < count; )
                 {
                     TermCursor cursor = active[i];
                     if (!cursor.advanceBlockTo(target))
                     {
+                        cursor.exhausted = true;
                         active[i] = active[--count];
+                        essRemoved = true;
                         continue;
                     }
-                    end = Math.min(end, cursor.curBlockMaxRowId);
+                    if (cursor.curBlockMaxRowId < minEssBlockEnd)
+                        minEssBlockEnd = cursor.curBlockMaxRowId;
                     i++;
                 }
-                if (count < minimumShouldMatch)
-                    return;
+                if (essRemoved)
+                {
+                    if (count < minimumShouldMatch)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                    continue;
+                }
 
-                boolean prune = heap != null && heap.isFull();
+                float thresh = prune ? heap.threshold() : -1.0f;
+
                 if (prune && anyCoarseLevels && target > lastFailedSbEnd)
                 {
-                    double upper = 0;
-                    int coarseEnd = PostingList.END_OF_STREAM;
+                    int maxCoarse = 0;
+                    for (int i = firstGlobalEss; i < count; i++)
+                    {
+                        if (active[i].coarseLevelCount > maxCoarse)
+                            maxCoarse = active[i].coarseLevelCount;
+                    }
+                    if (maxCoarse > 0)
+                    {
+                        int sbEnd = coarseLevelEnd(active, firstGlobalEss, count, 0);
+                        if (canSkipRange(active, firstGlobalEss, scratchCoarseUpper, target, sbEnd, thresh))
+                        {
+                            int bestEnd = sbEnd;
+                            for (int c = 1; c < maxCoarse; c++)
+                            {
+                                int widerEnd = coarseLevelEnd(active, firstGlobalEss, count, c);
+                                if (widerEnd > bestEnd && canSkipRange(active, firstGlobalEss, scratchCoarseUpper, target, widerEnd, thresh))
+                                    bestEnd = widerEnd;
+                                else
+                                    break;
+                            }
+                            if (stats != null)
+                                stats.superblocksSkipped++;
+                            target = bestEnd + 1;
+                            continue;
+                        }
+                        lastFailedSbEnd = sbEnd;
+                    }
+                }
+
+                int localFirstEss;
+                if (!prune)
+                {
+                    localFirstEss = firstGlobalEss;
+                    double pref = 0.0;
                     for (int i = 0; i < count; i++)
                     {
-                        TermCursor cursor = active[i];
-                        cursor.ensureSuperblockImpactLoaded();
-                        boolean coarse = cursor.coarseLevelCount > 0;
-                        coarseEnd = Math.min(coarseEnd, coarse ? cursor.curSbMaxRowId : cursor.curBlockMaxRowId);
-                        upper += coarse ? paretoUpperBound(cursor.curSbFreqs, cursor.curSbNorms, cursor.curSbCount, 0, cursor.idf, normLenTerm)
-                                        : cursor.blockUpperBound(normLenTerm);
+                        active[i].localUpper = active[i].globalUpper;
+                        pref += active[i].localUpper;
+                        prefixLocalUpper[i] = pref;
                     }
-                    if (Math.nextUp((float) upper) <= heap.threshold())
+                }
+                else
+                {
+                    double essBlockSum = 0.0;
+                    for (int i = firstGlobalEss; i < count; i++)
                     {
-                        if (stats != null)
-                            stats.superblocksSkipped++;
-                        if (coarseEnd == PostingList.END_OF_STREAM)
-                            return;
-                        target = coarseEnd + 1;
+                        double u = active[i].blockUpperBound(normLenTerm);
+                        active[i].localUpper = u;
+                        essBlockSum += u;
+                    }
+
+                    double nonEssGlobal = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+                    if (Math.nextUp((float) (essBlockSum + nonEssGlobal)) <= thresh)
+                    {
+                        target = minEssBlockEnd + 1;
                         continue;
                     }
-                    lastFailedSbEnd = coarseEnd;
+
+                    int tightenedFrom = firstGlobalEss;
+                    if (firstGlobalEss > 0 && Math.nextUp((float) essBlockSum) <= thresh)
+                    {
+                        double tightened = essBlockSum;
+                        boolean skipped = false;
+                        for (int i = firstGlobalEss - 1; i >= 0; i--)
+                        {
+                            if (Math.nextUp((float) tightened) > thresh)
+                                break;
+                            double lu = active[i].rangeUpperBound(target, minEssBlockEnd, normLenTerm);
+                            active[i].localUpper = lu;
+                            tightenedFrom = i;
+                            tightened += lu;
+                            double remGlobal = i > 0 ? prefixGlobalUpper[i - 1] : 0.0;
+                            if (Math.nextUp((float) (tightened + remGlobal)) <= thresh)
+                            {
+                                skipped = true;
+                                break;
+                            }
+                        }
+                        if (skipped)
+                        {
+                            target = minEssBlockEnd + 1;
+                            continue;
+                        }
+                    }
+                    for (int i = 0; i < tightenedFrom; i++)
+                        active[i].localUpper = active[i].exhausted ? 0.0 : active[i].globalUpper;
+
+                    sortByUpperDensity(active, firstGlobalEss, count, thresh, true);
+
+                    double prefG = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+                    for (int i = firstGlobalEss; i < count; i++)
+                    {
+                        prefG += active[i].globalUpper;
+                        prefixGlobalUpper[i] = prefG;
+                    }
+                    double prefL = 0.0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        prefL += active[i].localUpper;
+                        prefixLocalUpper[i] = prefL;
+                    }
+
+                    localFirstEss = firstGlobalEss;
+                    while (localFirstEss < count && Math.nextUp((float) prefixLocalUpper[localFirstEss]) <= thresh)
+                        localFirstEss++;
+                    if (localFirstEss >= count)
+                    {
+                        target = minEssBlockEnd + 1;
+                        continue;
+                    }
                 }
 
-                double upper = 0;
+                int nextTarget = scoreRange(active, count, firstGlobalEss, localFirstEss, target, minEssBlockEnd, heap, fullDrain);
+                if (nextTarget == PostingList.END_OF_STREAM)
+                    return;
+                target = nextTarget;
+            }
+        }
+
+        private int coarseLevelEnd(TermCursor[] active, int firstGlobalEss, int count, int level) throws IOException
+        {
+            int end = Integer.MAX_VALUE;
+            double essUpper = 0.0;
+            for (int i = firstGlobalEss; i < count; i++)
+            {
+                TermCursor cur = active[i];
+                if (cur.coarseLevelCount > 0)
+                {
+                    int c = Math.min(level, cur.coarseLevelCount - 1);
+                    int shift = (c + 1) * V10Bm25Impacts.SKIP_FANOUT_SHIFT;
+                    int nodeIdx = cur.curBlockIdx >>> shift;
+                    essUpper += cur.coarseUpperBound(c, nodeIdx, normLenTerm);
+                    if (cur.coarseMaxRow[c] < end)
+                        end = cur.coarseMaxRow[c];
+                }
+                else
+                {
+                    essUpper += cur.blockUpperBound(normLenTerm);
+                    if (cur.curBlockMaxRowId < end)
+                        end = cur.curBlockMaxRowId;
+                }
+            }
+            scratchCoarseUpper = essUpper;
+            return end;
+        }
+
+        private int updateDocMinNorm(TermCursor cur, int tf, int docMinNorm)
+        {
+            if (cur.hasImpacts && cur.curBlockImpactLoaded)
+            {
+                int tn = V10Bm25Impacts.minUnsignedNormForFreq(cur.curBlockFreqs, cur.curBlockNorms, cur.curBlockCount, tf);
+                if (tn > docMinNorm)
+                    return tn;
+            }
+            return docMinNorm;
+        }
+
+        private double computeMatchedUpper(int matchedCount, int docMinNorm)
+        {
+            double minNormTerm = normLenTerm[docMinNorm];
+            double upper = 0.0;
+            for (int m = 0; m < matchedCount; m++)
+                upper += matchedCursors[m].idf / (1.0 + (K1_ONE_MINUS_B + minNormTerm) / matchedTfs[m]);
+            return upper;
+        }
+
+        private int partitionGlobal(TermCursor[] active, int count, float thresh, boolean prune)
+        {
+            if (!prune)
+            {
+                // Place largest lists first so minimumShouldMatch - 1 non-essential slots skip the most postings.
+                for (int i = 1; i < count; i++)
+                {
+                    TermCursor cur = active[i];
+                    int pos = i;
+                    while (pos > 0 && (active[pos - 1].postingCount < cur.postingCount
+                                       || (active[pos - 1].postingCount == cur.postingCount
+                                           && active[pos - 1].ordinal > cur.ordinal)))
+                    {
+                        active[pos] = active[pos - 1];
+                        pos--;
+                    }
+                    active[pos] = cur;
+                }
+                double pref = 0.0;
                 for (int i = 0; i < count; i++)
                 {
-                    TermCursor cursor = active[i];
-                    cursor.upper = prune ? cursor.blockUpperBound(normLenTerm) : cursor.idf;
-                    upper += cursor.upper;
+                    pref += active[i].globalUpper;
+                    prefixGlobalUpper[i] = pref;
                 }
-                if (!prune || Math.nextUp((float) upper) > heap.threshold())
-                    scoreWindow(active, count, target, end, heap, fullDrain);
-                if (end == PostingList.END_OF_STREAM)
-                    return;
-                target = end + 1;
+                return minimumShouldMatch - 1;
             }
-        }
 
-        private int pivotRow(TermCursor[] active, int count, @Nullable TopKHeap heap)
-        {
-            if (heap == null || !heap.isFull())
-                return active[minimumShouldMatch - 1].row;
-
-            double prefix = 0;
+            sortByUpperDensity(active, 0, count, thresh, false);
+            double pref = 0.0;
             for (int i = 0; i < count; i++)
             {
-                prefix += active[i].upper;
-                if (i + 1 >= minimumShouldMatch && Math.nextUp((float) prefix) > heap.threshold())
-                    return active[i].row;
+                pref += active[i].globalUpper;
+                prefixGlobalUpper[i] = pref;
             }
-            return PostingList.END_OF_STREAM;
+            int first = 0;
+            while (first < count && Math.nextUp((float) prefixGlobalUpper[first]) <= thresh)
+                first++;
+            if (first >= count)
+                return count;
+            return Math.max(first, minimumShouldMatch - 1);
         }
 
-        private void scoreWindow(TermCursor[] active, int count, int target, int end,
-                                 @Nullable TopKHeap heap, @Nullable FullDrainCollector fullDrain) throws IOException
+        private static void sortByUpperDensity(TermCursor[] active, int from, int to, float thresh, boolean useLocal)
         {
-            int steps = 0;
-            for (int i = 0; i < count; i++)
-                active[i].row = active[i].advanceRowInBlock(target, stats);
+            for (int i = from + 1; i < to; i++)
+            {
+                TermCursor cur = active[i];
+                double curU = useLocal ? cur.localUpper : cur.globalUpper;
+                boolean curFits = Math.nextUp((float) curU) <= thresh;
+                double curDensity = curU / cur.postingCount;
+                int pos = i;
+                while (pos > from)
+                {
+                    TermCursor prev = active[pos - 1];
+                    double prevU = useLocal ? prev.localUpper : prev.globalUpper;
+                    boolean prevFits = Math.nextUp((float) prevU) <= thresh;
+                    boolean curBefore;
+                    if (curFits != prevFits)
+                    {
+                        curBefore = curFits;
+                    }
+                    else
+                    {
+                        double prevDensity = prevU / prev.postingCount;
+                        int cmp = Double.compare(curDensity, prevDensity);
+                        if (cmp != 0)
+                            curBefore = cmp < 0;
+                        else if (curU != prevU)
+                            curBefore = curU < prevU;
+                        else if (cur.postingCount != prev.postingCount)
+                            curBefore = cur.postingCount > prev.postingCount;
+                        else
+                            curBefore = cur.ordinal < prev.ordinal;
+                    }
+                    if (!curBefore)
+                        break;
+                    active[pos] = prev;
+                    pos--;
+                }
+                active[pos] = cur;
+            }
+        }
+
+        private boolean canSkipRange(TermCursor[] active,
+                                     int firstGlobalEss,
+                                     double essUpper,
+                                     int from,
+                                     int to,
+                                     float thresh) throws IOException
+        {
+            double nonEssGlobal = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+            if (Math.nextUp((float) (essUpper + nonEssGlobal)) <= thresh)
+                return true;
+            if (firstGlobalEss == 0)
+                return false;
+
+            double tightened = essUpper;
+            for (int i = firstGlobalEss - 1; i >= 0; i--)
+            {
+                if (Math.nextUp((float) tightened) > thresh)
+                    return false;
+                tightened += active[i].rangeUpperBound(from, to, normLenTerm);
+                double remGlobal = i > 0 ? prefixGlobalUpper[i - 1] : 0.0;
+                if (Math.nextUp((float) (tightened + remGlobal)) <= thresh)
+                    return true;
+            }
+            return false;
+        }
+
+        private int scoreRange(TermCursor[] active,
+                               int count,
+                               int firstGlobalEss,
+                               int localFirstEss,
+                               int target,
+                               int rangeEnd,
+                               @Nullable TopKHeap heap,
+                               @Nullable FullDrainCollector fullDrain) throws IOException
+        {
+            boolean prune = heap != null && heap.isFull();
+            float thresh = prune ? heap.threshold() : -1.0f;
+
+            for (int i = localFirstEss; i < count; i++)
+            {
+                TermCursor cur = active[i];
+                if (cur.row < target)
+                    cur.row = cur.advanceRowInBlock(target, stats);
+            }
 
             while (true)
             {
-                queryContext.checkpointPeriodically(steps++);
-                Arrays.sort(active, 0, count, TermCursor::compareByRow);
-                int row = pivotRow(active, count, heap);
-                if (row > end)
-                    return;
+                queryContext.checkpointPeriodically(++rangeSteps);
+
+                int minRow = PostingList.END_OF_STREAM;
+                for (int i = localFirstEss; i < count; i++)
+                {
+                    int r = active[i].row;
+                    if (r < minRow)
+                        minRow = r;
+                }
+                if (minRow > rangeEnd)
+                    return rangeEnd + 1;
+
                 if (filter != null)
                 {
-                    if (row >= filter.length())
-                        return;
-                    row = filter.nextSetBit(row);
-                    if (row > end)
-                        break;
-                }
-                if (active[0].row < row)
-                {
-                    for (int i = 0; i < count && active[i].row < row; i++)
-                        active[i].row = active[i].advanceRowInBlock(row, stats);
-                    continue;
+                    if (minRow >= filter.length())
+                        return PostingList.END_OF_STREAM;
+                    if (!filter.get(minRow))
+                    {
+                        int nextValid = filter.nextSetBit(minRow);
+                        if (nextValid == PostingList.END_OF_STREAM || nextValid > rangeEnd)
+                            return nextValid;
+                        for (int i = localFirstEss; i < count; i++)
+                        {
+                            TermCursor cur = active[i];
+                            if (cur.row < nextValid)
+                                cur.row = cur.advanceRowInBlock(nextValid, stats);
+                        }
+                        continue;
+                    }
                 }
 
-                if (stats != null)
-                    stats.docLenReads++;
-                int length = docLengthsReader.get(row);
-                double score = 0;
-                for (int i = 0; i < count && active[i].row == row; i++)
+                int matchedCount = 0;
+                for (int i = localFirstEss; i < count; i++)
                 {
-                    TermCursor cursor = active[i];
-                    score += BM25Utils.termScore(cursor.currentFreq(), length, avgDocLength, cursor.idf);
-                    cursor.row = cursor.nextRowInBlock();
+                    TermCursor cur = active[i];
+                    if (cur.row == minRow)
+                    {
+                        matchedCursors[matchedCount] = cur;
+                        matchedTfs[matchedCount] = cur.currentFreq();
+                        matchedCount++;
+                        cur.row = cur.nextRowInBlock();
+                    }
                 }
-                float exact = (float) score;
-                if (hasCeiling && isAlreadyEmitted(exact, row, ceilingScore, ceilingRowId))
+
+                if (matchedCount + localFirstEss < minimumShouldMatch)
                     continue;
+
+                double nonEssRem = localFirstEss > 0 ? prefixLocalUpper[localFirstEss - 1] : 0.0;
+                int docMinNorm = 0;
+                double curUpper = 0.0;
+                if (prune)
+                {
+                    for (int m = 0; m < matchedCount; m++)
+                        docMinNorm = updateDocMinNorm(matchedCursors[m], matchedTfs[m], docMinNorm);
+                    curUpper = computeMatchedUpper(matchedCount, docMinNorm);
+                    if (Math.nextUp((float) (curUpper + nonEssRem)) <= thresh)
+                    {
+                        if (matchedCount >= minimumShouldMatch && stats != null)
+                            stats.docLenReadsAvoided++;
+                        continue;
+                    }
+                }
+
+                int docLen = -1;
+                double lenNorm = 0.0;
+                double curScore = 0.0;
+                if (matchedCount >= minimumShouldMatch)
+                {
+                    if (stats != null)
+                        stats.docLenReads++;
+                    docLen = docLengthsReader.get(minRow);
+                    lenNorm = BM25Utils.K1 * (1 - BM25Utils.B + BM25Utils.B * docLen / avgDocLength);
+                    for (int m = 0; m < matchedCount; m++)
+                        curScore += (matchedTfs[m] / (matchedTfs[m] + lenNorm)) * matchedCursors[m].idf;
+
+                    if (prune && Math.nextUp((float) (curScore + nonEssRem)) <= thresh)
+                        continue;
+                }
+
+                boolean dead = false;
+                for (int i = localFirstEss - 1; i >= 0; i--)
+                {
+                    if (matchedCount + (i + 1) < minimumShouldMatch)
+                    {
+                        dead = true;
+                        break;
+                    }
+                    double boundSoFar = docLen >= 0 ? curScore : curUpper;
+                    if (prune && Math.nextUp((float) (boundSoFar + prefixLocalUpper[i])) <= thresh)
+                    {
+                        dead = true;
+                        break;
+                    }
+
+                    TermCursor cur = active[i];
+                    if (cur.exhausted)
+                        continue;
+                    if (cur.curBlockMaxRowId < minRow && !cur.advanceBlockTo(minRow))
+                    {
+                        cur.exhausted = true;
+                        continue;
+                    }
+                    double remAfterI = i > 0 ? prefixLocalUpper[i - 1] : 0.0;
+                    if (prune && cur.hasImpacts && cur.decodedBlockIdx != cur.curBlockIdx
+                        && Math.nextUp((float) (boundSoFar + remAfterI)) <= thresh
+                        && Math.nextUp((float) (boundSoFar + cur.blockUpperBound(normLenTerm) + remAfterI)) <= thresh)
+                    {
+                        dead = true;
+                        break;
+                    }
+
+                    if (cur.row < minRow)
+                        cur.row = cur.advanceRowInBlock(minRow, stats);
+                    if (cur.row == minRow)
+                    {
+                        int tf = cur.currentFreq();
+                        cur.row = cur.nextRowInBlock();
+                        matchedCursors[matchedCount] = cur;
+                        matchedTfs[matchedCount] = tf;
+                        matchedCount++;
+
+                        if (docLen >= 0)
+                        {
+                            curScore += (tf / (tf + lenNorm)) * cur.idf;
+                        }
+                        else
+                        {
+                            if (prune)
+                            {
+                                docMinNorm = updateDocMinNorm(cur, tf, docMinNorm);
+                                curUpper = computeMatchedUpper(matchedCount, docMinNorm);
+                            }
+                            if (matchedCount >= minimumShouldMatch)
+                            {
+                                if (prune && Math.nextUp((float) (curUpper + remAfterI)) <= thresh)
+                                {
+                                    if (stats != null)
+                                        stats.docLenReadsAvoided++;
+                                    dead = true;
+                                    break;
+                                }
+                                if (stats != null)
+                                    stats.docLenReads++;
+                                docLen = docLengthsReader.get(minRow);
+                                lenNorm = BM25Utils.K1 * (1 - BM25Utils.B + BM25Utils.B * docLen / avgDocLength);
+                                curScore = 0.0;
+                                for (int m = 0; m < matchedCount; m++)
+                                    curScore += (matchedTfs[m] / (matchedTfs[m] + lenNorm)) * matchedCursors[m].idf;
+                            }
+                        }
+                    }
+                }
+
+                if (dead || matchedCount < minimumShouldMatch)
+                    continue;
+
+                if (prune && Math.nextUp((float) curScore) <= thresh)
+                    continue;
+
+                // Sum matched terms in original query order for bit-for-bit parity with the exhaustive scorer.
+                for (int m = 1; m < matchedCount; m++)
+                {
+                    TermCursor mc = matchedCursors[m];
+                    int mf = matchedTfs[m];
+                    int pos = m;
+                    while (pos > 0 && matchedCursors[pos - 1].ordinal > mc.ordinal)
+                    {
+                        matchedCursors[pos] = matchedCursors[pos - 1];
+                        matchedTfs[pos] = matchedTfs[pos - 1];
+                        pos--;
+                    }
+                    matchedCursors[pos] = mc;
+                    matchedTfs[pos] = mf;
+                }
+                double orderedScore = 0.0;
+                for (int m = 0; m < matchedCount; m++)
+                    orderedScore += (matchedTfs[m] / (matchedTfs[m] + lenNorm)) * matchedCursors[m].idf;
+                float exact = (float) orderedScore;
+
+                if (hasCeiling && isAlreadyEmitted(exact, minRow, ceilingScore, ceilingRowId))
+                    continue;
+
                 if (heap != null)
-                    heap.offer(exact, row);
+                {
+                    boolean wasFull = heap.isFull();
+                    float oldThresh = wasFull ? heap.threshold() : -1.0f;
+                    heap.offer(exact, minRow);
+                    if (heap.isFull() && (!wasFull || heap.threshold() > oldThresh))
+                    {
+                        if (!wasFull)
+                            return minRow + 1;
+                        thresh = heap.threshold();
+                        while (localFirstEss < count && Math.nextUp((float) prefixLocalUpper[localFirstEss]) <= thresh)
+                            localFirstEss++;
+                        if (localFirstEss >= count)
+                            return rangeEnd + 1;
+                        if (firstGlobalEss < count && Math.nextUp((float) prefixGlobalUpper[firstGlobalEss]) <= thresh)
+                            return minRow + 1;
+                    }
+                }
                 else
-                    fullDrain.add(exact, row);
+                {
+                    fullDrain.add(exact, minRow);
+                }
             }
         }
 
@@ -777,7 +1248,7 @@ public final class V10Bm25Scorer
                         {
                             TermCursor c = cursors[t];
                             c.ensureSuperblockImpactLoaded();
-                            int end = c.coarseLevelCount > 0 ? c.curSbMaxRowId : c.curBlockMaxRowId;
+                            int end = c.coarseLevelCount > 0 ? c.coarseMaxRow[0] : c.curBlockMaxRowId;
                             if (end < sbWindowEnd)
                                 sbWindowEnd = end;
                             int minN = c.coarseLevelCount > 0 ? c.curSbMinNorm() : c.curBlockMinNorm();
@@ -1020,8 +1491,6 @@ public final class V10Bm25Scorer
         int curBlockCount;
         boolean curBlockImpactLoaded;
 
-        int curSbIdx;
-        int curSbMaxRowId;
         final int[] curSbFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
         final byte[] curSbNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
         int curSbCount;
@@ -1031,13 +1500,26 @@ public final class V10Bm25Scorer
 
         final int ordinal;
         final double idf;
+        final int postingCount;
         int row;
-        double upper;
+        double globalUpper;
+        boolean globalUpperComputed;
+        double curBlockUpper = -1.0;
+        double localUpper;
+        boolean exhausted;
+
+        @Nullable
+        final int[] coarseNodeIdx;
+        @Nullable
+        final int[] coarseMaxRow;
+        @Nullable
+        final double[] coarseUpper;
 
         TermCursor(PostingList pl, int ordinal, double idf) throws IOException
         {
             this.ordinal = ordinal;
             this.idf = idf;
+            this.postingCount = Math.max(1, pl.size());
             if (pl instanceof V10PostingList)
             {
                 V10PostingList vpl = (V10PostingList) pl;
@@ -1070,19 +1552,147 @@ public final class V10Bm25Scorer
             {
                 throw new IllegalArgumentException("Unsupported posting list type for V10Bm25Scorer: " + pl.getClass().getName());
             }
+
+            if (this.coarseLevelCount > 0)
+            {
+                this.coarseNodeIdx = new int[this.coarseLevelCount];
+                Arrays.fill(this.coarseNodeIdx, -1);
+                this.coarseMaxRow = new int[this.coarseLevelCount];
+                this.coarseUpper = new double[this.coarseLevelCount];
+            }
+            else
+            {
+                this.coarseNodeIdx = null;
+                this.coarseMaxRow = null;
+                this.coarseUpper = null;
+            }
         }
 
-        // Sum ties in query order, as in the exhaustive scorer.
-        static int compareByRow(TermCursor left, TermCursor right)
+        void ensureGlobalUpper(double[] normLenTerm) throws IOException
         {
-            int cmp = Integer.compare(left.row, right.row);
-            return cmp != 0 ? cmp : Integer.compare(left.ordinal, right.ordinal);
+            if (globalUpperComputed)
+                return;
+            if (inMemory != null)
+            {
+                globalUpper = idf / (1.0 + K1_ONE_MINUS_B / inMemoryMaxFreq);
+            }
+            else if (!hasImpacts)
+            {
+                if (blockCount == 1)
+                {
+                    int maxF;
+                    if (external.isCurrentBlockFreqConstant())
+                    {
+                        maxF = external.currentBlockConstantFreq();
+                    }
+                    else
+                    {
+                        int[] freqs = external.currentBlockFreqs();
+                        int lim = external.currentBlockRowLimit();
+                        maxF = 1;
+                        for (int i = 0; i < lim; i++)
+                        {
+                            if (freqs[i] > maxF)
+                                maxF = freqs[i];
+                        }
+                    }
+                    globalUpper = idf / (1.0 + K1_ONE_MINUS_B / Math.max(1, maxF));
+                }
+                else
+                {
+                    globalUpper = idf;
+                }
+            }
+            else if (coarseLevelCount > 0)
+            {
+                int topC = coarseLevelCount - 1;
+                int nodes = V10Bm25Impacts.levelNodeCount(blockCount, topC + 1);
+                double maxU = 0.0;
+                for (int n = 0; n < nodes; n++)
+                {
+                    int cnt = external.loadCoarseImpacts(topC, n, curSbFreqs, curSbNorms);
+                    double u = paretoUpperBound(curSbFreqs, curSbNorms, cnt, 0, idf, normLenTerm);
+                    if (u > maxU)
+                        maxU = u;
+                }
+                globalUpper = maxU;
+                if (nodes == 1)
+                {
+                    coarseNodeIdx[topC] = 0;
+                    coarseMaxRow[topC] = external.coarseMaxRowId(topC, 0);
+                    coarseUpper[topC] = maxU;
+                }
+            }
+            else
+            {
+                double maxU = 0.0;
+                for (int b = 0; b < blockCount; b++)
+                {
+                    int cnt = external.loadBlockImpacts(b, curSbFreqs, curSbNorms);
+                    double u = paretoUpperBound(curSbFreqs, curSbNorms, cnt, 0, idf, normLenTerm);
+                    if (u > maxU)
+                        maxU = u;
+                }
+                globalUpper = maxU;
+            }
+            globalUpperComputed = true;
         }
 
         double blockUpperBound(double[] normLenTerm) throws IOException
         {
-            ensureBlockImpactLoadedMinNorm();
-            return paretoUpperBound(curBlockFreqs, curBlockNorms, curBlockCount, 0, idf, normLenTerm);
+            if (curBlockUpper < 0.0)
+            {
+                if (inMemory != null || !hasImpacts)
+                {
+                    ensureGlobalUpper(normLenTerm);
+                    curBlockUpper = globalUpper;
+                }
+                else
+                {
+                    ensureBlockImpactLoadedMinNorm();
+                    curBlockUpper = paretoUpperBound(curBlockFreqs, curBlockNorms, curBlockCount, 0, idf, normLenTerm);
+                }
+            }
+            return curBlockUpper;
+        }
+
+        double coarseUpperBound(int coarseIdx, int nodeIdx, double[] normLenTerm) throws IOException
+        {
+            if (coarseNodeIdx[coarseIdx] != nodeIdx || coarseUpper[coarseIdx] < 0.0)
+            {
+                coarseNodeIdx[coarseIdx] = nodeIdx;
+                coarseMaxRow[coarseIdx] = external.coarseMaxRowId(coarseIdx, nodeIdx);
+                int cnt = external.loadCoarseImpacts(coarseIdx, nodeIdx, curSbFreqs, curSbNorms);
+                if (coarseIdx == 0)
+                    curSbCount = cnt;
+                coarseUpper[coarseIdx] = paretoUpperBound(curSbFreqs, curSbNorms, cnt, 0, idf, normLenTerm);
+            }
+            return coarseUpper[coarseIdx];
+        }
+
+        double rangeUpperBound(int from, int to, double[] normLenTerm) throws IOException
+        {
+            if (exhausted)
+                return 0.0;
+            if (curBlockMaxRowId < from && !advanceBlockTo(from))
+            {
+                exhausted = true;
+                return 0.0;
+            }
+            if (inMemory != null || !hasImpacts)
+                return globalUpper;
+            if (curBlockMaxRowId >= to)
+                return Math.min(globalUpper, blockUpperBound(normLenTerm));
+
+            for (int c = 0; c < coarseLevelCount; c++)
+            {
+                int shift = (c + 1) * V10Bm25Impacts.SKIP_FANOUT_SHIFT;
+                int nodeIdx = curBlockIdx >>> shift;
+                int maxRow = coarseNodeIdx[c] == nodeIdx ? coarseMaxRow[c] : external.coarseMaxRowId(c, nodeIdx);
+                if (maxRow >= to)
+                    return Math.min(globalUpper, coarseUpperBound(c, nodeIdx, normLenTerm));
+            }
+            return globalUpper;
         }
 
         boolean init(@Nullable Stats stats) throws IOException
@@ -1092,8 +1702,15 @@ public final class V10Bm25Scorer
             curBlockIdx = 0;
             decodedBlockIdx = -1;
             posInBlock = 0;
-            curSbIdx = -1;
             curBlockImpactLoaded = false;
+            curBlockUpper = -1.0;
+            row = -1;
+            exhausted = false;
+            if (coarseNodeIdx != null)
+            {
+                Arrays.fill(coarseNodeIdx, -1);
+                Arrays.fill(coarseUpper, -1.0);
+            }
 
             if (inMemory != null)
             {
@@ -1146,6 +1763,8 @@ public final class V10Bm25Scorer
             curBlockIdx = nextBlock;
             curBlockMaxRowId = external.blockMaxRowId(nextBlock);
             curBlockImpactLoaded = !hasImpacts;
+            curBlockUpper = -1.0;
+            row = -1;
             return true;
         }
 
@@ -1177,11 +1796,12 @@ public final class V10Bm25Scorer
                 return;
             }
             int sb = curBlockIdx >>> V10Bm25Impacts.SKIP_FANOUT_SHIFT;
-            if (sb != curSbIdx)
+            if (sb != coarseNodeIdx[0])
             {
-                curSbIdx = sb;
-                curSbMaxRowId = external.coarseMaxRowId(0, sb);
+                coarseNodeIdx[0] = sb;
+                coarseMaxRow[0] = external.coarseMaxRowId(0, sb);
                 curSbCount = external.loadCoarseImpacts(0, sb, curSbFreqs, curSbNorms);
+                coarseUpper[0] = -1.0;
             }
         }
 
