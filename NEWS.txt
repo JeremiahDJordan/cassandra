@@ -357,6 +357,9 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - By default, a coordinator runs its own part of a grouped SAI range read on the read stage.
+      Set -Dcassandra.range_read_local_grouping_enabled=false to send the request through messaging
+      instead. This setting has no effect on requests to other replicas or on top-K searches.
     - SAI can index the only partition key column, including on tables with clustering columns.
       CREATE INDEX ON t (pk) USING 'sai' enables range and != queries, LIKE on plain strings,
       : on text with an index analyzer and ORDER BY pk ANN OF on a vector. Equality and IN on a

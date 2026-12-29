@@ -65,8 +65,8 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
 
             assertQuery(cluster);
 
-            Assertions.assertThat(requests).contains("RANGE_REQ to 2", "MULTI_RANGE_REQ to 1", "MULTI_RANGE_REQ to 3")
-                      .doesNotContain("MULTI_RANGE_REQ to 2");
+            Assertions.assertThat(requests).contains("RANGE_REQ to 2", "MULTI_RANGE_REQ to 3")
+                      .doesNotContain("MULTI_RANGE_REQ to 1", "MULTI_RANGE_REQ to 2");
         }
     }
 
