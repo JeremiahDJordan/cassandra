@@ -127,7 +127,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">, note text)" + options);
         disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass.getName() + '\'');
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass.getName() + "' WITH OPTIONS = {'text_paths': 'name'}");
         vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
         model.clear();
     }
@@ -236,6 +236,8 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             assertFindsNearest("{\"kind\": 1000}", item -> false, 1);
             assertFindsNearest("{\"deep.tags\": \"t3\"}", item -> item.kind % 10 == 3, 0.9);
             assertFindsNearest("{\"kind\": {\"$lt\": 100}}", item -> item.kind < 100, 0.9);
+            assertFindsNearest("{\"$not\": {\"name\": {\"$match\": \"7\"}}}", item -> item.kind != 7, 0.9);
+            assertFindsNearest("{\"$not\": {\"name\": {\"$match\": \"long\"}}}", item -> false, 1);
             assertFindsNearest("{}", item -> true, 0.9);
             // rows with other documents and vectors, in the order of the round, and some without
             for (int j = 0; j < 600; j++)

@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -118,6 +119,20 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         assertThat(found).isPositive();
         assertThat(total("TotalRowsReturned") - before.get("TotalRowsReturned")).isEqualTo(found);
         assertThat(rows).isGreaterThan(found);
+    }
+
+    /**
+     * The word is there five times and in each fifth document, so its counts add up to all documents.
+     */
+    @Test
+    public void testRowsThatAreReadWithoutAWord()
+    {
+        createTableWithSegments(1);
+        List<String> expected = ids("{\"filter\": {\"price\": {\"$lt\": 50}, \"kind\": {\"$ne\": 1}}}");
+        String match = "{\"query\": \"kind1 kind1 kind1 kind1 kind1\", \"matchCriteria\": \"any\"}";
+        Map<String, Long> before = totals();
+        assertThat(ids("{\"filter\": {\"price\": {\"$lt\": 50}, \"$not\": {\"text\": {\"$match\": " + match + "}}}}")).containsExactlyInAnyOrderElementsOf(expected);
+        assertCounted(before, 1, expected.size(), expected.size());
     }
 
     @Test

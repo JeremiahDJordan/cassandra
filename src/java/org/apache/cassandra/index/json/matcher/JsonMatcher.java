@@ -184,9 +184,9 @@ public final class JsonMatcher
             }
             case TEXT:
             {
-                TextQuery query = ((Filter.TextMatch) filter).query();
-                addPaths(query);
-                return new TextTest(query);
+                Filter.TextMatch match = (Filter.TextMatch) filter;
+                addPaths(match.query());
+                return new TextTest(match);
             }
             default:
                 throw new IllegalArgumentException("Unknown kind " + filter.kind());
@@ -338,19 +338,19 @@ public final class JsonMatcher
 
     private static final class TextTest extends Test
     {
-        private final TextQuery query;
+        private final Filter.TextMatch match;
 
-        private TextTest(TextQuery query)
+        private TextTest(Filter.TextMatch match)
         {
             super(Cost.TEXT);
-            this.query = query;
+            this.match = match;
         }
 
         @Override
         boolean matches(Row row)
         {
             MatchedDocument document = row.matchedDocument();
-            return document != null && query.matches(document.text());
+            return document != null && match.query().matches(document.text()) != match.isNegated();
         }
     }
 

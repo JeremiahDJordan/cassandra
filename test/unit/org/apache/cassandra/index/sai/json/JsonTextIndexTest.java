@@ -504,6 +504,60 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     }
 
     @Test
+    public void testNegatedMatch() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title', 'index_analyzer': 'english'}");
+        String red = "{\"price\": 1, \"title\": \"red\"}";
+        String blue = "{\"price\": 2, \"title\": \"blue\"}";
+        String empty = "{\"price\": 9, \"title\": \"\"}";
+        createRows(Map.of("a", red,
+                          "b", blue,
+                          "missing", "{\"price\": 3}",
+                          "null", "{\"price\": 4, \"title\": null}",
+                          "number", "{\"price\": 5, \"title\": 7}",
+                          "both", "{\"price\": 6, \"title\": [\"blue\", \"red\"]}",
+                          "other", "{\"price\": 7, \"title\": [\"blue\", \"hat\"]}",
+                          "numbers", "{\"price\": 8, \"title\": [1, 2]}",
+                          "empty", empty));
+        assertNegatedMatches("a", "b", "empty");
+        flush();
+
+        createRows(Map.of("a", blue, "b", red, "new", empty));
+        execute("DELETE FROM %s WHERE id = 'empty'");
+        runThenFlushThenCompact(() -> assertNegatedMatches("b", "a", "new"));
+    }
+
+    private void assertNegatedMatches(String redId, String blueId, String emptyId)
+    {
+        String red = "{\"title\": {\"$match\": \"red\"}}";
+        String blue = "{\"title\": {\"$match\": \"blue\"}}";
+        String cheap = "{\"price\": {\"$lte\": 3}}";
+        String notRed = "{\"$not\": " + red + '}';
+        assertThat(ids("{\"filter\": " + red + '}', 0)).containsExactlyInAnyOrder(redId, "both");
+        assertThat(ids("{\"filter\": " + notRed + '}', 0)).containsExactlyInAnyOrder(blueId, "missing", "null", "number", "other", "numbers", emptyId);
+        assertThat(ids("{\"filter\": {\"$nor\": [" + red + ", " + blue + "]}}", 0)).containsExactlyInAnyOrder("missing", "null", "number", "numbers", emptyId);
+        assertThat(ids("{\"filter\": {\"price\": {\"$lte\": 3}, \"$not\": " + red + "}}", 0)).containsExactlyInAnyOrder(blueId, "missing");
+        assertThat(ids("{\"filter\": {\"$not\": {\"$and\": [" + red + ", " + cheap + "]}}}", 0))
+        .containsExactlyInAnyOrder(blueId, "missing", "null", "number", "both", "other", "numbers", emptyId);
+        assertThat(ids("{\"filter\": {\"$not\": {\"$or\": [" + red + ", " + cheap + "]}}}", 0))
+        .containsExactlyInAnyOrder("null", "number", "other", "numbers", emptyId);
+
+        String not = "{\"filter\": {\"$not\": {\"title\": {\"$match\": ";
+        for (String query : List.of("{\"query\": \"rod\", \"fuzzy\": {}}", "{\"query\": \"re\", \"prefix\": true}"))
+            assertThat(ids(not + query + "}}}}", 0)).as(query).containsExactlyInAnyOrder(blueId, "missing", "null", "number", "other", "numbers", emptyId);
+        assertThat(ids(not + "{\"query\": \"red blue\", \"matchCriteria\": \"any\"}}}}}", 0))
+        .containsExactlyInAnyOrder("missing", "null", "number", "numbers", emptyId);
+        assertThat(ids(not + "{\"query\": \"red blue\", \"matchCriteria\": \"all\"}}}}}", 0))
+        .containsExactlyInAnyOrder(redId, blueId, "missing", "null", "number", "other", "numbers", emptyId);
+        assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"the and\"}}}", 0)).isEmpty();
+        assertThat(ids(not + "\"the and\"}}}}", 0)).containsExactlyInAnyOrder(redId, blueId, "missing", "null", "number", "both", "other", "numbers", emptyId);
+
+        assertThat(ids("{\"filter\": " + notRed + ", \"sort\": {\"price\": 1}}", 0))
+        .containsExactly(blueId, "missing", "null", "number", "other", "numbers", emptyId);
+        assertThat(ids("{\"filter\": " + notRed + ", \"sort\": {\"$search\": {\"query\": \"blue\", \"path\": \"title\"}}}", 10)).containsExactly(blueId, "other");
+    }
+
+    @Test
     public void testSearchesThatAreRefused()
     {
         createProducts();
@@ -518,7 +572,6 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         for (String value : new String[]{ "{\"sku\": \"red\"}", "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"sku\"]}}" })
             assertRefused("{\"sort\": " + value + '}', 10, "sku");
         assertRefused("{\"filter\": {\"title, sku\": {\"$match\": \"red\"}}}", 10, "sku");
-        assertRefused("{\"filter\": {\"$not\": {\"title\": {\"$match\": \"red\"}}}}", 10, "negated");
     }
 
     private void assertRefused(String expression, int limit, String message)

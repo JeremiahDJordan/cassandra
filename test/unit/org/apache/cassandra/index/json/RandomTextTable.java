@@ -59,6 +59,7 @@ public final class RandomTextTable
         private final String filter;
         @Nullable
         private final Search match;
+        private final boolean isNegated;
         /** Whether one of the two is enough. */
         private final boolean isAny;
         @Nullable
@@ -67,10 +68,11 @@ public final class RandomTextTable
         public final Search search;
         public final int limit;
 
-        private Query(@Nullable String filter, @Nullable Search match, boolean isAny, @Nullable SortOrder sort, @Nullable Search search, int limit)
+        private Query(@Nullable String filter, @Nullable Search match, boolean isNegated, boolean isAny, @Nullable SortOrder sort, @Nullable Search search, int limit)
         {
             this.filter = filter;
             this.match = match;
+            this.isNegated = isNegated;
             this.isAny = isAny;
             this.sort = sort;
             this.search = search;
@@ -80,10 +82,13 @@ public final class RandomTextTable
         public String expression()
         {
             List<String> members = new ArrayList<>();
+            String condition = match == null ? null : match.match();
+            if (isNegated)
+                condition = "{\"$not\": " + condition + '}';
             if (filter != null && match != null)
-                members.add("\"filter\": {\"" + (isAny ? "$or" : "$and") + "\": [" + filter + ", " + match.match() + "]}");
+                members.add("\"filter\": {\"" + (isAny ? "$or" : "$and") + "\": [" + filter + ", " + condition + "]}");
             else if (filter != null || match != null)
-                members.add("\"filter\": " + (filter == null ? match.match() : filter));
+                members.add("\"filter\": " + (filter == null ? condition : filter));
             if (search != null)
                 members.add("\"sort\": " + search.sort());
             if (sort != null)
@@ -119,7 +124,7 @@ public final class RandomTextTable
             boolean isAccepted = !JsonTableModel.select(Collections.singletonList(row), plain).isEmpty();
             if (match == null)
                 return isAccepted;
-            boolean isMatched = TextModel.matches(match, row);
+            boolean isMatched = row.doc != null && TextModel.matches(match, row) != isNegated;
             return filter != null && isAny ? isAccepted || isMatched : isAccepted && isMatched;
         }
 
@@ -269,12 +274,12 @@ public final class RandomTextTable
         Search search = search(true);
         boolean hasPrefix = random.nextBoolean();
         search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1);
-        return new Query("{\"price\": {\"$gt\": " + random.nextInt(3) + "}}", null, false, null, search, 60);
+        return new Query("{\"price\": {\"$gt\": " + random.nextInt(3) + "}}", null, false, false, null, search, 60);
     }
 
     public static Query oneCompletion()
     {
-        return new Query(null, null, false, null, new Search("sho", Map.of("title", 1.0), false, 0, 0, true, 1), 60);
+        return new Query(null, null, false, false, null, new Search("sho", Map.of("title", 1.0), false, 0, 0, true, 1), 60);
     }
 
     public Query query()
@@ -282,7 +287,7 @@ public final class RandomTextTable
         String filter = random.nextBoolean() ? null : filter();
         int order = random.nextInt(8);
         Search match = random.nextInt(3) == 0 || order > 5 ? search(false) : null;
-        return new Query(filter, match, random.nextInt(3) == 0,
+        return new Query(filter, match, match != null && random.nextBoolean(), random.nextInt(3) == 0,
                          order == 6 ? new SortOrder("price", random.nextBoolean()) : null,
                          order < 6 ? search(true) : null,
                          order < 6 ? 1 + random.nextInt(60) : 0);

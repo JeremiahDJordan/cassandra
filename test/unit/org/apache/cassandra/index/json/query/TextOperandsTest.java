@@ -103,7 +103,6 @@ public class TextOperandsTest
                                     "{\"prefixLength\": -1}", "{\"maxExpansions\": 10}", "{\"edits\": 1}"))
             assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"fuzzy\": " + fuzzy + "}}}}", "");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": \"a\", \"$exists\": true}}}", "$match must be the only operator");
-        assertInvalid("{\"filter\": {\"$not\": {\"title\": {\"$match\": \"a\"}}}}", "$match can't be negated");
         assertInvalid("{\"filter\": {\"title, title\": {\"$match\": \"a\"}}}", "Repeated path");
         assertInvalid("{\"filter\": {\"title,\": {\"$match\": \"a\"}}}", "Empty path");
         assertInvalid("{\"filter\": {\"a&\": {\"$match\": \"a\"}}}", "ampersand");

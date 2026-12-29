@@ -111,21 +111,24 @@ public abstract class Filter
     }
 
     /**
-     * The words that a document needs at one or more analyzed paths. It has no negation.
+     * The words that a document needs at one or more analyzed paths, or must not have.
      */
     public static final class TextMatch extends Filter
     {
         private final String paths;
         private final TextQuery query;
+        private final boolean isNegated;
 
         /**
          * @param paths as they are written
+         * @param isNegated whether it is for all documents that the query doesn't match, also those without a text
          */
-        TextMatch(String paths, TextQuery query)
+        TextMatch(String paths, TextQuery query, boolean isNegated)
         {
             super(Kind.TEXT);
             this.paths = paths;
             this.query = query;
+            this.isNegated = isNegated;
         }
 
         /**
@@ -141,10 +144,15 @@ public abstract class Filter
             return query;
         }
 
+        public boolean isNegated()
+        {
+            return isNegated;
+        }
+
         @Override
         public String toString()
         {
-            return EscapedPaths.quote(paths) + ' ' + kind();
+            return EscapedPaths.quote(paths) + (isNegated ? " NOT_" : " ") + kind();
         }
     }
 

@@ -87,7 +87,9 @@ final class FilterConditions
                     add(condition, patternPaths, work, conditions);
                 break;
             case TEXT:
-                conditions.add(SegmentCondition.text(((Filter.TextMatch) filter).query(), work));
+                Filter.TextMatch match = (Filter.TextMatch) filter;
+                SegmentCondition words = SegmentCondition.text(match.query(), work);
+                conditions.add(match.isNegated() ? SegmentCondition.not(words) : words);
                 break;
             case NOTHING:
                 isComplete = false;

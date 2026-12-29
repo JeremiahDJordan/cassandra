@@ -352,7 +352,7 @@ public class QueryExpressionParserTest
         assertFilter("{\"$and\": [{\"a\": 1, \"b\": 2}, {\"c\": 3}]}",
                      "{\"$and\":[{\"$and\":[{\"a\":{\"$eq\":1}},{\"b\":{\"$eq\":2}}]},{\"c\":{\"$eq\":3}}]}");
 
-        for (String operator : List.of("$and", "$or"))
+        for (String operator : List.of("$and", "$or", "$nor"))
         {
             for (String operand : List.of("{}", "null", "1", "{\"a\": 1}"))
                 assertInvalidFilter("{\"" + operator + "\": " + operand + '}',
@@ -362,10 +362,20 @@ public class QueryExpressionParserTest
                                     "Not an object with conditions, at path 'filter." + operator + ".1'");
         }
         assertInvalidFilter("{\"$not\": [{}]}", "Not an object with conditions, at path 'filter.$not'");
-        for (String operator : List.of("$nor", "$eq", "$", "$AND"))
+        for (String operator : List.of("$eq", "$", "$AND"))
             assertInvalidFilter("{\"" + operator + "\": []}",
                                 "Unknown operator, or path segment that starts with $, at path 'filter." +
                                 operator + '\'');
+    }
+
+    @Test
+    public void testNor() throws Exception
+    {
+        assertFilter("{\"$nor\": []}", "{}");
+        assertFilter("{\"$not\": {\"$nor\": [{\"a\": 1}, {\"b\": 2}]}}",
+                     "{\"$or\":[{\"a\":{\"$eq\":1}},{\"b\":{\"$eq\":2}}]}");
+        assertFilter("{\"$nor\": [{\"$not\": {\"a\": 1}}, {\"b\": 2}]}",
+                     "{\"$and\":[{\"a\":{\"$eq\":1}},{\"b\":{\"$ne\":2}}]}");
     }
 
     @Test
@@ -443,6 +453,7 @@ public class QueryExpressionParserTest
         assertThat(condition.pattern().matches("Sollaar")).isFalse();
 
         assertInvalidFilter("{\"$not\": {\"a\": {\"$fuzzy\": \"x\"}}}", "The operator can't be negated, at path 'filter.$not.a.$fuzzy'");
+        assertInvalidFilter("{\"$nor\": [{\"a\": {\"$fuzzy\": \"x\"}}]}", "The operator can't be negated, at path 'filter.$nor.0.a.$fuzzy'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": 1}}", "Not a string, at path 'filter.a.$fuzzy'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": {}}}", "No value, at path 'filter.a.$fuzzy'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": {\"value\": null}}}", "Not a string, at path 'filter.a.$fuzzy.value'");
@@ -471,6 +482,7 @@ public class QueryExpressionParserTest
             assertThat(condition(polygon("[" + corners + "]")).area().contains(value("{\"lat\": 52.35, \"lon\": 4.85}"))).isTrue();
 
         assertInvalidFilter("{\"$not\": " + circle + "}", "The operator can't be negated, at path 'filter.$not.a.$geoWithin'");
+        assertInvalidFilter("{\"$nor\": [" + circle + "]}", "The operator can't be negated, at path 'filter.$nor.0.a.$geoWithin'");
         assertInvalidFilter("{\"_id\": " + circle.substring(5), "The operator is not accepted on _id, at path 'filter._id.$geoWithin'");
         for (String operand : List.of("1", "[4.9, 52.37]", "{}", "{\"circle\": {}, \"box\": {}}"))
             assertInvalidGeoWithin(operand, "Not an object with one of circle, box and polygon, at path 'filter.a.$geoWithin'");
@@ -719,9 +731,11 @@ public class QueryExpressionParserTest
         FilterLimits limits = new FilterLimits(1_000, 64, 256, 2);
         assertAccepted("{\"$and\": [{\"$not\": {\"a\": 1}}], \"$or\": [{\"$or\": [{\"a\": [[[1]]]}]}]}", limits);
         assertRejected("{\"$and\": [{\"$not\": {\"$or\": []}}]}", limits,
-                       "More than 2 nested $and, $or and $not, at path 'filter.$and.0.$not.$or'");
+                       "More than 2 nested $and, $or, $nor and $not, at path 'filter.$and.0.$not.$or'");
+        assertRejected("{\"$nor\": [{\"$not\": {\"$nor\": []}}]}", limits,
+                       "More than 2 nested $and, $or, $nor and $not, at path 'filter.$nor.0.$not.$nor'");
         assertRejected("{\"$not\": {\"$not\": {\"$not\": {}}}}", limits,
-                       "More than 2 nested $and, $or and $not, at path 'filter.$not.$not.$not'");
+                       "More than 2 nested $and, $or, $nor and $not, at path 'filter.$not.$not.$not'");
     }
 
     @Test
@@ -751,7 +765,7 @@ public class QueryExpressionParserTest
         assertThat(FilterPrinter.print(filter(nested("{\"$not\":", 16, "{\"a\":1}", "}"))))
         .isEqualTo("{\"a\":{\"$eq\":1}}");
         assertInvalidFilter(nested("{\"$not\":", 17, "{\"a\":1}", "}"),
-                            "More than 16 nested $and, $or and $not, at path 'filter" + Strings.repeat(".$not", 17) + '\'');
+                            "More than 16 nested $and, $or, $nor and $not, at path 'filter" + Strings.repeat(".$not", 17) + '\'');
     }
 
     @Test

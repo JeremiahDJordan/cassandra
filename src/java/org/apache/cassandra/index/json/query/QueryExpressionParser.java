@@ -58,6 +58,8 @@ public final class QueryExpressionParser
     private static final String AND = "$and";
     private static final String OR = "$or";
     private static final String NOT = "$not";
+    /** The negation of {@link #OR}. */
+    private static final String NOR = "$nor";
     private static final String LIKE = "$like";
     /** Not an operator, but an option of {@link #LIKE}. */
     private static final String ESCAPE = "$escape";
@@ -334,6 +336,12 @@ public final class QueryExpressionParser
                     group.add(parseLogicalArray((ArrayValue) value, memberPath, depth + 1, isNegated,
                                                 name.equals(AND) != isNegated));
                     break;
+                case NOR:
+                    checkDepth(depth, memberPath);
+                    if (value.kind() != Kind.ARRAY)
+                        throw InvalidExpressionException.at(memberPath, "Not an array of filters");
+                    group.add(parseLogicalArray((ArrayValue) value, memberPath, depth + 1, !isNegated, !isNegated));
+                    break;
                 case NOT:
                     checkDepth(depth, memberPath);
                     group.add(parseFilterObject(value, memberPath, depth + 1, !isNegated));
@@ -357,7 +365,7 @@ public final class QueryExpressionParser
     private void checkDepth(int depth, ValuePath path) throws InvalidExpressionException
     {
         if (depth == limits.maxDepth)
-            throw InvalidExpressionException.at(path, "More than " + limits.maxDepth + " nested $and, $or and $not");
+            throw InvalidExpressionException.at(path, "More than " + limits.maxDepth + " nested $and, $or, $nor and $not");
     }
 
     /**

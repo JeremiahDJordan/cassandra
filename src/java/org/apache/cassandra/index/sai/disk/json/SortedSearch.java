@@ -2003,6 +2003,7 @@ public final class SortedSearch
     {
         private final PostingList list;
         private final PostingList without;
+        private final int size;
         private int next = -1;
 
         interface Postings
@@ -2012,8 +2013,14 @@ public final class SortedSearch
 
         Difference(PostingList list, PostingList without)
         {
+            this(list, without, Ints.max(0, list.size() - without.size()));
+        }
+
+        private Difference(PostingList list, PostingList without, int size)
+        {
             this.list = list;
             this.without = without;
+            this.size = size;
         }
 
         /**
@@ -2021,9 +2028,18 @@ public final class SortedSearch
          */
         static Difference of(PostingList list, Postings without) throws IOException
         {
+            return of(list, without, -1);
+        }
+
+        /**
+         * @param size about how many rows are left, or -1 if both lists know how many they have
+         */
+        static Difference of(PostingList list, Postings without, int size) throws IOException
+        {
             try
             {
-                return new Difference(list, without.open());
+                PostingList others = without.open();
+                return size < 0 ? new Difference(list, others) : new Difference(list, others, size);
             }
             catch (Throwable t)
             {
@@ -2061,7 +2077,7 @@ public final class SortedSearch
         @Override
         public int size()
         {
-            return Ints.max(0, list.size() - without.size());
+            return size;
         }
 
         @Override

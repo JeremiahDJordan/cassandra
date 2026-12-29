@@ -880,6 +880,9 @@ New features
       the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
       index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as
       whole values, too.
+      In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
+      documents that it doesn't, also those without a text at the path.
+      A range under them needs a value of its type at the path, as under "$not" before.
     - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
       polygon, its edge included:
         {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}

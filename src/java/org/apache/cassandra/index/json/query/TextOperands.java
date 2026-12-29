@@ -74,17 +74,14 @@ final class TextOperands
      */
     Filter match(String name, JsonValue operand, ValuePath position, boolean isNegated) throws InvalidExpressionException
     {
-        if (isNegated)
-            throw InvalidExpressionException.at(position, MATCH + " can't be negated");
-
         Map<String, Float> weights = new LinkedHashMap<>();
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, null, position));
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, null, position), isNegated);
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
-        return new Filter.TextMatch(name, query(members, weights, false, position));
+        return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
     }
 
     /**
