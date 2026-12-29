@@ -241,12 +241,12 @@ public class Rebuild
         }
         else if (tokens == null)
         {
-            ReplicationParams params = Keyspace.open(keyspace).getMetadata().params.replication;
+            ReplicationParams params = Keyspace.open(keyspace).getMetadata(metadata).params.replication;
             movementMapBuilder.put(params, addMovementsForParams(metadata.placement(params), null));
         }
         else
         {
-            ReplicationParams params = Keyspace.open(keyspace).getMetadata().params.replication;
+            ReplicationParams params = Keyspace.open(keyspace).getMetadata(metadata).params.replication;
             RangesAtEndpoint ranges = rangesForRebuildWithTokens(tokens, keyspace);
             movementMapBuilder.put(params, addMovementsForParams(metadata.placement(params), ranges));
         }

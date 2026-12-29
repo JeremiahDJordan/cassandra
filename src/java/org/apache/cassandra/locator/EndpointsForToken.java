@@ -164,7 +164,8 @@ public class EndpointsForToken extends Endpoints<EndpointsForToken>
 
     public static VersionedEndpoints.ForToken natural(Keyspace keyspace, Token token)
     {
-        return ClusterMetadata.current().placement(keyspace.getMetadata().params.replication).reads.forToken(token);
+        ClusterMetadata metadata = ClusterMetadata.current();
+        return metadata.placement(keyspace.getMetadata(metadata).params.replication).reads.forToken(token);
     }
 
 }

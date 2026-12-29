@@ -43,8 +43,12 @@ import org.apache.cassandra.CassandraTestBase;
 import org.apache.cassandra.CassandraTestBase.PrepareServerNoRegister;
 import org.apache.cassandra.CassandraTestBase.UseMurmur3Partitioner;
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.UnavailableException;
@@ -55,12 +59,16 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.ReadCoordinator;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.db.ConsistencyLevel.EACH_QUORUM;
 import static org.apache.cassandra.db.ConsistencyLevel.LOCAL_QUORUM;
 import static org.apache.cassandra.db.ConsistencyLevel.QUORUM;
+import static org.apache.cassandra.db.ConsistencyLevel.SERIAL;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 
 /**
  * The test cases check that no false unavailable exception is thrown due to
@@ -234,6 +242,35 @@ public class AssureSufficientLiveNodesTest extends CassandraTestBase
             // test
             keyspace -> ReplicaPlans.forRead(keyspace, TABLE_ID, tk, null, LOCAL_QUORUM, NeverSpeculativeRetryPolicy.INSTANCE, ReadCoordinator.DEFAULT)
         );
+    }
+
+    /**
+     * A plan made with the cluster metadata from before a change of the replication uses the replication of that time.
+     */
+    @Test
+    public void planWithMetadataFromBeforeReplicationChangeTest()
+    {
+        String keyspaceName = keyspaceNameGen.get();
+        KeyspaceMetadata before = KeyspaceMetadata.create(keyspaceName, KeyspaceParams.nts(DC1, 1), Tables.of(SchemaLoader.standardCFMD(keyspaceName, "Bar").build()));
+        SchemaTestUtil.announceNewKeyspace(before);
+        Keyspace keyspace = Keyspace.open(keyspaceName);
+        ClusterMetadata metadata = ClusterMetadata.current();
+        SchemaTestUtil.addOrUpdateKeyspace(before.withSwapped(KeyspaceParams.nts(DC1, 3)));
+
+        assertPlans(ClusterMetadata.current(), keyspace, 3);
+        assertPlans(metadata, keyspace, 1);
+    }
+
+    private static void assertPlans(ClusterMetadata metadata, Keyspace keyspace, int replicas)
+    {
+        DecoratedKey key = new BufferDecoratedKey(tk, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        ReplicaPlan.ForPaxosWrite paxos = ReplicaPlans.forPaxos(metadata, keyspace, key, SERIAL, true);
+        assertEquals(replicas, paxos.liveAndDown().size());
+        assertEquals(replicas, paxos.replicationStrategy().getReplicationFactor().allReplicas);
+        assertEquals(replicas, ReplicaPlans.forWrite(metadata, keyspace, LOCAL_QUORUM, tk, ReplicaPlans.writeNormal).liveAndDown().size());
+        assertEquals(replicas, ReplicaPlans.forRead(metadata, keyspace, TABLE_ID, tk, null, LOCAL_QUORUM, NeverSpeculativeRetryPolicy.INSTANCE, ReadCoordinator.DEFAULT).readCandidates().size());
+        Range<PartitionPosition> range = Range.makeRowRange(tk.minValue(), tk);
+        assertEquals(replicas, ReplicaPlans.forRangeRead(metadata, keyspace, TABLE_ID, null, LOCAL_QUORUM, range, 1, true).readCandidates().size());
     }
 
     /**
