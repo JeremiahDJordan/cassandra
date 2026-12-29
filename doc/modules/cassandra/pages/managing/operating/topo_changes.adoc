@@ -123,6 +123,12 @@ The same goes for a node that has left without this wait, through
 `nodetool removenode`, `nodetool assassinate` or `--skip-accord-wait`. It
 can't respond any more, but the epochs from before still need it.
 
+Once the node has left, the command waits until enough of the remaining
+replicas are ready to work without it, and all nodes know this. It usually
+takes a few seconds. After `accord.range_syncpoint_timeout` the command
+returns anyway and logs a warning. Don't stop another node before the
+command returns, as transactions could time out.
+
 A node that doesn't return can be marked stale with `nodetool accord
 mark_stale`, and is then not waited for. This is not possible if fewer
 than a quorum of the replicas would be left in one of these epochs,

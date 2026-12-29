@@ -20,8 +20,10 @@ package org.apache.cassandra.distributed.test.accord;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.accord.AccordService;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class AccordDecommissionTest extends AccordDecommissionTestBase
@@ -36,6 +38,35 @@ public class AccordDecommissionTest extends AccordDecommissionTestBase
     public void testTwoDecommissionsRF3() throws Throwable
     {
         testTwoDecommissions(6, 3);
+    }
+
+    /**
+     * The last epoch that node 4 belongs to needs node 1 or node 4 for a quorum of some ranges
+     */
+    @Test
+    public void testOtherNodeGoesDownAfterDecommission() throws Throwable
+    {
+        try (Cluster cluster = start(4, 3))
+        {
+            cluster.get(4).nodetoolResult("decommission").asserts().success();
+            cluster.get(4).shutdown().get();
+            stop(cluster, 1);
+            for (int node = 2; node <= 3; node++)
+                write(cluster, node, node);
+            assertReads(cluster, 2, 3);
+        }
+    }
+
+    @Test
+    public void testDecommissionIfOtherNodesDontGetReady() throws Throwable
+    {
+        try (Cluster cluster = start(4, 3))
+        {
+            // the nodes don't learn which of the others are ready
+            cluster.filters().verbs(Verb.ACCORD_FETCH_WATERMARKS_REQ.id).drop();
+            cluster.get(4).nodetoolResult("decommission").asserts().success();
+            assertFalse(cluster.get(4).logs().grep("don't know that enough replicas are").getResult().isEmpty());
+        }
     }
 
     private static void testTwoDecommissions(int nodes, int rf) throws Throwable

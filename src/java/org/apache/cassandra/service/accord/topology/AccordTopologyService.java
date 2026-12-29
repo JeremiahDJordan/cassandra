@@ -20,6 +20,7 @@ package org.apache.cassandra.service.accord.topology;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 
@@ -33,6 +34,7 @@ import org.slf4j.LoggerFactory;
 import accord.api.TopologyListener;
 import accord.api.TopologyService;
 import accord.local.Node;
+import accord.topology.ActiveEpoch;
 import accord.topology.Topology;
 import accord.topology.TopologyRetiredException;
 import accord.utils.Invariants;
@@ -62,6 +64,8 @@ public class AccordTopologyService implements TopologyService, TopologyListener
 {
     public static final Logger logger = LoggerFactory.getLogger(AccordTopologyService.class);
 
+    private static final long MIN_WATERMARK_DELAY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
     // TODO (expected): move syncPropagator and watermarkCollector out of this class (and merge them)
     private final AccordSyncPropagator syncPropagator;
     private final WatermarkCollector watermarkCollector;
@@ -71,7 +75,7 @@ public class AccordTopologyService implements TopologyService, TopologyListener
     private enum State { INITIALIZED, STARTED, SHUTDOWN }
 
     @GuardedBy("this")
-    private State state = State.INITIALIZED;
+    private volatile State state = State.INITIALIZED;
 
     public AccordTopologyService(Node.Id node, AccordEndpointMap endpointMapper, MessageDelivery messagingService, ScheduledExecutorPlus scheduledTasks)
     {
@@ -115,7 +119,42 @@ public class AccordTopologyService implements TopologyService, TopologyListener
 
         long watermarkIntervalNanos = config.topology_watermark_interval.toNanoseconds();
         if (watermarkIntervalNanos > 0)
+        {
             fetchAndReportWatermarksRecurring(node, watermarkIntervalNanos);
+            long maxDelayNanos = Math.max(MIN_WATERMARK_DELAY_NANOS, watermarkIntervalNanos / 8);
+            node.topology().addListener(new TopologyListener()
+            {
+                @Override
+                public void onActive(ActiveEpoch epoch)
+                {
+                    fetchWatermarksUntilReady(node, epoch.epoch(), MIN_WATERMARK_DELAY_NANOS, maxDelayNanos);
+                }
+            });
+            fetchWatermarksUntilReady(node, node.topology().epoch(), MIN_WATERMARK_DELAY_NANOS, maxDelayNanos);
+        }
+    }
+
+    /**
+     * As long as we don't know a quorum of each shard to be ready for the last epoch, our requests need the earlier epochs
+     * as well, whose replicas can have left since. So we don't wait for the next recurring fetch to learn of it.
+     */
+    private void fetchWatermarksUntilReady(Node node, long epoch, long delayNanos, long maxDelayNanos)
+    {
+        if (state == State.SHUTDOWN)
+            return;
+
+        // the nodes start at about the same time
+        long nextNanos = Math.min(delayNanos, maxDelayNanos);
+        long jitteredNanos = ThreadLocalRandom.current().nextLong(nextNanos / 2, nextNanos);
+        ScheduledExecutors.scheduledFastTasks.scheduleSelfRecurring(() -> {
+            // there are no epochs without tables that use Accord
+            if (state == State.SHUTDOWN || node.topology().active().isEmpty() || node.topology().epoch() != epoch || node.topology().unsafeIsQuorumReady(epoch))
+                return;
+
+            WatermarkCollector.fetchAndReportWatermarksAsync(node.topology()).addCallback((success, fail) -> {
+                fetchWatermarksUntilReady(node, epoch, 2 * nextNanos, maxDelayNanos);
+            });
+        }, jitteredNanos, TimeUnit.NANOSECONDS);
     }
 
     public void fetchAndReportWatermarksRecurring(Node node, long intervalNanos)
