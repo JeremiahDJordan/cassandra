@@ -170,18 +170,6 @@ public class MemtableIndexManager
         return index.termType().isVector() && !index.termType().columnMetadata().isPrimaryKeyColumn();
     }
 
-    public void renewMemtable(Memtable renewed)
-    {
-        for (Memtable memtable : liveMemtableIndexMap.keySet())
-        {
-            // remove every index but the one that corresponds to the post-truncate Memtable
-            if (renewed != memtable)
-            {
-                liveMemtableIndexMap.remove(memtable);
-            }
-        }
-    }
-
     public void discardMemtable(Memtable discarded)
     {
         liveMemtableIndexMap.remove(discarded);

@@ -22,6 +22,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.List;
@@ -53,8 +54,11 @@ import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.compaction.CompactionInfo;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -62,12 +66,14 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -88,10 +94,12 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static java.util.Collections.singletonList;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 import static org.apache.cassandra.index.sai.StorageAttachedIndex.VECTOR_SHARDING_SUPPORT_MESSAGE;
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -1040,6 +1048,103 @@ public class StorageAttachedIndexDDLTest extends SAITester
 
         assertEquals("Segment memory limiter should revert to zero after truncate.", 0L, getSegmentBufferUsedBytes());
         assertEquals("There should be no segment builders in progress.", 0L, getColumnIndexBuildsInProgress());
+    }
+
+    @Test
+    public void testFailedTruncateWithoutFlushDuringFlush() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, n int, v vector<float, 2>)");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        disableCompaction();
+
+        execute("INSERT INTO %s (pk, n, v) VALUES (0, 10, [1.0, 2.0])");
+        execute("INSERT INTO %s (pk, n, v) VALUES (1, 20, [3.0, 4.0])");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        Injections.Barrier holdFlush = Injections.newBarrier("holdFlushBeforeIndexWriters", 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(StorageAttachedIndexGroup.class)
+                                                                        .onMethod("getFlushObserver")
+                                                                        .atEntry())
+                                                 .build();
+        Injections.Counter memtableRenewals = Injections.newCounter("memtableRenewalsDuringFlush")
+                                                        .add(InvokePointBuilder.newInvokePoint()
+                                                                               .onClass(Tracker.class)
+                                                                               .onMethod("notifyRenewed")
+                                                                               .atExit())
+                                                        .build();
+        Injections.inject(holdFlush, memtableRenewals);
+
+        CompactionInfo.Holder holder = new CompactionInfo.Holder()
+        {
+            public CompactionInfo getCompactionInfo()
+            {
+                return new CompactionInfo(cfs.metadata(), OperationType.P0, 0, 100, 100, nextTimeUUID(), Collections.emptySet());
+            }
+
+            public boolean isGlobal()
+            {
+                return false;
+            }
+        };
+
+        CompactionManager.instance.active.beginCompaction(holder);
+        try
+        {
+            Future<CommitLogPosition> flush = cfs.forceFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
+            CompletableFuture<Void> truncate = CompletableFuture.completedFuture(null);
+            try
+            {
+                waitForAssert(() -> assertEquals(1, holdFlush.getCount()), 10, TimeUnit.SECONDS);
+                truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+                waitForAssert(() -> assertEquals(1, memtableRenewals.get()), 10, TimeUnit.SECONDS);
+            }
+            finally
+            {
+                holdFlush.countDown();
+                holdFlush.disable();
+            }
+
+            flush.get(30, TimeUnit.SECONDS);
+            CompletableFuture<Void> truncateFuture = truncate;
+            assertThatThrownBy(() -> truncateFuture.get(30, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TruncateException.class)
+                .hasMessageContaining("Unable to stop in-progress compactions");
+        }
+        finally
+        {
+            CompactionManager.instance.active.finishCompaction(holder);
+        }
+
+        assertFalse(cfs.getLiveSSTables().isEmpty());
+
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s"), row(0), row(1));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE n >= 0"), row(0), row(1));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s ORDER BY v ANN OF [1.0, 2.0] LIMIT 10"), row(0), row(1));
+    }
+
+    @Test
+    public void testTruncateWithoutFlushDiscardsMemtableIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, n int, v vector<float, 2>)");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+
+        execute("INSERT INTO %s (pk, n, v) VALUES (0, 10, [1.0, 2.0])");
+
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore());
+        for (Index index : group.getIndexes())
+            assertEquals(1, ((StorageAttachedIndex) index).memtableIndexManager().size());
+
+        truncate(false);
+
+        assertEmpty(execute("SELECT pk FROM %s"));
+        assertEmpty(execute("SELECT pk FROM %s WHERE n >= 0"));
+        assertEmpty(execute("SELECT pk FROM %s ORDER BY v ANN OF [1.0, 2.0] LIMIT 10"));
+        for (Index index : group.getIndexes())
+            assertEquals(0, ((StorageAttachedIndex) index).memtableIndexManager().size());
     }
 
     @Test
