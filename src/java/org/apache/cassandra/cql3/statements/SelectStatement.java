@@ -130,6 +130,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
@@ -1159,10 +1160,23 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options);
 
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
+        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table)
+            && readsMultipleReplicas(options.getConsistency()))
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
 
         return filter;
+    }
+
+    private boolean readsMultipleReplicas(ConsistencyLevel consistency)
+    {
+        TransactionalMode mode = table.params.transactionalMode;
+        // During migration Accord may still need to read at the supplied consistency level.
+        if (!table.params.transactionalMigrationFrom.isMigrating()
+            && mode.ignoresSuppliedReadCL()
+            && (mode.nonSerialReadsThroughAccord || (consistency.isSerialConsistency() && !isPartitionRangeQuery())))
+            return false;
+
+        return consistency.blockFor(Keyspace.open(table.keyspace).getReplicationStrategy()) > 1;
     }
 
     private ResultSet process(PartitionIterator partitions,
