@@ -810,6 +810,8 @@ public class TextSegmentTest
                 batch.add(row, documents[row]);
             }
             int[] some = IntStream.range(0, rows).filter(row -> random.nextInt(9) == 0).toArray();
+            int[] narrow = IntStream.range(0, rows).filter(row -> row % 100 == 0).toArray();
+            int[] matching = IntStream.of(narrow).filter(row -> row % 300 != 0).toArray();
             try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
             {
                 for (Map<String, Float> weights : List.of(Map.of("a", 1f), Map.of("a", 2f, "b", 0.5f)))
@@ -823,9 +825,11 @@ public class TextSegmentTest
                                              .sorted()
                                              .collect(Collectors.toList());
                     // the rows of the filter lead, are marked before the words are read, or are asked for last
-                    for (long cost : new long[]{ -1, 0, some.length, Long.MAX_VALUE })
+                    for (long cost : new long[]{ -1, 0, some.length, narrow.length, Long.MAX_VALUE })
                     {
-                        List<Hit> expected = all.stream().filter(hit -> cost < 0 || Arrays.binarySearch(some, hit.row) >= 0).collect(Collectors.toList());
+                        int[] kept = cost == narrow.length ? matching : some;
+                        int[] listed = cost == narrow.length ? narrow : some;
+                        List<Hit> expected = all.stream().filter(hit -> cost < 0 || Arrays.binarySearch(kept, hit.row) >= 0).collect(Collectors.toList());
                         for (int limit : new int[]{ 1, 25, 700 })
                         {
                             for (SearchLimit work : List.of(UNLIMITED, ONE_OPEN_LIST))
@@ -833,9 +837,9 @@ public class TextSegmentTest
                                 Hit after = null;
                                 for (int page = 0; page < 3; page++)
                                 {
-                                    Filter filter = cost < 0 ? null : new Filter(0, rows, some, some, cost);
+                                    Filter filter = cost < 0 ? null : new Filter(0, rows, kept, listed, cost);
                                     if (filter != null)
-                                        filter.isCheap = random.nextBoolean();
+                                        filter.isCheap = cost == narrow.length || random.nextBoolean();
                                     List<Hit> wanted = expected.stream().skip((long) page * limit).limit(limit).collect(Collectors.toList());
                                     WorstScore ofPage = new WorstScore();
                                     assertThat(hits(segment.ranked(ranked, null, arrays).best(limit, filter, after, ofPage, work)))
@@ -853,7 +857,7 @@ public class TextSegmentTest
                             {
                                 WorstScore worst = new WorstScore();
                                 worst.raise(expected.get(3).score);
-                                Filter filter = cost < 0 ? null : new Filter(0, rows, some, some, cost);
+                                Filter filter = cost < 0 ? null : new Filter(0, rows, kept, listed, cost);
                                 assertThat(hits(segment.ranked(ranked, null, arrays).best(limit, filter, before == 0 ? null : expected.get(0), worst, UNLIMITED)))
                                           .isEqualTo(expected.stream().skip(before).filter(hit -> hit.score >= expected.get(3).score).limit(limit).collect(Collectors.toList()));
                             }
@@ -952,6 +956,150 @@ public class TextSegmentTest
                 assertThat(hits(segment.ranked(ranked, null, arrays).best(1, null, null, new WorstScore(), UNLIMITED)))
                           .containsExactly(new Hit(words + 2, scorer.score(Texts.document(paths, "{\"" + best + "\": \"x\"}"))));
             }
+        }
+    }
+
+    /**
+     * Several words can score the same row. With few rows it costs less to look them up.
+     */
+    @Test
+    public void testCostOfStartedWordsWithFewRows() throws Exception
+    {
+        int rows = 40_000;
+        IntFunction<String> text = row -> row % 10 == 0 ? "shop shopping" : row % 10 == 1 ? "shopkeeper" + row % 1000 : "other";
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(text)))
+        {
+            for (String start : List.of("s", "sho"))
+            {
+                RankedText ranked = ranked(query(start, true, true), true, segment);
+                TextScorer scorer = new TextScorer(ranked);
+                for (int stride : new int[]{ 97, 10_000 })
+                {
+                    int[] kept = IntStream.range(0, rows).filter(row -> row % stride == 0).toArray();
+                    List<Hit> expected = IntStream.of(kept)
+                                                  .mapToObj(row -> new Hit(row, scorer.score(Texts.document(paths, "{\"a\": \"" + text.apply(row) + "\"}"))))
+                                                  .filter(hit -> !Float.isNaN(hit.score))
+                                                  .sorted()
+                                                  .collect(Collectors.toList());
+                    long[] spent = new long[1];
+                    Filter filter = new Filter(0, rows, kept);
+                    assertThat(hits(segment.ranked(ranked, null, arrays).best(kept.length, filter, null, new WorstScore(), steps -> spent[0] += steps)))
+                              .isEqualTo(expected);
+                    // With few rows even reading the entries of all three groups of words would cost too much.
+                    long scoring = rows / 10L * SearchSteps.RANKED_ENTRY;
+                    long reading = 3L * rows / 10 * SearchSteps.ENTRY;
+                    assertThat(spent[0]).isLessThan(stride == 97 ? scoring : reading + 100L * SearchSteps.MATCH);
+                }
+            }
+        }
+    }
+
+    /**
+     * The words have fewer rows than the filter, so it costs less to test these than to read all rows of the filter.
+     */
+    @Test
+    public void testStartedWordsWithFewerRowsThanTheFilter() throws Exception
+    {
+        int rows = 64_000;
+        int[] kept = IntStream.range(0, rows).filter(row -> row % 100 == 0).toArray();
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> row < 50 ? "shoe" : row < 100 ? "shop" : "other")))
+        {
+            RankedText ranked = ranked(query("sho", true, true), true, segment);
+            Filter filter = new Filter(0, rows, kept);
+            assertThat(hits(segment.ranked(ranked, null, arrays).best(10, filter, null, new WorstScore(), UNLIMITED)))
+                      .extracting(hit -> hit.row).containsExactly(0);
+            assertThat(filter.isListed).isFalse();
+        }
+    }
+
+    /**
+     * The shortest word fills the page. The longer words can be left alone even when there are hundreds of them.
+     */
+    @Test
+    public void testCostOfStartedWordsAfterAFullPage() throws Exception
+    {
+        int rows = 64_000;
+        int[] kept = IntStream.range(0, rows).filter(row -> row % 64 == 0).toArray();
+        String others = IntStream.range(0, 400).mapToObj(i -> String.format("shopping%03d", i)).collect(Collectors.joining(" "));
+        // The frequent word in the second case is too long for the stored counts. The filter misses the short one.
+        for (boolean isLong : new boolean[]{ false, true })
+        {
+            String text = isLong ? "sho" + "é".repeat(130) : "shoe shoe " + others;
+            TextDocument document = Texts.document(paths, "{\"a\": \"" + text + "\"}");
+            TextDocument other = Texts.document(paths, "{\"a\": \"shoe\"}");
+            TextBatch batch = new TextBatch(paths);
+            for (int row = 0; row < rows; row++)
+                batch.add(row, isLong && row % 64 == 1 ? other : document);
+            try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
+            {
+                RankedText ranked = ranked(query("sho", true, true), true, segment);
+                float score = new TextScorer(ranked).score(document);
+                long[] spent = new long[1];
+                Filter filter = new Filter(0, rows, kept);
+                assertThat(hits(segment.ranked(ranked, null, arrays).best(10, filter, null, new WorstScore(), steps -> spent[0] += steps)))
+                          .isEqualTo(IntStream.of(kept).limit(10).mapToObj(row -> new Hit(row, score)).collect(Collectors.toList()));
+                assertThat(spent[0]).isLessThan(rows * SearchSteps.ENTRY);
+            }
+        }
+    }
+
+    /**
+     * More rows match than the filter estimates, each with many equal scores. Looking up the filter again for each word costs too much.
+     */
+    @Test
+    public void testManyHitsOfTheSameRows() throws Exception
+    {
+        int rows = 40_000;
+        int[] kept = IntStream.range(0, 320).toArray();
+        String words = IntStream.range(10, 50).mapToObj(i -> "sho" + i).collect(Collectors.joining(" "));
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> row < kept.length ? words : "other")))
+        {
+            RankedText ranked = ranked(query("sho", true, true), true, segment);
+            float score = new TextScorer(ranked).score(Texts.document(paths, "{\"a\": \"" + words + "\"}"));
+            Filter filter = new Filter(0, rows, kept, kept, 40);
+            long[] spent = new long[1];
+            filter.onStart = () -> spent[0] += SearchSteps.lookedUp(40);
+            assertThat(hits(segment.ranked(ranked, null, arrays).best(100, filter, null, new WorstScore(), steps -> spent[0] += steps)))
+                      .isEqualTo(IntStream.of(kept).limit(100).mapToObj(row -> new Hit(row, score)).collect(Collectors.toList()));
+            assertThat(spent[0]).isLessThan(2L * kept.length * 40 * SearchSteps.RANKED_ENTRY);
+        }
+    }
+
+    /**
+     * With room for the marks alone the filter can still lead the search.
+     */
+    @Test
+    public void testStartedWordsWithoutRoomForHits() throws Exception
+    {
+        int rows = 40_000;
+        int[] kept = IntStream.range(0, rows).filter(row -> row % 100 == 0).toArray();
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> row % 16 == 0 ? "shoe shoe shopping" : "other")))
+        {
+            RankedText ranked = ranked(query("sho", true, true), true, segment);
+            long available = rows / Byte.SIZE + 256;
+            long[] refused = new long[1];
+            long[] spent = new long[1];
+            SearchLimit work = new SearchLimit()
+            {
+                @Override
+                public void spend(int steps)
+                {
+                    spent[0] += steps;
+                }
+
+                @Override
+                public boolean tryHold(Object segment, Object part, long bytes)
+                {
+                    if (bytes > available)
+                        refused[0] = bytes;
+                    return bytes <= available;
+                }
+            };
+            RankedSegment search = segment.ranked(ranked, null, arrays);
+            List<Hit> expected = hits(search.best(10, new Filter(0, rows, kept), null, new WorstScore(), UNLIMITED));
+            assertThat(hits(search.best(10, new Filter(0, rows, kept), null, new WorstScore(), work))).isEqualTo(expected);
+            assertThat(refused[0]).isGreaterThan(available);
+            assertThat(spent[0]).isLessThan(rows * SearchSteps.ENTRY);
         }
     }
 

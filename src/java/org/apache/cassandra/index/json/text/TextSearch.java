@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.function.IntToDoubleFunction;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
 import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.lucene.util.FixedBitSet;
@@ -187,7 +188,12 @@ final class TextSearch implements RankedSegment
                 chunks.startRead();
                 try
                 {
-                    search(List.of(found), first, end, filter, best, reader, computed, work);
+                    long[] hits = filter != null && isCheapToStartAgain && first == 0 && end == segment.rows() && best.after == null && best.limit > 0
+                                  ? started.hits(found) : null;
+                    if (hits == null)
+                        search(List.of(found), first, end, filter, best, reader, computed, work);
+                    else
+                        intersect(found, filter, best, reader, hits);
                 }
                 finally
                 {
@@ -199,6 +205,83 @@ final class TextSearch implements RankedSegment
                 break;
         }
         return isSearched;
+    }
+
+    /**
+     * The words are of one path.
+     */
+    private void intersect(List<FoundTerm> terms, RowFilter filter, BestRows best, TextReader reader, long[] hits) throws IOException
+    {
+        if (!segment.ahead().isCached())
+            askFor(List.of(terms), 0, segment.rows(), filter.costOfRows());
+        int size = 0;
+        TextLengths.Reader lengths = reader.lengths(terms.get(0).path);
+        try
+        {
+            for (FoundTerm term : terms)
+            {
+                if (term.weight + ROUNDING < best.needed())
+                    break;
+                V10PostingList entries = reader.entries(term.entry);
+                try
+                {
+                    for (int row = entries.next(); row < candidates.length(); row = entries.next())
+                    {
+                        if (!candidates.get(row))
+                        {
+                            reader.step(SearchSteps.ENTRY);
+                            continue;
+                        }
+                        reader.step(SearchSteps.RANKED_ENTRY);
+                        float part = ranked.part(term.path, term.weight, entries.frequency(), lengths.length(row));
+                        if (part < best.needed())
+                            continue;
+                        if (size == hits.length)
+                            size = addHits(hits, size, filter, best, true);
+                        hits[size++] = (long) row << Integer.SIZE | Float.floatToIntBits(part);
+                    }
+                }
+                finally
+                {
+                    entries.release();
+                }
+            }
+        }
+        finally
+        {
+            lengths.release();
+        }
+        reader.spend();
+        addHits(hits, size, filter, best, false);
+    }
+
+    /**
+     * The largest part of each row comes last, as the scores are positive.
+     */
+    private static int addHits(long[] hits, int size, RowFilter filter, BestRows best, boolean more) throws IOException
+    {
+        Arrays.sort(hits, 0, size);
+        int kept = 0;
+        for (int i = 0; i < size; i++)
+        {
+            if (i + 1 == size || hits[i] >>> Integer.SIZE != hits[i + 1] >>> Integer.SIZE)
+                hits[kept++] = hits[i];
+        }
+        if (more && kept <= size / 2)
+            return kept;
+        for (int i = 0; i < kept; i++)
+        {
+            int row = (int) (hits[i] >>> Integer.SIZE);
+            float score = Float.intBitsToFloat((int) hits[i]);
+            if (best.canHave(row, score) && filter.matches(row))
+                best.add(row, score);
+        }
+        if (more)
+        {
+            filter.startAgain();
+            best.startAgain();
+        }
+        return 0;
     }
 
     private void search(List<List<FoundTerm>> all, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
@@ -354,6 +437,8 @@ final class TextSearch implements RankedSegment
         private boolean hasOthers = true;
         /** Whether the filter keeps so few rows that these are looked up in all lists. */
         private boolean areRowsLookedUp;
+        @Nullable
+        private long[] hits;
 
         private StartedTerms(TextReader reader, int first, int end, @Nullable RowFilter filter, SearchLimit work) throws IOException
         {
@@ -366,6 +451,39 @@ final class TextSearch implements RankedSegment
             if (filter != null && costOfRows <= (end - first) / ENTRIES_OF_SHORT_LIST && filter.isCheapToStartAgain())
                 wordsBeforeMarks = WORDS_BEFORE_MARKS;
             ranked.visitStarts((path, start, weights) -> starts.add(new TypedStart(path, start, weights)));
+        }
+
+        /**
+         * A walk can cost less than moving to the rows of the filter in each list. Read at most as many entries in full as for short lists.
+         */
+        @Nullable
+        private long[] hits(List<FoundTerm> terms) throws IOException
+        {
+            if (starts.size() != 1 || costOfRows > end / ROWS_FOR_ONE_OF_LIST || terms.size() > work.maxOpenLists())
+                return null;
+            long entries = 0;
+            // the first walk also reads the rows of the filter
+            long marks = candidates == null ? costOfRows + FixedBitSet.bits2words(end) : 0;
+            long jumps = 0;
+            for (FoundTerm term : terms)
+            {
+                entries += term.entry.docFreq;
+                jumps += Math.min(costOfRows, term.entry.docFreq) * SearchSteps.RANKED_ENTRY;
+            }
+            if (entries > MAX_ENTRIES_OF_SHORT_LISTS || (entries + marks) * SearchSteps.ENTRY >= jumps)
+                return null;
+            if (hits == null)
+            {
+                int capacity = (int) Math.min(MAX_ENTRIES_OF_SHORT_LISTS, Math.max(FIRST_CHUNK, 2 * costOfRows));
+                // Sorting can take a second array.
+                long bytes = ((long) FixedBitSet.bits2words(end) + 2L * capacity) * Long.BYTES;
+                if (!work.tryHold(TextSearch.this, TextSearch.this, bytes))
+                    return null;
+                if (candidates == null)
+                    markRows();
+                hits = new long[capacity];
+            }
+            return hits;
         }
 
         private boolean keep(@Nullable V10SectionB.Entry entry, LimitedWords.Steps steps, int cost) throws IOException
@@ -389,12 +507,17 @@ final class TextSearch implements RankedSegment
             // not with what is held for the segment, which the filter releases when it starts again
             if (!work.tryHold(TextSearch.this, TextSearch.this, (long) FixedBitSet.bits2words(end) * Long.BYTES))
                 return;
-            FixedBitSet marked = new FixedBitSet(end);
             filter.startAgain();
+            markRows();
+            filter.startAgain();
+        }
+
+        private void markRows() throws IOException
+        {
+            FixedBitSet marked = new FixedBitSet(end);
             RowIterator rows = filter.rows();
             for (int row = rows.next(); row < end; row = rows.next())
                 marked.set(row);
-            filter.startAgain();
             candidates = marked;
         }
 
