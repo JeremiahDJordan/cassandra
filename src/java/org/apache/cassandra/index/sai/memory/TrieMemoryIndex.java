@@ -30,6 +30,7 @@ import java.math.MathContext;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,6 +38,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.atomic.AtomicLong;
@@ -446,11 +448,17 @@ public class TrieMemoryIndex extends MemoryIndex
                 {
                     Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iterator.next();
                     PrimaryKeys primaryKeys = entry.getValue();
-                    if (primaryKeys.isEmpty())
+                    Iterator<PkWithFrequency> pkIterator = primaryKeys.iterator();
+                    if (!pkIterator.hasNext())
                         continue;
 
-                    var pairs = new ArrayList<PkWithFrequency>(primaryKeys.size());
-                    Iterators.addAll(pairs, primaryKeys.iterator());
+                    PkWithFrequency first = pkIterator.next();
+                    if (!pkIterator.hasNext())
+                        return Pair.create(entry.getKey(), Collections.singletonList(first));
+
+                    List<PkWithFrequency> pairs = new ArrayList<>();
+                    pairs.add(first);
+                    Iterators.addAll(pairs, pkIterator);
                     return Pair.create(entry.getKey(), pairs);
                 }
                 return endOfData();
@@ -514,6 +522,12 @@ public class TrieMemoryIndex extends MemoryIndex
     long estimatedTrieValuesMemoryUsed()
     {
         return primaryKeysHeapAllocations.longValue();
+    }
+
+    @VisibleForTesting
+    long unusedReservedOnHeapMemory()
+    {
+        return data.unusedReservedOnHeapMemory();
     }
 
     @Override
@@ -847,26 +861,21 @@ public class TrieMemoryIndex extends MemoryIndex
 
             public void add(PrimaryKeys primaryKeys)
             {
-                PrimaryKey first = primaryKeys.first();
-                if (first == null)
+                SortedSet<PrimaryKey> keys = primaryKeys.keys();
+                Iterator<PrimaryKey> iterator = keys.iterator();
+                if (!iterator.hasNext())
                     return;
 
-                NavigableSet<PrimaryKey> keys = primaryKeys.keys();
-                if (keys.higher(first) == null)
+                PrimaryKey first = iterator.next();
+                if (!iterator.hasNext())
                 {
                     keySets.add(first);
                     count++;
                     return;
                 }
 
-                // the keys may have changed since first(): the item takes its first key from the iterator it continues
-                Iterator<PrimaryKey> iterator = keys.iterator();
-                if (!iterator.hasNext())
-                    return;
-
-                // the size can be 0 while keys are moved
-                long size = Math.max(1, primaryKeys.size());
-                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, iterator.next(), min, max, size, mayHaveStaticKeys, factory));
+                long size = Math.max(2, keys.size());
+                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, first, min, max, size, mayHaveStaticKeys, factory));
                 count += size;
             }
 
@@ -907,14 +916,28 @@ public class TrieMemoryIndex extends MemoryIndex
          */
         static @Nullable SortedSetKeyRangeIterator create(PrimaryKeys keys, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
         {
+            SortedSet<PrimaryKey> set = keys.keys();
+            if (set.isEmpty())
+                return null;
+
             // a key present across both reads is between them: there is none if they are absent or inverted
-            PrimaryKey min = keys.first();
-            PrimaryKey max = min == null ? null : keys.last();
-            if (max == null || keys.keys().comparator().compare(min, max) > 0)
+            PrimaryKey min;
+            PrimaryKey max;
+            try
+            {
+                min = set.first();
+                max = set.last();
+            }
+            catch (NoSuchElementException e)
+            {
+                return null;
+            }
+            Comparator<? super PrimaryKey> comparator = set.comparator();
+            if (comparator != null ? comparator.compare(min, max) > 0 : min.compareTo(max) > 0)
                 return null;
 
             // the size can be 0 while keys are moved
-            return new SortedSetKeyRangeIterator(keys.keys(), min, max, Math.max(1, keys.size()), true, mayHaveStaticKeys, keyFactory);
+            return new SortedSetKeyRangeIterator(set, min, max, Math.max(1, set.size()), true, mayHaveStaticKeys, keyFactory);
         }
 
         private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
