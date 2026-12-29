@@ -16,7 +16,9 @@
 
 package org.apache.cassandra.index.json.text;
 
+import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -26,6 +28,7 @@ import org.apache.cassandra.index.json.model.InvalidJsonException;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.text.TextPaths.Definition;
 import org.apache.cassandra.index.sai.analyzer.filter.BuiltInAnalyzers;
+import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,11 +59,15 @@ public class KeyCountTest
         assertThat(KeyCount.minBytesToCount(paths("english", true), false)).isEqualTo(500_000);
         assertThat(KeyCount.minBytesToCount(paths("english", true), true)).isEqualTo(333_333);
         assertThat(KeyCount.minBytesToCount(new TextPaths(List.of(new TextPaths.Definition("m.*", null, null))), false)).isEqualTo(20_000);
+        TextPaths collecting = new TextPaths(List.of(new Definition("all", null, null, false, List.of("a", "b")), new Definition("a", null, null)));
+        assertThat(KeyCount.minBytesToCount(collecting, false)).isEqualTo(500_000);
         assertThat(KeyCount.minBytesToCount(null, true)).isEqualTo(1_000_000);
         assertThat(KeyCount.minBytesToCount(null, false)).isEqualTo(Integer.MAX_VALUE);
         String custom = " {\"tokenizer\": {\"name\": \"whitespace\"}, \"filters\": [{\"name\": \"synonym\", \"args\": {\"synonyms\": \"a, b, c\"}}]}";
         assertThat(KeyCount.minBytesToCount(paths(custom, false), false)).isEqualTo(20_000);
         assertThat(KeyCount.minBytesToCount(paths(custom, true), true)).isEqualTo(20_000);
+        // each byte can be in a word of 1,024 bytes at both paths
+        assertThat(KeyCount.minBytesToCount(new TextPaths(List.of(new Definition("a", custom, null), new Definition("all", custom, null, false, List.of("a")))), false)).isEqualTo(15_625);
     }
 
     /**
@@ -86,9 +93,29 @@ public class KeyCountTest
         }
     }
 
+    /**
+     * A document that is refused only because of a path that collects others names this path, whatever the order of the paths is.
+     */
+    @Test
+    public void testWordsOfACollectingPath()
+    {
+        TextPaths paths = new TextPaths(List.of(new Definition("all", null, null, false, List.of("a", "b")), new Definition("a", "english", null, true, List.of()), new Definition("b", null, null)));
+        JsonValue document = root("{\"a\": \"one two\", \"b\": \"two three\"}");
+        // two and two for typing, two, and three different ones together
+        paths.document(document, () -> {}, new KeyCount("doc", 9, 1000));
+        for (int most = 6; most < 9; most++)
+        {
+            KeyCount count = new KeyCount("doc", most, 1000);
+            assertThatThrownBy(() -> paths.document(document, () -> {}, count)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("counted up to the path 'all'");
+        }
+        // also after the pieces of strings for patterns
+        ByteBuffer json = ByteBufferUtil.bytes("{\"a\": \"one two\", \"b\": \"two three\", \"sku\": \"ab\"}");
+        assertThatThrownBy(() -> new PreparedDocument(json, Set.of("sku"), paths, null, new KeyCount("doc", 9, 1000))).hasMessageContaining("counted up to the path 'all'");
+    }
+
     private static TextPaths paths(String analyzer, boolean hasTyping)
     {
-        return new TextPaths(List.of(new Definition("t", analyzer, null, hasTyping)));
+        return new TextPaths(List.of(new Definition("t", analyzer, null, hasTyping, List.of())));
     }
 
     @Test

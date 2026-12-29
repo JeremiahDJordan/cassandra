@@ -234,14 +234,19 @@ public class DocumentsOverLimitsTest extends JsonSAITester
     public void testPhraseInDocumentsOverTheLimit() throws Throwable
     {
         createTableWithoutIndex();
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, all', 'sources.all': 'title, attr.*'}");
+        writeUnchecked("member", overLimit("\"attr\": {\"color\": \"red shoes\"}"));
         writeUnchecked("ordered", overLimit("\"title\": \"red shoes\""));
         writeUnchecked("reversed", overLimit("\"title\": \"shoes red\""));
         String select = "SELECT id FROM %s WHERE expr(" + index + ", ?)";
         String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
         beforeAndAfterFlush(() -> {
             assertRows(execute(select, "{\"filter\": " + phrase + '}'), row("ordered"));
-            assertRows(execute(select, "{\"filter\": {\"$not\": " + phrase + "}}"), row("reversed"));
+            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"$not\": " + phrase + "}}"), row("reversed"), row("member"));
+            // a path with the texts of others
+            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"all\": {\"$phrase\": \"red shoes\"}}}"), row("ordered"), row("member"));
+            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"all\": {\"$match\": \"red\"}}}"), row("ordered"), row("member"), row("reversed"));
+            assertRowsIgnoringOrder(execute(select + " LIMIT 10", "{\"sort\": {\"all\": \"red\"}}"), row("ordered"), row("member"), row("reversed"));
         });
     }
 
@@ -252,7 +257,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
     public void testWordsOfDocumentsThatAreNotParsed()
     {
         createTableWithoutIndex();
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, all', 'sources.all': 'other, title'}");
         for (int i = 0; i < 20; i++)
             writeUnchecked("red" + i, "{\"title\": \"red\"}");
         writeUnchecked("green", "{\"title\": \"green\", \"long\": \"" + "a".repeat(4_200_000) + "\"}");
@@ -273,7 +278,8 @@ public class DocumentsOverLimitsTest extends JsonSAITester
     {
         for (String word : new String[]{ "red", "green", "blue" })
         {
-            for (String expression : new String[]{ "{\"sort\": {\"title\": \"" + word + "\"}}", "{\"filter\": {\"title\": {\"$match\": \"" + word + "\"}}}" })
+            for (String expression : new String[]{ "{\"sort\": {\"title\": \"" + word + "\"}}", "{\"filter\": {\"title\": {\"$match\": \"" + word + "\"}}}",
+                                                    "{\"sort\": {\"all\": \"" + word + "\"}}", "{\"filter\": {\"all\": {\"$phrase\": \"" + word + "\"}}}" })
             {
                 List<String> ids = new ArrayList<>();
                 for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100"))

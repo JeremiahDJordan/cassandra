@@ -34,6 +34,7 @@ public final class KeyCount
     /**
      * Usual documents are shorter, so that they are analyzed once. A word has at most 1,024 bytes in the index, so 20 KB with a word for each byte stay below
      * {@link #MAX_BYTES}. Only an analyzer that makes several words of each byte can exceed a limit with less. Such a document is indexed with all its words.
+     * It is less if paths have the words of others once more.
      */
     private static final int MIN_BYTES_FOR_LONG_WORDS = 20_000;
 
@@ -65,11 +66,12 @@ public final class KeyCount
      */
     public static int minBytesToCount(@Nullable TextPaths paths, boolean hasPatterns)
     {
+        // a character gives at most one word of an analyzer that is built in, one for typing, one for each path that collects others, and one piece for patterns
+        int perCharacter = (paths == null ? 0 : (paths.hasTyping() ? 2 : 1) + paths.collectingPaths()) + (hasPatterns ? 1 : 0);
+        int most = Integer.MAX_VALUE;
         if (paths != null && (paths.hasCustomAnalyzer() || paths.hasMembers()))
-            return MIN_BYTES_FOR_LONG_WORDS;
-        // a character gives at most one word of an analyzer that is built in, one for typing and one piece for patterns
-        int perCharacter = (paths == null ? 0 : paths.hasTyping() ? 2 : 1) + (hasPatterns ? 1 : 0);
-        return perCharacter == 0 ? Integer.MAX_VALUE : MAX_KEYS / perCharacter;
+            most = Math.min(MIN_BYTES_FOR_LONG_WORDS, MAX_BYTES / TextPaths.MAX_WORD_BYTES / (1 + paths.collectingPaths()));
+        return perCharacter == 0 ? most : Math.min(most, MAX_KEYS / perCharacter);
     }
 
     /**

@@ -197,7 +197,7 @@ public class TextQueryTest
     {
         for (boolean hasTyping : new boolean[]{ false, true })
         {
-            TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, hasTyping), new Definition("body", "standard", null),
+            TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, hasTyping, List.of()), new Definition("body", "standard", null),
                                                     new Definition("sku", "keyword", null)));
             // "red" is no start of a word when another one follows, though one path leaves that out
             TextQuery query = mixed.query("red the", weights("title", "body"), options(true, 0, true));
@@ -249,7 +249,7 @@ public class TextQueryTest
     @Test
     public void testTypingAfterManyStopWords() throws Exception
     {
-        TextPaths typed = new TextPaths(List.of(new Definition("title", "english", null, true)));
+        TextPaths typed = new TextPaths(List.of(new Definition("title", "english", null, true, List.of())));
         TextQuery query = typed.query("the ".repeat(TextQuery.MAX_WORDS) + "sho", weights("title"), options(true, 0, true));
         assertThat(query.matches(document(typed, "{\"title\": \"red shoes\"}"))).isTrue();
         assertThat(query.matches(document(typed, "{\"title\": \"red\"}"))).isFalse();
@@ -262,7 +262,7 @@ public class TextQueryTest
     public void testLetterAfterAWordInAnyOrderOfPaths() throws Exception
     {
         String letters = "{\"tokenizer\": {\"name\": \"simplePattern\", \"args\": {\"pattern\": \"[a-z]\"}}}";
-        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, true), new Definition("body", letters, null)));
+        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, true, List.of()), new Definition("body", letters, null)));
         for (List<String> order : List.of(List.of("title", "body"), List.of("body", "title")))
         {
             Map<String, Float> paths = new LinkedHashMap<>();

@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -29,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.base.CharMatcher;
@@ -41,14 +43,20 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
+import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
+import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
+import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.index.json.model.PathLookup;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.sai.analyzer.JSONAnalyzerParser;
+import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
@@ -82,6 +90,8 @@ public final class TextPaths implements AutoCloseable
         final String indexAnalyzer;
         final String queryAnalyzer;
         final boolean hasTyping;
+        /** The paths whose values it collects, empty for one that has the text at its own place. */
+        final List<String> sources;
 
         /**
          * @param path in the form of {@link EscapedPaths}
@@ -90,18 +100,99 @@ public final class TextPaths implements AutoCloseable
          */
         public Definition(String path, @Nullable String indexAnalyzer, @Nullable String queryAnalyzer)
         {
-            this(path, indexAnalyzer, queryAnalyzer, false);
+            this(path, indexAnalyzer, queryAnalyzer, false, Collections.emptyList());
         }
 
         /**
          * @param hasTyping whether it has a second field for typing. The default analyzer needs none
+         * @param sources the paths whose values it collects, empty if the text is at the path itself
          */
-        public Definition(String path, @Nullable String indexAnalyzer, @Nullable String queryAnalyzer, boolean hasTyping)
+        public Definition(String path, @Nullable String indexAnalyzer, @Nullable String queryAnalyzer, boolean hasTyping, List<String> sources)
         {
             this.path = path;
             this.indexAnalyzer = indexAnalyzer == null ? DEFAULT_ANALYZER : indexAnalyzer;
             this.queryAnalyzer = queryAnalyzer == null ? this.indexAnalyzer : queryAnalyzer;
             this.hasTyping = hasTyping && !this.indexAnalyzer.equals(DEFAULT_ANALYZER);
+            this.sources = sources;
+        }
+    }
+
+    /**
+     * A place in a document whose values a path collects.
+     */
+    private static final class Source
+    {
+        private final List<String> segments;
+        private final boolean isOfMembers;
+        private final PathLookup lookup;
+
+        private Source(String path)
+        {
+            List<String> all = EscapedPaths.split(path);
+            isOfMembers = isOfMembers(all);
+            segments = isOfMembers ? all.subList(0, all.size() - 1) : all;
+            lookup = new PathLookup(segments);
+        }
+
+        /**
+         * @return whether one of the texts passes the test, after which the others aren't looked at
+         */
+        private boolean hasText(JsonValue document, Predicate<String> test)
+        {
+            JsonValue value = lookup.find(document);
+            if (value == null)
+                return false;
+            if (!isOfMembers)
+                return isAnyTextOf(value, test);
+            for (int i = 0; value.kind() == Kind.OBJECT && i < value.size(); i++)
+            {
+                if (isAnyTextOf(((ObjectValue) value).value(i), test))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isAnyTextOf(JsonValue value, Predicate<String> test)
+        {
+            if (value.kind() != Kind.ARRAY)
+                return isTextOf(value, test);
+            for (int i = 0; i < value.size(); i++)
+            {
+                if (isTextOf(((ArrayValue) value).element(i), test))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isTextOf(JsonValue value, Predicate<String> test)
+        {
+            String text = text(value);
+            return text != null && test.test(text);
+        }
+
+        /**
+         * @return a number as it is written, a time in ISO 8601, {@code null} for what has no text
+         */
+        @Nullable
+        private static String text(JsonValue value)
+        {
+            switch (value.kind())
+            {
+                case STRING:
+                    return ((TextValue) value).text();
+                case UUID:
+                    return ((UuidValue) value).uuid().toString();
+                case OBJECT_ID:
+                    return Hex.bytesToHex(((ObjectIdValue) value).bytes());
+                case NUMBER:
+                    return ((NumberValue) value).text();
+                case BOOLEAN:
+                    return Boolean.toString(((BooleanValue) value).value());
+                case DATE:
+                    return Instant.ofEpochMilli(((DateValue) value).millis()).toString();
+                default:
+                    return null;
+            }
         }
     }
 
@@ -117,6 +208,9 @@ public final class TextPaths implements AutoCloseable
         /** The members that have a path of their own. */
         private final Set<String> otherMembers = new HashSet<>();
         private final PathLookup lookup;
+        /** {@code null} if the text is at the path itself. */
+        @Nullable
+        private final List<Source> sources;
         private final Analyzer indexAnalyzer;
         private final Analyzer queryAnalyzer;
 
@@ -127,6 +221,9 @@ public final class TextPaths implements AutoCloseable
             this.isOfMembers = isOfMembers(all);
             this.segments = isOfMembers ? all.subList(0, all.size() - 1) : all;
             this.lookup = new PathLookup(segments);
+            this.sources = definition.sources.isEmpty() ? null : new ArrayList<>(definition.sources.size());
+            for (String source : definition.sources)
+                sources.add(new Source(source));
             this.indexAnalyzer = analyzer(definition.indexAnalyzer);
             this.queryAnalyzer = definition.queryAnalyzer.equals(definition.indexAnalyzer) ? indexAnalyzer
                                                                                            : analyzer(definition.queryAnalyzer);
@@ -146,6 +243,7 @@ public final class TextPaths implements AutoCloseable
     private static final int MAX_KEPT_WORDS = 4096;
 
     private final List<Field> fields;
+    private final boolean hasSources;
     /** By path, the place of its field for typing, or -1. */
     private final int[] typing;
     @Nullable
@@ -154,6 +252,7 @@ public final class TextPaths implements AutoCloseable
     private TextPaths(TextPaths index, QueryExpression query)
     {
         fields = index.fields;
+        hasSources = index.hasSources;
         typing = index.typing;
         searched = new boolean[fields.size()];
         include(query.filter());
@@ -193,6 +292,7 @@ public final class TextPaths implements AutoCloseable
         this.searched = null;
         for (Definition definition : definitions)
             fields.add(new Field(definition));
+        hasSources = collectingPaths() > 0;
         typing = new int[definitions.size()];
         for (int i = 0; i < typing.length; i++)
         {
@@ -280,7 +380,7 @@ public final class TextPaths implements AutoCloseable
             return null;
         if (key.length == 0)
             return path(query.path(i));
-        List<String> segments = new ArrayList<>(segments(query.path(i)));
+        List<String> segments = new ArrayList<>(fields.get(query.path(i)).segments);
         segments.add(MemberWords.member(key));
         return EscapedPaths.join(segments);
     }
@@ -294,11 +394,40 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * @return where the text of the path is in a document, or the object with the texts
+     * @return where the texts of the path are in a document, each the place of a value or of an object with several
      */
-    public List<String> segments(int path)
+    public List<List<String>> places(int path)
     {
-        return fields.get(path).segments;
+        Field field = fields.get(path);
+        if (field.sources == null)
+            return Collections.singletonList(field.segments);
+        List<List<String>> places = new ArrayList<>(field.sources.size());
+        for (Source source : field.sources)
+            places.add(source.segments);
+        return places;
+    }
+
+    /**
+     * @return where the texts for the phrase are
+     */
+    public List<List<String>> places(TextPhrase phrase)
+    {
+        if (phrase.member() == null)
+            return places(phrase.path());
+        List<String> place = new ArrayList<>(fields.get(phrase.path()).segments);
+        place.add(phrase.member());
+        return Collections.singletonList(place);
+    }
+
+    /**
+     * @return how many paths have the words of others once more
+     */
+    int collectingPaths()
+    {
+        int count = 0;
+        for (Field field : fields)
+            count += field.sources == null ? 0 : 1;
+        return count;
     }
 
     /**
@@ -344,6 +473,9 @@ public final class TextPaths implements AutoCloseable
         {
             for (String part : new String[]{ field.definition.path, field.definition.indexAnalyzer })
                 hasher.putInt(part.length()).putUnencodedChars(part);
+            hasher.putInt(field.definition.sources.size());
+            for (String source : field.definition.sources)
+                hasher.putInt(source.length()).putUnencodedChars(source);
         }
         return hasher.hash().asBytes();
     }
@@ -378,6 +510,8 @@ public final class TextPaths implements AutoCloseable
             if (searched != null && !searched[i])
                 continue;
             Field field = fields.get(i);
+            if (field.sources != null)
+                continue;
             JsonValue value = field.lookup.find(document);
             if (value == null)
                 continue;
@@ -395,6 +529,27 @@ public final class TextPaths implements AutoCloseable
                     analyze(field.indexAnalyzer, members.value(j), words);
                     words.endMember();
                 }
+            }
+            if (words.size == 0)
+                continue;
+            if (texts == null)
+                texts = new TextDocument.Text[fields.size()];
+            texts[i] = words.finish();
+        }
+        // after the others, so that the error for too many words names one of them if it is because of them
+        for (int i = 0; hasSources && i < fields.size(); i++)
+        {
+            Field field = fields.get(i);
+            if (field.sources == null || searched != null && !searched[i])
+                continue;
+            words.start(i, path(i), count);
+            Words ofPath = words;
+            for (Source source : field.sources)
+            {
+                source.hasText(document, text -> {
+                    analyze(field.indexAnalyzer, text, ofPath);
+                    return false;
+                });
             }
             if (words.size == 0)
                 continue;
@@ -717,28 +872,37 @@ public final class TextPaths implements AutoCloseable
     public boolean hasPhrase(JsonValue document, TextPhrase phrase, IntConsumer onWords)
     {
         Field field = fields.get(phrase.path());
+        if (field.sources != null)
+        {
+            for (Source source : field.sources)
+            {
+                if (source.hasText(document, text -> hasPhrase(field.indexAnalyzer, text, phrase, onWords)))
+                    return true;
+            }
+            return false;
+        }
         JsonValue value = field.lookup.find(document);
         if (value != null && phrase.member() != null)
             value = value.kind() == Kind.OBJECT ? ((ObjectValue) value).get(phrase.member()) : null;
         if (value == null)
             return false;
         if (value.kind() == Kind.STRING)
-            return hasPhrase(field.indexAnalyzer, value, phrase, onWords);
+            return hasPhrase(field.indexAnalyzer, ((TextValue) value).text(), phrase, onWords);
         if (value.kind() != Kind.ARRAY)
             return false;
         for (int i = 0; i < value.size(); i++)
         {
             JsonValue element = ((ArrayValue) value).element(i);
-            if (element.kind() == Kind.STRING && hasPhrase(field.indexAnalyzer, element, phrase, onWords))
+            if (element.kind() == Kind.STRING && hasPhrase(field.indexAnalyzer, ((TextValue) element).text(), phrase, onWords))
                 return true;
         }
         return false;
     }
 
-    private static boolean hasPhrase(Analyzer analyzer, JsonValue text, TextPhrase phrase, IntConsumer onWords)
+    private static boolean hasPhrase(Analyzer analyzer, String text, TextPhrase phrase, IntConsumer onWords)
     {
         TextPhrase.Occurrences occurrences = phrase.new Occurrences();
-        onWords.accept(analyzePlaces(analyzer, ((TextValue) text).text(), (word, position) -> occurrences.add(ByteBuffer.wrap(word.bytes, word.offset, word.length), position)));
+        onWords.accept(analyzePlaces(analyzer, text, (word, position) -> occurrences.add(ByteBuffer.wrap(word.bytes, word.offset, word.length), position)));
         return occurrences.havePhrase();
     }
 

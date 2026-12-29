@@ -47,6 +47,7 @@ public final class DocumentKeys implements DocumentWalk.Visitor
     private byte[] key;
     private byte[] typed;
     private boolean isWhole;
+    private JsonValue root;
 
     DocumentKeys(PreparedDocument document, Set<String> patternPaths)
     {
@@ -74,6 +75,8 @@ public final class DocumentKeys implements DocumentWalk.Visitor
             // thrown before the first value is visited
             return false;
         }
+        // after the pieces for patterns, so that the words of paths with sources are counted last
+        document.addTexts(root);
         add("", SegmentKeys.VALUE, NONE);
         if (!isWhole)
             add("", SegmentKeys.NOT_WHOLE, NONE);
@@ -92,7 +95,7 @@ public final class DocumentKeys implements DocumentWalk.Visitor
     @Override
     public void onDocument(ParsedDocument document)
     {
-        this.document.start(document.root());
+        root = document.root();
     }
 
     @Override

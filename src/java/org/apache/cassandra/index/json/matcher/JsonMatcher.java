@@ -75,7 +75,7 @@ public final class JsonMatcher
     private void addPaths(TextQuery query)
     {
         for (int i = 0; i < query.pathCount(); i++)
-            paths.add(textPaths.segments(query.path(i)));
+            textPaths.places(query.path(i)).forEach(paths::add);
     }
 
     /** Keeps the values for the filter and the order, or returns {@code null} for an invalid document. */
@@ -204,7 +204,7 @@ public final class JsonMatcher
             case PHRASE:
             {
                 Filter.PhraseMatch match = (Filter.PhraseMatch) filter;
-                paths.add(EscapedPaths.split(match.path()));
+                textPaths.places(match.phrase()).forEach(paths::add);
                 return new PhraseTest(match);
             }
             default:

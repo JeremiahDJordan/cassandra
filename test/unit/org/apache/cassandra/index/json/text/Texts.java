@@ -58,7 +58,7 @@ public final class Texts
      */
     static TextPaths typingPaths(String analyzer, List<String> typing, String... paths)
     {
-        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null, typing.contains(path))).collect(Collectors.toList()));
+        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null, typing.contains(path), List.of())).collect(Collectors.toList()));
     }
 
     static TextDocument document(TextPaths paths, String json)

@@ -95,7 +95,7 @@ public final class PreparedDocument
         once = null;
     }
 
-    void start(JsonValue root)
+    void addTexts(JsonValue root)
     {
         if (textPaths == null)
             return;

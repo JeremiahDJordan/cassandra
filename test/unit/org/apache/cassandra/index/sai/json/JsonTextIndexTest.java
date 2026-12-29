@@ -863,6 +863,83 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    /**
+     * One path has the texts of others, and another one the same text with its own analyzer.
+     */
+    @Test
+    public void testCollectingPaths() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'all, title, stems', 'sources.all': 'title, body, tags, price, ok, time, id, attr.*, all.words', 'sources.stems': 'title', 'index_analyzer.stems': 'english'}");
+        createRows(Map.of("split", "{\"title\": \"Running red\", \"tags\": [\"wool\", \"shoe\"]}",
+                          "whole", "{\"body\": \"a red shoe\", \"price\": 12.50, \"ok\": true}",
+                          "values", "{\"price\": [1e3, -5], \"time\": {\"$date\": 1583064000000}, \"tags\": [{\"$objectId\": \"0123456789abcdef01234567\"}, {\"$binary\": \"QUJD\"}], \"id\": {\"$uuid\": \"cafe1234-0000-4000-8000-0000000000ab\"}}",
+                          "members", "{\"attr\": {\"a\": \"shoe red\", \"b\": [7, \"green\"], \"c\": {\"d\": \"deep\"}}, \"other\": \"blue\"}",
+                          "itself", "{\"all\": \"blue\", \"title\": null}",
+                          "nested", "{\"all\": {\"words\": \"blue\"}, \"tags\": [[\"deep\"]]}"));
+        runThenFlushThenCompact(() -> {
+            assertFound("all", "{\"$match\": \"red shoe\"}", "split", "whole", "members");
+            assertFound("all", "{\"$match\": \"running\"}", "split");
+            assertFound("all", "{\"$match\": \"run\"}");
+            assertFound("stems", "{\"$match\": \"run\"}", "split");
+            assertFound("title", "{\"$match\": \"run\"}");
+            assertFound("all", "{\"$phrase\": \"red shoe\"}", "whole");
+            // not from one text into the next
+            assertFound("all", "{\"$phrase\": \"red wool\"}");
+            assertFound("all", "{\"$phrase\": {\"query\": \"wool shoe\", \"slop\": 5}}");
+
+            // a number has the form that it is written in
+            assertFound("all", "{\"$match\": \"12.50\"}", "whole");
+            assertFound("all", "{\"$match\": \"12.5\"}");
+            assertFound("all", "{\"$match\": \"1000\"}");
+            assertFound("all", "{\"$match\": \"1e3\"}", "values");
+            assertFound("all", "{\"$match\": \"true\"}", "whole");
+            assertFound("all", "{\"$phrase\": \"2020-03-01T12:00:00Z\"}", "values");
+            assertFound("all", "{\"$match\": \"cafe1234\"}", "values");
+            assertFound("all", "{\"$match\": \"0123456789abcdef01234567\"}", "values");
+            assertFound("all", "{\"$match\": \"QUJD\"}");
+            assertFound("all", "{\"$match\": \"7 green\"}", "members");
+            assertFound("all", "{\"$match\": \"deep\"}");
+            assertFound("all", "{\"$match\": {\"like\": \"%\"}}", "split", "whole", "values", "members", "nested");
+
+            // a member with the name of the path has its value, and its words aren't those of the path
+            assertFound("all", "{\"$match\": \"blue\"}", "nested");
+            assertFound("all", "\"blue\"", "itself");
+            assertThat(ids("{\"filter\": {\"$not\": {\"all\": {\"$match\": \"red\"}}}}", 0)).containsExactlyInAnyOrder("values", "itself", "nested");
+            assertThat(ids("{\"filter\": {\"$not\": {\"all\": {\"$phrase\": \"red shoe\"}}}}", 0)).containsExactlyInAnyOrder("split", "values", "members", "itself", "nested");
+            // one text, which is the longest in the last row
+            assertThat(ids("{\"sort\": {\"all\": \"red shoe\"}}", 10)).hasSize(3).endsWith("whole");
+        });
+    }
+
+    @Test
+    public void testCollectingPathBesideOtherMembers() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'attr.*, attr.all', 'sources.attr.all': 'title'}");
+        createRows(Map.of("row", "{\"attr\": {\"all\": \"blue\", \"x\": \"green\"}, \"title\": \"red\"}"));
+        runThenFlushThenCompact(() -> {
+            assertFound("attr.all", "{\"$match\": \"red\"}", "row");
+            assertFound("attr.all", "{\"$match\": \"blue\"}");
+            assertFound("attr.x", "{\"$match\": \"green\"}", "row");
+        });
+    }
+
+    @Test
+    public void testSourcesThatAreRefused()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        assertOptionsRefused("{'text_paths': 'title', 'sources.all': 'title'}", "The path of sources.all must be in text_paths");
+        assertOptionsRefused("{'text_paths': 'all', 'sources': 'title'}", "sources");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': ''}", "Empty or repeated path in sources.all");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': 'title, title'}", "Empty or repeated path in sources.all");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': '*'}", "can't have a wildcard");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': 'all'}", "has sources itself: 'all'");
+        assertOptionsRefused("{'text_paths': 'all, more', 'sources.all': 'title, more', 'sources.more': 'body'}", "has sources itself: 'more'");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': 'attr.*, title, attr.color'}", "The wildcard 'attr.*' in sources.all can't stand for 'attr.color', which is there by itself");
+        assertOptionsRefused("{'text_paths': 'attr.all', 'sources.attr.all': 'attr.*'}", "The wildcard 'attr.*' in sources.attr.all can't stand for 'attr.all', which has sources");
+        assertOptionsRefused("{'text_paths': 'all.*', 'sources.all.*': 'title'}", "can't have sources");
+        assertOptionsRefused("{'text_paths': 'all', 'sources.all': 'title', 'typing_paths': 'all'}", "can't be in typing_paths: 'all'");
+    }
+
     @Test
     public void testLongestWordsOfMembers() throws Throwable
     {

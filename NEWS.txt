@@ -878,7 +878,8 @@ New features
       words of a text ("$search", for the paths in the index option text_paths) or by the similarity to a vector in
       another column of the table ("$vector"). A write is refused if its document has more than 1,000,000 different
       words and pieces of strings for patterns, or more than 32,000,000 bytes of them, which an ngram analyzer can make
-      of a text of a few hundred KB. With a custom analyzer a document of less than 20,000 bytes isn't checked.
+      of a text of a few hundred KB. With a custom analyzer a document of less than 20,000 bytes isn't checked,
+      or one of fewer bytes if paths have sources, as below.
       The options index_analyzer and query_analyzer are for all text_paths. A path has its own ones with a dot and
       the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
       index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as
@@ -912,6 +913,14 @@ New features
       the length of all of them together, unless the member is in text_paths by itself.
       A word and the name of its member have at most 1,024 bytes together in the index, and a pattern or a search with
       typing errors takes a name of up to 499 bytes.
+      A path in text_paths can collect the texts of others, as one field to search everything:
+        {'text_paths': 'title, all', 'sources.all': 'title, body, tags, attributes.*'}
+      Words of a search can then be in different sources, and the score is that of one text. No phrase goes from one
+      value into the next. The path takes "$match", "$phrase" and the order by score, with its own analyzer; a path with
+      one source gives that text a second one. Booleans and numbers are found as they are written, so that 1000 doesn't
+      find 1e3, and times as in 2020-03-01T12:00:00Z. The words are stored once more for each such path, and count again
+      towards the limit of a document. If a document has a member with the name of the path, it is compared by its value,
+      and its words can't be searched. Such a path can't be a source itself or be in typing_paths.
       In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
       or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
       LIMIT, a condition on a clustering column or the path _id.
