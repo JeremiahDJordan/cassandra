@@ -61,6 +61,9 @@ public abstract class Selection
     // maps ColumnSpecifications (columns, function calls, aliases) to the columns backing them
     private final SelectionColumnMapping columnMapping;
 
+    @Nullable
+    private final ColumnMetadata scoreColumn;
+
     // metadata matching the ColumnSpcifications
     protected final ResultSet.ResultMetadata metadata;
 
@@ -85,6 +88,7 @@ public abstract class Selection
         this.table = table;
         this.columns = selectedColumns;
         this.columnMapping = columnMapping;
+        this.scoreColumn = scoreColumn(columnMapping);
         this.metadata = new ResultSet.ResultMetadata(columnMapping.getColumnSpecifications());
         this.columnFilterFactory = columnFilterFactory;
         this.isJson = isJson;
@@ -334,6 +338,12 @@ public abstract class Selection
      */
     @Nullable
     public ColumnMetadata scoreColumn()
+    {
+        return scoreColumn;
+    }
+
+    @Nullable
+    private static ColumnMetadata scoreColumn(SelectionColumnMapping columnMapping)
     {
         for (ColumnMetadata column : columnMapping.getMappings().values())
         {
