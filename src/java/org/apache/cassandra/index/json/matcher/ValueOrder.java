@@ -26,7 +26,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.index.json.model.Numbers;
 
 /**
@@ -137,7 +137,10 @@ final class ValueOrder
             case DATE:
                 return Long.compare(((DateValue) left).millis(), ((DateValue) right).millis());
             case UUID:
-                return Arrays.compareUnsigned(((UuidValue) left).comparableBytes(), ((UuidValue) right).comparableBytes());
+            case INET:
+            case DAY:
+            case TIME:
+                return Arrays.compareUnsigned(((TypedValue) left).comparableBytes(), ((TypedValue) right).comparableBytes());
             case OBJECT_ID:
                 return Arrays.compareUnsigned(((ObjectIdValue) left).bytes(), ((ObjectIdValue) right).bytes());
             case STRING:

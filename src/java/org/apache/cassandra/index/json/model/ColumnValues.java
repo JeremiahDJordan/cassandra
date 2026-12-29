@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -71,7 +72,7 @@ import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TimestampSerializer;
@@ -80,15 +81,16 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 /**
  * The JSON values that stand for those of CQL, in documents and in the literals of a query.
  * <p>
- * The values of types without a counterpart are strings, in one form for each value: {@code date}, {@code time} and {@code inet} as CQL writes them, and {@code blob}
- * in hexadecimal. So the years of dates have to have four digits to be in order. The elements of a set have the order of their type, also in a literal that is compared
+ * The values of {@code uuid}, {@code date}, {@code time} and {@code inet} have the form of their type, and those of {@code blob} are strings in hexadecimal. The elements of a set have the order of their type, also in a literal that is compared
  * with all of the set. Numbers are those of documents: a whole one with more than 64 bits, or any other one with more digits than a {@code double}, is rounded.
+ * Unlike them, a {@code float} or a {@code double} can be infinite or {@code NaN}, which are in the order of CQL. As in documents -0.0 is equal to 0.
  */
 public final class ColumnValues
 {
     private static final int MAX_NUMBER_LENGTH = DocumentLimits.INDEX.maxNumberLength;
     private static final double DIGITS_PER_BIT = 0.30102;
     private static final long NANOS_PER_DAY = TimeUnit.DAYS.toNanos(1);
+    private static final Set<String> NOT_FINITE = Set.of("NaN", "Infinity", "-Infinity");
 
     private ColumnValues()
     {
@@ -115,7 +117,7 @@ public final class ColumnValues
             }
             return true;
         }
-        return isText(type) || isInteger(type) || isUuid(type) || isTextOfType(type) || type instanceof IntegerType || type instanceof DecimalType
+        return isText(type) || isInteger(type) || typedKind(type) != null || type instanceof BytesType || type instanceof IntegerType || type instanceof DecimalType
                || type instanceof FloatType || type instanceof DoubleType || type instanceof BooleanType || type instanceof TimestampType || type instanceof PointType;
     }
 
@@ -134,9 +136,19 @@ public final class ColumnValues
         return type instanceof UUIDType || type instanceof AbstractTimeUUIDType || type instanceof LexicalUUIDType;
     }
 
-    private static boolean isTextOfType(AbstractType<?> type)
+    /**
+     * @return {@code null} if the values don't have the form of the type
+     */
+    @Nullable
+    private static Kind typedKind(AbstractType<?> type)
     {
-        return type instanceof SimpleDateType || type instanceof TimeType || type instanceof InetAddressType || type instanceof BytesType;
+        if (isUuid(type))
+            return Kind.UUID;
+        if (type instanceof InetAddressType)
+            return Kind.INET;
+        if (type instanceof SimpleDateType)
+            return Kind.DAY;
+        return type instanceof TimeType ? Kind.TIME : null;
     }
 
     /**
@@ -167,9 +179,10 @@ public final class ColumnValues
         if (type instanceof BooleanType)
             return value.get(value.position()) == 0 ? BooleanValue.FALSE : BooleanValue.TRUE;
         if (type instanceof DoubleType)
-            return number(Double.toString(ByteBufferUtil.toDouble(value)));
+            return number(ByteBufferUtil.toDouble(value));
         if (type instanceof FloatType)
-            return number(ByteBufferUtil.toFloat(value));
+            // its own text isn't the same in all versions of Java
+            return number((double) ByteBufferUtil.toFloat(value));
         if (type instanceof IntegerType)
         {
             BigInteger number = IntegerType.instance.compose(value);
@@ -186,19 +199,18 @@ public final class ColumnValues
         // a tuple can have one that its type refuses
         if (type instanceof AbstractTimeUUIDType && (value.getLong(value.position()) >>> 12 & 0xF) != 1)
             return null;
-        if (isUuid(type))
-            return new UuidValue(type, value);
         // the type accepts times that aren't in a day, which have no text
         if (type instanceof TimeType && (ByteBufferUtil.toLong(value) < 0 || ByteBufferUtil.toLong(value) >= NANOS_PER_DAY))
             return null;
-        if (isTextOfType(type))
-            return string(type.getString(value));
+        Kind kind = typedKind(type);
+        if (kind != null)
+            return new TypedValue(kind, type, value);
         if (type instanceof PointType)
         {
             OGCPoint point = PointType.instance.compose(value).getOgcPoint();
             Map<String, JsonValue> members = new LinkedHashMap<>();
-            members.put(PointArea.LONGITUDE, number(Double.toString(point.X())));
-            members.put(PointArea.LATITUDE, number(Double.toString(point.Y())));
+            members.put(PointArea.LONGITUDE, number(point.X()));
+            members.put(PointArea.LATITUDE, number(point.Y()));
             return ObjectValue.of(members);
         }
         return container(type, value);
@@ -224,18 +236,15 @@ public final class ColumnValues
         return new NumberValue(null, number);
     }
 
-    /**
-     * The text of a float isn't the same in all versions of Java, unlike the double that has its value.
-     */
-    private static JsonValue number(float number)
+    private static JsonValue number(double number)
     {
-        return number(Double.toString(number));
+        // its text can be that of another whole number with more than 53 bits
+        return new NumberValue(Double.toString(number), Double.isFinite(number) ? Numbers.canonical(number) : number);
     }
 
     private static JsonValue number(String text)
     {
-        boolean isFinite = Character.isDigit(text.charAt(text.length() - 1));
-        return new NumberValue(text, isFinite ? Numbers.canonical(text, MAX_NUMBER_LENGTH) : null);
+        return new NumberValue(text, Numbers.canonical(text, MAX_NUMBER_LENGTH));
     }
 
     /**
@@ -334,7 +343,7 @@ public final class ColumnValues
         {
             return type.getString(key);
         }
-        catch (RuntimeException e)
+        catch (RuntimeException | AssertionError e)
         {
             // one of its elements has no text
             return null;
@@ -398,8 +407,8 @@ public final class ColumnValues
      * @param columnType of the column at the start of the path
      * @param segments the path
      * @param isElement whether the literal is compared with the elements of an array only
-     * @return the literal as documents have an equal value: a number or a text for a {@code timestamp}, and the texts of a {@code uuid}, {@code date}, {@code time},
-     * {@code inet} or {@code blob} in their one form. Any other literal as it is
+     * @return the literal as documents have an equal value: a number or a text for a {@code timestamp}, the texts {@code NaN}, {@code Infinity} and {@code -Infinity} for
+     * a {@code float} or a {@code double}, and the texts of a {@code uuid}, {@code date}, {@code time}, {@code inet} or {@code blob}. Any other literal as it is
      * @throws MarshalException if a text isn't one of the type
      */
     public static JsonValue literal(AbstractType<?> columnType, List<String> segments, JsonValue literal, boolean isElement)
@@ -412,6 +421,28 @@ public final class ColumnValues
         return isElement && hasArrays(type) ? literalOfAnyField((TupleType) type, literal) : literal(type, literal);
     }
 
+    /**
+     * @param columnType of the column at the start of the path
+     * @param segments the path
+     * @return the type of the values there or of the elements of a list or a set there, {@code null} if one of them can be a string, or if the column has no type there
+     */
+    @Nullable
+    public static AbstractType<?> typeWithoutText(AbstractType<?> columnType, List<String> segments)
+    {
+        AbstractType<?> type = typeAt(columnType, segments);
+        if (type instanceof ListType || type instanceof SetType)
+            type = memberType(type, "0");
+        else if (hasArrays(type))
+        {
+            for (int i = 0; i < ((TupleType) type).size(); i++)
+            {
+                if (canHave(((TupleType) type).type(i).unwrap(), Kind.STRING))
+                    return null;
+            }
+        }
+        return type == null || canHave(type, Kind.STRING) ? null : type;
+    }
+
     private static JsonValue literal(AbstractType<?> columnType, JsonValue literal)
     {
         AbstractType<?> type = columnType.unwrap();
@@ -422,16 +453,20 @@ public final class ColumnValues
         if (type instanceof FloatType && literal.kind() == Kind.NUMBER && ((NumberValue) literal).canonical() != null)
         {
             float rounded = Float.parseFloat(((NumberValue) literal).text());
-            return Float.isInfinite(rounded) ? literal : number(rounded);
+            return Float.isInfinite(rounded) ? literal : number((double) rounded);
         }
         boolean isUuid = literal.kind() == Kind.UUID && isUuid(type);
+        if (type instanceof DoubleType && literal.kind() == Kind.NUMBER && ((NumberValue) literal).canonical() != null)
+            return number(Double.parseDouble(((NumberValue) literal).text()));
         if (literal.kind() != Kind.STRING && !isUuid)
             return literal;
-        String text = isUuid ? ((UuidValue) literal).uuid().toString() : ((TextValue) literal).text();
+        String text = isUuid ? ((TypedValue) literal).text() : ((TextValue) literal).text();
         try
         {
             if (type instanceof TimestampType)
                 return new DateValue(millis(text));
+            if ((type instanceof FloatType || type instanceof DoubleType) && NOT_FINITE.contains(text))
+                return number(Double.parseDouble(text));
             if (isUuid(type) && DocumentParser.isUuid(text))
                 return of(type, type.fromString(text));
             // without a look-up of a name
@@ -552,9 +587,12 @@ public final class ColumnValues
         switch (kind)
         {
             case STRING:
-                return isText(type) || isTextOfType(type);
+                return isText(type) || type instanceof BytesType;
             case UUID:
-                return isUuid(type);
+            case INET:
+            case DAY:
+            case TIME:
+                return typedKind(type) == kind;
             case DATE:
                 return type instanceof TimestampType;
             case BOOLEAN:

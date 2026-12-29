@@ -618,11 +618,11 @@ public final class QueryExpressionParser
             case ELEM_MATCH:
                 return elementCondition(field, isNegated ? Operator.NOT_ELEM_MATCH : Operator.ELEM_MATCH, value, position);
             case LIKE:
-                return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape));
+                return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape), position);
             case FUZZY:
-                return patternCondition(field, isNegated ? Operator.NOT_FUZZY : Operator.FUZZY, value, PatternOperands.fuzzy(value, position));
+                return patternCondition(field, isNegated ? Operator.NOT_FUZZY : Operator.FUZZY, value, PatternOperands.fuzzy(value, position), position);
             case REGEXP:
-                return patternCondition(field, isNegated ? Operator.NOT_REGEXP : Operator.REGEXP, value, PatternOperands.regexp(value, position));
+                return patternCondition(field, isNegated ? Operator.NOT_REGEXP : Operator.REGEXP, value, PatternOperands.regexp(value, position), position);
             case GEO_WITHIN:
                 if (isNegated)
                     throw InvalidExpressionException.at(position, "The operator can't be negated");
@@ -737,8 +737,11 @@ public final class QueryExpressionParser
         }
     }
 
-    private static Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern)
+    private Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern, ValuePath position) throws InvalidExpressionException
     {
+        AbstractType<?> type = columns == null ? null : ColumnValues.typeWithoutText(columns.get(field.segments.get(0)), field.segments);
+        if (type != null)
+            throw InvalidExpressionException.at(position, "The operator needs a text, not a value of the type " + type.asCQL3Type() + ". Use an equality or a range");
         return new Filter.Condition(field.path, field.segments, operator, Collections.singletonList(operand), pattern, null);
     }
 

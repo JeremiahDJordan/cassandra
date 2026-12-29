@@ -24,7 +24,7 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.lucene.util.NumericUtils;
 
@@ -46,6 +46,11 @@ public final class Encodings
     private static final byte SORT_OBJECT_ID = 0x3E;
     private static final byte SORT_BOOLEAN = 0x40;
     private static final byte SORT_DATE = 0x48;
+    // only of columns
+    private static final byte SORT_INET = 0x4A;
+    private static final byte SORT_DAY = 0x4B;
+    private static final byte SORT_TIME = 0x4C;
+    /** After the values of all types. */
     public static final byte SORT_MISSING_LAST = 0x50;
     /** In the place of the number, above that of every {@code double}. */
     private static final long SORT_UNREPRESENTABLE = -1L;
@@ -57,7 +62,7 @@ public final class Encodings
     /**
      * The key by which a value is sorted: missing, null, numbers, strings, objects, arrays, UUIDs, object ids,
      * booleans, dates. Numbers have the order of {@link Numbers#compare}, with the unrepresentable ones after all the others,
-     * UUIDs that of their type in CQL, and object ids that of their text.
+     * object ids that of their text, and UUIDs and the values that only columns have that of their type in CQL.
      *
      * @param value {@code null} when the path is missing
      * @param maxStringBytes the bytes of a string that are compared
@@ -82,7 +87,13 @@ public final class Encodings
             case ARRAY:
                 return new byte[]{ SORT_ARRAY };
             case UUID:
-                return sortKeyOf(SORT_UUID, ((UuidValue) value).comparableBytes());
+                return sortKeyOf(SORT_UUID, ((TypedValue) value).comparableBytes());
+            case INET:
+                return sortKeyOf(SORT_INET, ((TypedValue) value).comparableBytes());
+            case DAY:
+                return sortKeyOf(SORT_DAY, ((TypedValue) value).comparableBytes());
+            case TIME:
+                return sortKeyOf(SORT_TIME, ((TypedValue) value).comparableBytes());
             case OBJECT_ID:
                 return sortKeyOf(SORT_OBJECT_ID, ((ObjectIdValue) value).bytes());
             case BOOLEAN:

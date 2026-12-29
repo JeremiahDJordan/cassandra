@@ -46,7 +46,7 @@ public abstract class JsonValue
 {
     public enum Kind
     {
-        NULL, BOOLEAN, NUMBER, STRING, DATE, UUID, OBJECT_ID, BINARY, ARRAY, OBJECT
+        NULL, BOOLEAN, NUMBER, STRING, DATE, UUID, INET, DAY, TIME, OBJECT_ID, BINARY, ARRAY, OBJECT
     }
 
     // no field: a small text can have a very large number of values
@@ -176,33 +176,35 @@ public abstract class JsonValue
     }
 
     /**
-     * Has the byte-comparable form of its type, so it is in the order of CQL. The type is {@code uuid} for one in a JSON document.
+     * A value in the byte-comparable form of its CQL type, so in the order of CQL. A document in JSON has only UUIDs of them, whose type is {@code uuid} there.
      */
-    public static final class UuidValue extends JsonValue
+    public static final class TypedValue extends JsonValue
     {
         private static final ByteComparable.Version VERSION = ByteComparable.Version.OSS50;
 
+        private final Kind kind;
         private final AbstractType<?> type;
         private final byte[] comparableBytes;
-
-        UuidValue(UUID uuid)
-        {
-            this(UUIDType.instance, UUIDType.instance.decompose(uuid));
-        }
 
         /**
          * @param value not empty
          */
-        UuidValue(AbstractType<?> type, ByteBuffer value)
+        TypedValue(Kind kind, AbstractType<?> type, ByteBuffer value)
         {
+            this.kind = kind;
             this.type = type;
             this.comparableBytes = ByteSourceInverse.readBytes(type.asComparableBytes(value, VERSION));
+        }
+
+        static TypedValue of(UUID uuid)
+        {
+            return new TypedValue(Kind.UUID, UUIDType.instance, UUIDType.instance.decompose(uuid));
         }
 
         @Override
         public Kind kind()
         {
-            return Kind.UUID;
+            return kind;
         }
 
         public byte[] comparableBytes()
@@ -210,10 +212,12 @@ public abstract class JsonValue
             return comparableBytes;
         }
 
-        public UUID uuid()
+        /**
+         * @return the value as CQL writes it
+         */
+        public String text()
         {
-            ByteBuffer value = type.fromComparableBytes(ByteSource.peekable(ByteSource.preencoded(comparableBytes)), VERSION);
-            return new UUID(value.getLong(value.position()), value.getLong(value.position() + Long.BYTES));
+            return type.getString(type.fromComparableBytes(ByteSource.peekable(ByteSource.preencoded(comparableBytes)), VERSION));
         }
     }
 

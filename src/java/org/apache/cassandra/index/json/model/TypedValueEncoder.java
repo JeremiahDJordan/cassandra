@@ -30,7 +30,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.ByteArrayUtil;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -52,6 +52,9 @@ public final class TypedValueEncoder
     private static final byte UNREPRESENTABLE = 0x3F;
     private static final byte DATE = 0x40;
     private static final byte UUID_BYTES = 0x48;
+    private static final byte INET = 0x49;
+    private static final byte DAY = 0x4A;
+    private static final byte TIME = 0x4B;
     private static final byte OBJECT_ID = 0x4C;
     private static final byte STRING = 0x50;
     private static final byte ARRAY = 0x60;
@@ -212,7 +215,16 @@ public final class TypedValueEncoder
                 putLong(hasher.putByte(DATE), Encodings.sortable(((DateValue) value).millis()));
                 break;
             case UUID:
-                hasher.putByte(UUID_BYTES).putBytes(((UuidValue) value).comparableBytes());
+                hasher.putByte(UUID_BYTES).putBytes(((TypedValue) value).comparableBytes());
+                break;
+            case INET:
+                hasher.putByte(INET).putBytes(((TypedValue) value).comparableBytes());
+                break;
+            case DAY:
+                hasher.putByte(DAY).putBytes(((TypedValue) value).comparableBytes());
+                break;
+            case TIME:
+                hasher.putByte(TIME).putBytes(((TypedValue) value).comparableBytes());
                 break;
             case OBJECT_ID:
                 hasher.putByte(OBJECT_ID).putBytes(((ObjectIdValue) value).bytes());

@@ -33,6 +33,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import com.google.common.net.InetAddresses;
+
 import org.apache.cassandra.Util;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
@@ -52,12 +54,14 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.db.marshal.ShortType;
 import org.apache.cassandra.db.marshal.SimpleDateType;
+import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.TimeType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
@@ -67,6 +71,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -129,12 +134,12 @@ public class RowIndexTest extends JsonIndexTester
         String type = createType("CREATE TYPE %s (street text, number int)");
         createTable("CREATE TABLE %s (id text PRIMARY KEY, a ascii, t tinyint, s smallint, i int, b bigint, v varint, d decimal, f float, g double, o boolean, " +
                     "w timestamp, u uuid, n timeuuid, e inet, y date, m time, x blob, l list<int>, k set<uuid>, h map<text, float>, p tuple<int, text>, " +
-                    "z " + type + ", q frozen<" + type + ">, r frozen<list<date>>, j list<timestamp>)");
+                    "z " + type + ", q frozen<" + type + ">, r frozen<list<date>>, j list<timestamp>, c tuple<date, inet, time, int>)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-        execute("INSERT INTO %s (id, a, t, s, i, b, v, d, f, g, o, w, u, n, e, y, m, x, l, k, h, p, z, q, r, j) VALUES ('1', 'text', -1, 2, -3, 9007199254740993, 12345678901234567890, 1.10, " +
+        execute("INSERT INTO %s (id, a, t, s, i, b, v, d, f, g, o, w, u, n, e, y, m, x, l, k, h, p, z, q, r, j, c) VALUES ('1', 'text', -1, 2, -3, 9007199254740993, 12345678901234567890, 1.10, " +
                 "0.1, 1e300, true, '2020-01-02T03:04:05Z', 123E4567-e89b-12d3-a456-426614174000, 50554d6e-29bb-11e5-b345-feff819cdc9f, '10.0.0.1', '2020-02-03', '10:11:12', 0xCAFE, " +
-                "[7, 8], {123e4567-e89b-12d3-a456-426614174000}, {'a.b': 0.7}, (4, 'four'), {street: 'Main', number: 5}, {street: 'Side', number: 6}, ['2021-01-01'], ['2020-01-02T03:04:05Z'])");
+                "[7, 8], {123e4567-e89b-12d3-a456-426614174000}, {'a.b': 0.7}, (4, 'four'), {street: 'Main', number: 5}, {street: 'Side', number: 6}, ['2021-01-01'], ['2020-01-02T03:04:05Z'], ('2020-02-03', '10.0.0.1', '10:11:12', 7))");
         execute("INSERT INTO %s (id, g, f, i) VALUES ('2', NaN, Infinity, 5)");
         beforeAndAfterFlush(() -> {
             for (String filter : new String[]{ "'a': 'text'", "'t': -1", "'s': 2", "'i': {'$lt': 0}", "'b': 9007199254740993", "'v': 12345678901234567890", "'d': 1.1", "'f': 0.1", "'g': 1e300",
@@ -142,10 +147,9 @@ public class RowIndexTest extends JsonIndexTester
                                                "'u': '123E4567-E89B-12d3-a456-426614174000'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', '00000000-e89b-12d3-a456-426614174000']}", "'u': {'$uuid': '123e4567-e89b-12d3-a456-426614174000'}", "'u': {'$gt': '103e4567-e89b-12d3-a456-426614174000'}",
                                                "'n': '50554d6e-29bb-11e5-b345-feff819cdc9f'", "'n': {'$uuid': '50554d6e-29bb-11e5-b345-feff819cdc9f'}", "'e': '10.0.0.1'", "'y': '2020-02-03'", "'y': {'$gte': '2020-02-03'}",
                                                "'m': '10:11:12'", "'x': '0xCAFE'", "'l': 8", "'l': [7, 8]", "'l.0': 7", "'k': '123E4567-e89b-12d3-a456-426614174000'",
-                                               "'k': ['123E4567-e89b-12d3-a456-426614174000']", "'h.a&.b': 0.7", "'p.1': 'four'", "'p': [4, 'four']",
-                                               "'z.number': 5", "'q.street': 'Side'", "'r': '2021-01-01'", "'a': {'$regexp': 'te.t'}", "'r': {'$regexp': '2021-.*'}", "'e': {'$regexp': '10[.].*'}", "'j': '2020-01-02T03:04:05Z'", "'j': {'$size': 1}" })
+                                               "'k': ['123E4567-e89b-12d3-a456-426614174000']", "'h.a&.b': 0.7", "'p.1': 'four'", "'c': '2020-02-03'", "'c': '10.0.0.1'", "'c': {'$in': ['10:11:12']}", "'p': [4, 'four']",
+                                               "'z.number': 5", "'q.street': 'Side'", "'r': '2021-01-01'", "'a': {'$regexp': 'te.t'}", "'j': '2020-01-02T03:04:05Z'", "'j': {'$size': 1}" })
                 assertRows(search("{\"filter\": {" + filter.replace('\'', '"') + "}}"), row("1"));
-            assertRows(search("{\"filter\": {\"u\": {\"$regexp\": \".*\"}}}"));
             assertRows(search("{\"filter\": {\"g\": {\"$exists\": true}, \"f\": {\"$exists\": true}, \"i\": 5}}"), row("2"));
             assertRows(search("{\"filter\": {\"$not\": {\"j\": {\"$elemMatch\": {\"$gte\": \"2021-01-01\", \"$lt\": 1700000000000}}}, \"i\": {\"$lt\": 0}}}"), row("1"));
         });
@@ -169,12 +173,13 @@ public class RowIndexTest extends JsonIndexTester
         values.put(LongType.instance, () -> LongType.instance.decompose(random.nextLong()));
         values.put(IntegerType.instance, () -> IntegerType.instance.decompose(BigInteger.valueOf(random.nextLong())));
         values.put(DecimalType.instance, () -> DecimalType.instance.decompose(BigDecimal.valueOf(random.nextInt(), 2)));
-        values.put(FloatType.instance, () -> FloatType.instance.decompose((float) random.nextGaussian()));
-        values.put(DoubleType.instance, () -> DoubleType.instance.decompose(random.nextGaussian()));
+        values.put(FloatType.instance, () -> FloatType.instance.decompose((float) number(random)));
+        values.put(DoubleType.instance, () -> DoubleType.instance.decompose(number(random)));
         values.put(BooleanType.instance, () -> BooleanType.instance.decompose(random.nextBoolean()));
         values.put(TimestampType.instance, () -> LongType.instance.decompose((long) random.nextInt() * 1000));
-        // years of four digits
-        values.put(SimpleDateType.instance, () -> SimpleDateType.instance.decompose(Integer.MIN_VALUE + random.nextInt(2_900_000)));
+        // years with a sign, of four digits and of more
+        values.put(SimpleDateType.instance, () -> SimpleDateType.instance.decompose(Integer.MIN_VALUE + random.nextInt() / 500));
+        values.put(InetAddressType.instance, () -> ByteBuffer.wrap(address(random)));
         values.put(TimeType.instance, () -> TimeType.instance.decompose(random.nextInt() & Integer.MAX_VALUE | (long) random.nextInt(20_000) << 32));
         values.put(UTF8Type.instance, () -> UTF8Type.instance.decompose(text(random, "aB\u00e9\uffee\ud83d\ude00")));
         values.put(AsciiType.instance, () -> AsciiType.instance.decompose(text(random, "aBcD ~")));
@@ -190,13 +195,13 @@ public class RowIndexTest extends JsonIndexTester
             List<ByteBuffer> written = new ArrayList<>();
             for (int id = 0; id < 60; id++)
             {
-                written.add(entry.getValue().get());
+                written.add(type.allowsEmpty() && random.nextInt(20) == 0 ? ByteBufferUtil.EMPTY_BYTE_BUFFER : entry.getValue().get());
                 execute("INSERT INTO %s (id, v) VALUES (?, ?)", id, written.get(id));
             }
             beforeAndAfterFlush(() -> {
                 ByteBuffer previous = null;
                 UntypedResultSet sorted = execute(select, "{\"sort\": {\"v\": 1}}");
-                assertThat(sorted.size()).isEqualTo(written.size());
+                assertThat(sorted.stream().map(row -> row.getInt("id"))).hasSize(written.size()).doesNotHaveDuplicates();
                 for (UntypedResultSet.Row row : sorted)
                 {
                     ByteBuffer value = written.get(row.getInt("id"));
@@ -206,19 +211,100 @@ public class RowIndexTest extends JsonIndexTester
                 }
                 for (ByteBuffer bound : written.subList(0, 10))
                 {
-                    Set<Integer> expected = new HashSet<>();
-                    for (int id = 0; id < written.size(); id++)
+                    if (!bound.hasRemaining() && !(type instanceof StringType || type instanceof BytesType))
+                        continue;
+                    for (boolean isGreater : new boolean[]{ true, false })
                     {
-                        if (type.compare(written.get(id), bound) > 0)
-                            expected.add(id);
+                        Set<Integer> expected = new HashSet<>();
+                        for (int id = 0; id < written.size(); id++)
+                        {
+                            // an empty value is a missing one
+                            boolean hasValue = written.get(id).hasRemaining() || type instanceof StringType || type instanceof BytesType;
+                            int order = type.compare(written.get(id), bound);
+                            if (hasValue && (isGreater ? order > 0 : order < 0))
+                                expected.add(id);
+                        }
+                        Set<Integer> found = new HashSet<>();
+                        for (UntypedResultSet.Row row : execute(select, "{\"filter\": {\"v\": {\"" + (isGreater ? "$gt" : "$lt") + "\": " + literal(type, bound) + "}}}"))
+                            found.add(row.getInt("id"));
+                        assertThat(found).as("%s, %s %s", type, isGreater ? "after" : "before", type.getString(bound)).isEqualTo(expected);
                     }
-                    Set<Integer> found = new HashSet<>();
-                    for (UntypedResultSet.Row row : execute(select, "{\"filter\": {\"v\": {\"$gt\": " + literal(type, bound) + "}}}"))
-                        found.add(row.getInt("id"));
-                    assertThat(found).as("%s after %s", type, type.getString(bound)).isEqualTo(expected);
                 }
             });
         }
+    }
+
+    @Test
+    public void testAddressesOfBothVersions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, e inet)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String[] ordered = { "::1", "10.0.0.2", "10.0.0.10", "10.0.1.0", "2001:db8::1", "2001:db8::a", "192.168.0.1", "fe80::1" };
+        for (int id = 0; id < ordered.length; id++)
+            execute("INSERT INTO %s (id, e) VALUES (?, ?)", id, InetAddresses.forString(ordered[id]));
+        beforeAndAfterFlush(() -> {
+            assertRows(search("{\"sort\": {\"e\": 1}}"), row(0), row(1), row(2), row(3), row(4), row(5), row(6), row(7));
+            assertRows(search("{\"filter\": {\"e\": {\"$gte\": \"10.0.0.0\", \"$lte\": \"10.0.0.255\"}}, \"sort\": {\"e\": -1}}"), row(2), row(1));
+            assertRows(search("{\"filter\": {\"e\": {\"$gt\": \"10.0.0.10\", \"$lt\": \"192.168.0.1\"}}, \"sort\": {\"e\": 1}}"), row(3), row(4), row(5));
+            assertRows(search("{\"filter\": {\"e\": \"2001:0DB8:0::a\"}}"), row(5));
+        });
+    }
+
+    @Test
+    public void testNumbersOutsideOfJson() throws Throwable
+    {
+        for (String type : new String[]{ "float", "double" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, v " + type + ", l list<" + type + ">)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            String[] values = { "-Infinity", "-0.0", "0", "5", "Infinity", "NaN" };
+            for (int id = 0; id < values.length; id++)
+                execute("INSERT INTO %s (id, v, l) VALUES (" + id + ", " + values[id] + ", [" + values[id] + "])");
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": 0}}"), row(1), row(2));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": -0.0}}"), row(1), row(2));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": {\"$gt\": -0.0}}}"), row(3), row(4), row(5));
+                assertRows(search("{\"filter\": {\"v\": {\"$lt\": 0}}}"), row(0));
+                assertRows(search("{\"filter\": {\"v\": \"NaN\"}}"), row(5));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": {\"$lt\": \"NaN\"}}}"), row(0), row(1), row(2), row(3), row(4));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": {\"$gt\": \"-Infinity\"}}}"), row(1), row(2), row(3), row(4), row(5));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": {\"$gte\": \"Infinity\"}}}"), row(4), row(5));
+                assertRows(search("{\"filter\": {\"v\": {\"$gt\": \"NaN\"}}}"));
+                assertRows(search("{\"filter\": {\"l\": \"-Infinity\"}}"), row(0));
+                assertRows(search("{\"filter\": {\"l\": [\"NaN\"]}}"), row(5));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"v\": {\"$in\": [\"Infinity\", 5]}}}"), row(3), row(4));
+            });
+            // 2^60, whose shortest text as a double is another whole number
+            execute("INSERT INTO %s (id, v) VALUES (6, 1152921504606846976)");
+            for (String number : new String[]{ "1152921504606846976", "1.15292150460684698E18" })
+                assertRows(search("{\"filter\": {\"v\": " + number + "}}"), row(6));
+        }
+    }
+
+    @Test
+    public void testPatternsNeedText() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, e inet, y date, m time, u uuid, i int, x blob, t text, l list<date>, k set<text>, " +
+                    "p tuple<date, inet>, o tuple<int, text>, a map<text, date>, b list<frozen<list<text>>>)");
+        String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";
+        for (String option : new String[]{ "text_paths", "pattern_paths" })
+        {
+            assertInvalidMessage("A path in " + option + " needs a text, unlike 'e' of the type inet", create + " WITH OPTIONS = {'" + option + "': 't, e'}");
+            assertInvalidMessage("A path in " + option + " needs a text, unlike 'l' of the type date", create + " WITH OPTIONS = {'" + option + "': 'l'}");
+        }
+        index = createIndex(create);
+        for (String[] column : new String[][]{ { "e", "inet" }, { "y", "date" }, { "m", "time" }, { "u", "uuid" }, { "i", "int" }, { "l", "date" }, { "l.0", "date" },
+                                               { "p", "tuple<date, inet>" }, { "p.1", "inet" }, { "a", "map<text, date>" }, { "a.x", "date" }, { "b", "frozen<list<text>>" } })
+        {
+            for (String operator : new String[]{ "{\"$like\": \"1%\"}", "{\"$fuzzy\": \"1\"}" })
+                assertInvalidMessage("The operator needs a text, not a value of the type " + column[1] + ". Use an equality or a range",
+                                     "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"" + column[0] + "\": " + operator + "}}");
+        }
+        execute("INSERT INTO %s (id, x, t, k, o) VALUES (1, 0xcafe, 'text', {'text'}, (5, 'text'))");
+        for (String column : new String[]{ "x\": {\"$like\": \"0xca%\"}", "t\": {\"$like\": \"te%\"}", "k\": {\"$like\": \"te%\"}", "o\": {\"$like\": \"te%\"}" })
+            assertRows(search("{\"filter\": {\"" + column + "}}"), row(1));
     }
 
     /**
@@ -266,6 +352,34 @@ public class RowIndexTest extends JsonIndexTester
         return new UUID((long) random.nextInt(3) << 62 | (long) random.nextInt(3) << 16 | version << 12 | random.nextInt(3), random.nextLong());
     }
 
+    private static double number(Random random)
+    {
+        switch (random.nextInt(8))
+        {
+            case 0:
+                return Double.NaN;
+            case 1:
+                return Double.POSITIVE_INFINITY;
+            case 2:
+                return Double.NEGATIVE_INFINITY;
+            case 3:
+                return random.nextInt(5);
+            default:
+                return random.nextGaussian();
+        }
+    }
+
+    /**
+     * One of IPv4 or IPv6, with bytes that the form of the type escapes.
+     */
+    private static byte[] address(Random random)
+    {
+        byte[] address = new byte[random.nextBoolean() ? 4 : 16];
+        for (int i = 0; i < address.length; i++)
+            address[i] = (byte) (random.nextInt(3) == 0 ? random.nextInt() : random.nextInt(3) - 1);
+        return address;
+    }
+
     private static String text(Random random, String characters)
     {
         int[] codePoints = characters.codePoints().toArray();
@@ -279,9 +393,10 @@ public class RowIndexTest extends JsonIndexTester
     {
         if (type instanceof TimestampType)
             return Long.toString(LongType.instance.compose(value));
-        if (type instanceof NumberType || type instanceof BooleanType)
-            return type.getString(value);
-        return (type instanceof BytesType ? "\"0x" : "\"") + type.getString(value) + '"';
+        String text = type.getString(value);
+        if ((type instanceof NumberType || type instanceof BooleanType) && !text.equals("NaN") && !text.endsWith("Infinity"))
+            return text;
+        return (type instanceof BytesType ? "\"0x" : "\"") + text + '"';
     }
 
     @Test
@@ -313,6 +428,44 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"id\": {\"$gt\": 7}}, \"sort\": {\"id\": -1}}"), row(9), row(8));
             assertRows(search("{\"filter\": {\"id\": \"4\"}}"));
         });
+    }
+
+    @Test
+    public void testTypesOfTheKey() throws Throwable
+    {
+        for (String name : new String[]{ "id", "\"_id\"" })
+        {
+            String path = name.replace("\"", "");
+            for (String[] type : new String[][]{ { "inet", "10.0.0.1", "10.0.0.2" }, { "date", "2020-01-02", "2020-01-03" }, { "time", "10:11:12", "10:11:13" } })
+            {
+                createTable("CREATE TABLE %s (" + name + ' ' + type[0] + " PRIMARY KEY, a int)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+                execute("INSERT INTO %s (" + name + ", a) VALUES ('" + type[1] + "', 1)");
+                execute("INSERT INTO %s (" + name + ", a) VALUES ('" + type[2] + "', 2)");
+                String select = "SELECT a FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
+                beforeAndAfterFlush(() -> {
+                    assertRows(execute(select, "{\"filter\": {\"" + path + "\": \"" + type[1] + "\"}}"), row(1));
+                    assertRows(execute(select, "{\"filter\": {\"" + path + "\": {\"$in\": [\"" + type[1] + "\"]}}}"), row(1));
+                    assertRows(execute(select, "{\"filter\": {\"" + path + "\": {\"$ne\": \"" + type[1] + "\"}}}"), row(2));
+                });
+            }
+            for (String type : new String[]{ "float", "double" })
+            {
+                createTable("CREATE TABLE %s (" + name + ' ' + type + " PRIMARY KEY, a int)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+                execute("INSERT INTO %s (" + name + ", a) VALUES (Infinity, 1)");
+                execute("INSERT INTO %s (" + name + ", a) VALUES (1.5, 2)");
+                String select = "SELECT a FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
+                beforeAndAfterFlush(() -> assertRows(execute(select, "{\"filter\": {\"" + path + "\": \"Infinity\"}}"), row(1)));
+                String range = "{\"filter\": {\"" + path + "\": {\"$lt\": \"Infinity\"}}}";
+                if (path.equals("_id"))
+                    assertInvalidMessage("A range of partition keys needs a finite number", select, range);
+                else
+                    beforeAndAfterFlush(() -> assertRows(execute(select, range), row(2)));
+            }
+        }
     }
 
     @Test

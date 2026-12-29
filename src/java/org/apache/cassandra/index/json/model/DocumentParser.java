@@ -57,7 +57,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.Hex;
 
 /**
@@ -549,7 +549,7 @@ public final class DocumentParser
         switch (name)
         {
             case SpecialNames.UUID:
-                return isUuid(text) ? new UuidValue(UUID.fromString(text)) : null;
+                return isUuid(text) ? TypedValue.of(UUID.fromString(text)) : null;
             case SpecialNames.OBJECT_ID:
                 return text.length() == OBJECT_ID_LENGTH && isHexadecimal(text, 0, OBJECT_ID_LENGTH)
                        ? new ObjectIdValue(Hex.hexToBytes(text))

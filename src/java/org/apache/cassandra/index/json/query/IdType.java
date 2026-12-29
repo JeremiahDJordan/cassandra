@@ -31,7 +31,7 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.index.json.model.Numbers;
 import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -210,7 +210,11 @@ public final class IdType
         // the text of such a key can be longer than that of the literal, and too long
         if (name.equals("varint") || name.equals("decimal"))
             return new IdValue(Kind.NUMBER, ((NumberValue) literal).canonical());
-        return value(key);
+        IdValue bound = value(key);
+        // keys that aren't finite are in no range either
+        if (orderedKind == Kind.NUMBER && bound.number() == null)
+            throw InvalidExpressionException.at(path, "A range of partition keys needs a finite number");
+        return bound;
     }
 
     /**
@@ -224,7 +228,7 @@ public final class IdType
         {
             case "ascii":
             case "text":
-                return fromText(literal, false);
+                return fromText(literal, Kind.STRING);
             case "tinyint":
             case "smallint":
             case "int":
@@ -245,12 +249,14 @@ public final class IdType
                        ? ByteBuffer.allocate(Long.BYTES).putLong(0, ((DateValue) literal).millis()) : null;
             case "uuid":
             case "timeuuid":
-                return fromText(literal, true);
+                return fromText(literal, Kind.UUID);
             case "inet":
-                return literal.kind() == Kind.STRING ? fromAddress(((TextValue) literal).text()) : null;
+                String address = text(literal, Kind.INET);
+                return address == null ? null : fromAddress(address);
             case "date":
+                return fromText(literal, Kind.DAY);
             case "time":
-                return fromText(literal, false);
+                return fromText(literal, Kind.TIME);
             case "blob":
                 return literal.kind() == Kind.STRING ? fromBlob(((TextValue) literal).text()) : null;
             default:
@@ -259,13 +265,21 @@ public final class IdType
     }
 
     @Nullable
-    private ByteBuffer fromText(JsonValue literal, boolean orUuid)
+    private ByteBuffer fromText(JsonValue literal, Kind typed)
     {
-        if (orUuid && literal.kind() == Kind.UUID)
-            return type.fromString(((UuidValue) literal).uuid().toString());
-        if (literal.kind() != Kind.STRING)
-            return null;
-        return type.fromString(((TextValue) literal).text());
+        String text = text(literal, typed);
+        return text == null ? null : type.fromString(text);
+    }
+
+    /**
+     * @param typed the kind of the literals that have the type already
+     */
+    @Nullable
+    private static String text(JsonValue literal, Kind typed)
+    {
+        if (literal.kind() == Kind.STRING)
+            return ((TextValue) literal).text();
+        return literal.kind() == typed ? ((TypedValue) literal).text() : null;
     }
 
     @Nullable
@@ -288,7 +302,8 @@ public final class IdType
     @Nullable
     private ByteBuffer fromFloat(String text)
     {
-        return Float.isInfinite(Float.parseFloat(text)) ? null : type.fromString(text);
+        boolean isOutOfRange = Float.isInfinite(Float.parseFloat(text)) && !text.endsWith("Infinity");
+        return isOutOfRange ? null : type.fromString(text);
     }
 
     /**

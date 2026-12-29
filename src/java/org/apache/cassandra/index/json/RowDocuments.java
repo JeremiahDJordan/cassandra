@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -88,6 +89,21 @@ final class RowDocuments implements DocumentSource
             // a condition on it is one on the partition key
             if (column.name.toString().equals(SpecialNames.ID) && !(column.isPartitionKey() && table.partitionKeyColumns().size() == 1))
                 throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + ", unless it is the partition key");
+        }
+    }
+
+    /**
+     * @param paths of the option, whose values have to be strings to have words or patterns
+     */
+    static void validateTexts(TableMetadata table, String option, List<String> paths)
+    {
+        for (String path : paths)
+        {
+            List<String> segments = EscapedPaths.split(path);
+            ColumnMetadata column = table.getColumn(new ColumnIdentifier(segments.get(0), true));
+            AbstractType<?> type = column == null || !ColumnValues.isSupported(column.type) ? null : ColumnValues.typeWithoutText(column.type, segments);
+            if (type != null)
+                throw new InvalidRequestException("A path in " + option + " needs a text, unlike " + EscapedPaths.quote(path) + " of the type " + type.asCQL3Type());
         }
     }
 

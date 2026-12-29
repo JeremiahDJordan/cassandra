@@ -51,7 +51,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.index.json.model.PathLookup;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.Filter;
@@ -184,7 +184,10 @@ public final class TextPaths implements AutoCloseable
                 case STRING:
                     return ((TextValue) value).text();
                 case UUID:
-                    return ((UuidValue) value).uuid().toString();
+                case INET:
+                case DAY:
+                case TIME:
+                    return ((TypedValue) value).text();
                 case OBJECT_ID:
                     return Hex.bytesToHex(((ObjectIdValue) value).bytes());
                 case NUMBER:

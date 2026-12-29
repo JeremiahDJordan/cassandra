@@ -229,6 +229,8 @@ public abstract class AbstractJsonIndex implements Index
                     throw new InvalidRequestException("A JSON index of whole rows can't have the option " + option);
             }
             RowDocuments.validate(table);
+            RowDocuments.validateTexts(table, TEXT_PATHS_OPTION, paths(options, TEXT_PATHS_OPTION));
+            RowDocuments.validateTexts(table, PATTERN_PATHS_OPTION, paths(options, PATTERN_PATHS_OPTION));
             return null;
         }
 

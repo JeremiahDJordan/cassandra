@@ -35,7 +35,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.ObjectSizes;
 
@@ -366,9 +366,9 @@ public class DocumentParserTest
     @Test
     public void testUuid() throws Exception
     {
-        UuidValue value = (UuidValue) member("{\"$uuid\":\"" + UUID + "\"}");
+        TypedValue value = (TypedValue) member("{\"$uuid\":\"" + UUID + "\"}");
         assertThat(value.kind()).isEqualTo(Kind.UUID);
-        assertThat(value.uuid().toString()).isEqualTo("0123abcd-4567-89ab-cdef-0123456789ab");
+        assertThat(value.text()).isEqualTo("0123abcd-4567-89ab-cdef-0123456789ab");
         for (String text : List.of("", UUID.substring(1), UUID + '0', UUID + '-', UUID.replace("-", ""),
                                    UUID.replace('A', 'g'), "0123ABCD4-567-89ab-CDEF-0123456789ab",
                                    UUID.replace('-', '_'), UUID.replace('1', '\u0661'), '{' + UUID + '}'))

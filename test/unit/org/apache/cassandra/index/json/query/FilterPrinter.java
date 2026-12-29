@@ -24,7 +24,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.Hex;
 
 /**
@@ -131,7 +131,7 @@ final class FilterPrinter
             case DATE:
                 return "{\"$date\":" + ((DateValue) value).millis() + '}';
             case UUID:
-                return "{\"$uuid\":" + string(((UuidValue) value).uuid().toString()) + '}';
+                return "{\"$uuid\":" + string(((TypedValue) value).text()) + '}';
             case OBJECT_ID:
                 return "{\"$objectId\":" + string(Hex.bytesToHex(((ObjectIdValue) value).bytes())) + '}';
             case ARRAY:

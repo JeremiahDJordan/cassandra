@@ -190,7 +190,8 @@ public final class Numbers
     }
 
     /**
-     * The mathematical order of two canonical values, also between a {@code long} and a {@code double}. An
+     * The mathematical order of two canonical values, also between a {@code long} and a {@code double}. The infinite ones
+     * of a column are around all others, and {@code NaN} is after them. An
      * unrepresentable number is not accepted: it equals nothing, and is outside every range.
      */
     public static int compare(Number left, Number right)
@@ -209,7 +210,7 @@ public final class Numbers
      */
     private static int compare(long left, double right)
     {
-        if (right >= TWO_TO_63)
+        if (right >= TWO_TO_63 || Double.isNaN(right))
             return -1;
         if (right < -TWO_TO_63)
             return 1;

@@ -48,7 +48,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
-import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.util.NumericUtils;
 
@@ -323,7 +323,7 @@ public class TypedValueEncoderTest
             case DATE:
                 return concat(hex("40"), sortable(((DateValue) value).millis()));
             case UUID:
-                return hex("48" + Hex.bytesToHex(((UuidValue) value).comparableBytes()));
+                return hex("48" + Hex.bytesToHex(((TypedValue) value).comparableBytes()));
             case OBJECT_ID:
                 return concat(hex("4c"), ((ObjectIdValue) value).bytes());
             case STRING:
@@ -379,7 +379,7 @@ public class TypedValueEncoderTest
             case DATE:
                 return "date " + ((DateValue) value).millis();
             case UUID:
-                return "uuid " + ((UuidValue) value).uuid();
+                return "uuid " + ((TypedValue) value).text();
             case OBJECT_ID:
                 return "object id " + Hex.bytesToHex(((ObjectIdValue) value).bytes());
             case STRING:
