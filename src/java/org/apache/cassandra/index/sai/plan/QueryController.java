@@ -1842,7 +1842,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         try
         {
             queryContext.closePrefetches();
-            queryContext.closeVectorPrefetches();
         }
         finally
         {

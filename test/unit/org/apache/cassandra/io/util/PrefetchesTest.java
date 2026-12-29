@@ -49,6 +49,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -99,6 +100,22 @@ public class PrefetchesTest
         threads.shutdown();
         assertTrue(threads.awaitTermination(1, TimeUnit.MINUTES));
         cache.close();
+    }
+
+    @Test
+    public void testVectorsAndFilterShareTheBudget() throws IOException
+    {
+        QueryContext context = new QueryContext();
+        try (TestFile file = new TestFile(2);
+             Prefetches filter = context.prefetches();
+             Prefetches vectors = context.vectorPrefetches())
+        {
+            long available = filter.available();
+            assertEquals(CHUNK, filter.ask(file.handle, 0, CHUNK));
+            assertEquals(available - CHUNK, vectors.available());
+            assertEquals(2 * CHUNK, vectors.ask(file.handle, CHUNK, 2 * CHUNK));
+            assertEquals(available - 2 * CHUNK, filter.available());
+        }
     }
 
     @Test

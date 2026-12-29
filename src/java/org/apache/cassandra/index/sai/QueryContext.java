@@ -341,14 +341,8 @@ public class QueryContext
     public Prefetches vectorPrefetches()
     {
         if (vectorPrefetches == null)
-            vectorPrefetches = new Prefetches();
+            vectorPrefetches = prefetches().part();
         return vectorPrefetches;
-    }
-
-    public void closeVectorPrefetches()
-    {
-        if (vectorPrefetches != null)
-            vectorPrefetches.close();
     }
 
     /**
