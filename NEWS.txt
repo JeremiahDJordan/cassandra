@@ -62,6 +62,8 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - CompactionManagerMBean#forceUserDefinedCleanup skips the SSTables of a keyspace while the node has pending ranges
+      for it, and logs a warning. Wait for the other nodes to finish joining, leaving or moving and call it again.
 
 4.1.11
 ======
