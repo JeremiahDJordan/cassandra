@@ -113,7 +113,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         if (logger.isTraceEnabled())
             logger.trace("Blockfor is {}; setting up requests to {}", blockFor, this.replicaPlan);
         this.requestSensors = RequestTracker.instance.get();
-        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(blockFor);
+        this.execTimeAccumulator = new ExecutionTimeSensorAccumulator(this::blockFor);
     }
 
     protected P replicaPlan()
@@ -190,7 +190,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
          * CASSANDRA-16097
          */
         int received = resolver.responses.size();
-        boolean failed = failures > 0 && (blockFor > received || !resolver.isDataPresent());
+        boolean failed = failures > 0 && (blockFor() > received || !resolver.isDataPresent());
         // If all messages came back as a TIMEOUT then signaled=true and failed=true.
         // Need to distinguish between a timeout and a failure (network, bad data, etc.), so store an extra field.
         // see CASSANDRA-17828
@@ -215,23 +215,26 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         if (isTracing())
         {
             String gotData = received > 0 ? (resolver.isDataPresent() ? " (including data)" : " (only digests)") : "";
-            Tracing.trace("{}; received {} of {} responses{}", !timedout ? "Failed" : "Timed out", received, blockFor, gotData);
+            Tracing.trace("{}; received {} of {} responses{}", !timedout ? "Failed" : "Timed out", received, blockFor(), gotData);
         }
         else if (logger.isDebugEnabled())
         {
             String gotData = received > 0 ? (resolver.isDataPresent() ? " (including data)" : " (only digests)") : "";
-            logger.debug("{}; received {} of {} responses{}", !timedout ? "Failed" : "Timed out", received, blockFor, gotData);
+            logger.debug("{}; received {} of {} responses{}", !timedout ? "Failed" : "Timed out", received, blockFor(), gotData);
         }
 
         if (snapshot != null)
-            snapshot.maybeAbort(command, replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent(), failureReasonByEndpoint);
+            snapshot.maybeAbort(command, replicaPlan().consistencyLevel(), received, blockFor(), resolver.isDataPresent(), failureReasonByEndpoint);
 
         // Same as for writes, see AbstractWriteResponseHandler
         throw !timedout
-            ? new ReadFailureException(replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent(), failureReasonByEndpoint)
-            : new ReadTimeoutException(replicaPlan().consistencyLevel(), received, blockFor, resolver.isDataPresent());
+            ? new ReadFailureException(replicaPlan().consistencyLevel(), received, blockFor(), resolver.isDataPresent(), failureReasonByEndpoint)
+            : new ReadTimeoutException(replicaPlan().consistencyLevel(), received, blockFor(), resolver.isDataPresent());
     }
 
+    /**
+     * @return how many responses the read needs
+     */
     public int blockFor()
     {
         return blockFor;
@@ -256,15 +259,25 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         resolver.preprocess(message);
 
         trackReplicaResponseSize(message);
+        signalIfComplete();
+    }
 
+    /**
+     * Ends the wait for responses if there are enough of them.
+     */
+    protected void signalIfComplete()
+    {
         /*
          * Ensure that data is present and the response accumulator has properly published the
          * responses it has received. This may result in not signaling immediately when we receive
          * the minimum number of required results, but it guarantees at least the minimum will
          * be accessible when we do signal. (see CASSANDRA-16807)
          */
-        if (resolver.isDataPresent() && resolver.responses.size() >= blockFor)
+        if (resolver.isDataPresent() && resolver.responses.size() >= blockFor())
+        {
+            execTimeAccumulator.updateSensors(requestSensors);
             condition.signalAll();
+        }
     }
 
     private WarningContext getWarningContext()
@@ -318,7 +331,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     {
         assertWaitingFor(from);
                 
-        failureReasonByEndpoint.put(from, failureReason);
+        recordReason(from, failureReason);
 
         // counted before couldSpeculate is read, so that either this or onNoSpeculativeRetry sees both changes
         int failed = failuresUpdater.incrementAndGet(this);
@@ -327,8 +340,16 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         // If the caller may still request a replica as part of the speculative read path, then increase the number of
         // nodes we wait for in case of failures. It requests at most one more than the replicas it contacted first.
         int failFastPoint = (initialContacts < numCandidates && couldSpeculate) ? Math.max(numContacts, initialContacts + 1) : numContacts;
-        if (blockFor + failed > failFastPoint)
+        if (blockFor() + failed > failFastPoint)
             condition.signalAll();
+    }
+
+    /**
+     * Keeps the reason of a failure for the error that the read ends with, if it does.
+     */
+    protected void recordReason(InetAddressAndPort from, RequestFailureReason failureReason)
+    {
+        failureReasonByEndpoint.put(from, failureReason);
     }
 
     /**
@@ -338,7 +359,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void onNoSpeculativeRetry()
     {
         couldSpeculate = false;
-        if (blockFor + failures > replicaPlan().contacts().size())
+        if (blockFor() + failures > replicaPlan().contacts().size())
             condition.signalAll();
     }
 

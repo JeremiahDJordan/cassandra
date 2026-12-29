@@ -15,6 +15,8 @@
  */
 package org.apache.cassandra.sensors;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.Before;
 import org.junit.Test;
 
@@ -63,6 +65,22 @@ public class ExecutionTimeSensorAccumulatorTest
         acc.onResponse(sensors); // fires → 100.0
         acc.accumulate(context1, Type.WRITE_EXECUTION_TIME, 999.0);
         acc.onResponse(sensors); // beyond threshold — no second fire
+        assertThat(sensorValue(context1, Type.WRITE_EXECUTION_TIME)).isEqualTo(100.0);
+    }
+
+    @Test
+    public void testSingleContext_thresholdThatDecreases()
+    {
+        AtomicInteger threshold = new AtomicInteger(2);
+        ExecutionTimeSensorAccumulator acc = new ExecutionTimeSensorAccumulator(threshold::get);
+
+        acc.accumulate(context1, Type.WRITE_EXECUTION_TIME, 100.0);
+        acc.onResponse(sensors);
+        assertThat(sensorValue(context1, Type.WRITE_EXECUTION_TIME)).isEqualTo(0.0);
+
+        threshold.set(1);
+        acc.updateSensors(sensors);
+        acc.updateSensors(sensors);
         assertThat(sensorValue(context1, Type.WRITE_EXECUTION_TIME)).isEqualTo(100.0);
     }
 

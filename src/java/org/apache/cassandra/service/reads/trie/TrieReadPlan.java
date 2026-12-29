@@ -63,6 +63,7 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.range.FullRangeReplicaPlan;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.transport.ProtocolVersion;
 
@@ -161,13 +162,13 @@ public final class TrieReadPlan
     public static final class TopKRangePlan
     {
         public final PartitionRangeReadCommand command;
-        public final ReplicaPlan.ForRangeRead replicaPlan;
+        public final FullRangeReplicaPlan replicaPlan;
         /// The command for each contact of the plan, in the same order (see [RangeCommands#scanAllRangesPlan]).
         public final List<ReadCommand> commands;
         public final ConsistencyLevel consistencyLevel;
 
         TopKRangePlan(PartitionRangeReadCommand command,
-                      ReplicaPlan.ForRangeRead replicaPlan,
+                      FullRangeReplicaPlan replicaPlan,
                       List<ReadCommand> commands,
                       ConsistencyLevel consistencyLevel)
         {
@@ -346,7 +347,7 @@ public final class TrieReadPlan
         if (!command.isTopK() || !DatabaseDescriptor.isTrieReadPathEnabled())
             return null;
         RangeCommands.ScanAllRangesPlan plan = RangeCommands.scanAllRangesPlan(command, consistencyLevel);
-        if (plan == null || !TrieReadEligibility.isEligible(command, plan.replicaPlan, false))
+        if (plan == null || !TrieReadEligibility.isEligible(command, plan.replicaPlan.get(), false))
             return null;
         return new TopKRangePlan(command, plan.replicaPlan, plan.commands, consistencyLevel);
     }

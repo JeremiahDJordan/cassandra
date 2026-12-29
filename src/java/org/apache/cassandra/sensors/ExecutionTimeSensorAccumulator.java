@@ -16,6 +16,7 @@
 package org.apache.cassandra.sensors;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntSupplier;
 
 /**
  * Per-request accumulator for execution-time sensors.
@@ -38,8 +39,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class ExecutionTimeSensorAccumulator
 {
-    private final int threshold;
+    private final IntSupplier threshold;
     private final AtomicInteger responseCount = new AtomicInteger(0);
+    private boolean isUpdated; // guarded by this
 
     /** Running max per (context, type) pair — populated by accumulate(), usually a single pair. */
     private Entry maxByContextType; // guarded by this
@@ -49,6 +51,14 @@ public class ExecutionTimeSensorAccumulator
      *                  written to the sensors.
      */
     public ExecutionTimeSensorAccumulator(int threshold)
+    {
+        this(() -> threshold);
+    }
+
+    /**
+     * @param threshold a number that can change until the maxes have been written, see {@link #updateSensors}
+     */
+    public ExecutionTimeSensorAccumulator(IntSupplier threshold)
     {
         this.threshold = threshold;
     }
@@ -87,16 +97,24 @@ public class ExecutionTimeSensorAccumulator
         if (sensors == null)
             return;
 
-        if (responseCount.incrementAndGet() == threshold)
-        {
-            Entry entries;
-            synchronized (this)
-            {
-                entries = maxByContextType;
-            }
-            for (Entry entry = entries; entry != null; entry = entry.next)
-                sensors.incrementSensor(entry.context, entry.type, entry.max);
-        }
+        responseCount.incrementAndGet();
+        updateSensors(sensors);
+    }
+
+    /**
+     * Writes the accumulated maxes to the sensors, once, if the number of responses has reached the threshold. They
+     * have been written when this returns, also if another thread does it.
+     *
+     * @param sensors the request sensors for this in-flight request (may be {@code null} — no-op)
+     */
+    public synchronized void updateSensors(RequestSensors sensors)
+    {
+        if (sensors == null || isUpdated || !isResponseThresholdReached())
+            return;
+
+        isUpdated = true;
+        for (Entry entry = maxByContextType; entry != null; entry = entry.next)
+            sensors.incrementSensor(entry.context, entry.type, entry.max);
     }
 
     /**
@@ -105,7 +123,7 @@ public class ExecutionTimeSensorAccumulator
      */
     public boolean isResponseThresholdReached()
     {
-        return responseCount.get() >= threshold;
+        return responseCount.get() >= threshold.getAsInt();
     }
 
     private static final class Entry
@@ -113,7 +131,7 @@ public class ExecutionTimeSensorAccumulator
         final Context context;
         final Type type;
         final Entry next;
-        volatile double max; // written under the accumulator's lock
+        double max; // guarded by the accumulator
 
         Entry(Context context, Type type, double max, Entry next)
         {

@@ -40,6 +40,7 @@ import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.reads.range.FullRangeReplicaPlan;
 import org.apache.cassandra.service.reads.trie.TrieReadCommand.ResponseUse;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
@@ -201,7 +202,7 @@ public final class TrieCoordinatorExecutor
         {
             return executeTopK(plan.command, Collections.nCopies(plan.replicaPlan.contacts().size(), plan.command),
                                Verb.TRIE_READ_REQ, toList(plan.replicaPlan.contacts()),
-                               plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos);
+                               plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos, null);
         }
         TrieReadRequest req = startSinglePartitionRequest(plan, requestTime, deadlineNanos, true);
         AsyncSinglePartitionRead async = new AsyncSinglePartitionRead(plan, requestTime, deadlineNanos, req);
@@ -352,16 +353,18 @@ public final class TrieCoordinatorExecutor
                                                   Dispatcher.RequestTime requestTime,
                                                   QueryInfoTracker.ReadTracker readTracker)
     {
-        recordReadCoordinationMetrics(plan.replicaPlan);
-        readTracker.onReplicaPlan(plan.replicaPlan);
+        ReplicaPlan.ForRangeRead initial = plan.replicaPlan.get();
+        recordReadCoordinationMetrics(initial);
+        readTracker.onReplicaPlan(initial);
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(plan.command.metadata().keyspace);
-        if (plan.replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
+        if (initial.contacts().contains(FBUtilities.getBroadcastAddressAndPort()))
             metrics.rangeMetrics.localRequests.mark();
         else
             metrics.rangeMetrics.remoteRequests.mark();
         long deadlineNanos = requestTime.computeDeadline(plan.command.getTimeout(NANOSECONDS));
-        return executeTopK(plan.command, plan.commands, Verb.TRIE_RANGE_REQ, toList(plan.replicaPlan.contacts()),
-                           plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos);
+        boolean onePerRange = plan.consistencyLevel == ConsistencyLevel.ONE || plan.consistencyLevel == ConsistencyLevel.LOCAL_ONE;
+        return executeTopK(plan.command, plan.commands, Verb.TRIE_RANGE_REQ, toList(initial.contacts()),
+                           initial.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos, onePerRange ? plan.replicaPlan : null);
     }
 
     @Nullable
@@ -433,6 +436,7 @@ public final class TrieCoordinatorExecutor
                                                   blockFor == 1 ? singleUse : useOfSeveral(plan.command),
                                                   plan.cfs,
                                                   plan.replicaPlan,
+                                                  null,
                                                   plan.command,
                                                   specMode,
                                                   requestTime,
@@ -726,9 +730,11 @@ public final class TrieCoordinatorExecutor
                                               int blockFor,
                                               ConsistencyLevel cl,
                                               Dispatcher.RequestTime requestTime,
-                                              long deadlineNanos)
+                                              long deadlineNanos,
+                                              @Nullable FullRangeReplicaPlan fullRangePlan)
     {
-        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, ResponseUse.MERGED, command, requestTime, deadlineNanos);
+        TrieReadRequest req = new TrieReadRequest(contacts, commands, verb, cl, blockFor, ResponseUse.MERGED, null, null,
+                                                  fullRangePlan, command, TrieReadRequest.SpeculationMode.NONE, requestTime, deadlineNanos);
         req.start(true);
         TrieReadRequest.ParallelReadResult result = req.await();
         List<TrieDataResolver.ReplicaResponse> responses = new ArrayList<>(result.responses.length);

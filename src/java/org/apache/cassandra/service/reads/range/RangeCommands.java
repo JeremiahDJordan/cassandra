@@ -19,12 +19,9 @@
 package org.apache.cassandra.service.reads.range;
 
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -43,7 +40,6 @@ import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
-import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -118,30 +114,18 @@ public class RangeCommands
                                                                    command.indexQueryPlan(),
                                                                    keyspace,
                                                                    consistencyLevel);
-        Set<InetAddressAndPort> replicasToQuery = new HashSet<>();
-        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
+        List<ReplicaPlan.ForRangeRead> tokenRanges = new ArrayList<>(replicaPlans.size());
         while (replicaPlans.hasNext())
-        {
-            ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            EndpointsForRange contacts = replicaPlan.contacts();
-            for (int index = 0; index < contacts.size(); index++)
-                replicasToQuery.add(contacts.endpoint(index));
-            EndpointsForRange candidates = replicaPlan.readCandidates();
-            for (int index = 0; index < candidates.size(); index++)
-                replicatedRanges.computeIfAbsent(candidates.endpoint(index), endpoint -> new ReplicatedRanges()).add(replicaPlan.range());
-        }
-        if (replicasToQuery.isEmpty())
+            tokenRanges.add(replicaPlans.next());
+        if (tokenRanges.isEmpty())
             return null;
 
-        ReplicatedRanges allRanges = new ReplicatedRanges();
-        allRanges.add(command.dataRange().keyRange());
-        replicatedRanges.keySet().retainAll(replicasToQuery);
-        replicatedRanges.values().removeIf(allRanges::equals);
+        FullRangeReplicaPlan plan = new FullRangeReplicaPlan(tokenRanges, command.dataRange().keyRange(), replicaPlans.size());
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = plan.replicatedRanges(plan.get().contacts().endpoints());
         replicatedRanges.forEach(command::validateReplicatedRanges);
 
-        ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, replicaPlans.size());
-        List<ReadCommand> commands = new ArrayList<>(plan.contacts().size());
-        for (Replica replica : plan.contacts())
+        List<ReadCommand> commands = new ArrayList<>(plan.get().contacts().size());
+        for (Replica replica : plan.get().contacts())
         {
             ReplicatedRanges ranges = replicatedRanges.get(replica.endpoint());
             commands.add(ranges == null ? command : command.withReplicatedRanges(ranges));
@@ -152,10 +136,10 @@ public class RangeCommands
     /// The plan of a top-k read of a whole range, with a command for each contact in the same order.
     public static final class ScanAllRangesPlan
     {
-        public final ReplicaPlan.ForRangeRead replicaPlan;
+        public final FullRangeReplicaPlan replicaPlan;
         public final List<ReadCommand> commands;
 
-        private ScanAllRangesPlan(ReplicaPlan.ForRangeRead replicaPlan, List<ReadCommand> commands)
+        private ScanAllRangesPlan(FullRangeReplicaPlan replicaPlan, List<ReadCommand> commands)
         {
             this.replicaPlan = replicaPlan;
             this.commands = commands;
@@ -176,7 +160,7 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         if (command.isTopK())
-            return new ScanAllRangesCommandIterator(keyspace, replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
+            return new ScanAllRangesCommandIterator(replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
 
         int maxConcurrencyFactor = maxConcurrencyFactor(replicaPlans.size());
         int concurrencyFactor = maxConcurrencyFactor;

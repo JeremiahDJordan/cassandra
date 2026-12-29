@@ -27,6 +27,7 @@ import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.search.TooManySearchesException;
+import org.apache.cassandra.index.sai.plan.QueryReferencingTooManyIndexesException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -93,6 +94,7 @@ public enum RequestFailureReason
         }
 
         exceptionToReasonMap.put(TombstoneOverwhelmingException.class, READ_TOO_MANY_TOMBSTONES);
+        exceptionToReasonMap.put(QueryReferencingTooManyIndexesException.class, READ_TOO_MANY_INDEXES);
         exceptionToReasonMap.put(IncompatibleSchemaException.class, INCOMPATIBLE_SCHEMA);
         exceptionToReasonMap.put(AbortedOperationException.class, TIMEOUT);
         exceptionToReasonMap.put(IndexNotAvailableException.class, INDEX_NOT_AVAILABLE);
@@ -104,7 +106,7 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(SearchTooExpensiveException.class, INDEX_SEARCH_TOO_EXPENSIVE);
         exceptionToReasonMap.put(TooManySearchesException.class, INDEX_TOO_MANY_SEARCHES);
 
-        if (exceptionToReasonMap.size() != reasons.length-5)
+        if (exceptionToReasonMap.size() != reasons.length-4)
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");
     }
 

@@ -798,17 +798,18 @@ public class ReplicaPlans
      *   - given range may span multiple vnodes
      *   - endpoints should be alive and satifies consistency requirement.
      *   - each endpoint will be considered as replica of entire token ring, so coordinator can execute request with given range
+     *   - the candidates include the endpoints to contact, and those that can be contacted instead of one that fails
      */
-    public static ReplicaPlan.ForRangeRead forFullRangeRead(Keyspace keyspace, ConsistencyLevel consistencyLevel, AbstractBounds<PartitionPosition> range, Set<InetAddressAndPort> endpointsToContact, int vnodeCount)
+    public static ReplicaPlan.ForRangeRead forFullRangeRead(Keyspace keyspace, ConsistencyLevel consistencyLevel, AbstractBounds<PartitionPosition> range, Set<InetAddressAndPort> candidates, Set<InetAddressAndPort> endpointsToContact, int vnodeCount)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
         EndpointsForRange.Builder builder = EndpointsForRange.Builder.builder(FULL_TOKEN_RANGE);
-        for (InetAddressAndPort endpoint : endpointsToContact)
+        for (InetAddressAndPort endpoint : candidates)
             builder.add(Replica.fullReplica(endpoint, FULL_TOKEN_RANGE), ReplicaCollection.Builder.Conflict.NONE);
 
-        EndpointsForRange contacts = builder.build();
+        EndpointsForRange replicas = builder.build();
 
-        return new ReplicaPlan.ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, contacts, contacts, vnodeCount);
+        return new ReplicaPlan.ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, replicas, replicas.keep(endpointsToContact), vnodeCount);
     }
 
     /**

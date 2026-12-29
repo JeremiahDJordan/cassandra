@@ -20,8 +20,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -37,7 +39,9 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RejectException;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -62,6 +66,7 @@ import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.range.FullRangeReplicaPlan;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.thresholds.WarningContext;
 import org.apache.cassandra.service.reads.thresholds.WarningsSnapshot;
@@ -127,13 +132,15 @@ final class TrieReadRequest
     private final Verb verb;
     private final Verb internalRespVerb;
     private final ConsistencyLevel cl;
-    private final int blockFor;
-    private final int required;
+    private final int initialBlockFor;
+    private final int initialRequired;
     private final ResponseUse responseUse;
     @Nullable
     private final ColumnFamilyStore cfs;
     @Nullable
     private final ReplicaPlan.ForTokenRead tokenPlan;
+    @Nullable
+    private final FullRangeReplicaPlan fullRangePlan;
     private final ReadCommand baseCommand;
     private final SpeculationMode speculationMode;
     private final Dispatcher.RequestTime requestTime;
@@ -141,7 +148,7 @@ final class TrieReadRequest
 
     // Guarded by `this`.
     private final TrieReadResponse[] results;
-    private final Map<InetAddressAndPort, RequestFailureReason> failures = new HashMap<>();
+    private final Map<InetAddressAndPort, RequestFailureReason> failures;
     private int received;
     private int failed;
     private int dataReceived;
@@ -166,22 +173,26 @@ final class TrieReadRequest
                     ResponseUse responseUse,
                     @Nullable ColumnFamilyStore cfs,
                     @Nullable ReplicaPlan.ForTokenRead tokenPlan,
+                    @Nullable FullRangeReplicaPlan fullRangePlan,
                     ReadCommand baseCommand,
                     SpeculationMode speculationMode,
                     Dispatcher.RequestTime requestTime,
                     long deadlineNanos)
     {
         int initialCount = initialReplicas.size();
-        int maxSlots = initialCount + (speculationMode == SpeculationMode.DYNAMIC ? 1 : 0);
+        int maxSlots = fullRangePlan == null ? initialCount + (speculationMode == SpeculationMode.DYNAMIC ? 1 : 0)
+                                             : fullRangePlan.get().readCandidates().size();
         this.replicas = new ArrayList<>(maxSlots);
         this.replicas.addAll(initialReplicas);
         this.initialCommands = initialCommands;
         this.verb = verb;
         this.internalRespVerb = verb == Verb.TRIE_RANGE_REQ ? Verb.TRIE_RANGE_RSP : Verb.TRIE_READ_RSP;
         this.cl = cl;
-        this.blockFor = blockFor;
-        this.required = Math.min(maxSlots, Math.max(1, blockFor));
-        this.executionTimes = new ExecutionTimeSensorAccumulator(required);
+        this.initialBlockFor = blockFor;
+        this.initialRequired = Math.min(maxSlots, Math.max(1, blockFor));
+        this.fullRangePlan = fullRangePlan;
+        this.failures = fullRangePlan == null ? new HashMap<>() : new LinkedHashMap<>();
+        this.executionTimes = new ExecutionTimeSensorAccumulator(this::required);
         this.responseUse = responseUse;
         this.cfs = cfs;
         this.tokenPlan = tokenPlan;
@@ -204,7 +215,7 @@ final class TrieReadRequest
                                   long deadlineNanos)
     {
         return new TrieReadRequest(replicas, commands, verb, cl, blockFor, responseUse,
-                                   null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
+                                   null, null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
     }
 
     /// Whether the responses are projected, so that they can only be compared.
@@ -289,16 +300,13 @@ final class TrieReadRequest
     /// and returns the owned responses or throws [ReadTimeoutException] / [ReadFailureException].
     ParallelReadResult await()
     {
+        Map<InetAddressAndPort, RequestFailureReason> rangeFailures = null;
         try
         {
             maybeSpeculateBeforeAwait();
-
-            boolean alreadySatisfied;
-            synchronized (this)
-            {
-                alreadySatisfied = isSatisfiedLocked();
-            }
-            if (!alreadySatisfied)
+            if (fullRangePlan != null)
+                rangeFailures = awaitTopKRange();
+            else
                 awaitUntil(deadlineNanos, false);
         }
         catch (Throwable t)
@@ -318,7 +326,7 @@ final class TrieReadRequest
             finished = true;
             finalReceived = received;
             hasData = dataReceived > 0;
-            failureSnapshot = new HashMap<>(failures);
+            failureSnapshot = rangeFailures == null ? new HashMap<>(failures) : rangeFailures;
             unexpectedLocalErr = localError;
             warnings = warningContext;
             snapshot = Arrays.copyOf(results, replicas.size());
@@ -333,9 +341,10 @@ final class TrieReadRequest
                 CoordinatorWarnings.update(baseCommand, warningsSnapshot);
         }
 
-        boolean satisfied = finalReceived >= required && hasData;
+        boolean satisfied = finalReceived >= required() && hasData;
         if (!satisfied)
         {
+            int blockFor = fullRangePlan == null ? initialBlockFor : required();
             releaseArray(snapshot);
             if (warningsSnapshot != null)
                 warningsSnapshot.maybeAbort(baseCommand, cl, finalReceived, blockFor, hasData, failureSnapshot);
@@ -359,6 +368,51 @@ final class TrieReadRequest
         return new ParallelReadResult(replicas, snapshot);
     }
 
+    private Map<InetAddressAndPort, RequestFailureReason> awaitTopKRange()
+    {
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) baseCommand;
+        while (true)
+        {
+            awaitUntil(deadlineNanos, false);
+            InetAddressAndPort from;
+            RequestFailureReason reason;
+            synchronized (this)
+            {
+                if (failures.isEmpty() || Clock.Global.nanoTime() >= deadlineNanos)
+                    return Collections.emptyMap();
+                from = failures.keySet().iterator().next();
+                reason = failures.remove(from);
+            }
+
+            Set<InetAddressAndPort> others = fullRangePlan.replace(from, reason);
+            if (others == null)
+                return reason == RequestFailureReason.TIMEOUT ? Collections.emptyMap() : fullRangePlan.failures();
+            executionTimes.updateSensors(requestSensors);
+            if (others.isEmpty())
+                continue;
+
+            Map<InetAddressAndPort, ReplicatedRanges> ranges = fullRangePlan.replicatedRanges(others);
+            for (InetAddressAndPort endpoint : others)
+            {
+                ReplicatedRanges owned = ranges.get(endpoint);
+                try
+                {
+                    if (owned != null)
+                        command.validateReplicatedRanges(endpoint, owned);
+                }
+                catch (InvalidRequestException e)
+                {
+                    recordFailure(endpoint, RequestFailureReason.UNKNOWN, null);
+                    continue;
+                }
+                Replica replica = fullRangePlan.get().lookup(endpoint);
+                int slot = replicas.size();
+                replicas.add(replica);
+                dispatchSlot(slot, replica, owned == null ? command : command.withReplicatedRanges(owned), false);
+            }
+        }
+    }
+
     private void maybeSpeculate()
     {
         long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
@@ -380,7 +434,7 @@ final class TrieReadRequest
         {
             needMore = !isSatisfiedLocked();
             haveData = dataReceived > 0;
-            stillPossibleWithExtra = (dispatched + (dynamic ? 1 : 0) - failed) >= required;
+            stillPossibleWithExtra = (dispatched + (dynamic ? 1 : 0) - failed) >= required();
         }
 
         if (!needMore || !stillPossibleWithExtra || Clock.Global.nanoTime() >= deadlineNanos)
@@ -418,9 +472,14 @@ final class TrieReadRequest
         dispatchSlot(extraSlot, extra, retryCmd, false);
     }
 
+    private int required()
+    {
+        return fullRangePlan == null ? initialRequired : fullRangePlan.get().readQuorum();
+    }
+
     private boolean isSatisfiedLocked()
     {
-        return received >= required && dataReceived > 0;
+        return received >= required() && dataReceived > 0;
     }
 
     private void awaitUntil(long targetDeadlineNanos, boolean allowPendingSpeculation)
@@ -431,7 +490,7 @@ final class TrieReadRequest
             {
                 if (isSatisfiedLocked())
                     return;
-                if ((dispatched + (allowPendingSpeculation ? 1 : 0) - failed) < required)
+                if (fullRangePlan == null ? (dispatched + (allowPendingSpeculation ? 1 : 0) - failed) < required() : !failures.isEmpty())
                     return;
                 long remaining = targetDeadlineNanos - Clock.Global.nanoTime();
                 if (remaining <= 0L)
@@ -615,7 +674,9 @@ final class TrieReadRequest
     {
         if (finished)
             return;
-        if (err != null && localError == null)
+        if (err != null && fullRangePlan != null)
+            reason = RequestFailureReason.forException(err);
+        else if (err != null && localError == null)
             localError = err;
         failures.put(from, reason);
         failed++;
