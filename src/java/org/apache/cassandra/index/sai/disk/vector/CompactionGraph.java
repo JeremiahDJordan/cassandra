@@ -560,7 +560,7 @@ public class CompactionGraph implements Closeable, Accountable
                     if (nvq != null)
                     {
                         supplier = Feature.singleStateFactory(FeatureId.NVQ_VECTORS, ordinal -> {
-                            return new NVQ.State(nvq.encode(vectorValues.getVector(ordinal)));
+                            return new NVQ.State(CassandraOnHeapGraph.encodeNvq(nvq, vectorValues.getVector(ordinal)));
                         });
                     }
                     else
