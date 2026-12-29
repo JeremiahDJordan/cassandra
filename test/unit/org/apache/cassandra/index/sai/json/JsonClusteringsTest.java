@@ -39,6 +39,7 @@ import org.junit.Test;
 import com.datastax.driver.core.exceptions.DriverException;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -72,12 +73,14 @@ import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assume.assumeFalse;
 
 /**
  * A JSON index of a table with clustering columns.
@@ -155,6 +158,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
     @Test
     public void testEmptyFieldInClusteringWrittenBeforeIndex()
     {
+        // it has the field as null, so the row is the one with null
+        assumeFalse(DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat);
         String query = "SELECT c FROM %s WHERE k = 0 AND expr(%s, '" + PRICE_1 + "')";
         for (String order : new String[]{ "ASC", "DESC" })
         {

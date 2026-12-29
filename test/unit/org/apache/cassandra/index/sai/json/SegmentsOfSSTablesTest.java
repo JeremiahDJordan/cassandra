@@ -73,6 +73,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PageAware;
@@ -405,8 +406,10 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
             await(barrier);
             CompactionManager.instance.stopCompaction(OperationType.INDEX_BUILD.name());
             barrier.countDown();
-            assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasRootCauseInstanceOf(CompactionInterruptedException.class)
-                                                                      .rootCause().hasMessageNotContaining(", 0 / ");
+            var stopped = assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasRootCauseInstanceOf(CompactionInterruptedException.class).rootCause();
+            // a scan of a trie table tells its position at the start of each partition
+            if (!TrieTableFormat.is(DatabaseDescriptor.getSelectedSSTableFormat()))
+                stopped.hasMessageNotContaining(", 0 / ");
         }
     }
 

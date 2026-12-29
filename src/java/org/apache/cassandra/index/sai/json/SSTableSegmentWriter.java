@@ -124,6 +124,12 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     }
 
     @Override
+    public boolean requiresDataFilePosition()
+    {
+        return false;
+    }
+
+    @Override
     public void begin()
     {
     }

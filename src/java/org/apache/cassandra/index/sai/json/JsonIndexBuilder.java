@@ -20,18 +20,24 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
@@ -114,12 +120,9 @@ class JsonIndexBuilder extends SecondaryIndexBuilder
         logger.debug("Building the segment of {}", sstable.descriptor);
         SSTableWatcher.instance.onIndexBuild(sstable, group.getIndexes());
         SSTableSegmentWriter writer = group.writer(sstable, steps -> checkStop());
-        try (RandomAccessReader data = sstable.openDataReaderForScan())
+        try
         {
-            boolean completed = StorageAttachedIndexBuilder.scanPartitions(sstable, data, writer, false, SSTableSegment.ROWS_BETWEEN_CHECKS, () -> {
-                checkStop();
-                return segments.needsSegment(sstable);
-            }, bytes -> bytesDone = before + bytes);
+            boolean completed = scan(sstable, writer, before);
             if (!completed)
             {
                 writer.abort(null);
@@ -142,6 +145,83 @@ class JsonIndexBuilder extends SecondaryIndexBuilder
             FBUtilities.waitOnFuture(published);
         else
             publications.add(published);
+    }
+
+    /**
+     * @return {@code false} if the sstable needs no segment any more
+     */
+    private boolean scan(SSTableReader sstable, SSTableSegmentWriter writer, long before) throws IOException
+    {
+        BooleanSupplier shouldContinue = () -> {
+            checkStop();
+            return segments.needsSegment(sstable);
+        };
+        LongConsumer onBytesRead = bytes -> bytesDone = before + bytes;
+        if (sstable instanceof TrieTableReader)
+            return scanTrieTable((TrieTableReader) sstable, writer, shouldContinue, onBytesRead);
+
+        try (RandomAccessReader data = sstable.openDataReaderForScan())
+        {
+            return StorageAttachedIndexBuilder.scanPartitions(sstable, data, writer, false, SSTableSegment.ROWS_BETWEEN_CHECKS, shouldContinue, onBytesRead);
+        }
+    }
+
+    private static boolean scanTrieTable(TrieTableReader sstable, SSTableSegmentWriter writer, BooleanSupplier shouldContinue, LongConsumer onBytesRead)
+    {
+        try
+        {
+            sstable.scanRowsForIndexBuild(sstable.metadata(), new TrieTableReader.IndexBuildConsumer()
+            {
+                private int rows;
+
+                @Override
+                public void startPartition(DecoratedKey key, long position)
+                {
+                    check();
+                    onBytesRead.accept(position);
+                    // the segment has no positions in the data file
+                    writer.startPartition(key, 0, 0);
+                }
+
+                @Override
+                public void partitionLevelDeletion(DeletionTime deletionTime)
+                {
+                    writer.partitionLevelDeletion(deletionTime);
+                }
+
+                @Override
+                public void row(Row row)
+                {
+                    // of static columns that the table had before the index
+                    if (!row.isStatic())
+                        writer.nextUnfilteredCluster(row);
+                    if (++rows % SSTableSegment.ROWS_BETWEEN_CHECKS == 0)
+                        check();
+                }
+
+                private void check()
+                {
+                    if (!shouldContinue.getAsBoolean())
+                        throw new ScanEndedException();
+                }
+            });
+            return true;
+        }
+        catch (ScanEndedException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Ends the scan of an sstable that needs no segment any more.
+     */
+    private static final class ScanEndedException extends RuntimeException
+    {
+        private ScanEndedException()
+        {
+            super(null, null, false, false);
+        }
     }
 
     /**
