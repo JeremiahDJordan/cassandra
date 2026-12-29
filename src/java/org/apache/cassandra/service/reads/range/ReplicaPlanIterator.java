@@ -156,7 +156,7 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
 
     private ReplicaGroups readPlacement(ClusterMetadata metadata)
     {
-        return metadata.placement(keyspace.getMetadata().params.replication).reads;
+        return metadata.placement(keyspace.getMetadata(metadata).params.replication).reads;
     }
 
     private List<Token> placementTokens()

@@ -1157,7 +1157,7 @@ public class StorageProxy implements StorageProxyMBean
                     String keyspaceName = mutation.getKeyspaceName();
                     Token tk = mutation.key().getToken();
                     Function<ClusterMetadata, Optional<Replica>> pairedEndpointSupplier = (cm) -> ViewUtils.getViewNaturalEndpoint(cm, keyspaceName, baseToken, tk);
-                    Function<ClusterMetadata, VersionedEndpoints.ForToken>pendingReplicasSupplier = (cm) -> cm.pendingEndpointsFor(Keyspace.open(keyspaceName).getMetadata(), tk);
+                    Function<ClusterMetadata, VersionedEndpoints.ForToken>pendingReplicasSupplier = (cm) -> cm.pendingEndpointsFor(Keyspace.open(keyspaceName).getMetadata(cm), tk);
 
                     Optional<Replica> pairedEndpoint = pairedEndpointSupplier.apply(metadata);
                     VersionedEndpoints.ForToken pendingReplicas = pendingReplicasSupplier.apply(metadata);
@@ -1198,7 +1198,7 @@ public class StorageProxy implements StorageProxyMBean
                     {
                         Function<ClusterMetadata, ReplicaLayout.ForTokenWrite> computeReplicas = (cm) -> {
                             VersionedEndpoints.ForToken pending = pendingReplicasSupplier.apply(cm);
-                            return ReplicaLayout.forTokenWrite(Keyspace.open(keyspaceName).getReplicationStrategy(),
+                            return ReplicaLayout.forTokenWrite(Keyspace.open(keyspaceName).getMetadata(cm).replicationStrategy,
                                                                EndpointsForToken.of(tk, pairedEndpointSupplier.apply(cm).get()),
                                                                pending.get());
                         };

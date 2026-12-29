@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Fix requests failing with "Could not find range for token" while ALTER KEYSPACE changes the replication (CASSANDRA-XXXXX)
  * Fix nodetool cleanup removing data of ranges that the node gets while it starts (CASSANDRA-XXXXX)
  * Fix a new node running Accord with the id of a node that has left, whose address it has (CASSANDRA-21026)
  * Don't ignore the reports that an Accord replica waits for to get a missed transaction (CASSANDRA-XXXXX)

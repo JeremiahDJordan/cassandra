@@ -278,7 +278,7 @@ public class Paxos
             final Token token = table.partitioner == MetaStrategy.partitioner ? MetaStrategy.entireRange.right : key.getToken();
             ClusterMetadata metadata = ClusterMetadata.current();
             Keyspace keyspace = Keyspace.open(table.keyspace);
-            DataPlacement placement = metadata.placement(keyspace.getMetadata().params.replication);
+            DataPlacement placement = metadata.placement(keyspace.getMetadata(metadata).params.replication);
             Epoch epoch = placement.writes.forToken(token).lastModified();
             ForTokenWrite electorate = forTokenWriteLiveAndDown(metadata, keyspace, token);
             if (consistency == LOCAL_SERIAL)
@@ -471,7 +471,7 @@ public class Paxos
             // replicas using the supplied token as this can actually be of the incorrect type (for example when
             // performing Paxos repair).
             final Token actualToken = table.partitioner == MetaStrategy.partitioner ? MetaStrategy.entireRange.right : token;
-            ReplicaLayout.ForTokenWrite all = forTokenWriteLiveAndDown(keyspaceMetadata, actualToken);
+            ReplicaLayout.ForTokenWrite all = forTokenWriteLiveAndDown(metadata, keyspaceMetadata, actualToken);
             ReplicaLayout.ForTokenWrite electorate = consistencyForConsensus.isDatacenterLocal()
                                                      ? all.filter(InOurDc.replicas()) : all;
 

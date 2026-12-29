@@ -1208,12 +1208,12 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             for (TableMetadata table : tables)
             {
 
-                ReplicationParams replication = keyspace.getMetadata().params.replication;
+                ReplicationParams replication = keyspace.getMetadata(metadata).params.replication;
                 // Special case meta keyspace as it uses a custom partitioner/tokens, but the paxos table and repairs
                 // are based on the system partitioner
                 EndpointsForRange endpoints = replication.isMeta()
-                                              ? ClusterMetadata.current().fullCMSMembersAsReplicas()
-                                              : ClusterMetadata.current().placement(replication).reads.forRange(range).get();
+                                              ? metadata.fullCMSMembersAsReplicas()
+                                              : metadata.placement(replication).reads.forRange(range).get();
 
                 Set<InetAddressAndPort> liveEndpoints = endpoints.filter(FailureDetector.isReplicaAlive).endpoints();
                 if (!PaxosRepair.hasSufficientLiveNodesForTopologyChange(keyspace, range, liveEndpoints))
@@ -1233,7 +1233,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                                                              range, ksName, reason, downEndpoints, SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE.getKey(), SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE_KEYSPACES.getKey()));
                 }
                 // todo: can probably be removed with TrM
-                if (ClusterMetadata.current().hasPendingRangesFor(keyspace.getMetadata(), range.right) && PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getBoolean())
+                if (metadata.hasPendingRangesFor(keyspace.getMetadata(metadata), range.right) && PAXOS_REPAIR_ALLOW_MULTIPLE_PENDING_UNSAFE.getBoolean())
                 {
                     throw new RuntimeException(String.format("Cannot begin paxos auto repair for %s in %s.%s, multiple pending endpoints exist for range (metadata = %s). " +
                                                              "Set -D%s=true to skip this check",

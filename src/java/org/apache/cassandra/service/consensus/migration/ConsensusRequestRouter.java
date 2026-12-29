@@ -253,7 +253,7 @@ public class ConsensusRequestRouter
             return pickPaxos();
 
         // If it is locally replicated we can check our local migration state to see if it was already migrated
-        EndpointsForToken naturalReplicas = ReplicaLayout.forNonLocalStrategyTokenRead(cm, cfs.keyspace.getMetadata(), token);
+        EndpointsForToken naturalReplicas = ReplicaLayout.forNonLocalStrategyTokenRead(cm, cfs.keyspace.getMetadata(cm), token);
         boolean isLocallyReplicated = naturalReplicas.lookup(FBUtilities.getBroadcastAddressAndPort()) != null;
         if (isLocallyReplicated)
         {
