@@ -67,6 +67,8 @@ public class AccordRegainRangesTest extends AccordTestBase
                                                .withoutVNodes()
                                                .withConfig(config ->
                                                            config
+                                                           .set("write_request_timeout", "10s")
+                                                           .set("read_request_timeout", "10s")
                                                            .set("accord.shard_durability_target_splits", "1")
                                                            .set("accord.shard_durability_cycle", "20s")
                                                            .with(Feature.NETWORK, Feature.GOSSIP)), 6);

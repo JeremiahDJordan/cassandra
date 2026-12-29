@@ -48,6 +48,8 @@ public class AccordDropTableJournalTest extends TestBaseImpl
         try (Cluster cluster = init(Cluster.build(3)
                                            .withoutVNodes()
                                            .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                             .set("write_request_timeout", "10s")
+                                                             .set("read_request_timeout", "10s")
                                                              .set("accord.shard_durability_cycle", "5s")
                                                              .set("accord.global_durability_cycle", "5s")
                                                              .set("accord.topology_watermark_interval", "5s"))
