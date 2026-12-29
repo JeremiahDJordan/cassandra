@@ -303,7 +303,8 @@ public class CASTest extends CASCommonTestCases
         }
 
         AtomicInteger proposals = new AtomicInteger();
-        IMessageFilters.Filter countProposals = THREE_NODES.filters().verbs(PAXOS2_PROPOSE_REQ.id).messagesMatching((from, to, message) -> {
+        // when they are sent, as a proposal of the read before can still be on its way to node 3
+        IMessageFilters.Filter countProposals = THREE_NODES.filters().outbound().verbs(PAXOS2_PROPOSE_REQ.id).from(3).messagesMatching((from, to, message) -> {
             proposals.incrementAndGet();
             return false;
         }).drop();
