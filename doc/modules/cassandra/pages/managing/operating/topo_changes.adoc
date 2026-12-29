@@ -274,10 +274,10 @@ is up doesn't confirm which epochs are retired. It can be resumed then.
 
 An `ALTER KEYSPACE` that increases a replication factor does the same
 before it takes effect, if the replication factor was decreased before
-and Accord hasn't retired the earlier ownership of the returned ranges
-yet. The statement waits up to `accord.expire_epoch_wait` for the
-replicas of these ranges, and is refused if one of them is down or
-doesn't catch up. Try it again later. If a replica is down, restart it
+and Accord still keeps an epoch from before that. The statement waits up to
+`accord.expire_epoch_wait` for the replicas of all tables that use Accord
+transactions, and is refused if one of them is down or doesn't catch up.
+Try it again later. If a replica is down, restart it
 first, or mark it stale if it doesn't return.
 
 With tables that use Accord transactions, every increase waits up to two
