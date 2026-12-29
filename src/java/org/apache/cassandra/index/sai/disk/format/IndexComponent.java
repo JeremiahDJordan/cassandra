@@ -79,6 +79,11 @@ public interface IndexComponent
 
         IndexOutputWriter openOutput(boolean append) throws IOException;
 
+        /**
+         * Returns the {@link #file()} for a writer that opens it by itself. Readers that open it later don't get old chunks.
+         */
+        File fileToWrite();
+
         void createEmpty() throws IOException;
 
         /** Deletes the underlying component file if it exists. */

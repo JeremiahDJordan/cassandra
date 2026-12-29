@@ -556,7 +556,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         OrdinalMapper ordinalMapper = remappedPostings.ordinalMapper;
 
         IndexComponent.ForWrite termsDataComponent = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA);
-        var indexFile = termsDataComponent.file();
+        var indexFile = termsDataComponent.fileToWrite();
         long termsOffset = SAICodecUtils.headerSize();
         if (indexFile.exists())
             termsOffset += indexFile.length();
