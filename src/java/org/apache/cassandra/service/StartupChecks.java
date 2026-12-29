@@ -70,6 +70,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -1049,7 +1050,7 @@ public class StartupChecks
                     if (t.isCompactTable())
                         compactTables.add(t.keyspace + '.' + t.name);
                     for (IndexMetadata i : t.indexes)
-                        if (!StorageAttachedIndex.class.getName().equals(i.getIndexClassName()))
+                        if (!StorageAttachedIndex.class.getName().equals(i.getIndexClassName()) && !JsonIndex.class.getName().equals(i.getIndexClassName()))
                             nonSAITables.add(t.keyspace + '.' + t.name);
                 }
             }

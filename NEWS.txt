@@ -846,6 +846,58 @@ New features
     - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
       the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
       for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.
+    - JSON indexes find the documents of a text column by the values at their paths. After CREATE CUSTOM INDEX
+      books_by_doc ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', the query SELECT id FROM books
+      WHERE expr(books_by_doc, '{"filter": {"year": {"$gte": 2020}}, "sort": {"year": -1}}') LIMIT 10 returns the
+      latest ten books since 2020. An expression has a filter, a sort or both. A sort is by the value at a path, by the
+      words of a text ("$search", for the paths in the index option text_paths) or by the similarity to a vector in
+      another column of the table ("$vector"). A write is refused if its document has more than 1,000,000 different
+      words and pieces of strings for patterns, or more than 32,000,000 bytes of them, which an ngram analyzer can make
+      of a text of a few hundred KB. With a custom analyzer a document of less than 20,000 bytes isn't checked.
+    - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
+      polygon, its edge included:
+        {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}
+        {"location": {"$geoWithin": {"box": {"southwest": {"lat": 52.3, "lon": 4.7},
+                                             "northeast": {"lat": 52.4, "lon": 5.0}}}}}
+        {"location": {"$geoWithin": {"polygon": {"type": "Polygon",
+                                                 "coordinates": [[[4.7, 52.3], [5.0, 52.3], [4.9, 52.4], [4.7, 52.3]]]}}}}
+      The radius is in meters on a sphere, which differs from the real distance by up to 0.6%. Edges of polygons are
+      straight lines in longitude and latitude. A box whose west is greater than its east crosses the date line, and a
+      polygon can't cross it. A polygon can have holes, and about 4,000 corners at most. A point is written as
+      {"lat": 52.37, "lon": 4.9} or as GeoJSON, {"type": "Point", "coordinates": [4.9, 52.37]}, with the longitude first,
+      in documents and in queries. An array matches if one of its elements is a point in the area. A document with an
+      impossible point, such as one with the latitude 95, is stored, and that point never matches. The operator can't
+      be negated. Any JSON index serves it, without an option. A large area can be too expensive, as the index also
+      goes through the points at the same latitudes and longitudes. Documents with an array at the path are read for
+      any area, so with many of them another condition is needed.
+    - The vector for the sort of a query on a JSON index can also be in the statement, where it can be a bound value:
+      SELECT id FROM books WHERE expr(books_by_doc, ?) ORDER BY embedding ANN OF ? LIMIT 10. The expression then has
+      only a filter, or is '{}' for all rows, and the result is that of a sort by "$vector". The column needs a
+      storage-attached index. The query needs a LIMIT of at most 1000 and returns all rows on one page, whatever the
+      page size is. WITH ann_options = {'rerank_k': n} sets the number of candidates whose vectors are compared, from
+      the LIMIT to 1000. The option use_pruning isn't supported.
+    - `score()` in the `SELECT` of a query on a JSON index returns the score by which a sort by the words of a text or by the
+      similarity to a vector orders each row. It is the same on all pages of a query. If the rows with the best words for a
+      prefix or a word with typing errors are followed by rows with other words, these have scores and an order of their own.
+    - A page of a sorted query on a JSON index stops when its rows pass page_weight_fail_threshold, as in other queries,
+      and the next page goes on from there. A query without pages, with a LIMIT below the page size or by the similarity
+      to a vector returns fewer rows then.
+    - JSON indexes count together with storage-attached indexes for the thresholds sai_indexes_per_table and
+      sai_indexes_total. Words of text_paths that are longer than 1024 bytes aren't indexed, and a write with such a word
+      returns a warning. As with a storage-attached index, a write is refused if a tuple or user type in its clustering
+      has an empty value that sorts as null, and so is ALTER TYPE ... ADD for a type in the clustering. An import that
+      requires index components (nodetool import) checks those of JSON indexes, too.
+    - The virtual tables system_views.indexes, sai_column_indexes, sstable_indexes and sai_sstable_indexes have the
+      JSON indexes, too, with null in the columns that have no meaning for them. In indexes, "sstable_count" no longer
+      counts the results that a compaction opens early, as they have no index yet. sstable_indexes has a new column
+      "status" and a row for each SSTable that an index of either kind lacks: "ready" is an index that can be used,
+      "missing", "damaged" and "refused" are not.
+    - JSON indexes have the metrics DiskUsedBytes, SSTableCellCount, MemtableOnHeapIndexBytes and
+      MemtableOffHeapIndexBytes of storage-attached indexes. The new metric SSTablesWithoutIndex of both kinds is the
+      number of SSTables without a usable index. It can be above 0 for a moment after a flush or a compaction, so an
+      alert should only tell when it stays. The metrics QueryLatency, RowsFetched, RowsReturned, SSTableIndexesHit,
+      TotalRowsFetched, TotalRowsReturned, TotalQueriesCompleted and TotalQueryTimeouts of a JSON index tell what its
+      searches do on a node, and the slow query log has the rows of a sorted search.
 
 Upgrading
 ---------
@@ -1004,6 +1056,12 @@ Upgrading
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
       unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
       downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)
+    - The files of a JSON index are components of its SSTables, named as those of SAI's other indexes. Earlier releases
+      have no JSON indexes: a node of theirs doesn't start if the schema has one, and an SAI index with the same name
+      can take the files for its own and leave rows out. Before downgrading, drop the JSON indexes while every node is
+      up. Don't use their names for other indexes until the SSTables of that time have been compacted. A rebuild of a
+      JSON index keeps the files of the last build until searches use the new ones, so it needs the disk space of the
+      index twice.
     - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
       named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or

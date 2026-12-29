@@ -607,6 +607,30 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
     }
 
+    @Override
+    public void checkCompleteForImport(Descriptor descriptor)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : indices)
+            contexts.add(index.getIndexContext());
+
+        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, baseCfs.metadata(), contexts);
+        if (!indexDescriptor.perSSTableComponents().isComplete())
+            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                          descriptor,
+                                                          baseCfs.getKeyspaceName(),
+                                                          baseCfs.getTableName()));
+
+        for (IndexContext context : contexts)
+        {
+            if (!indexDescriptor.perIndexComponents(context).isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                              context.getIndexName(),
+                                                              baseCfs.getKeyspaceName(),
+                                                              baseCfs.getTableName()));
+        }
+    }
+
     /**
      * Checks that every index of this group includes the specified SSTables, just added by a stream or import that
      * built the missing indexes first (see {@link #buildMissingSSTableAttachedIndexes}). An index created after that
@@ -1138,26 +1162,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      */
     static void deleteFilesWhenNotStreamed(SSTableReader sstable, String indexName, Set<Component> components)
     {
-        if (sstable.streamRebuildState().tryBeginRebuild())
-        {
-            try
+        sstable.streamRebuildState().runWhenReserved(ScheduledExecutors.optionalTasks, () -> {
+            synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
             {
-                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
-                {
-                    if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
-                        deleteFiles(sstable, components);
-                }
+                if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
+                    deleteFiles(sstable, components);
             }
-            finally
-            {
-                sstable.streamRebuildState().endRebuild();
-            }
-        }
-        else
-        {
-            sstable.streamRebuildState().runWhenNormal(() -> ScheduledExecutors.optionalTasks.execute(
-                () -> deleteFilesWhenNotStreamed(sstable, indexName, components)));
-        }
+        });
     }
 
     private static void deleteFiles(SSTableReader sstable, Set<Component> components)

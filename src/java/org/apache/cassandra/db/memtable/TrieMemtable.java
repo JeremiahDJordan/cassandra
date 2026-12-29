@@ -715,6 +715,21 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Override
     public Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
     {
+        CellData<?, ?> cell = getCellData(partitionKey, clustering, column);
+        // The buffer can change after the opOrder is closed.
+        return cell == null ? null : cell.toCell(column, null).clone(HeapCloner.instance);
+    }
+
+    @Override
+    public long getCellTimestamp(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
+        CellData<?, ?> cell = getCellData(partitionKey, clustering, column);
+        return cell == null ? Long.MIN_VALUE : cell.timestamp();
+    }
+
+    @Nullable
+    private CellData<?, ?> getCellData(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
         TableMetadata metadata = metadata();
         // The clustering can be a value of the table's current types, see TrieBackedPartition.path.
         ClusteringComparator comparator = this.metadata.get().comparator;
@@ -728,11 +743,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         // Only one shard can hold the key; go to it directly to use the fast get of the in-memory trie instead of
         // walking a merge cursor over all shards.
         Object cell = shards[boundaries.getShardForKey(partitionKey)].data.get(key);
-        if (!(cell instanceof CellData))
-            return null;
-        return ((CellData<?, ?>) cell).toCell(column, null)
-                                      .clone(HeapCloner.instance); // copy to heap to guard against modifications to the
-                                                                   // buffer after the opOrder is closed
+        return cell instanceof CellData ? (CellData<?, ?>) cell : null;
     }
 
     @Override

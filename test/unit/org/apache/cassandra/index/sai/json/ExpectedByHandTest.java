@@ -1,0 +1,213 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import org.junit.Test;
+
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.index.json.JsonSAITester;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The results are written by hand from the definition of the query language, since the model of the other tests shares code with the index.
+ */
+public class ExpectedByHandTest extends JsonSAITester
+{
+    /** Its document is over a limit, so the index doesn't have all of it. */
+    private static final String NOT_WHOLE = ", \"" + "p".repeat(1100) + "\": 1}";
+
+    private enum Place
+    {
+        MEMTABLE, ONE_SSTABLE, TWO_SSTABLES, BEFORE_THE_INDEX
+    }
+
+    private String index;
+
+    /**
+     * @param documents the document of the key a, of b, and so on; one that starts with ! gets over a limit
+     */
+    private void write(Place place, String... documents)
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        if (place != Place.BEFORE_THE_INDEX)
+            createJsonIndex();
+        for (int i = 0; i < documents.length; i++)
+        {
+            boolean isWhole = !documents[i].startsWith("!");
+            String document = isWhole ? documents[i] : documents[i].substring(1, documents[i].length() - 1) + NOT_WHOLE;
+            new RowUpdateBuilder(currentTableMetadata(), 1000 + i, Character.toString((char) ('a' + i))).add("doc", document).build().applyUnsafe();
+            if (place == Place.TWO_SSTABLES && i == documents.length / 2)
+                flush();
+        }
+        if (place != Place.MEMTABLE)
+            flush();
+        if (place == Place.BEFORE_THE_INDEX)
+            createJsonIndex();
+    }
+
+    private void createJsonIndex()
+    {
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+    }
+
+    private List<String> ids(String expression, int pageSize)
+    {
+        List<String> ids = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')", pageSize))
+            ids.add(row.getString(0));
+        return ids;
+    }
+
+    private void assertSorted(String message, String path, String... ascending)
+    {
+        List<String> expected = List.of(ascending);
+        List<String> reversed = new ArrayList<>(expected);
+        Collections.reverse(reversed);
+        for (int pageSize : new int[]{ 1, 100 })
+        {
+            assertThat(ids("{\"sort\": {\"" + path + "\": 1}}", pageSize)).as(message + ", " + path + " ascending").isEqualTo(expected);
+            assertThat(ids("{\"sort\": {\"" + path + "\": -1}}", pageSize)).as(message + ", " + path + " descending").isEqualTo(reversed);
+        }
+    }
+
+    private void assertFound(String message, String filter, String... expected)
+    {
+        assertThat(ids("{\"filter\": " + filter + '}', 100)).as(message + ", " + filter).containsExactlyInAnyOrder(expected);
+        assertThat(ids("{\"filter\": " + filter + ", \"sort\": {\"n\": 1}}", 1)).as(message + ", sorted, " + filter).isEqualTo(List.of(expected));
+    }
+
+    /**
+     * A segment of a path that is a number is a position when it meets an array, as in a filter.
+     */
+    @Test
+    public void testSortThroughArrays() throws Exception
+    {
+        for (Place place : Place.values())
+        {
+            String message = place.toString();
+            write(place,
+                  "{\"a\": [7], \"x\": [{\"y\": [1, 5]}]}",
+                  "{\"a\": {\"0\": 8}, \"x\": {\"0\": {\"y\": [2, 4]}}}",
+                  "!{\"a\": [9], \"x\": [{\"y\": [3, 3]}]}",
+                  "{\"a\": [10, 1], \"x\": [{\"y\": {\"1\": 2, \"01\": 7}}]}",
+                  "!{\"a\": {\"0\": 11}, \"x\": [{\"y\": [4, 1]}, 6]}");
+            assertSorted(message, "a.0", "a", "b", "c", "d", "e");
+            assertSorted(message, "x.0.y.1", "e", "d", "c", "b", "a");
+            compact();
+            assertSorted(message + " compacted", "a.0", "a", "b", "c", "d", "e");
+            assertSorted(message + " compacted", "x.0.y.1", "e", "d", "c", "b", "a");
+        }
+    }
+
+    /**
+     * Points below a name with a dot, with a negative zero and exponents, and in documents that the index doesn't have all of.
+     */
+    @Test
+    public void testPointsInAreas() throws Exception
+    {
+        for (Place place : Place.values())
+        {
+            write(place,
+                  "{\"n\": 1, \"a.b\": {\"lat\": -0.0, \"lon\": 1.5e1}}",
+                  "!{\"n\": 2, \"a.b\": {\"type\": \"Point\", \"coordinates\": [150e-1, 5]}}",
+                  "!{\"n\": 3, \"a.b\": {\"lat\": 50, \"lon\": 15}}",
+                  "{\"n\": 4, \"a\": {\"b\": {\"lat\": 5, \"lon\": 15}}}",
+                  "!{\"n\": 5, \"a.b\": [{\"lat\": 50, \"lon\": 15}, {\"lat\": 0, \"lon\": -0.0}]}",
+                  "{\"n\": 6, \"a.b\": {\"lat\": -1e-300, \"lon\": 15}}");
+            for (String message : List.of(place.toString(), place + " compacted"))
+            {
+                String box = "{\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 1e1, \"lon\": 20}}}}}";
+                assertFound(message, "{\"a&.b\": " + box, "a", "b", "e");
+                assertFound(message, "{\"a&.b\": " + box.replace("\"lat\": 0,", "\"lat\": -0.0,"), "a", "b", "e");
+                assertFound(message, "{\"a.b\": " + box, "d");
+                compact();
+            }
+        }
+    }
+
+    /**
+     * Missing, null, numbers, strings, objects, arrays, booleans, dates.
+     */
+    @Test
+    public void testOrderOfTypes()
+    {
+        for (Place place : Place.values())
+        {
+            write(place, "{\"b\": 1}", "{\"a\": null}", "!{\"a\": -1e3}", "{\"a\": 9007199254740992}", "{\"a\": 9007199254740993}", "{\"a\": 1e19}", "{\"a\": \"\"}", "{\"a\": \"B\"}",
+                  "!{\"a\": \"a\"}", "{\"a\": \"\\u00e9\"}", "{\"a\": \"\\uffee\"}", "{\"a\": \"\\ud83d\\ude00\"}", "{\"a\": {\"z\": 1}}", "{\"a\": [0]}", "!{\"a\": false}", "{\"a\": true}", "{\"a\": {\"$date\": -5}}",
+                  "{\"a\": {\"$date\": 4}}");
+            assertSorted(place.toString(), "a", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r");
+        }
+    }
+
+    @Test
+    public void testNullsInArrays()
+    {
+        for (Place place : Place.values())
+        {
+            write(place,
+                  "{\"n\": 1, \"x\": null}",
+                  "{\"n\": 2, \"x\": [null]}",
+                  "!{\"n\": 3, \"x\": [null, 1]}",
+                  "{\"n\": 4, \"x\": [1, null]}",
+                  "{\"n\": 5, \"x\": [[null]]}",
+                  "{\"n\": 6, \"x\": []}",
+                  "{\"n\": 7}",
+                  "!{\"n\": 8, \"x\": null}",
+                  "{\"n\": 9, \"x\": 1}",
+                  "{\"n\": 10, \"x\": [null, \"ink\"]}",
+                  "{\"n\": 11, \"x\": \"ink\"}",
+                  "{\"n\": 12, \"x\": {}}");
+            for (String message : new String[]{ place.toString(), place + " compacted" })
+            {
+                assertFound(message, "{\"x\": {\"$eq\": null}}", "a", "b", "c", "d", "h", "j");
+                assertFound(message, "{\"x\": null}", "a", "b", "c", "d", "h", "j");
+                assertFound(message, "{\"x\": {\"$ne\": null}}", "e", "f", "g", "i", "k", "l");
+                assertFound(message, "{\"x\": {\"$in\": [null]}}", "a", "b", "c", "d", "h", "j");
+                assertFound(message, "{\"x\": {\"$nin\": [null]}}", "e", "f", "g", "i", "k", "l");
+                assertFound(message, "{\"$not\": {\"x\": null}}", "e", "f", "g", "i", "k", "l");
+                assertFound(message, "{\"x\": {\"$in\": [null, 1]}}", "a", "b", "c", "d", "h", "i", "j");
+                assertFound(message, "{\"x\": {\"$nin\": [1, null]}}", "e", "f", "g", "k", "l");
+                assertFound(message, "{\"x\": {\"$all\": [null]}}", "a", "b", "c", "d", "h", "j");
+                assertFound(message, "{\"x\": {\"$all\": [null, 1]}}", "c", "d");
+                assertFound(message, "{\"$not\": {\"x\": {\"$all\": [null, 1]}}}", "a", "b", "e", "f", "g", "h", "i", "j", "k", "l");
+                assertFound(message, "{\"x.0\": null}", "b", "c", "e", "j");
+                compact();
+            }
+        }
+    }
+
+    @Test
+    public void testSortsThatAreRefused()
+    {
+        write(Place.ONE_SSTABLE, "{\"a\": 1, \"$vector\": {\"x\": 1}}");
+        for (String path : new String[]{ "", "$vector", "$vector.x", "$lexical", "a.$b", "$b", "_id", "_id.a" })
+            assertThatThrownBy(() -> ids("{\"sort\": {\"" + path + "\": 1}}", 10)).as(path).isInstanceOf(InvalidQueryException.class);
+        // an empty name is one
+        assertSorted("empty names", "a.", "a");
+        assertSorted("empty names", ".a", "a");
+    }
+}

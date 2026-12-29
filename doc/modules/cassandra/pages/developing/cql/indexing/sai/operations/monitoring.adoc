@@ -116,6 +116,46 @@ The index group metrics for the given keyspace and table:
 * `DiskUsedBytes` -- Size in bytes on disk of the per-SSTable components of the given table's SAI indices.
 * `OpenIndexFiles` -- Number of open index files for the given table's SAI indices.
 
+[[saiIndexMetrics]]
+== Index metrics
+
+----
+ObjectName: org.apache.cassandra.metrics:type=StorageAttachedIndex,keyspace=<keyspace>,table=<table>,index=<index>,scope=IndexMetrics,name=<metric>
+----
+
+The index metrics that tell the state of an SAI index or a JSON index are:
+
+* `DiskUsedBytes` -- Size on disk in bytes of the components that only this index has.
+* `MemtableOffHeapIndexBytes` -- Off-heap memory in bytes that the index uses for the rows in memtables.
+* `MemtableOnHeapIndexBytes` -- Heap memory in bytes that the index uses for the rows in memtables.
+* `SSTableCellCount` -- Number of indexed table cells in SSTables. For a JSON index it is the number of documents.
+* `SSTablesWithoutIndex` -- Number of SSTables without a usable index.
+It can be above 0 for a moment after a flush or a compaction, and is above 0 until the first build of an index has ended, so an alert should only tell when it stays.
+The `status` in the virtual table `system_views.sstable_indexes` tells which SSTables these are.
+
+[[jsonQueryMetrics]]
+== Query metrics of JSON indexes
+
+----
+ObjectName: org.apache.cassandra.metrics:type=StorageAttachedIndex,keyspace=<keyspace>,table=<table>,index=<index>,scope=<scope>,name=<metric>
+----
+
+A JSON index has these metrics of its own, with the names of the per query and table query metrics below:
+
+* `QueryLatency`, `RowsFetched`, `RowsReturned` and `SSTableIndexesHit` in the scope `PerQuery`.
+* `TotalQueriesCompleted`, `TotalQueryTimeouts`, `TotalRowsFetched` and `TotalRowsReturned` in the scope `TableQueryMetrics`.
+
+A sorted query counts once for each search on a node, so a page can count several times.
+Searches that fail or time out count as well, but not the requests for the rows of a page or for the statistics of words.
+The latency doesn't include the time for which a ranked search waits for its turn, and one that times out while it waits doesn't count.
+One that is refused because too many others are waiting counts only in the metric `TurnedAway` of the type `JsonSearch`.
+
+The rows fetched are all rows that a search has read from the table, also those that were deleted since they were indexed.
+A row that is read twice counts twice, which can happen in a search for vectors.
+The rows returned are those that match, before the `LIMIT` of the query.
+For a sorted search they are the hits in the answer of the node.
+If the rows fetched are many more than the rows returned, another condition can help the index to leave rows out.
+
 == Per query metrics
 
 ----
@@ -202,6 +242,7 @@ ObjectName: org.apache.cassandra.metrics:type=ClientRequest,scope=RangeSlice,nam
 ----
 
 The `RoundTripsPerReadHistogram` metric tracks the number of round-trip requests sent for range query commands from the coordinator.
+The pages of a sorted query on a JSON index aren't in it, as they aren't read in the order of the tokens.
 Fewer requests typically mean the server is operating more efficiently than ones requiring more requests to satisfy the same range queries.
 
 Latency metric tracks the min, max, mean as well as a set of percentiles for range read requests latency.

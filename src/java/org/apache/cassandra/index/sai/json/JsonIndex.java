@@ -1,0 +1,582 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.nio.ByteBuffer;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Callable;
+
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.CassandraWriteContext;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.SecondaryIndexBuilder;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.FilteredKeys;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.search.SearchCounts;
+import org.apache.cassandra.index.json.text.ChosenWords;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.RepeatableWork;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.sai.AttachedIndex;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
+import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.concurrent.OpOrder;
+
+/**
+ * An index of all paths of the JSON documents in a column, with a segment beside each sstable and one in memory for each memtable. A
+ * query can sort on any path.
+ */
+public class JsonIndex extends AbstractJsonIndex implements AttachedIndex
+{
+    /** The compression of the keys, a JSON object with the options that the compression of a table has. */
+    public static final String COMPRESSION_OPTION = "compression";
+
+    /** A lookup reads one chunk, so it is smaller than that of a table. */
+    private static final int DEFAULT_CHUNK_LENGTH_IN_KB = 4;
+    /** A lookup uncompresses all of a chunk. */
+    private static final int MAX_CHUNK_LENGTH_IN_KB = 32;
+    /** Of the size of a chunk; one that saves less is stored as it is. */
+    private static final double MIN_SAVING = 0.125;
+
+    @Nullable
+    private final CompressionParams compression;
+    private final JsonIndexGroup group;
+    private final Index.Group.Key groupKey = new Index.Group.Key(this);
+    private boolean isAddedToExistingTable;
+
+    public JsonIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+    {
+        super(baseCfs, metadata);
+        this.compression = compression(metadata.options);
+        this.group = new JsonIndexGroup(baseCfs, this);
+    }
+
+    public static Map<String, String> validateOptions(Map<String, String> options, TableMetadata table)
+    {
+        if (!(table.partitioner instanceof Murmur3Partitioner))
+            throw new InvalidRequestException("A JSON index needs the Murmur3Partitioner");
+        compression(options);
+        Map<String, String> unknown = AbstractJsonIndex.validateOptions(options, table);
+        unknown.remove(COMPRESSION_OPTION);
+        return unknown;
+    }
+
+    @Nullable
+    private static CompressionParams compression(Map<String, String> options)
+    {
+        String option = options.get(COMPRESSION_OPTION);
+        if (option == null)
+            return null;
+
+        Map<String, String> ofTable = compressionOfTable(option);
+        if (!ofTable.isEmpty() && CompressionParams.isEnabled(ofTable))
+        {
+            if (CompressionParams.isEncrypting(ofTable))
+                throw new InvalidRequestException("The compression of a JSON index can't encrypt, as the index has keys that aren't compressed");
+            ofTable.putIfAbsent(CompressionParams.CHUNK_LENGTH_IN_KB, Integer.toString(DEFAULT_CHUNK_LENGTH_IN_KB));
+            ofTable.putIfAbsent(CompressionParams.MIN_COMPRESS_RATIO, Double.toString(1 / (1 - MIN_SAVING)));
+        }
+        CompressionParams compression = CompressionParams.fromMap(ofTable);
+        if (!compression.isEnabled())
+            return null;
+        if (compression.chunkLength() > MAX_CHUNK_LENGTH_IN_KB * 1024)
+            throw new InvalidRequestException(CompressionParams.CHUNK_LENGTH_IN_KB + " of a JSON index can't be greater than " + MAX_CHUNK_LENGTH_IN_KB);
+        return compression;
+    }
+
+    private static Map<String, String> compressionOfTable(String option)
+    {
+        Map<String, String> ofTable = new HashMap<>();
+        try
+        {
+            Map<String, Object> json = JsonUtils.fromJsonMap(option);
+            if (json != null && !json.containsValue(null))
+            {
+                for (Map.Entry<String, Object> entry : json.entrySet())
+                    ofTable.put(entry.getKey(), entry.getValue().toString());
+                return ofTable;
+            }
+        }
+        catch (MarshalException e)
+        {
+            // the same as null
+        }
+        throw new InvalidRequestException("The option " + COMPRESSION_OPTION + " isn't a JSON object with values: " + option);
+    }
+
+    /**
+     * @return the compression of the segments of a flush or a compaction, {@code null} for none; as for tables, a flush can take a faster one
+     */
+    @Nullable
+    CompressionParams compression(boolean isFlush)
+    {
+        if (compression == null)
+            return null;
+        String keyspace = baseCfs.metadata().keyspace;
+        CompressionParams chosen = isFlush ? compression.forFlush(keyspace) : compression.forCompaction(keyspace);
+        return chosen.isEnabled() ? chosen.withChunksOf(compression) : null;
+    }
+
+    /**
+     * @return the paths with keys for patterns, in the form of {@link org.apache.cassandra.index.json.model.EscapedPaths}
+     */
+    Set<String> patternPaths()
+    {
+        return setOfPatternPaths;
+    }
+
+    ColumnMetadata column()
+    {
+        return column;
+    }
+
+    @Override
+    public void register(IndexRegistry registry)
+    {
+        registry.registerIndex(this, groupKey, () -> group);
+    }
+
+    @Override
+    public void unregister(IndexRegistry registry)
+    {
+        registry.unregisterIndex(this, groupKey);
+    }
+
+    @Override
+    public boolean shouldSkipInitialization()
+    {
+        // the memtable has to be flushed in any case, see JsonIndexGroup#buildInitially
+        return false;
+    }
+
+    @Override
+    public void onAddedToExistingTable()
+    {
+        isAddedToExistingTable = true;
+        group.segments.discardAll();
+    }
+
+    private static Callable<?> task(Runnable action)
+    {
+        return () -> {
+            action.run();
+            return null;
+        };
+    }
+
+    @Override
+    public Callable<?> getInitializationTask()
+    {
+        // before gossip starts, so that no other node asks this one for an index that it hasn't opened yet
+        if (StorageService.instance.isStarting() && !isAddedToExistingTable && group.openAtStart())
+            return task(() -> {});
+        return task(group::buildInitially);
+    }
+
+    @Override
+    public Callable<?> getBlockingFlushTask()
+    {
+        return null;
+    }
+
+    @Override
+    public Callable<?> getInvalidateTask()
+    {
+        return task(() -> {
+            group.close();
+            group.segments.deleteAll();
+        });
+    }
+
+    @Override
+    public Callable<?> getUnloadTask()
+    {
+        return task(group::close);
+    }
+
+    @Override
+    public Callable<?> getTruncateTask(long truncatedAt)
+    {
+        return task(group::onTruncate);
+    }
+
+    @Override
+    public boolean shouldBuildBlocking()
+    {
+        return true;
+    }
+
+    @Override
+    public boolean isSSTableAttached()
+    {
+        return true;
+    }
+
+    @Override
+    public boolean notifyIndexerAboutRowsInFullyExpiredSSTables()
+    {
+        // the segment of an sstable goes with it
+        return false;
+    }
+
+    @Override
+    public IndexBuildingSupport getBuildTaskSupport()
+    {
+        return new IndexBuildingSupport()
+        {
+            @Override
+            public SecondaryIndexBuilder getIndexBuildTask(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+            {
+                return group.builder(sstables, isFullRebuild);
+            }
+
+            @Override
+            public List<SecondaryIndexBuilder> getParallelIndexBuildTasks(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+            {
+                return group.builders(sstables, isFullRebuild, false);
+            }
+        };
+    }
+
+    @Override
+    public void onSearchEnd(SearchCounts search)
+    {
+        Tracing.trace("Searched {} SSTables, read {} rows and found {} that match", search.sstables, search.rowsRead, search.rowsFound);
+        group.onSearchEnd(search);
+    }
+
+    @Override
+    public String columnName()
+    {
+        return column.name.toString();
+    }
+
+    @Override
+    @Nullable
+    public Boolean isString()
+    {
+        return null;
+    }
+
+    @Override
+    @Nullable
+    public String analyzer()
+    {
+        return getIndexMetadata().options.get(LuceneAnalyzer.INDEX_ANALYZER);
+    }
+
+    @Override
+    @Nullable
+    public Long sharedDiskSize()
+    {
+        return null;
+    }
+
+    @Override
+    public boolean isBuildingInBackground()
+    {
+        return group.isBuildingInBackground();
+    }
+
+    @Override
+    public List<SSTableState> sstables()
+    {
+        return group.segments.states();
+    }
+
+    @Override
+    public Optional<ColumnFamilyStore> getBackingTable()
+    {
+        return Optional.empty();
+    }
+
+    @Override
+    public long getEstimatedResultRows()
+    {
+        // only a query that names this index uses it
+        return Long.MAX_VALUE;
+    }
+
+    @Override
+    @Nullable
+    public Indexer indexerFor(DecoratedKey key,
+                              RegularAndStaticColumns columns,
+                              long nowInSec,
+                              WriteContext context,
+                              IndexTransaction.Type transactionType,
+                              Memtable memtable)
+    {
+        return indexerFor(key, columns, null, context, transactionType, memtable);
+    }
+
+    /**
+     * Doesn't need the lock of a memtable.
+     *
+     * @return what the documents of an update have, without those that the memtable has a newer one of. {@code null} if there are none
+     */
+    @Nullable
+    PreparedRow prepare(PartitionUpdate update, Memtable memtable)
+    {
+        PreparedRow first = null;
+        PreparedRow last = null;
+        // what comes after so many bytes is prepared one by one, with the lock
+        long bytesLeft = DatabaseDescriptor.getMaxMutationSize();
+        for (Row row : update.rows())
+        {
+            Cell<?> document = row.getCell(column);
+            if (document == null || document.isTombstone())
+                continue;
+            if (hasNewer(memtable, update.partitionKey(), row.clustering(), document.timestamp()))
+                continue;
+            PreparedRow prepared = prepare(row.clustering(), document.buffer());
+            if (first == null)
+                first = prepared;
+            else
+                last.next = prepared;
+            last = prepared;
+            bytesLeft -= prepared.document.bytes();
+            if (bytesLeft < 0)
+                break;
+        }
+        return first;
+    }
+
+    private boolean hasNewer(Memtable memtable, DecoratedKey key, Clustering<?> clustering, long timestamp)
+    {
+        // another write can replace the cell, and its memory is used again when no read is left that can see it
+        try (OpOrder.Group reading = baseCfs.readOrdering.start())
+        {
+            return memtable.getCellTimestamp(key, clustering, column) > timestamp;
+        }
+    }
+
+    /**
+     * A row of an update with what its document has. The next ones come in the order of the clusterings, as the memtable takes them.
+     */
+    static final class PreparedRow
+    {
+        private final Clustering<?> clustering;
+        final PreparedDocument document;
+        final long hash;
+        @Nullable
+        private PreparedRow next;
+
+        private PreparedRow(Clustering<?> clustering, PreparedDocument document, long hash)
+        {
+            this.clustering = clustering;
+            this.document = document;
+            this.hash = hash;
+        }
+    }
+
+    private PreparedRow prepare(Clustering<?> clustering, ByteBuffer json)
+    {
+        PreparedDocument document = new PreparedDocument(json, patternPaths(), textPaths());
+        if (document.hasLongWord())
+        {
+            String warning = String.format(IndexContext.TERM_NOT_INDEXED_WARNING, column.name, baseCfs.getKeyspaceName(), getIndexMetadata().name);
+            ClientWarn.instance.warn(warning, warning);
+        }
+        return new PreparedRow(clustering, document, SegmentSource.hash(json));
+    }
+
+    /**
+     * @param firstPrepared of the update, or {@code null} if it wasn't prepared or has no document
+     */
+    @Nullable
+    Indexer indexerFor(DecoratedKey key,
+                       RegularAndStaticColumns columns,
+                       @Nullable PreparedRow firstPrepared,
+                       WriteContext context,
+                       IndexTransaction.Type transactionType,
+                       Memtable memtable)
+    {
+        // the deletion of a partition has no columns
+        if (transactionType != IndexTransaction.Type.UPDATE || memtable == null || !columns.isEmpty() && !columns.contains(column))
+            return null;
+
+        MemtableDocuments documents = group.documents(memtable);
+        MemtableDocuments.Shard shard = documents.shard(key);
+        ClusteringComparator comparator = baseCfs.metadata().comparator;
+        OpOrder.Group write = CassandraWriteContext.fromContext(context).getGroup();
+        return new Indexer()
+        {
+            private boolean isStarted;
+            private boolean needsFlush;
+            @Nullable
+            private PreparedRow prepared = firstPrepared;
+
+            /**
+             * A document may only take the place of another one in the index when it has done so in the memtable.
+             */
+            @Override
+            public boolean requiresAtomicUpdates()
+            {
+                return true;
+            }
+
+            @Override
+            public void begin()
+            {
+                isStarted = true;
+                shard.startUpdate();
+            }
+
+            @Override
+            public void insertRow(Row row)
+            {
+                byte[] clustering = comparator.size() == 0 ? null : RowKey.bytesOf(row.clustering(), comparator);
+                if (!row.deletion().isLive())
+                    shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable);
+                // a document that isn't the newest one does no harm, because searches read the row of each hit
+                Cell<?> document = row.getCell(column);
+                if (document == null)
+                    return;
+                if (document.isTombstone())
+                {
+                    shard.delete(key, clustering, document.timestamp(), memtable);
+                    return;
+                }
+                try
+                {
+                    shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document.buffer()), memtable, write);
+                    needsFlush |= shard.isNearlyFull();
+                }
+                catch (Throwable t)
+                {
+                    // the table has the document, and a flush reads it there
+                    needsFlush = true;
+                    throw t;
+                }
+            }
+
+            private PreparedRow prepared(Clustering<?> clustering, ByteBuffer json)
+            {
+                while (prepared != null && comparator.compare(prepared.clustering, clustering) < 0)
+                    prepared = prepared.next;
+                // the memtable can have chosen another document with the same write time
+                return prepared != null && prepared.document.isOf(json) ? prepared : prepare(clustering, json);
+            }
+
+            @Override
+            public void partitionDelete(DeletionTime deletionTime)
+            {
+                shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable);
+            }
+
+            @Override
+            public void updateRow(Row oldRow, Row newRow)
+            {
+                // has the cells that differ from the old ones
+                insertRow(newRow);
+            }
+
+            @Override
+            public void afterPut()
+            {
+                if (isStarted)
+                    shard.finishUpdate();
+                if (firstPrepared != null)
+                    firstPrepared.document.release();
+                // here the write has no lock of the memtable any more
+                if (needsFlush)
+                    documents.requestFlush(memtable);
+            }
+        };
+    }
+
+    @Override
+    public Searcher searcherFor(ReadCommand command)
+    {
+        return new JsonIndexSearcher(baseCfs, group, command, expression(command));
+    }
+
+    @Override
+    public SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
+    {
+        if (expression.query().sort().search() != null)
+            return new JsonScoredEntries(baseCfs, group, column, expression, ranges, after, limit, new RepeatableWork(work));
+        return new JsonSortedEntries(baseCfs, group, column, expression, ranges, after, limit, work);
+    }
+
+    @Override
+    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+    {
+        return new JsonFilteredKeys(baseCfs, group, expression, ranges, work);
+    }
+
+    @Override
+    public TextStatistics statisticsOfStart(TextQuery query, SearchLimit work)
+    {
+        TextStatistics ofBestWords = group.statisticsOfStart(query, work);
+        return ofBestWords != null ? ofBestWords : group.statistics(query, work);
+    }
+
+    @Override
+    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    {
+        return partitions == null ? group.statistics(query, work) : group.statistics(query, partitions, work);
+    }
+
+    @Override
+    public ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    {
+        return group.chosenWords(ranked, partitions, work);
+    }
+}

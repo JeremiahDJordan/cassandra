@@ -1336,6 +1336,8 @@ public enum CassandraRelevantProperties
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
     /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
     TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
+    /** Directory with the dtest jar of an earlier DataStax 5.0 release that upgrade tests run their old nodes from. */
+    TEST_DATASTAX_50_DTEST_JAR_DIR("cassandra.test.datastax_50_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     /**
      * Scale knobs for the cursor-vs-iterator differential compaction suite. The bigvolume and

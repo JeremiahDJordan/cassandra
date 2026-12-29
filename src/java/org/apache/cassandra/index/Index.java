@@ -1263,6 +1263,18 @@ public interface Index
         }
 
         /**
+         * Checks that an SSTable to import has the complete components of every SSTable-attached index of this group.
+         * <p>
+         * This works from the descriptor alone, without opening the SSTable or caching anything, as the SSTable isn't
+         * part of the table yet.
+         *
+         * @throws IllegalStateException if an index is incomplete
+         */
+        default void checkCompleteForImport(Descriptor descriptor)
+        {
+        }
+
+        /**
          * Builds the SSTable-attached indexes of this group that are missing or incomplete on the specified SSTables,
          * which are about to be added to the table (e.g. those of a stream, written without the indexes created while
          * they were received). {@link #checkSSTableAttachedIndexesAfterAdding} must be called once they are added.

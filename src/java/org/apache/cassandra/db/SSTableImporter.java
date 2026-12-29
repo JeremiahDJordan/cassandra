@@ -36,10 +36,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
-import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.compress.CompressionMetadataReaderType;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
@@ -131,9 +128,8 @@ public class SSTableImporter
 
                             if (options.failOnMissingIndex)
                             {
-                                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-                                if (group != null)
-                                    checkSAIComponentsComplete(descriptor, group);
+                                for (Index.Group group : cfs.indexManager.listIndexGroups())
+                                    group.checkCompleteForImport(descriptor);
                             }
 
                             if (options.verifySSTables || options.verifyTokens)
@@ -433,35 +429,6 @@ public class SSTableImporter
         if (!unreadable.isEmpty())
             throw new IllegalStateException(String.format("storage_compatibility_mode %s doesn't import %s, which Apache Cassandra 5.0 can't read: %s",
                                                           StorageCompatibilityMode.CASSANDRA_5, descriptor, String.join("; ", unreadable)));
-    }
-
-    /**
-     * Checks that the SSTable to import has complete SAI components for every SAI index of the table.
-     * <p>
-     * This works from the descriptor alone, without opening the SSTable or caching anything in the index group, as
-     * the SSTable isn't part of the table yet.
-     */
-    private void checkSAIComponentsComplete(Descriptor descriptor, StorageAttachedIndexGroup group)
-    {
-        Set<IndexContext> contexts = new HashSet<>();
-        for (StorageAttachedIndex index : group.getIndexes())
-            contexts.add(index.getIndexContext());
-
-        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, cfs.metadata(), contexts);
-        if (!indexDescriptor.perSSTableComponents().isComplete())
-            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
-                                                          descriptor,
-                                                          cfs.getKeyspaceName(),
-                                                          cfs.getTableName()));
-
-        for (IndexContext context : contexts)
-        {
-            if (!indexDescriptor.perIndexComponents(context).isComplete())
-                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
-                                                              context.getIndexName(),
-                                                              cfs.getKeyspaceName(),
-                                                              cfs.getTableName()));
-        }
     }
 
     /**

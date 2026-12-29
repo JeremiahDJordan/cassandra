@@ -21,6 +21,7 @@ package org.apache.cassandra.io.sstable.format;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.Executor;
 import javax.annotation.concurrent.ThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -124,6 +125,38 @@ public class SSTableStreamRebuildState
             }
         }
         action.run();
+    }
+
+    /**
+     * Runs the action under an exclusive rebuild reservation, now if possible, or on {@code executor} once no stream
+     * or rebuild holds the SSTable.
+     */
+    public void runWhenReserved(Executor executor, Runnable action)
+    {
+        runWhenReserved(executor, action, null);
+    }
+
+    /**
+     * As {@link #runWhenReserved(Executor, Runnable)}, running {@code afterwards} in the same thread once the
+     * reservation has ended, unless {@code action} failed.
+     */
+    public void runWhenReserved(Executor executor, Runnable action, Runnable afterwards)
+    {
+        if (!tryBeginRebuild())
+        {
+            runWhenNormal(() -> executor.execute(() -> runWhenReserved(executor, action, afterwards)));
+            return;
+        }
+        try
+        {
+            action.run();
+        }
+        finally
+        {
+            endRebuild();
+        }
+        if (afterwards != null)
+            afterwards.run();
     }
 
     private List<Runnable> takeActionsIfNormal()

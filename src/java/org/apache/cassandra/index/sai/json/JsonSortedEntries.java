@@ -1,0 +1,364 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.model.Encodings;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
+import org.apache.cassandra.index.sai.disk.json.SortedSearch;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.tracing.Tracing;
+
+/**
+ * The hits of a sorted query in one view of the index, found in batches that grow.
+ * <p>
+ * The keys of a segment have only the start of a long string. The rows of all strings with the same start are read to put them in order.
+ */
+final class JsonSortedEntries extends BatchedEntries
+{
+    private static final int FIRST_BATCH = 32;
+    private static final int MAX_BATCH = 1024;
+    /** The sort key of a document that lacks the path. */
+    private static final byte[] MISSING = Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES);
+
+    private final JsonIndexGroup group;
+    private final String path;
+    private final boolean isDescending;
+
+    private final List<SortedSearch.Input> inputs = new ArrayList<>();
+    private final List<JsonIndexView.Segment> segments = new ArrayList<>();
+
+    @Nullable
+    private SortedSearch.Start start;
+    private int batch;
+
+    JsonSortedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, ColumnMetadata column, JsonExpression expression,
+                      List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
+    {
+        super(cfs, group, column, expression, ranges, SortedPlace.comparator(expression.query().sort().isDescending()), after, limit,
+              ConditionChoice.Read.IN_ORDER, work);
+        this.group = group;
+        this.path = expression.query().sort().path();
+        this.isDescending = expression.query().sort().isDescending();
+        this.start = after == null ? null : start(after);
+        this.batch = Math.min(MAX_BATCH, Math.max(FIRST_BATCH, conditions.reads(Math.min(limit, FIRST_BATCH))));
+        try
+        {
+            view.askForEdges(work);
+            for (JsonIndexView.Segment segment : view.segments())
+            {
+                if (segment.rowCount() == 0)
+                    continue;
+                int[] runs = segment.rowsIn(cfs, work);
+                if (runs.length == 0)
+                    continue;
+                segments.add(segment);
+                inputs.add(new SortedSearch.Input(segment.reader, segment, segment.token(0), runs));
+            }
+        }
+        catch (IOException e)
+        {
+            close();
+            throw new UncheckedIOException(e);
+        }
+        catch (Throwable t)
+        {
+            close();
+            throw t;
+        }
+    }
+
+    private static SortedSearch.Start start(SortedPlace after)
+    {
+        byte[] value = typedValue(after.sortKey);
+        // the rows with the same start of a string aren't in the order of their places
+        return value != null && SegmentKeys.isCut(value)
+               ? SortedSearch.Start.at(value)
+               : after(value, after.key);
+    }
+
+    private static SortedSearch.Start after(@Nullable byte[] value, RowKey key)
+    {
+        return SortedSearch.Start.after(value, key.partitionKey.getToken().getLongValue(), key.partitionKey.getKey(), key.clusteringBytes());
+    }
+
+    /**
+     * @return the value as the keys of a segment have it, {@code null} for a document that lacks the path
+     */
+    @Nullable
+    private static byte[] typedValue(byte[] sortKey)
+    {
+        if (Arrays.equals(sortKey, MISSING))
+            return null;
+        return SegmentKeys.cut(sortKey);
+    }
+
+    @Override
+    boolean hasExactPlace(SortedPlace place)
+    {
+        return !SegmentKeys.isCut(SegmentKeys.cut(place.sortKey));
+    }
+
+    @Override
+    void startAgain()
+    {
+        start = start(after);
+        batch = FIRST_BATCH;
+    }
+
+    /**
+     * The searches leave these documents out, since a segment can't tell where they are in the order. Their places are read once for all queries with this sort.
+     */
+    @Override
+    List<Found> readNotWhole() throws IOException
+    {
+        List<Found> all = new ArrayList<>();
+        for (JsonIndexView.Segment segment : view.segments())
+        {
+            for (int row : segment.notWhole())
+                addNotWhole(new Hit(null, segment.rowKey(row), segment, row, segment.timestamp(row)), segment.segment.sortKeys, all);
+        }
+        for (JsonIndexView.Shard shard : view.shards())
+        {
+            for (int row : shard.notWhole())
+                addNotWhole(new Hit(null, shard.documents.rowKey(row), shard, row, shard.documents.timestamp(row)), shard.documents.sortKeys, all);
+        }
+        return all;
+    }
+
+    private void addNotWhole(Hit hit, SortKeys known, List<Found> all)
+    {
+        if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
+            return;
+        byte[] sortKey = known.get(path, hit.row);
+        if (sortKey == SortKeys.NOT_VALID)
+            return;
+        if (sortKey == null)
+        {
+            work.readRows(1);
+            ImmutableBTreePartition partition = read(hit.key);
+            Row row = row(partition, hit.key);
+            Cell<?> document = row == null ? null : row.getCell(column);
+            boolean hasDocument = document != null && !document.isTombstone();
+            sortKey = hasDocument ? expression.sortKey(document.buffer()) : null;
+            // a newer document may have come after the view was taken, so nothing else finds the row at its place
+            if (hasDocument && document.timestamp() == hit.timestamp)
+                known.put(path, hit.row, sortKey == null ? SortKeys.NOT_VALID : sortKey);
+            else
+                rejected(hit.found(MISSING), partition.partitionLevelDeletion(), row);
+            if (sortKey == null)
+                return;
+        }
+        Found entry = hit.found(sortKey);
+        if (after == null || order.compare(entry.place, after) > 0)
+            all.add(entry);
+    }
+
+    @Override
+    void search() throws IOException
+    {
+        List<Hit> hits = hits(batch);
+        boolean isLast = hits.size() < batch;
+        int size = 0;
+        while (size < hits.size() && !hits.get(size).isCut())
+            size++;
+        if (size < hits.size() && size == 0)
+        {
+            // reads all rows with the same start, so only those that can match should be among them
+            if (!conditions.lookUpAll())
+                searchStrings(hits, isLast);
+            return;
+        }
+
+        for (Hit hit : hits.subList(0, size))
+        {
+            if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
+                found.add(hit.found(hit.value == null ? MISSING : hit.value));
+        }
+        if (size < hits.size())
+            start = SortedSearch.Start.at(hits.get(size).value);
+        else if (isLast)
+            isOver = true;
+        else
+            start = hits.get(size - 1).start();
+        batch = Math.min(2 * batch, MAX_BATCH);
+    }
+
+    /**
+     * Finds all rows with the same start of a long string.
+     */
+    private void searchStrings(List<Hit> hits, boolean isLast) throws IOException
+    {
+        byte[] value = hits.get(0).value;
+        int limit = batch;
+        while (!isLast && Arrays.equals(hits.get(hits.size() - 1).value, value))
+        {
+            limit = Math.multiplyExact(limit, 2);
+            hits = hits(limit);
+            isLast = hits.size() < limit;
+        }
+
+        List<Found> ofValue = new ArrayList<>();
+        boolean isAtEnd = true;
+        for (Hit hit : hits)
+        {
+            isAtEnd = Arrays.equals(hit.value, value);
+            if (!isAtEnd)
+                break;
+            if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
+                continue;
+            work.readRows(1);
+            ImmutableBTreePartition partition = read(hit.key);
+            Row row = row(partition, hit.key);
+            // an expiring document counts, as it does for all entries
+            SortedPlace place = row == null ? null : expression.place(hit.key, row, 0, work);
+            if (place == null || !Arrays.equals(typedValue(place.sortKey), value))
+                rejected(hit.found(value), partition.partitionLevelDeletion(), row);
+            else if (after == null || order.compare(place, after) > 0)
+                ofValue.add(hit.found(place.sortKey));
+        }
+        ofValue.sort((left, right) -> order.compare(left.place, right.place));
+        found.addAll(ofValue);
+        start = SortedSearch.Start.after(value, Long.MAX_VALUE, null, null);
+        isOver = isLast && isAtEnd;
+    }
+
+    /**
+     * A row of a segment that may match.
+     */
+    private static final class Hit
+    {
+        @Nullable
+        private final byte[] value;
+        private final RowKey key;
+        private final JsonIndexView.Source source;
+        private final int row;
+        private final long timestamp;
+
+        private Hit(@Nullable byte[] value, RowKey key, JsonIndexView.Source source, int row, long timestamp)
+        {
+            this.value = value;
+            this.key = key;
+            this.source = source;
+            this.row = row;
+            this.timestamp = timestamp;
+        }
+
+        private boolean isCut()
+        {
+            return value != null && SegmentKeys.isCut(value);
+        }
+
+        private SortedSearch.Start start()
+        {
+            return after(value, key);
+        }
+
+        private Found found(byte[] sortKey)
+        {
+            return new Found(new SortedPlace(sortKey, key), source, row, timestamp);
+        }
+    }
+
+    private void askForKeys(List<SortedSearch.Hit> hits) throws IOException
+    {
+        List<JsonIndexView.Segment> searched = new ArrayList<>();
+        List<int[]> rows = new ArrayList<>();
+        for (int i = 0; i < segments.size(); i++)
+        {
+            int[] ofSegment = new int[hits.size()];
+            int size = 0;
+            for (SortedSearch.Hit hit : hits)
+            {
+                if (hit.input == i)
+                    ofSegment[size++] = hit.row;
+            }
+            if (size == 0)
+                continue;
+            searched.add(segments.get(i));
+            rows.add(Arrays.copyOf(ofSegment, size));
+        }
+        view.askForKeys(searched, rows);
+    }
+
+    /**
+     * @return the next ones in order, fewer than the limit only at the end
+     */
+    private List<Hit> hits(int limit) throws IOException
+    {
+        List<Hit> onDisk = new ArrayList<>();
+        SortedSearch search = new SortedSearch(inputs, path, isDescending, conditions.lookedUp(), start, limit, work);
+        List<SortedSearch.Hit> hitsOnDisk = search.search();
+        Tracing.trace("Found {} of {} entries of the path {} in {} segments, tested {} rows in order and collected {}",
+                      hitsOnDisk.size(), limit, path, inputs.size(), search.tested(), search.collected());
+        if (!search.unknownRows().isEmpty())
+            group.findInBackground(segments, search.unknownRows());
+        askForKeys(hitsOnDisk);
+        for (SortedSearch.Hit hit : hitsOnDisk)
+        {
+            JsonIndexView.Segment segment = segments.get(hit.input);
+            onDisk.add(new Hit(hit.value, segment.rowKey(hit.row), segment, hit.row, segment.timestamp(hit.row)));
+            // nearly each of them can be in another page, and the pages of a batch can take long
+            segment.spendOnKeyPages(work);
+        }
+        List<Hit> inMemory = new ArrayList<>();
+        for (SortedSearch.Hit hit : view.memory().page(path, isDescending, conditions.lookedUp(), start, limit, work))
+        {
+            JsonIndexView.Shard shard = view.shards().get(hit.input);
+            inMemory.add(new Hit(hit.value, shard.documents.rowKey(hit.row), shard, hit.row, shard.documents.timestamp(hit.row)));
+        }
+
+        List<Hit> hits = new ArrayList<>(Math.min(limit, onDisk.size() + inMemory.size()));
+        int disk = 0;
+        int memory = 0;
+        while (hits.size() < limit && (disk < onDisk.size() || memory < inMemory.size()))
+        {
+            boolean isOnDisk = memory == inMemory.size() || disk < onDisk.size() && compare(onDisk.get(disk), inMemory.get(memory)) <= 0;
+            hits.add(isOnDisk ? onDisk.get(disk++) : inMemory.get(memory++));
+        }
+        return hits;
+    }
+
+    private int compare(Hit left, Hit right)
+    {
+        int byValue;
+        if (left.value == null || right.value == null)
+            byValue = Boolean.compare(left.value != null, right.value != null);
+        else
+            byValue = Arrays.compareUnsigned(left.value, right.value);
+        if (byValue != 0)
+            return isDescending ? -byValue : byValue;
+        return left.key.compareTo(right.key);
+    }
+}

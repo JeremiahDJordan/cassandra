@@ -1,0 +1,872 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.sai.json;
+
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.junit.Test;
+
+import com.datastax.driver.core.exceptions.DriverException;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RandomTenantTable;
+import org.apache.cassandra.index.json.RandomTenantTable.Docs;
+import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.search.NarrowSearches;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
+import org.apache.cassandra.index.sai.disk.json.MemorySegment;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * A JSON index of a table with clustering columns.
+ */
+public class JsonClusteringsTest extends JsonClusteringsTester
+{
+    @Test
+    public void testRandomRowsOfTenants()
+    {
+        checkRandomRowsOfTenants();
+    }
+
+    @Test
+    public void testRandomRowsWithOtherClusterings()
+    {
+        checkRandomRowsWithOtherClusterings();
+    }
+
+    /**
+     * The SSTables come with the files of the index or without them, as {@code nodetool refresh} takes them.
+     */
+    @Test
+    public void testRefreshedSSTables() throws Exception
+    {
+        for (boolean hasIndex : new boolean[]{ true, false })
+        {
+            createTable("CREATE TABLE %s " + Docs.TEXTS.columns());
+            disableCompaction();
+            if (hasIndex)
+                createTenantsIndex();
+            Random random = new Random(20);
+            RandomTenantTable table = new RandomTenantTable(random);
+            for (int i = 0; i < 300; i++)
+            {
+                execute(table.write());
+                if (i % 100 == 99)
+                    flush();
+            }
+            ColumnFamilyStore store = getCurrentColumnFamilyStore();
+            File directory = store.getDirectories().getDirectoryForNewSSTables();
+            Map<File, byte[]> files = new HashMap<>();
+            for (File file : directory.tryList(File::isFile))
+                files.put(file, Files.readAllBytes(file.toPath()));
+            store.truncateBlocking();
+            LifecycleTransaction.waitForDeletions();
+            if (!hasIndex)
+                createTenantsIndex();
+            assertThat(execute("SELECT * FROM %s")).isEmpty();
+
+            for (Map.Entry<File, byte[]> file : files.entrySet())
+                Files.write(file.getKey().toPath(), file.getValue());
+            ColumnFamilyStore.loadNewSSTables(KEYSPACE, currentTable());
+            assertThat(store.getLiveSSTables()).hasSize(3);
+            checkQueries(hasIndex ? "with the index" : "without the index", table, Docs.TEXTS, random);
+        }
+    }
+
+    @Test
+    public void testEmptyFieldInClusteringRejected()
+    {
+        createTable("CREATE TABLE %s (k int, c frozen<tuple<int, int>>, body text, PRIMARY KEY (k, c)) WITH memtable = 'skiplist'");
+        createTenantsIndex();
+        String error = String.format(StorageAttachedIndex.EMPTY_CLUSTERING_FIELD_ERROR, index);
+
+        assertInvalidMessage(error, "INSERT INTO %s (k, c, body) VALUES (0, (blobAsInt(0x), 1), '{\"price\": 1}')");
+        assertInvalidMessage(error, "DELETE FROM %s WHERE k = 0 AND c = (blobAsInt(0x), 1)");
+
+        execute("INSERT INTO %s (k, c, body) VALUES (0, (null, 1), '{\"price\": 1}')");
+        assertRows(execute("SELECT c FROM %s WHERE k = 0 AND expr(" + index + ", '" + PRICE_1 + "')"), row(tuple(null, 1)));
+    }
+
+    /**
+     * The index can't tell the rows apart, so it doesn't answer. The table goes on without it, and a truncate removes what is in its way.
+     */
+    @Test
+    public void testEmptyFieldInClusteringWrittenBeforeIndex()
+    {
+        String query = "SELECT c FROM %s WHERE k = 0 AND expr(%s, '" + PRICE_1 + "')";
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            createTable("CREATE TABLE %s (k int, c frozen<tuple<int, int>>, body text, PRIMARY KEY (k, c)) WITH memtable = 'skiplist' AND CLUSTERING ORDER BY (c " + order + ')');
+            disableCompaction();
+            execute("INSERT INTO %s (k, c, body) VALUES (0, (null, 1), '{\"price\": 2}')");
+            flush();
+            execute("INSERT INTO %s (k, c, body) VALUES (0, (blobAsInt(0x), 1), '{\"price\": 1}')");
+            index = createIndexAsync("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+            waitForIndexBuilds(index);
+
+            assertThat(getCurrentColumnFamilyStore().indexManager.isIndexQueryable(index)).isFalse();
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(2);
+            compact();
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
+            assertThat(execute("SELECT c FROM %s")).hasSize(2);
+
+            execute("TRUNCATE %s");
+            execute("INSERT INTO %s (k, c, body) VALUES (0, (null, 1), '{\"price\": 1}')");
+            assertRows(execute(String.format(query, "%s", index)), row(tuple(null, 1)));
+        }
+    }
+
+    /**
+     * A write from another replica isn't checked. The flush has said that the row can't be in a segment, so nothing is built for the searches.
+     */
+    @Test
+    public void testNoBuildsOfAnSSTableWithAnEmptyField() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c frozen<tuple<int, int>>, body text, PRIMARY KEY (k, c)) WITH memtable = 'skiplist'");
+        disableCompaction();
+        createTenantsIndex();
+        ByteBuffer clustering = TupleType.buildValue(new ByteBuffer[]{ ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.bytes(1) });
+        new RowUpdateBuilder(currentTableMetadata(), 1, 0).clustering(clustering).add("body", "{\"price\": 1}").build().applyUnsafe();
+        Injections.Counter scans = Injections.newCounter("scans_for_an_empty_field")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndexBuilder.class).onMethod("scanPartitions"))
+                                             .build();
+        Injections.inject(scans);
+        flush();
+        for (int i = 0; i < 3; i++)
+        {
+            assertThatThrownBy(() -> executeNet("SELECT c FROM %s WHERE k = 0 AND expr(" + index + ", '" + PRICE_1 + "')")).isInstanceOf(DriverException.class);
+            waitForAssert(() -> assertThat(CompactionManager.instance.getPendingTasks() + CompactionManager.instance.active.getTableOperations().size()).isZero());
+        }
+        assertThat(scans.get()).isZero();
+        assertThat(execute("SELECT c FROM %s")).hasSize(1);
+    }
+
+    /**
+     * The rows of the partition are linked, also those that were written before and after one that the index couldn't take.
+     */
+    @Test
+    public void testFailedRowOfAPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c)) WITH memtable = 'skiplist'");
+        disableCompaction();
+        createTenantsIndex();
+        Injections.inject(Injections.newCustom("fail_row")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(MemorySegment.class).onMethod("add", "byte[]", "int", "int"))
+                                    .add(ActionBuilder.newActionBuilder().conditions()
+                                                      .when(Expression.expr(FailedDocumentsTest.class.getName()).method("isLastStep").args())
+                                                      .actions().doThrow(IllegalStateException.class, Expression.quote("no space")))
+                                    .build(),
+                          Injections.newCustom("hold_flush_of_row")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("signalFlushRequired"))
+                                    .add(ActionBuilder.newActionBuilder().actions().doReturn("null"))
+                                    .build());
+        try
+        {
+            for (int c = 0; c < 9; c++)
+            {
+                String write = "INSERT INTO %s (k, c, body) VALUES (0, " + c + ", '{\"price\": 1}')";
+                FailedDocumentsTest.stepsLeft = c % 3 == 1 ? 2 : -1;
+                if (c % 3 == 1)
+                    assertThatThrownBy(() -> execute(write)).hasStackTraceContaining("no space");
+                else
+                    execute(write);
+            }
+        }
+        finally
+        {
+            FailedDocumentsTest.stepsLeft = -1;
+            Injections.deleteAll();
+        }
+        String query = "SELECT c FROM %s WHERE k = 0 AND expr(" + index + ", '{\"filter\": {\"price\": 1}, \"sort\": {\"price\": 1}}')";
+        assertRows(execute(query), row(0), row(2), row(3), row(5), row(6), row(8));
+        flush();
+        assertThat(execute(query)).hasSize(9);
+        execute("DELETE FROM %s WHERE k = 0");
+        assertThat(execute(query)).isEmpty();
+    }
+
+    @Test
+    public void testFieldAddedToATypeInTheClustering()
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int, c frozen<" + type + ">, body text, PRIMARY KEY (k, c))");
+        createTenantsIndex();
+        String alter = "ALTER TYPE " + KEYSPACE + '.' + type + " ADD d int";
+        assertInvalidMessage("is being used in the keys of the following indexes: " + index, alter);
+        dropIndex("DROP INDEX %s." + index);
+        execute(alter);
+    }
+
+    /**
+     * One partition has nearly all rows. The other one is deleted as a whole now and then.
+     */
+    @Test
+    public void testIndexThatIsCreatedDuringWrites() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        int rows = 12_000;
+        // by row, those of the small partition at the end; -1 for a row that isn't there
+        int[] prices = new int[rows + 100];
+        for (int row = 0; row < prices.length; row++)
+        {
+            prices[row] = row % 97;
+            execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?)", row / rows, row % rows, "{\"price\": " + prices[row] + '}');
+            if (row % 4000 == 3999)
+                flush();
+        }
+        for (int round = 0; round < 3; round++)
+        {
+            Random random = new Random(round);
+            AtomicBoolean isCreated = new AtomicBoolean();
+            CompletableFuture<Integer> writes = CompletableFuture.supplyAsync(() -> {
+                int written = 0;
+                for (int left = 500; left > 0; written++)
+                {
+                    writeOrDelete(prices, rows, random);
+                    left -= isCreated.get() ? 1 : 0;
+                }
+                return written;
+            });
+            try
+            {
+                index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+            }
+            finally
+            {
+                isCreated.set(true);
+            }
+            assertThat(writes.get(5, TimeUnit.MINUTES)).isGreaterThan(500);
+
+            for (int i = 0; i < 2; i++)
+            {
+                String message = "round " + round + (i == 0 ? "" : ", flushed");
+                for (int price = 0; price < 100; price += 9)
+                {
+                    List<String> expected = new ArrayList<>();
+                    for (int row = 0; row < prices.length; row++)
+                    {
+                        if (prices[row] == price)
+                            expected.add(row / rows + "/" + row % rows);
+                    }
+                    assertThat(rows("{\"filter\": {\"price\": " + price + "}}")).as("%s, price %d", message, price).isEqualTo(expected);
+                }
+                assertThat(rows(BY_PRICE)).as(message).hasSize((int) Arrays.stream(prices).filter(price -> price >= 0).count()).doesNotHaveDuplicates();
+                flush();
+            }
+            dropIndex("DROP INDEX %s." + index);
+        }
+    }
+
+    private void writeOrDelete(int[] prices, int rows, Random random)
+    {
+        int kind = random.nextInt(200);
+        int row = random.nextInt(prices.length);
+        if (kind == 0)
+        {
+            Arrays.fill(prices, rows, prices.length, -1);
+            execute("DELETE FROM %s WHERE k = 1");
+        }
+        else if (kind < 10)
+        {
+            int from = row % rows;
+            int to = Math.min(rows, from + random.nextInt(50));
+            Arrays.fill(prices, from, to, -1);
+            execute("DELETE FROM %s WHERE k = 0 AND c >= ? AND c < ?", from, to);
+        }
+        else if (kind < 40)
+        {
+            prices[row] = -1;
+            execute("DELETE FROM %s WHERE k = ? AND c = ?", row / rows, row % rows);
+        }
+        else
+        {
+            prices[row] = random.nextInt(100);
+            execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?)", row / rows, row % rows, "{\"price\": " + prices[row] + '}');
+        }
+    }
+
+    private List<String> rows(String expression)
+    {
+        List<String> found = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT k, c FROM %s WHERE k IN (0, 1) AND expr(" + index + ", '" + expression + "')", 1000))
+            found.add(row.getInt(0) + "/" + row.getInt(1));
+        return found;
+    }
+
+    /**
+     * A node that reads all rows of the partitions finds the same as in the index, in the same order, whether the filter keeps them or not.
+     */
+    @Test
+    public void testRowsInPlaceOfLists()
+    {
+        createTable("CREATE TABLE %s " + RandomTenantTable.COLUMNS);
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 40; i++)
+        {
+            execute("INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES ('t', ?, ?, 1, ?, ?)", i % 4, "d" + i,
+                    "{\"title\": \"shoe" + i % 9 + " x".repeat(i % 7) + "\", \"n\": " + i + '}', "note " + i);
+            if (i == 25)
+                flush();
+        }
+        execute("DELETE FROM %s WHERE tenant = 't' AND bucket = 1 AND doc = 'd5'");
+        execute("DELETE FROM %s WHERE tenant = 't' AND bucket = 2");
+        // the rows with 0 or 1 left when divided by 4 remain, but not d5
+        String search = "\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true}}}";
+        Map<String, Integer> rowsOfExpressions = Map.of('{' + search, 19, "{\"filter\": {\"n\": {\"$in\": [0, 1, 2, 3, 5, 33]}}, " + search, 3);
+        try
+        {
+            rowsOfExpressions.forEach((expression, rows) -> {
+                String query = select("tenant = 't' AND bucket IN (0, 1, 2, 7)", expression).replace("note", RandomTenantTable.SELECTED) + " LIMIT 50";
+                NarrowSearches.reset();
+                List<String> ofIndex = notes(query, 4);
+                assertThat(ofIndex).as(query).hasSize(rows).doesNotHaveDuplicates().doesNotContain("note 5");
+                NarrowSearches.readRows();
+                assertThat(notes(query, 4)).as(query).isEqualTo(ofIndex);
+                assertThat(notes(query, 100)).as(query).isEqualTo(ofIndex);
+            });
+        }
+        finally
+        {
+            NarrowSearches.reset();
+        }
+    }
+
+    /**
+     * The table takes 1.1 and 1.10 for the same row, and the index has only one of the two forms.
+     */
+    @Test
+    public void testClusteringsThatAreEqualInDifferentBytes()
+    {
+        createTenants();
+        String insert = "INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES ('t', 0, 'd', ";
+        execute(insert + "1.10, '{\"price\": 1}', 'old')");
+        for (int i = 0; i < 2; i++)
+        {
+            execute(insert + "1.1, '{\"price\": 1}', 'new')");
+            for (String expression : new String[]{ BY_PRICE, PRICE_1 })
+            {
+                assertThat(executeNet(select("tenant = 't' AND bucket = 0", expression)).all()).as(expression).hasSize(1).allMatch(row -> row.getString(0).equals("new"));
+                BigDecimal chunk = executeNet(select("tenant = 't' AND bucket = 0", expression).replace("note", "chunk")).one().getDecimal(0);
+                assertThat(chunk).isEqualByComparingTo("1.1");
+            }
+            flush();
+        }
+    }
+
+    private static WithProperties withStepLimit(long steps)
+    {
+        // each search counts for itself
+        return new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, steps).set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0);
+    }
+
+    private List<String> notes(com.datastax.driver.core.ResultSet result)
+    {
+        return result.all().stream().map(row -> row.getString("note")).collect(Collectors.toList());
+    }
+
+    /**
+     * To count the rows of the words takes far more than the walk through them. When that gets too much, a search in few rows still finds all words.
+     */
+    @Test
+    public void testManyRowsWithTheSameWords()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, note text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        StringBuilder title = new StringBuilder();
+        for (int i = 0; i < 600; i++)
+            title.append("zz").append((char) ('a' + i / 26)).append((char) ('a' + i % 26)).append("qq ");
+        String insert = "INSERT INTO %s (k, c, body, note) VALUES (0, ?, ?, ?)";
+        for (int i = 0; i < 1200; i++)
+            execute(insert, i, "{\"tenant\": \"big\", \"title\": \"" + title + "\"}", "big");
+        execute(insert, 1200, "{\"tenant\": \"small\", \"title\": \"zzzz\"}", "last word");
+        execute(insert, 1201, "{\"tenant\": \"small\", \"title\": \"zzaaqq other\"}", "first word");
+        String sort = "\"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true}}}";
+        String narrow = select("k = 0", "{\"filter\": {\"tenant\": \"small\"}, " + sort) + " LIMIT 5";
+        // each of these long texts takes 180,000 steps to judge
+        String wide = select("k = 0", '{' + sort) + " LIMIT 5";
+        for (int i = 0; i < 2; i++)
+        {
+            try (WithProperties limit = withStepLimit(800_000))
+            {
+                assertThat(notes(executeNet(narrow))).containsExactlyInAnyOrder("last word", "first word");
+            }
+            // More than a tenth of it for the counts. In memory a search would look at all 720,000 rows of the words, so only the best of them count.
+            try (WithProperties limit = withStepLimit(i == 0 ? 8_000_000 : 15_000_000))
+            {
+                assertThat(notes(executeNet(wide))).hasSize(5);
+            }
+            flush();
+        }
+    }
+
+    /**
+     * More rows of one partition than count as few, and more words than stand for the start of one.
+     */
+    @Test
+    public void testRowsOfOtherWordsInAPartition()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, note text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 1100; i++)
+            execute("INSERT INTO %s (k, c, body, note) VALUES (0, ?, ?, ?)", i, "{\"title\": \"" + (i < 6 ? "zorba" : i < 30 ? "zorb" + (char) ('b' + i - 6) : "other") + "\"}", "n" + i);
+        String query = select("k = 0", "{\"sort\": {\"$search\": {\"query\": \"zorb\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}") + " LIMIT 100";
+        for (int i = 0; i < 2; i++)
+        {
+            List<String> found = notes(executeNet(query));
+            assertThat(found).hasSize(30).doesNotHaveDuplicates();
+            assertThat(found.subList(0, 6)).containsExactlyInAnyOrder("n0", "n1", "n2", "n3", "n4", "n5");
+            for (int pageSize : new int[]{ 1, 10 })
+                assertThat(notes(executeNetWithPaging(query, pageSize))).isEqualTo(found);
+            flush();
+        }
+    }
+
+    /**
+     * Without a sort the rows come in the order of the table, whatever the size of the pages is.
+     */
+    @Test
+    public void testPagesInTheOrderOfTheTable()
+    {
+        String[] decimals = { "-1", "1.1", "1.10", "1.100", "2", "2.50", "1E+3" };
+        String[] varints = { "-70000000000000000000", "-129", "0", "127", "128", "70000000000000000000" };
+        createTable("CREATE TABLE %s (k int, v varint, d decimal, body text, note text, PRIMARY KEY (k, v, d)) WITH CLUSTERING ORDER BY (v DESC, d ASC)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 100; i++)
+                execute("INSERT INTO %s (k, v, d, body, note) VALUES (" + i % 3 + ", " + varints[i % varints.length] + ", " + (i < 42 ? decimals[i % decimals.length] : i + ".0") + ", ?, ?)",
+                        "{\"price\": " + (i / 3 + round) % 3 % 2 + '}', round + "/" + i);
+            // the first hits of a partition among them
+            execute("DELETE FROM %s WHERE k = 0 AND v = 70000000000000000000 AND d < 60");
+            execute("DELETE FROM %s WHERE k = 1 AND v = 128");
+            execute("DELETE FROM %s WHERE k = 2 AND v = 127 AND d = 1.1");
+            if (round < 2)
+                flush();
+
+            List<String> expected = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNet("SELECT body, note FROM %s WHERE k IN (0, 1, 2, 3)"))
+            {
+                if (row.getString(0).equals("{\"price\": 1}"))
+                    expected.add(row.getString(1));
+            }
+            assertThat(expected).hasSizeGreaterThan(15);
+            String query = select("k IN (0, 1, 2, 3)", PRICE_1);
+            for (int pageSize = 1; pageSize <= 100; pageSize++)
+                assertThat(notes(executeNetWithPaging(query, pageSize))).as("pages of %d", pageSize).isEqualTo(expected);
+            for (int limit : new int[]{ 1, 2, 10, 1000 })
+                assertThat(notes(executeNetWithPaging(query + " LIMIT " + limit, 4))).as("LIMIT %d", limit).isEqualTo(expected.subList(0, Math.min(limit, expected.size())));
+            for (int pageSize : new int[]{ 1, 4, 1000 })
+                assertThat(executeNetWithPaging(query.replace("note", "COUNT(*)"), pageSize).one().getLong(0)).isEqualTo(expected.size());
+        }
+    }
+
+    /**
+     * The decimals 1.1 and 1.10 are equal, but are the keys of two partitions.
+     */
+    @Test
+    public void testPartitionsThatAreEqualInDifferentBytes()
+    {
+        createTable("CREATE TABLE %s (k decimal, c decimal, body text, note text, PRIMARY KEY (k, c))");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+        for (String key : new String[]{ "1.1", "1.10", "2" })
+        {
+            for (String clustering : new String[]{ "1.10", "3" })
+                execute("INSERT INTO %s (k, c, body, note) VALUES (" + key + ", " + clustering + ", '{\"price\": 1}', '" + key + '/' + clustering + "')");
+        }
+        for (int pageSize : new int[]{ 1, 2, 3, 100 })
+            assertThat(notes(executeNetWithPaging(select("k IN (1.10, 1.1, 2)", PRICE_1), pageSize)))
+                .containsExactlyInAnyOrder("1.1/1.10", "1.1/3", "1.10/1.10", "1.10/3", "2/1.10", "2/3");
+        assertThat(notes(executeNet(select("k = 1.10", PRICE_1)))).containsExactly("1.10/1.10", "1.10/3");
+    }
+
+    @Test
+    public void testListsWithoutPartitions()
+    {
+        createTenants();
+        execute("INSERT INTO %s (tenant, bucket, doc, chunk, body) VALUES ('t', 0, 'd', 1, '{\"price\": 1}')");
+        for (String expression : new String[]{ BY_PRICE, PRICE_1 })
+        {
+            for (String restriction : new String[]{ "tenant IN () AND bucket = 0", "tenant = 't' AND bucket IN ()", "tenant IN () AND bucket IN (0, 1)", "tenant IN () AND bucket IN ()" })
+                assertThat(executeNet(select(restriction, expression)).all()).as("%s, %s", restriction, expression).isEmpty();
+        }
+    }
+
+    private void assertRefused(String query, String message)
+    {
+        assertThatThrownBy(() -> executeNet(query)).as(query).isInstanceOf(InvalidQueryException.class).hasMessageContaining(message);
+    }
+
+    @Test
+    public void testClausesThatAreRefused()
+    {
+        createTenants();
+        execute("INSERT INTO %s (tenant, bucket, doc, chunk, body) VALUES ('t', 0, 'd', 1, '{\"price\": 1}')");
+        String partition = "tenant = 't' AND bucket = 0";
+        for (String expression : new String[]{ BY_PRICE, PRICE_1, "{}" })
+        {
+            String names = "has to name its partitions, with = or IN for each column of the partition key";
+            assertRefused(select("tenant = 't'", expression) + " ALLOW FILTERING", names);
+            assertRefused(select("bucket = 0", expression) + " ALLOW FILTERING", names);
+            assertRefused("SELECT note FROM %s WHERE expr(" + index + ", '" + expression + "')", names);
+            assertRefused(select("token(tenant, bucket) > 0", expression), "The token function can't be used here");
+            String select = select(partition, expression);
+            assertRefused(select + " AND doc = 'd'", "a restriction of the clustering columns");
+            assertRefused(select + " AND doc = 'd' AND chunk = 1", "a restriction of the clustering columns");
+            assertRefused(select + " AND doc > 'a'", "a restriction of the clustering columns");
+            assertRefused(select + " AND note = 'x' ALLOW FILTERING", "another restriction beside the expression");
+            assertRefused(select + " OR doc = 'd' ALLOW FILTERING", "");
+            assertRefused(select + " ORDER BY doc", "ORDER BY");
+            assertRefused(select + " ORDER BY doc DESC", "ORDER BY");
+            assertRefused(select + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
+            assertRefused(select.replace("note", "tenant, bucket, doc, COUNT(*)") + " GROUP BY tenant, bucket, doc", "GROUP BY");
+            assertRefused(select.replace("note", "DISTINCT tenant, bucket"), "DISTINCT");
+        }
+        assertRefused(select(partition, "{\"filter\": {\"_id\": \"t\"}}"), "_id");
+
+        assertRefused("ALTER TABLE %s ADD s text static", "without static columns");
+        createTable("CREATE TABLE %s (k int, c int, body text, s text static, PRIMARY KEY (k, c))");
+        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "without static columns");
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c)) WITH COMPACT STORAGE");
+        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "not supported on compact value column");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text) WITH COMPACT STORAGE");
+        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "without static columns");
+    }
+
+    /**
+     * The rows of a new version would be lost if they had the time of the deletion.
+     */
+    @Test
+    public void testDeletionsBesideNewRows()
+    {
+        createTenants();
+        String row = "INSERT INTO %1$s (tenant, bucket, doc, chunk, body) VALUES ('t', 0, 'd', 1, '{\"price\": 1}')";
+        String[] deletions = { "DELETE FROM %1$s%2$s WHERE tenant = 't' AND bucket = 0 AND doc = 'd'", "DELETE FROM %1$s%2$s WHERE tenant = 't' AND bucket = 0",
+                               "DELETE FROM %1$s%2$s WHERE tenant = 't' AND bucket = 0 AND doc = 'd' AND chunk >= 1" };
+        String table = KEYSPACE + '.' + currentTable();
+        for (String deletion : deletions)
+        {
+            for (String[] order : new String[][]{ { deletion, row }, { row, deletion } })
+            {
+                for (String using : new String[]{ "", " USING TIMESTAMP 100" })
+                {
+                    String batch = String.format("BEGIN BATCH%3$s " + order[0] + "; " + order[1] + "; APPLY BATCH", table, "", using);
+                    assertRefused(batch, "A batch can't delete a range or a partition and write a row in it");
+                }
+            }
+            assertRefused(String.format("BEGIN BATCH " + deletion + "; " + row + " USING TIMESTAMP 100; APPLY BATCH", table, " USING TIMESTAMP 101"),
+                          "A batch can't delete a range or a partition and write a row in it");
+            execute("TRUNCATE %s");
+            sessionNet().execute(String.format("BEGIN BATCH " + deletion + "; " + row + " USING TIMESTAMP 101; APPLY BATCH", table, " USING TIMESTAMP 100"));
+            assertThat(executeNet(select("tenant = 't' AND bucket = 0", BY_PRICE)).all()).hasSize(1);
+            // a conditional batch puts the deletion before its rows
+            execute("TRUNCATE %s");
+            sessionNet().execute(String.format("BEGIN BATCH " + deletion + "; " + row + " IF NOT EXISTS; APPLY BATCH", table, ""));
+            assertThat(executeNet(select("tenant = 't' AND bucket = 0", BY_PRICE)).all()).hasSize(1);
+        }
+        // another document
+        sessionNet().execute(String.format("BEGIN BATCH DELETE FROM %1$s WHERE tenant = 't' AND bucket = 0 AND doc = 'e'; " + row + "; APPLY BATCH", table));
+        // the end of the version before
+        sessionNet().execute(String.format("BEGIN BATCH " + row + "; DELETE FROM %1$s WHERE tenant = 't' AND bucket = 0 AND doc = 'd' AND chunk > 1; APPLY BATCH", table));
+        // a single row that is deleted and written is merged before
+        sessionNet().execute(String.format("BEGIN BATCH " + row + "; DELETE FROM %1$s WHERE tenant = 't' AND bucket = 0 AND doc = 'd' AND chunk = 1; APPLY BATCH", table));
+        assertThat(executeNet(select("tenant = 't' AND bucket = 0", BY_PRICE)).all()).isEmpty();
+    }
+
+    /**
+     * Approximate word counts in a named partition with many replaced and deleted rows: all live rows are found,
+     * scores are finite and non-negative, all pages of one search keep the same weights across writes and compaction,
+     * and after compaction scores and order match a fresh table with no replacements.
+     */
+    @Test
+    public void testApproximateWordCountsWithReplacedAndDeletedRows() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0))
+        {
+            createTable("CREATE TABLE %s (tenant text, doc int, body text, PRIMARY KEY (tenant, doc))");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+
+            Map<Integer, String> live = new TreeMap<>();
+            for (int i = 0; i < 600; i++)
+            {
+                String title = "common"
+                               + (i % 2 == 0 ? " red" : "")
+                               + (i % 3 == 0 ? " blue" : "")
+                               + (i % 5 == 0 ? " shoe" : i % 5 == 1 ? " shoelace" : "")
+                               + (i % 17 == 0 ? " rare" : "")
+                               + " pad".repeat(i % 6);
+                String json = "{\"title\": \"" + title + "\"}";
+                execute("INSERT INTO %s (tenant, doc, body) VALUES ('t', ?, ?)", i, json);
+                live.put(i, json);
+                if (i == 299)
+                    flush();
+            }
+            flush();
+
+            // Replace 40% of rows across an sstable and the memtable, changing words and lengths
+            for (int i = 0; i < 240; i++)
+            {
+                String title = "common"
+                               + (i % 4 == 0 ? " red red" : " green")
+                               + (i % 6 == 0 ? " blue" : "")
+                               + (i % 7 == 0 ? " shoehorn" : "")
+                               + " extra".repeat(1 + i % 5);
+                String json = "{\"title\": \"" + title + "\"}";
+                execute("INSERT INTO %s (tenant, doc, body) VALUES ('t', ?, ?)", i, json);
+                live.put(i, json);
+                if (i == 119)
+                    flush();
+            }
+            // Delete 30% of rows across single-row, cell, and range deletions in sstable and memtable
+            for (int i = 240; i < 300; i++)
+            {
+                execute("DELETE FROM %s WHERE tenant = 't' AND doc = ?", i);
+                live.remove(i);
+            }
+            for (int i = 300; i < 340; i++)
+            {
+                execute("DELETE body FROM %s WHERE tenant = 't' AND doc = ?", i);
+                live.remove(i);
+            }
+            flush();
+            execute("DELETE FROM %s WHERE tenant = 't' AND doc >= 340 AND doc < 420");
+            for (int i = 340; i < 420; i++)
+                live.remove(i);
+
+            String[] expressions = {
+                "{\"sort\": {\"$search\": {\"query\": \"common\", \"path\": \"title\"}}}",
+                "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}",
+                "{\"sort\": {\"$search\": {\"query\": \"common red\", \"path\": \"title\", \"matchCriteria\": \"all\"}}}",
+                "{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"matchCriteria\": \"any\"}}}",
+                "{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"matchCriteria\": \"all\"}}}",
+                "{\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true}}}"
+            };
+
+            ColumnFamilyStore tableWithReplaced = getCurrentColumnFamilyStore();
+            String indexWithReplaced = index;
+            DecoratedKey tenantKey = tableWithReplaced.decorateKey(UTF8Type.instance.decompose("t"));
+
+            // Before compaction: all live rows found, valid finite non-negative scores, identical order across page sizes
+            List<Integer> preCompactionOrder = null;
+            for (String expression : expressions)
+            {
+                String query = "SELECT doc FROM %s WHERE tenant = 't' AND expr(" + indexWithReplaced + ", '" + expression + "') LIMIT 1000";
+                List<Integer> singlePage = docIds(query, 5000);
+                List<Integer> paged = docIds(query, 7);
+                assertThat(singlePage).as(expression).doesNotHaveDuplicates();
+                assertThat(paged).as(expression + ", paged").isEqualTo(singlePage);
+
+                List<Integer> expected = expectedDocs(live, expression);
+                assertThat(singlePage).as(expression + ", live set").containsExactlyInAnyOrderElementsOf(expected);
+
+                Map<Integer, Float> scores = partitionScores(tableWithReplaced, indexWithReplaced, tenantKey, expression, false);
+                assertThat(scores.keySet()).as(expression + ", scored set").containsExactlyInAnyOrderElementsOf(expected);
+                for (Map.Entry<Integer, Float> entry : scores.entrySet())
+                {
+                    float score = entry.getValue();
+                    assertThat(Float.isFinite(score) && score > 0f).as("%s doc %d score %s", expression, entry.getKey(), score).isTrue();
+                }
+
+                // Multi-node combined statistics where term count exceeds document count still yield valid scores
+                Map<Integer, Float> overCountedScores = partitionScores(tableWithReplaced, indexWithReplaced, tenantKey, expression, true);
+                for (Map.Entry<Integer, Float> entry : overCountedScores.entrySet())
+                {
+                    float score = entry.getValue();
+                    assertThat(Float.isFinite(score) && score > 0f).as("%s over-counted doc %d score %s", expression, entry.getKey(), score).isTrue();
+                }
+                if (expression.contains("red blue") && expression.contains("any"))
+                    preCompactionOrder = singlePage;
+            }
+            assertThat(preCompactionOrder).isNotNull().hasSizeGreaterThan(20);
+
+            // Writes and compaction between pages must not change weights of an in-flight paged search
+            String pagedQuery = "SELECT doc FROM %s WHERE tenant = 't' AND expr(" + indexWithReplaced + ", '" + expressions[3] + "') LIMIT 1000";
+            List<Integer> acrossCompaction = new ArrayList<>();
+            byte[] state = null;
+            int pageNumber = 0;
+            do
+            {
+                ResultSet result = executeNet(new SimpleStatement(formatQuery(pagedQuery)).setFetchSize(7).setPagingStateUnsafe(state));
+                for (int i = result.getAvailableWithoutFetching(); i > 0; i--)
+                    acrossCompaction.add(result.one().getInt(0));
+                state = result.getExecutionInfo().getPagingStateUnsafe();
+                if (pageNumber == 0)
+                {
+                    execute("INSERT INTO %s (tenant, doc, body) VALUES ('other', 0, '{\"title\": \"red blue\"}')");
+                    flush();
+                    compact();
+                }
+                pageNumber++;
+            }
+            while (state != null);
+            assertThat(acrossCompaction).isEqualTo(preCompactionOrder);
+
+            // Capture post-compaction results and scores on the table that had replacements
+            Map<String, List<Integer>> compactedOrders = new LinkedHashMap<>();
+            Map<String, Map<Integer, Float>> compactedScores = new LinkedHashMap<>();
+            for (String expression : expressions)
+            {
+                String query = "SELECT doc FROM %s WHERE tenant = 't' AND expr(" + indexWithReplaced + ", '" + expression + "') LIMIT 1000";
+                compactedOrders.put(expression, docIds(query, 7));
+                compactedScores.put(expression, partitionScores(tableWithReplaced, indexWithReplaced, tenantKey, expression, false));
+            }
+
+            // Fresh table with only the surviving live rows and no replacements
+            createTable("CREATE TABLE %s (tenant text, doc int, body text, PRIMARY KEY (tenant, doc))");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            for (Map.Entry<Integer, String> entry : live.entrySet())
+                execute("INSERT INTO %s (tenant, doc, body) VALUES ('t', ?, ?)", entry.getKey(), entry.getValue());
+            flush();
+
+            ColumnFamilyStore freshTable = getCurrentColumnFamilyStore();
+            DecoratedKey freshKey = freshTable.decorateKey(UTF8Type.instance.decompose("t"));
+            for (String expression : expressions)
+            {
+                String query = "SELECT doc FROM %s WHERE tenant = 't' AND expr(" + index + ", '" + expression + "') LIMIT 1000";
+                assertThat(compactedOrders.get(expression)).as("order after compaction for %s", expression).isEqualTo(docIds(query, 7));
+                assertThat(compactedScores.get(expression)).as("scores after compaction for %s", expression)
+                                                           .isEqualTo(partitionScores(freshTable, index, freshKey, expression, false));
+            }
+        }
+    }
+
+    private List<Integer> docIds(String query, int pageSize)
+    {
+        List<Integer> docs = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+            docs.add(row.getInt(0));
+        return docs;
+    }
+
+    private static List<Integer> expectedDocs(Map<Integer, String> live, String expression)
+    {
+        List<Integer> expected = new ArrayList<>();
+        for (Map.Entry<Integer, String> entry : live.entrySet())
+        {
+            String body = entry.getValue();
+            boolean matches;
+            if (expression.contains("\"common\""))
+                matches = body.contains("common");
+            else if (expression.contains("\"red\""))
+                matches = body.contains("red");
+            else if (expression.contains("\"common red\""))
+                matches = body.contains("common") && body.contains("red");
+            else if (expression.contains("\"red blue\"") && expression.contains("\"all\""))
+                matches = body.contains("red") && body.contains("blue");
+            else if (expression.contains("\"red blue\""))
+                matches = body.contains("red") || body.contains("blue");
+            else
+                matches = body.contains("shoe") || body.contains("shoelace") || body.contains("shoehorn");
+            if (matches)
+                expected.add(entry.getKey());
+        }
+        return expected;
+    }
+
+    private static Map<Integer, Float> partitionScores(ColumnFamilyStore table, String indexName, DecoratedKey key, String expression, boolean inflateTermCount) throws Exception
+    {
+        AbstractJsonIndex json = (AbstractJsonIndex) table.indexManager.getIndexByName(indexName);
+        JsonExpression search = json.customExpressionFor(table.metadata(), ByteBufferUtil.bytes(expression));
+        TextQuery query = search.query().sort().search();
+        List<AbstractBounds<PartitionPosition>> partitions = List.of(new Bounds<>(key, key));
+        TextStatistics stats = json.statistics(query, partitions, steps -> {});
+        if (inflateTermCount)
+        {
+            TextStatistics combined = new TextStatistics(query);
+            combined.add(stats);
+            combined.addTerm(0, query.words().get(0).terms().get(0), 0, 10_000);
+            stats = combined;
+        }
+        search = search.withRankedText(RankedText.of(query, stats, false));
+        Map<Integer, Float> scores = new TreeMap<>();
+        PartitionRangeReadCommand all = PartitionRangeReadCommand.allDataRead(table.metadata(), FBUtilities.nowInSeconds());
+        try (ReadExecutionController controller = all.executionController();
+             PartitionIterator iterator = all.executeInternal(controller))
+        {
+            while (iterator.hasNext())
+            {
+                try (RowIterator partition = iterator.next())
+                {
+                    if (!partition.partitionKey().equals(key))
+                        continue;
+                    while (partition.hasNext())
+                    {
+                        org.apache.cassandra.db.rows.Row row = partition.next();
+                        SortedPlace place = search.place(RowKey.of(partition.partitionKey(), row.clustering(), table.metadata().comparator), row, all.nowInSec());
+                        if (place != null)
+                            scores.put(Int32Type.instance.compose(row.clustering().bufferAt(0)), SortedPlace.score(place.sortKey));
+                    }
+                }
+            }
+        }
+        return scores;
+    }
+}

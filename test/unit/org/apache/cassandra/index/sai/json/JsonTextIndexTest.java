@@ -1,0 +1,1561 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.IntPredicate;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.codahale.metrics.Histogram;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.junit.Test;
+import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.FilteredKeys;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.JsonTableModel;
+import org.apache.cassandra.index.json.JsonTableModel.Row;
+import org.apache.cassandra.index.json.JsonTableModel.Write;
+import org.apache.cassandra.index.json.JsonTextIndexTester;
+import org.apache.cassandra.index.json.RandomTextTable;
+import org.apache.cassandra.index.json.RandomTextTable.Query;
+import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.SearchExamples;
+import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.TextModel;
+import org.apache.cassandra.index.json.search.JsonSearchMetrics;
+import org.apache.cassandra.index.json.search.NarrowSearches;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
+
+public class JsonTextIndexTest extends JsonTextIndexTester
+{
+    @Override
+    protected String indexClass()
+    {
+        return JsonIndex.class.getName();
+    }
+
+    /**
+     * The other words of the document are found.
+     */
+    @Test
+    public void testWarningForALongWord()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title', 'index_analyzer': 'keyword'}");
+        String warning = String.format(IndexContext.TERM_NOT_INDEXED_WARNING, "doc", KEYSPACE, name);
+        for (int length : new int[]{ 1024, 1025 })
+        {
+            ClientWarn.instance.captureWarnings();
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + length, "{\"title\": [\"short\", \"" + "x".repeat(length) + "\"]}");
+            List<String> warnings = ClientWarn.instance.getWarnings();
+            ClientWarn.instance.resetWarnings();
+            if (length > 1024)
+                assertThat(warnings).containsExactly(warning);
+            else
+                assertThat(warnings).isNull();
+        }
+        assertThat(execute("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(2);
+    }
+
+    /**
+     * A build reads the documents of the sstable, for which no client waits.
+     */
+    @Test
+    public void testLogOfALongWordInABuild()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        execute("INSERT INTO %s (id, doc) VALUES ('a', ?)", "{\"title\": [\"short\", \"" + "x".repeat(1025) + "\"]}");
+        flush();
+        Logger logger = (Logger) LoggerFactory.getLogger(SSTableSegmentWriter.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        String name;
+        try
+        {
+            name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title', 'index_analyzer': 'keyword'}");
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
+        String descriptor = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor.toString();
+        assertThat(appender.list.stream().map(ILoggingEvent::getFormattedMessage).filter(message -> message.contains(name) && message.contains(descriptor) && message.contains("max term size"))).hasSize(1);
+        assertThat(execute("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(1);
+    }
+
+    /**
+     * A segment that was made without words, or with those of other paths, isn't used for words, and one with words does no harm to an index without them.
+     */
+    @Test
+    public void testFilesOfAnIndexWithOtherPaths() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"some word" + i % 10 + "\", \"body\": \"any word" + i % 5 + "\"}");
+        flush();
+        String[][] textPaths = { { "", "" }, { "title", "" }, { "title", "title" }, { "body", "body" }, { "title, body", "title" }, { "title", "" }, { "", "" } };
+        Map<File, byte[]> left = new LinkedHashMap<>();
+        for (String[] paths : textPaths)
+        {
+            // as if a drop hadn't deleted them
+            for (Map.Entry<File, byte[]> file : left.entrySet())
+                Files.write(file.getKey().toPath(), file.getValue());
+            createIndex("CREATE CUSTOM INDEX words ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {" +
+                        (paths[0].isEmpty() ? "" : "'text_paths': '" + paths[0] + '\'') + (paths[1].isEmpty() ? "" : ", 'typing_paths': '" + paths[1] + '\'') + '}');
+            assertWords(paths[0]);
+            execute("INSERT INTO %s (id, doc) VALUES ('other', '{\"title\": \"other\"}')");
+            flush();
+            compact();
+            assertWords(paths[0]);
+
+            left = filesOfIndex();
+            dropIndex("DROP INDEX %s.words");
+        }
+    }
+
+    /**
+     * The words of another analyzer aren't used either.
+     */
+    @Test
+    public void testFilesOfAnIndexWithAnotherAnalyzer() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"some word" + i % 10 + "\"}");
+        flush();
+        Map<File, byte[]> left = new LinkedHashMap<>();
+        // one makes a word of the whole text
+        for (String analyzer : List.of("standard", "lowercase", "standard"))
+        {
+            for (Map.Entry<File, byte[]> file : left.entrySet())
+                Files.write(file.getKey().toPath(), file.getValue());
+            createIndex("CREATE CUSTOM INDEX words ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title', 'index_analyzer': '" + analyzer + "'}");
+            assertRowCount("{\"filter\": {\"title\": {\"$match\": \"word3\"}}}", analyzer.equals("standard") ? 10 : 0);
+            assertRowCount("{\"filter\": {\"title\": {\"$match\": {\"query\": \"some word3\", \"matchCriteria\": \"all\"}}}}", 10);
+            left = filesOfIndex();
+            dropIndex("DROP INDEX %s.words");
+        }
+    }
+
+    protected Map<File, byte[]> filesOfIndex() throws IOException
+    {
+        LifecycleTransaction.waitForDeletions();
+        Map<File, byte[]> files = new LinkedHashMap<>();
+        for (File file : getCurrentColumnFamilyStore().getDirectories().getCFDirectories().get(0).tryList(file -> file.name().contains("SAI+")))
+            files.put(file, Files.readAllBytes(file.toPath()));
+        assertThat(files).isNotEmpty();
+        return files;
+    }
+
+    /**
+     * A search with an unfinished word reads the rows of a filter only if they are few, wherever they are.
+     */
+    @Test
+    public void testExpectedRowsOfAFilter() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"word\", \"few\": " + (i % 100 == 0) + ", \"half\": " + i % 2 + '}');
+        for (int i = 0; i < 2; i++)
+        {
+            assertThat(expected(name, "{\"few\": true}")).isEqualTo(10);
+            assertThat(expected(name, "{\"half\": 1}")).isEqualTo(500);
+            assertThat(expected(name, "{\"half\": 1, \"few\": true}")).isBetween(0L, 10L);
+            assertThat(expected(name, "{\"half\": 2}")).isZero();
+            flush();
+        }
+        // half of them on the disk and half in memory
+        for (int i = 1000; i < 2000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"half\": " + i % 2 + '}');
+        assertThat(expected(name, "{\"half\": 1}")).isEqualTo(1000);
+    }
+
+    /**
+     * A list of many values isn't looked up for the few rows of a tenant in each segment, and these rows together are still few.
+     */
+    @Test
+    public void testExpectedRowsOfASmallTenantWithManyGroups() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 900; i++)
+        {
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "small" + i, "{\"title\": \"word\", \"tenant\": \"small\", \"group\": " + i + '}');
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "big" + i, "{\"title\": \"word\", \"tenant\": \"big\", \"group\": " + i + '}');
+            if (i % 45 == 44)
+                flush();
+        }
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(20);
+        String groups = IntStream.range(890, 1890).mapToObj(String::valueOf).collect(Collectors.joining(", "));
+        long[] spent = new long[1];
+        assertThat(expected(name, "{\"tenant\": \"small\", \"group\": {\"$in\": [" + groups + "]}}", steps -> spent[0] += steps)).isBetween(10L, 900L);
+        // the groups aren't looked up in the sstables, as each has few rows of the tenant
+        assertThat(spent[0]).isLessThan(100L * SearchSteps.LOOKUP);
+    }
+
+    /**
+     * Each condition has many rows. Reading the two keys left by both costs less than reading either list.
+     */
+    @Test
+    public void testKeysOfAnExactCount() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "'");
+        for (int i = 0; i < 20_002; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"a\": " + (i < 10_002) + ", \"b\": " + (i >= 10_000) + '}');
+        flush();
+
+        long[] spent = new long[1];
+        try (FilteredKeys keys = filteredKeys(name, "{\"a\": true, \"b\": true}", steps -> spent[0] += steps))
+        {
+            assertThat(keys.expected()).isEqualTo(2);
+            spent[0] = 0;
+            // The view ends before this write.
+            execute("INSERT INTO %s (id, doc) VALUES ('k10000', '{}')");
+            List<String> ids = new ArrayList<>();
+            for (RowKey key = keys.next(); key != null; key = keys.next())
+                ids.add(ByteBufferUtil.string(key.partitionKey.getKey()));
+            assertThat(ids).containsExactlyInAnyOrder("k10000", "k10001");
+            assertThat(spent[0]).isLessThan(10_000L * SearchSteps.ENTRY_OF_SEVERAL);
+        }
+    }
+
+    /**
+     * The rows that a node collects in a memtable count, before it chooses how to search.
+     */
+    @Test
+    public void testStepsOfExpectedRowsInAMemtable() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "'");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 3 + '}');
+        long[] spent = new long[1];
+        assertThat(expected(name, "{\"n\": {\"$in\": [0, 1]}}", steps -> spent[0] += steps)).isEqualTo(2000);
+        assertThat(spent[0]).isGreaterThanOrEqualTo(2000L * SearchSteps.ENTRY + 2 * SearchSteps.LOOKUP_IN_MEMORY);
+    }
+
+    /**
+     * To look up the values of a filter counts in each sstable, also if no row has one of them.
+     */
+    @Test
+    public void testStepsOfManyValues() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "'");
+        for (int i = 0; i < 3; i++)
+        {
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": -1}");
+            flush();
+        }
+        String values = IntStream.range(0, 1000).mapToObj(String::valueOf).collect(Collectors.joining(", "));
+        long[] spent = new long[1];
+        try (FilteredKeys keys = filteredKeys(name, "{\"n\": {\"$in\": [" + values + "]}}", steps -> spent[0] += steps))
+        {
+            assertThat(keys.next()).isNull();
+        }
+        assertThat(spent[0]).isGreaterThanOrEqualTo(3000L * SearchSteps.LOOKUP_IN_ORDER);
+        assertThat(SearchSteps.lookedUp(Integer.MAX_VALUE)).isPositive();
+    }
+
+    /**
+     * To test given keys counts as much as to look for each of them in the sstables.
+     */
+    @Test
+    public void testStepsOfRetainedKeys() throws Exception
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        String name = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "'");
+        List<RowKey> all = new ArrayList<>();
+        for (int i = 0; i < 100; i++)
+        {
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + '}');
+            all.add(RowKey.of(getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes("k" + i))));
+        }
+        flush();
+        Collections.sort(all);
+        long[] spent = new long[1];
+        try (FilteredKeys keys = filteredKeys(name, "{\"n\": 1}", steps -> spent[0] += steps))
+        {
+            assertThat(keys.retain(all)).hasSize(50);
+        }
+        assertThat(spent[0]).isGreaterThanOrEqualTo(100L * SearchSteps.LOOKUP);
+    }
+
+    private FilteredKeys filteredKeys(String name, String filter, SearchLimit work)
+    {
+        AbstractJsonIndex ofTable = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(name);
+        return ofTable.filteredKeys(ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}')),
+                                    List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), work);
+    }
+
+    private long expected(String name, String filter) throws IOException
+    {
+        return expected(name, filter, steps -> {});
+    }
+
+    private long expected(String name, String filter, SearchLimit work) throws IOException
+    {
+        try (FilteredKeys keys = filteredKeys(name, filter, work))
+        {
+            return keys.expected();
+        }
+    }
+
+    private void assertWords(String paths)
+    {
+        assertRowCount("{\"filter\": {\"title\": \"some word3\"}}", 10);
+        if (paths.contains("title"))
+            assertRowCount("{\"filter\": {\"title\": {\"$match\": \"word3\"}}}", 10);
+        if (paths.contains("body"))
+            assertRowCount("{\"filter\": {\"body\": {\"$match\": \"word3\"}}}", 20);
+        for (String path : paths.isEmpty() ? new String[0] : paths.split(", "))
+            assertRowCount("{\"filter\": {\"" + path + "\": {\"$match\": {\"query\": \"wor\", \"prefix\": true}}}}", 100);
+    }
+
+    private void assertRowCount(String expression, int expected)
+    {
+        UntypedResultSet rows = execute("SELECT id FROM %s WHERE expr(words, '" + expression + "')");
+        assertThat(rows.size()).as(expression).isEqualTo(expected);
+    }
+
+
+    private void createRows(Map<String, String> rows)
+    {
+        rows.forEach((id, doc) -> execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, doc));
+    }
+
+    private static final int[] PAGE_SIZES = { 1, 3, 7, 20, 50 };
+
+    private void createChunks()
+    {
+        createTableWithIndex(SearchExamples.CHUNKS_OPTIONS);
+        createRows(SearchExamples.CHUNKS);
+    }
+
+    private void createProducts()
+    {
+        createTableWithIndex(SearchExamples.PRODUCTS_OPTIONS);
+        createRows(SearchExamples.PRODUCTS);
+    }
+
+    /**
+     * @return the scores of the rows of a ranked search as a replica computes them, with weights from this node
+     */
+    private List<Double> scores(String expression, List<String> ids) throws Exception
+    {
+        AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        JsonExpression search = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(expression));
+        TextQuery query = search.query().sort().search();
+        search = search.withRankedText(RankedText.of(query, json.statistics(query, null, steps -> {}), true));
+        Map<String, Double> scores = new LinkedHashMap<>();
+        PartitionRangeReadCommand all = PartitionRangeReadCommand.allDataRead(currentTableMetadata(), FBUtilities.nowInSeconds());
+        try (ReadExecutionController controller = all.executionController();
+             PartitionIterator partitions = all.executeInternal(controller))
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator partition = partitions.next())
+                {
+                    SortedPlace place = search.place(RowKey.of(partition.partitionKey()), partition.next(), all.nowInSec());
+                    if (place != null)
+                        scores.put(ByteBufferUtil.string(partition.partitionKey().getKey()), (double) SortedPlace.score(place.sortKey));
+                }
+            }
+        }
+        List<Double> ofIds = new ArrayList<>();
+        ids.forEach(id -> ofIds.add(scores.get(id)));
+        return ofIds;
+    }
+
+    private void assertExamples(List<SearchExamples.Example> examples) throws Exception
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            for (SearchExamples.Example example : examples)
+            {
+                assertThat(ids(example.expression, 50)).as(example.name).isEqualTo(example.ids);
+                List<Double> scores = example.scores.isEmpty() ? example.scores : scores(example.expression, example.ids);
+                for (int row = 0; row < example.scores.size(); row++)
+                    assertThat(scores.get(row)).as(example.name + ' ' + example.ids.get(row)).isCloseTo(example.scores.get(row), within(0.00006));
+            }
+            if (i == 0)
+                flush();
+            else
+                compact();
+        }
+    }
+
+    @Test
+    public void testExamples() throws Exception
+    {
+        for (SearchExamples.Table table : SearchExamples.TABLES)
+        {
+            createTableWithIndex(table.options);
+            createRows(table.rows);
+            assertExamples(table.examples);
+        }
+    }
+
+    @Test
+    public void testReplacedAndNewDocuments()
+    {
+        createChunks();
+        String search = SearchExamples.OF_CHUNKS.get(0).expression;
+        for (String id : new String[]{ "C1", "C2" })
+            execute("DELETE FROM %s WHERE id = ?", id);
+        assertThat(ids(search, 10)).isEmpty();
+        execute("INSERT INTO %s (id, doc) VALUES ('C6', '{\"tenant\": \"acme\", \"text\": \"The leave of a parent\"}')");
+        assertThat(ids(search, 10)).containsExactly("C6");
+
+        createProducts();
+        String red = SearchExamples.OF_PRODUCTS.get(0).expression;
+        execute("INSERT INTO %s (id, doc) VALUES ('P1', ?)", SearchExamples.PRODUCTS.get("P1").replace("\"stock\": 12", "\"stock\": 0"));
+        assertThat(ids(red, 10)).containsExactly("P3");
+    }
+
+    @Test
+    public void testShortFormAndSearchesWithoutWords()
+    {
+        createProducts();
+        assertThat(ids("{\"sort\": {\"title\": \"polish\"}}", 10)).containsExactly("P3");
+        assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"SHOE, polish\"}}}", 0)).containsExactly("P3");
+        for (String text : new String[]{ "", " ,- ", "the" })
+        {
+            assertThat(ids("{\"sort\": {\"title\": \"" + text + "\"}}", 10)).isEmpty();
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"" + text + "\"}}}", 0)).isEmpty();
+        }
+    }
+
+    @Test
+    public void testSearchesThatAreRefused()
+    {
+        createProducts();
+        String search = "\"$search\": {\"query\": \"red\", \"path\": \"title\"}";
+        assertThat(ids("{\"sort\": {" + search + "}}", 1000)).hasSize(2);
+        assertRefused("{\"sort\": {" + search + "}}", 0, "LIMIT");
+        assertRefused("{\"sort\": {" + search + "}}", 1001, "LIMIT");
+        assertRefused("{\"sort\": {" + search + "}}", 0, "COUNT(*)");
+        String count = select("{\"sort\": {" + search + "}}", 10).replace("id, doc, note", "count(*)");
+        assertThatThrownBy(() -> executeNet(count)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("COUNT(*)");
+        assertRefused("{\"sort\": {" + search + ", \"price\": 1}}", 10, "several paths");
+        for (String value : new String[]{ "{\"sku\": \"red\"}", "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"sku\"]}}" })
+            assertRefused("{\"sort\": " + value + '}', 10, "sku");
+        assertRefused("{\"filter\": {\"title, sku\": {\"$match\": \"red\"}}}", 10, "sku");
+        assertRefused("{\"filter\": {\"$not\": {\"title\": {\"$match\": \"red\"}}}}", 10, "negated");
+    }
+
+    private void assertRefused(String expression, int limit, String message)
+    {
+        assertThatThrownBy(() -> executeNet(select(expression, limit))).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining(message);
+    }
+
+    /**
+     * The words that can stand for those of a search, times the paths, are at most 8,000. A filter has no such limit.
+     */
+    @Test
+    public void testMoreWordsAndPathsThanASearchCanHave()
+    {
+        List<String> paths = new ArrayList<>();
+        for (int i = 0; i < 16; i++)
+            paths.add("p" + i);
+        createTableWithIndex("{'text_paths': '" + String.join(", ", paths) + "'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('found', '{\"p1\": \"zorbex\"}')");
+        String search = "{\"sort\": {\"$search\": {\"query\": \"%s\", \"path\": [%s], %s}}}";
+        String eight = '"' + String.join("\", \"", paths.subList(0, 8)) + '"';
+        String nine = '"' + String.join("\", \"", paths.subList(0, 9)) + '"';
+        String all = '"' + String.join("\", \"", paths) + '"';
+        assertThat(ids(String.format(search, "zorb", eight, "\"prefix\": true, \"maxExpansions\": 1000"), 10)).containsExactly("found");
+        assertThat(ids(String.format(search, "zorb", all, "\"prefix\": true"), 10)).containsExactly("found");
+        assertThat(ids(String.format(search, "zorbez ".repeat(10), all, "\"fuzzy\": {}"), 10)).containsExactly("found");
+        assertThat(ids(String.format(search, "zorbez ".repeat(60), all, "\"fuzzy\": {}"), 10)).containsExactly("found");
+        for (String refused : new String[]{ String.format(search, "zorb", nine, "\"prefix\": true, \"maxExpansions\": 1000"),
+                                            String.format(search, "zorbez ".repeat(11), all, "\"fuzzy\": {}, \"maxExpansions\": 50") })
+            assertThatThrownBy(() -> ids(refused, 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("more than 8000");
+        assertThat(ids("{\"filter\": {\"" + String.join(", ", paths) + "\": {\"$match\": {\"query\": \"" + "zorbez ".repeat(11) + "\", \"fuzzy\": {}}}}}", 10)).containsExactly("found");
+    }
+
+    @Test
+    public void testOptionsThatAreRefused()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        for (String options : new String[]{ "{'text_paths': 'a, a'}", "{'text_paths': 'a,,b'}", "{'text_paths': '_id'}", "{'text_paths': '$vector'}",
+                                            "{'text_paths': 'a', 'index_analyzer': 'no such'}", "{'index_analyzer': 'english'}",
+                                            "{'text_paths': 'a', 'query_analyzer': 'english'}", "{'text_path': 'a'}",
+                                            "{'text_paths': 'a', 'typing_paths': 'b'}", "{'typing_paths': 'a'}" })
+        {
+            assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = " + options))
+            .as(options).isInstanceOf(RuntimeException.class);
+        }
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() +
+                    "' WITH OPTIONS = {'text_paths': 'a.b', 'index_analyzer': 'english', 'query_analyzer': 'standard'}");
+    }
+
+    private void assertOptionsRefused(String options, String message)
+    {
+        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = " + options))
+        .as(options).hasMessageContaining(message);
+    }
+
+    private static String pathsOption(String name, int count)
+    {
+        return '\'' + name + "': '" + IntStream.range(0, count).mapToObj(i -> "p" + i).collect(Collectors.joining(", ")) + '\'';
+    }
+
+    /**
+     * Each text field takes room in every segment and memtable. With an analyzer other than the default one a path for typing
+     * has two.
+     */
+    @Test
+    public void testMostTextFields()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        assertOptionsRefused('{' + pathsOption("text_paths", 65) + '}', "at most 64");
+        String english = ", 'index_analyzer': 'english', ";
+        assertOptionsRefused('{' + pathsOption("text_paths", 33) + english + pathsOption("typing_paths", 33) + '}', "at most 64");
+        assertOptionsRefused('{' + pathsOption("text_paths", 64) + english + pathsOption("typing_paths", 1) + '}', "at most 64");
+
+        for (String options : new String[]{ pathsOption("text_paths", 64), pathsOption("text_paths", 32) + english + pathsOption("typing_paths", 32) })
+        {
+            createTableWithIndex('{' + options + '}');
+            execute("INSERT INTO %s (id, doc) VALUES ('k', '{\"p31\": \"running shoes\"}')");
+            flush();
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"runn\", \"path\": \"p31\", \"prefix\": true}}}", 10)).containsExactly("k");
+        }
+    }
+
+    /**
+     * A path has no wildcards.
+     */
+    @Test
+    public void testAsteriskInAPath()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        for (String options : new String[]{ "{'text_paths': '*'}", "{'text_paths': 'a.*'}", "{'text_paths': 'a.*.b, c'}", "{'text_paths': 'a', 'typing_paths': 'a.*'}",
+                                            "{'pattern_paths': '*.a'}" })
+            assertOptionsRefused(options, "wildcard");
+        createProducts();
+        for (String expression : new String[]{ "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"*\"}}}", "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": {\"title.*\": 2}}}}",
+                                               "{\"filter\": {\"title, *\": {\"$match\": \"red\"}}}" })
+            assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining("wildcard");
+        // a part of a name
+        createTableWithIndex("{'text_paths': 'a*'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('k', '{\"a*\": \"red\"}')");
+        assertThat(ids("{\"sort\": {\"a*\": \"red\"}}", 10)).containsExactly("k");
+    }
+
+    @Test
+    public void testPagingStates()
+    {
+        createProducts();
+        String query = select("{\"sort\": {\"$search\": {\"query\": \"red shoes\", \"path\": [\"title\", \"brand\"]}}}", 10);
+        assertThat(page(query, 1, null)).hasSize(1);
+        byte[] state = lastState;
+        assertThat(page(query, 1, state)).hasSize(1);
+        for (String other : new String[]{ "{\"sort\": {\"$search\": {\"query\": \"red shoe\", \"path\": [\"title\", \"brand\"]}}}", "{\"sort\": {\"price\": 1}}" })
+        {
+            page(select(other, 10), 1, null);
+            byte[] ofOther = lastState;
+            assertStateRefused(query, ofOther);
+            assertStateRefused(select(other, 10), state);
+        }
+        for (int i = 0; i < state.length; i++)
+        {
+            byte[] changed = state.clone();
+            changed[i] ^= 1;
+            // the last two are what remains of the limit, which isn't more than that of the query
+            if (i < state.length - 2)
+                assertStateRefused(query, changed);
+        }
+        assertStateRefused(query, Arrays.copyOf(state, state.length / 2));
+    }
+
+    private void assertStateRefused(String query, byte[] state)
+    {
+        assertThatThrownBy(() -> page(query, 1, state)).isInstanceOf(com.datastax.driver.core.exceptions.DriverException.class).hasMessageContaining("paging state");
+    }
+
+    /**
+     * Weights of another search in a paging state are refused.
+     */
+    @Test
+    public void testWeightsOfAnotherSearch() throws Exception
+    {
+        createProducts();
+        AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        String expression = "{\"sort\": {\"$search\": {\"query\": \"red shoes\", \"path\": \"title\"}}}";
+        JsonExpression search = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(expression));
+        for (String other : new String[]{ expression.replace("title", "brand"), expression.replace("red", ""), expression.replace("\"path\"", "\"matchCriteria\": \"all\", \"path\"") })
+        {
+            TextQuery query = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(other)).query().sort().search();
+            RankedText weights = RankedText.of(query, json.statistics(query, null, steps -> {}), true);
+            assertThatThrownBy(() -> search.withRankedText(weights)).as(other).isInstanceOf(InvalidRequestException.class);
+        }
+
+        // larger than any that the path has here
+        String light = "{\"sort\": {\"$search\": {\"query\": \"nowhere\", \"path\": {\"title\": 0.01}}}}";
+        TextQuery heavy = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(light.replace("0.01", "100"))).query().sort().search();
+        RankedText weights = RankedText.of(heavy, json.statistics(heavy, null, steps -> {}), true);
+        assertThatThrownBy(() -> json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(light)).withRankedText(weights))
+        .isInstanceOf(InvalidRequestException.class);
+    }
+
+    /**
+     * Other rows are written between the pages: no row twice, none missing, and the scores never rise.
+     */
+    @Test
+    public void testPagesWhileOtherRowsAreWritten()
+    {
+        createTableWithIndex(RandomTextTable.INDEX_OPTIONS);
+        JsonTableModel table = new JsonTableModel();
+        for (int i = 0; i < 1500; i++)
+            write(table, Write.insert("p" + i, "{\"title\": \"red" + " shoe".repeat(i % 7) + " x".repeat(i % 11) + "\"}", null, 10));
+        TextModel.Search search = new TextModel.Search("red shoe", Map.of("title", 1.0), false, 0, 0, false);
+        TextModel model = new TextModel(search, counts(search));
+        String query = select("{\"sort\": " + search.sort() + '}', 200);
+        List<Row> rows = new ArrayList<>();
+        byte[] state = null;
+        do
+        {
+            rows.addAll(page(query, 48, state));
+            state = lastState;
+            for (int i = 0; i < 20; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"blue shirt\"}')", "other" + rows.size() + '-' + i);
+        }
+        while (state != null);
+        assertThat(rows).hasSize(200);
+        model.assertPage("all pages", table.rows(), null, 200, rows);
+    }
+
+    /** As the index has them, with the documents that were replaced as long as they are in it. */
+    private TextModel.Counts counts(TextModel.Search search)
+    {
+        return TextModel.Counts.of(search, (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index), currentTableMetadata());
+    }
+
+    /**
+     * The words of other rows don't push out those of the few that a filter lets through.
+     */
+    @Test
+    public void testFewRowsWithRareWords()
+    {
+        createTenants();
+        String search = "{\"filter\": {\"tenant\": \"%s\"}, \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 50}}}";
+        for (int i = 0; i < 3; i++)
+        {
+            // on two pages
+            assertThat(ids(String.format(search, "small"), 10)).containsExactly("small0", "small1", "small2", "small3");
+            assertThat(lastWarnings).isEmpty();
+            assertThat(ids(String.format(search, "big"), 200)).hasSize(150);
+            assertThat(ids(String.format(search, "nobody"), 200)).isEmpty();
+            if (i == 0)
+                flush();
+            else
+                compact();
+        }
+    }
+
+    /**
+     * A replica can look for all words that match, or read the rows of the filter. The rows, their order and the scores, which
+     * the paging states have, are the same.
+     */
+    @Test
+    public void testListsAndRowsOfAFilter()
+    {
+        checkListsAndRowsOfAFilter();
+    }
+
+    /**
+     * A row with a word of its own is found beside more frequent ones of others than stand for the start of a word.
+     */
+    @Test
+    public void testWordOfItsOwn()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 480; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "big" + i, "{\"tenant\": \"big\", \"title\": \"zor" + (char) ('a' + i / 2 % 24) + (char) ('a' + i / 48) + "\"}");
+        for (int i = 0; i < 999; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, '{\"tenant\": \"small\", \"title\": \"other\"}')", "small" + i);
+        execute("INSERT INTO %s (id, doc) VALUES ('own', '{\"tenant\": \"small\", \"title\": \"zorzz\"}')");
+        String search = select("{\"filter\": {\"tenant\": \"small\"}, \"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true}}}", 10);
+        assertThat(page(search, 100, null)).extracting(row -> row.id).containsExactly("own");
+        assertThat(lastWarnings).isEmpty();
+
+        execute("INSERT INTO %s (id, doc) VALUES ('one more', '{\"tenant\": \"small\"}')");
+        long before = JsonSearchMetrics.bestWordsOfPrefix.getCount();
+        assertThat(page(search, 100, null)).extracting(row -> row.id).containsExactly("own");
+        assertThat(lastWarnings).isEmpty();
+        assertThat(JsonSearchMetrics.bestWordsOfPrefix.getCount()).isEqualTo(before);
+        assertThat(page(search.replace("\"prefix\": true", "\"prefix\": true, \"maxExpansions\": 200"), 100, null)).extracting(row -> row.id).containsExactly("own");
+        assertThat(lastWarnings).isEmpty();
+        assertThat(JsonSearchMetrics.bestWordsOfPrefix.getCount()).isEqualTo(before + 1);
+
+        // as many as match
+        assertThat(page(search.replace("\"prefix\": true", "\"prefix\": true, \"maxExpansions\": 1000"), 100, null)).extracting(row -> row.id).containsExactly("own");
+        before = JsonSearchMetrics.bestWordsOfFuzzy.getCount();
+        page(search.replace("\"query\": \"zor\"", "\"query\": \"zoraa\"").replace("\"prefix\": true", "\"fuzzy\": {}, \"maxExpansions\": 3"), 100, null);
+        assertThat(lastWarnings).isEmpty();
+        assertThat(JsonSearchMetrics.bestWordsOfFuzzy.getCount()).isEqualTo(before + 1);
+    }
+
+    /**
+     * A search that doesn't go through all words of the index finds all rows of a narrow filter. Without one it has the best
+     * words that it has seen for the start of a word, with a warning, and fails for fuzzy words.
+     */
+    @Test
+    public void testMoreWordsThanASearchLooksAt()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 10; i++)
+        {
+            // of all beginnings, so that a walk can't leave out many of them
+            StringBuilder title = new StringBuilder();
+            for (int j = 0; j < 1000; j++)
+            {
+                int start = 45 * (1000 * i + j);
+                title.append((char) ('a' + start / 17576)).append((char) ('a' + start / 676 % 26)).append((char) ('a' + start / 26 % 26))
+                     .append((char) ('a' + start % 26)).append("qqqq ");
+            }
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "big" + i, "{\"tenant\": \"big\", \"title\": \"" + title + "\"}");
+        }
+        execute("INSERT INTO %s (id, doc) VALUES ('near', '{\"tenant\": \"small\", \"title\": \"zorbez\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('exact', '{\"tenant\": \"small\", \"title\": \"zorbex\"}')");
+        String sort = "\"sort\": {\"$search\": {\"query\": \"zorbex\", \"path\": \"title\", \"fuzzy\": {\"prefixLength\": 0}}}}";
+        String narrow = select("{\"filter\": {\"tenant\": \"small\"}, " + sort, 10);
+        String wide = select('{' + sort, 10);
+        // which of the many other words that begin so a search sees depends on the parts of the index
+        execute("INSERT INTO %s (id, doc) VALUES ('start', '{\"title\": \"zz\"}')");
+        for (int i = 0; i < 30; i++)
+        {
+            StringBuilder title = new StringBuilder();
+            for (int j = 0; j < 100; j++)
+                title.append("zza").append((char) ('a' + i % 26)).append((char) ('a' + i / 26)).append((char) ('a' + j / 26)).append((char) ('a' + j % 26)).append("qq ");
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "long" + i, "{\"title\": \"" + title + "\"}");
+        }
+        String prefix = select("{\"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 50}}}", 10);
+        assertThat(page(wide, 100, null)).extracting(row -> row.id).containsExactly("exact", "near");
+        assertThat(lastWarnings).isEmpty();
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                assertThat(page(narrow, 100, null)).extracting(row -> row.id).containsExactly("exact", "near");
+                assertThat(lastWarnings).isEmpty();
+                // the nearest words can be after those that were looked at
+                long refused = JsonSearchMetrics.endedByLimit.getCount();
+                assertThatThrownBy(() -> page(wide, 100, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.")
+                                                               .hasMessageContaining("The words near to 'zorbex' at 'title' may be too many")
+                                                               .hasMessageContaining("Another condition in the filter helps as well");
+                assertThat(JsonSearchMetrics.endedByLimit.getCount()).isEqualTo(refused + 1);
+                assertThatThrownBy(() -> page(wide.replace("zorbex", "zorbex aa").replace("\"fuzzy\"", "\"prefix\": true, \"fuzzy\""), 100, null)).hasMessageContaining("is too expensive.");
+                assertThat(page(prefix, 100, null)).extracting(row -> row.id).startsWith("start");
+                assertThat(lastWarnings).singleElement().asString().contains("Not all words that begin with 'zz' could be looked at");
+                // the later pages have the words of the first one
+                List<Row> all = page(prefix, 100, null);
+                List<Row> paged = new ArrayList<>();
+                byte[] state = null;
+                do
+                {
+                    paged.addAll(page(prefix, 3, state));
+                    state = lastState;
+                }
+                while (state != null);
+                assertThat(paged).isEqualTo(all);
+                flush();
+            }
+        }
+    }
+
+    /**
+     * The nodes look for the chosen words again on each page, and may have more words than for the first one. Rows of words
+     * that aren't found any more would be missing without a sign.
+     */
+    @Test
+    public void testMoreWordsOnALaterPage()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 6; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"zorzz\"}')", "often" + i);
+        for (int i = 0; i < 20; i++)
+        {
+            StringBuilder title = new StringBuilder();
+            for (int j = 0; j < 100; j++)
+                title.append("zora").append((char) ('a' + i)).append((char) ('a' + j / 26)).append((char) ('a' + j % 26)).append(' ');
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + title + "\"}");
+        }
+        String query = select("{\"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}", 10);
+        assertThat(page(query, 2, null)).hasSize(2);
+        byte[] state = lastState;
+        List<Row> second = page(query, 2, state);
+        assertThat(second).hasSize(2);
+        // the walk through 2,000 words takes more than a tenth of the first limit, and all of the other one
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
+        {
+            assertThat(page(query, 2, state)).isEqualTo(second);
+        }
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+        {
+            assertThatThrownBy(() -> page(query, 2, state)).hasMessageContaining("is too expensive.");
+        }
+    }
+
+    /**
+     * How many rows a filter keeps depends on the token range of a query, also when the answers are kept for some time.
+     */
+    @Test
+    public void testFewRowsInAPartOfTheRing()
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 600_000))
+        {
+            for (boolean isPartFirst : new boolean[]{ true, false })
+            {
+                createTableWithIndex("{'text_paths': 'title'}");
+                for (int i = 0; i < 12; i++)
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "big" + i, "{\"tenant\": \"big\", \"title\": \"zor" + (char) ('a' + i / 3) + "\"}");
+                for (int i = 0; i < 1500; i++)
+                    execute("INSERT INTO %s (id, doc) VALUES (?, '{\"tenant\": \"small\", \"title\": \"other\"}')", "small" + i);
+                execute("INSERT INTO %s (id, doc) VALUES ('own', '{\"tenant\": \"small\", \"title\": \"zorzz\"}')");
+                String whole = select("{\"filter\": {\"tenant\": \"small\"}, \"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}", 10);
+                String part = whole.replace(" LIMIT", " AND token(id) >= token('own') AND token(id) <= token('own') LIMIT");
+                for (int i = 0; i < 2; i++)
+                {
+                    boolean isPart = isPartFirst == (i == 0);
+                    long before = JsonSearchMetrics.bestWordsOfPrefix.getCount();
+                    assertThat(page(isPart ? part : whole, 100, null)).extracting(row -> row.id).containsExactly("own");
+                    assertThat(JsonSearchMetrics.bestWordsOfPrefix.getCount() - before).isEqualTo(isPart ? 0 : 1);
+                }
+            }
+        }
+    }
+
+    /**
+     * The versions of a row in several sstables are one row, so all words of the few rows count.
+     */
+    @Test
+    public void testFewRowsWrittenAgain()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int version = 0; version < 4; version++)
+        {
+            for (int i = 0; i < 400; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"tenant\": 1, \"version\": " + version + ", \"title\": \"zor" + (char) ('a' + i % 20) + "\"}");
+            flush();
+        }
+        assertAllWordsCount(400);
+    }
+
+    /**
+     * The search goes on with all words when the filter keeps more than 1,000 rows by then.
+     */
+    @Test
+    public void testFilterThatKeepsMoreRowsOnALaterPage()
+    {
+        for (int maxWords : new int[]{ 3, Integer.MAX_VALUE })
+        {
+            createTableWithIndex("{'text_paths': 'title'}");
+            for (int i = 0; i < 990; i++)
+                writeForLaterPage(i, i < 10 ? "" : " red shoes");
+            String select = select("{\"filter\": {\"tenant\": 1}, \"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}", 1000);
+            NarrowSearches.maxWords(maxWords);
+            try
+            {
+                // the shortest texts are the best ones
+                List<Row> rows = page(select, 9, null);
+                assertThat(rows).extracting(row -> row.id).allMatch(id -> id.length() == 2);
+                byte[] state = lastState;
+                for (int i = 990; i < 1100; i++)
+                    writeForLaterPage(i, " red shoes");
+                rows.addAll(page(select, 1000, state));
+                assertThat(rows).extracting(row -> row.id).doesNotHaveDuplicates().hasSize(991);
+            }
+            finally
+            {
+                NarrowSearches.reset();
+            }
+        }
+    }
+
+    /** One row of ten doesn't have the word. */
+    private void writeForLaterPage(int i, String others)
+    {
+        String word = i >= 10 && i % 10 == 0 ? "other" : "zor" + (char) ('a' + i % 20);
+        execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"tenant\": 1, \"title\": \"" + word + others + "\"}");
+    }
+
+    /**
+     * A partition has one row, so DISTINCT changes nothing, neither with a limit nor with pages.
+     */
+    @Test
+    public void testDistinctRows()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int version = 0; version < 2; version++)
+        {
+            for (int i = 0; i < 120; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"tenant\": " + (i + version) % 3 + ", \"price\": " + i % 40 + ", \"title\": \"red shoe" + (char) ('a' + i % 7) + "\"}");
+            for (int i = version; i < 120; i += 10)
+                execute("DELETE FROM %s WHERE id = ?", "k" + i);
+            if (version == 0)
+                flush();
+        }
+        for (String sort : new String[]{ "", ", \"sort\": {\"price\": 1}", ", \"sort\": {\"price\": -1}",
+                                         ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}",
+                                         ", \"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}" })
+        {
+            for (int limit : new int[]{ 7, 1000 })
+            {
+                String all = "SELECT id" + select("{\"filter\": {\"tenant\": 1}" + sort + '}', limit).substring("SELECT id, doc, note".length());
+                List<String> expected = idsOfPages(all, 1000);
+                assertThat(expected).as(all).hasSize(Math.min(limit, 36));
+                for (int pageSize : new int[]{ 1, 5, 1000 })
+                {
+                    assertThat(idsOfPages(all, pageSize)).as(all + ", " + pageSize).isEqualTo(expected);
+                    assertThat(idsOfPages(all.replace("SELECT", "SELECT DISTINCT"), pageSize)).as("DISTINCT, " + all + ", " + pageSize).isEqualTo(expected);
+                }
+            }
+        }
+    }
+
+    private List<String> idsOfPages(String query, int pageSize)
+    {
+        return executeNetWithPaging(query, pageSize).all().stream().map(row -> row.getString(0)).collect(Collectors.toList());
+    }
+
+    /**
+     * As the parts of a document that is written again in other parts.
+     */
+    @Test
+    public void testFewRowsBesideDeletedOnes()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int version = 0; version < 4; version++)
+        {
+            for (int i = 0; i < 400; i++)
+            {
+                if (version > 0)
+                    execute("DELETE FROM %s WHERE id = ?", version - 1 + "k" + i);
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", version + "k" + i, "{\"tenant\": 1, \"title\": \"zor" + (char) ('a' + i % 20) + "\"}");
+            }
+            flush();
+        }
+        assertAllWordsCount(400);
+    }
+
+    /**
+     * The index finds all rows, and the filter excludes most of them by their keys.
+     */
+    @Test
+    public void testRowsOfOtherKeysAreNotRead()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 300; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"tenant\": %d, \"price\": %d, \"title\": \"shoe\"}", i % 2, i));
+        for (int state = 0; state < 2; state++)
+        {
+            for (String sort : new String[]{ "", ", \"sort\": {\"price\": 1}", ", \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}" })
+            {
+                assertRowsRead("{\"filter\": {\"_id\": {\"$in\": [\"k7\", \"k108\", \"k209\", \"none\"]}}" + sort + '}', 3, "k7", "k108", "k209");
+                assertRowsRead("{\"filter\": {\"tenant\": 1, \"_id\": {\"$gte\": \"k298\", \"$lt\": \"k30\"}}" + sort + '}', 3, "k299", "k3");
+                // the other condition can keep each row
+                assertRowsRead("{\"filter\": {\"$or\": [{\"price\": {\"$gte\": 0}}, {\"_id\": \"k7\"}]}" + sort + '}', 300, IntStream.range(0, 300).mapToObj(i -> "k" + i).toArray(String[]::new));
+            }
+            flush();
+        }
+    }
+
+    /**
+     * The words are only looked up for the rows of the partitions, however many others have them.
+     */
+    @Test
+    public void testWordInNamedPartitions()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 12_000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoe" + " box".repeat(i % 5) + "\"}");
+        flush();
+        String select = select("{\"sort\": {\"$search\": {\"query\": \"shoe box\", \"path\": \"title\"}}}", 10).replace("WHERE ", "WHERE id IN ('k7', 'k5008', 'k11009') AND ");
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
+                                                        .set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 50_000))
+        {
+            assertThat(idsOfPages(select, 10)).containsExactlyInAnyOrder("k7", "k5008", "k11009");
+        }
+    }
+
+    /**
+     * The rows that a filter names are far from the beginning of each order, and the steps wouldn't last for the way there or through all keys.
+     */
+    @Test
+    public void testNamedRows()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        String insert = "INSERT INTO %s (id, doc) VALUES (?, ?)";
+        // older documents of the rows are at other places
+        for (int i : new int[]{ 10007, 10008, 10409, 10610, 10811 })
+            execute(insert, "k" + i, "{\"tenant\": 1, \"price\": 1, \"title\": \"shoe\"}");
+        flush();
+        for (int i = 0; i < 12_000; i++)
+            execute(insert, "k" + i, String.format("{\"tenant\": %d, \"price\": %d, \"title\": \"shoe%s\"}", i % 2, i, " box".repeat(i / 2000)));
+        execute(insert, "k10811", "{\"tenant\": 1, \"price\": 11200, \"title\": \"shoe box box box\"}");
+        String ids = "\"_id\": {\"$in\": [\"k10409\", \"none\", \"k10007\", \"k10811\", \"k10610\", \"k10409\", \"k10008\"]}";
+        for (int state = 0; state < 2; state++)
+        {
+            try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 250_000))
+            {
+                for (int pageSize : new int[]{ 1, 2, 5, 100 })
+                {
+                    String words = ", \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}}";
+                    assertThat(idsOfPages(select("{\"filter\": {" + ids + "}" + words, 1000), pageSize)).startsWith("k10811").containsExactlyInAnyOrder("k10007", "k10008", "k10409", "k10610", "k10811");
+                    assertThat(idsOfPages(select("{\"filter\": {\"tenant\": 1, " + ids + "}" + words, 1000), pageSize)).startsWith("k10811").containsExactlyInAnyOrder("k10007", "k10409", "k10811");
+                    String path = ", \"sort\": {\"price\": 1}}";
+                    assertThat(idsOfPages(select("{\"filter\": {" + ids + "}" + path, 1000), pageSize)).containsExactly("k10007", "k10008", "k10409", "k10610", "k10811");
+                    assertThat(idsOfPages(select("{\"filter\": {\"tenant\": 1, " + ids + "}" + path, 1000), pageSize)).containsExactly("k10007", "k10409", "k10811");
+                    assertThat(idsOfPages(select("{\"filter\": {\"_id\": \"k10409\"}" + path, 1000), pageSize)).containsExactly("k10409");
+                    assertThat(idsOfPages(select("{\"filter\": {" + ids + "}}", 1000), pageSize)).containsExactlyInAnyOrder("k10007", "k10008", "k10409", "k10610", "k10811");
+                    assertThat(idsOfPages(select("{\"filter\": {\"tenant\": 1, " + ids + "}}", 1000), pageSize)).containsExactlyInAnyOrder("k10007", "k10409", "k10811");
+                    assertThat(idsOfPages(select("{\"filter\": {\"_id\": \"k10409\"}}", 1000), pageSize)).containsExactly("k10409");
+                }
+            }
+            flush();
+        }
+    }
+
+    /**
+     * Rows with the same value are in the order of their keys in both directions, and those without one are at the other end.
+     */
+    @Test
+    public void testDirectionOfNamedRows()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        String[] prices = { "", "\"price\": 5", "\"price\": 9" };
+        for (int i = 0; i < 12_000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, '{' + prices[i % 3] + '}');
+        List<List<String>> named = new ArrayList<>();
+        for (int price = 0; price < 3; price++)
+        {
+            List<String> same = new ArrayList<>();
+            for (int i = price; i < 12_000; i += 3)
+                same.add("k" + i);
+            same.sort(Comparator.comparing(id -> getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes(id))));
+            named.add(same.subList(same.size() - 2, same.size()));
+        }
+        String ids = named.stream().flatMap(List::stream).sorted().map(id -> '"' + id + '"').collect(Collectors.joining(", "));
+        for (int state = 0; state < 2; state++)
+        {
+            for (int direction : new int[]{ 1, -1 })
+            {
+                List<String> expected = new ArrayList<>();
+                for (int price = 0; price < 3; price++)
+                    expected.addAll(named.get(direction == 1 ? price : 2 - price));
+                for (int limit : new int[]{ 3, 5, 1000 })
+                {
+                    String select = select("{\"filter\": {\"_id\": {\"$in\": [" + ids + "]}}, \"sort\": {\"price\": " + direction + "}}", limit);
+                    for (int pageSize : new int[]{ 1, 4, 100 })
+                        assertThat(idsOfPages(select, pageSize)).as("%s, pages of %d", select, pageSize).isEqualTo(expected.subList(0, Math.min(limit, expected.size())));
+                }
+            }
+            flush();
+        }
+    }
+
+    /**
+     * The query names some partitions and its filter some keys. Only the rows that are among both are in the answer.
+     */
+    @Test
+    public void testNamedRowsInNamedPartitions()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 300; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"tenant\": %d, \"price\": %d, \"title\": \"shoe\"}", i % 2, i));
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        {
+            for (int state = 0; state < 2; state++)
+            {
+                for (String sort : new String[]{ "", ", \"sort\": {\"price\": -1}", ", \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}" })
+                {
+                    String named = "{\"filter\": {\"_id\": {\"$in\": [\"k209\", \"k8\", \"k7\", \"k209\", \"none\"]}}" + sort + '}';
+                    for (int pageSize : new int[]{ 1, 100 })
+                    {
+                        assertThat(idsOfPages(inPartitions(named, "'k7', 'k209', 'k10', 'k7'"), pageSize)).as(named).containsExactlyInAnyOrder("k7", "k209");
+                        assertThat(idsOfPages(inPartitions(named, "'k10', 'k11'"), pageSize)).as(named).isEmpty();
+                        assertThat(idsOfPages(inPartitions(named, "'k8'"), pageSize)).as(named).containsExactly("k8");
+                    }
+                    // without an order so few rows are read instead of tested, and in an order the one with the other tenant isn't
+                    assertRowsRead("{\"filter\": {\"tenant\": 1, \"_id\": {\"$in\": [\"k7\", \"k8\", \"k209\", \"none\"]}}" + sort + '}', sort.isEmpty() ? 3 : 2, "k7", "k209");
+                }
+                flush();
+            }
+        }
+    }
+
+    private String inPartitions(String expression, String partitions)
+    {
+        return select(expression, 100).replace("WHERE ", "WHERE id IN (" + partitions + ") AND ");
+    }
+
+    /**
+     * The keys of the entries are spread over the pages with the keys of rows, so nearly each of them opens another one.
+     */
+    @Test
+    public void testStepsOfPagesOfKeys()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 12_000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"price\": " + i + '}');
+        flush();
+        String names = IntStream.range(0, 1000).mapToObj(i -> "\"k" + 11 * i + '"').collect(Collectors.joining(", ", "{\"filter\": {\"_id\": {\"$in\": [", "]}}, \"sort\": {\"price\": 1}}"));
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_500_000))
+        {
+            assertThatThrownBy(() -> page(select("{\"filter\": {\"_id\": {\"$lt\": \"a\"}}, \"sort\": {\"price\": 1}}", 10), 10, null))
+                .hasMessageContaining("is too expensive. The order by 'price' may go through many rows that the filter leaves out.");
+            assertThat(page(select(names, 10), 10, null)).hasSize(10);
+        }
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 300_000))
+        {
+            assertThatThrownBy(() -> page(select(names, 10), 10, null)).hasMessageContaining("is too expensive.");
+        }
+    }
+
+    /**
+     * The keys that a filter names, in the other forms that a filter can have, and with words that aren't given in full.
+     */
+    @Test
+    public void testNamedRowsInOtherFilters()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 400; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"tenant\": %d, \"price\": %d, \"title\": \"zor%c%c\"}", i % 2, i, 'a' + i % 20, 'a' + i / 20));
+        String ids = "{\"_id\": {\"$in\": [\"k7\", \"k108\", \"k209\", \"none\"]}}";
+        for (int state = 0; state < 2; state++)
+        {
+            for (String sort : new String[]{ "", ", \"sort\": {\"price\": -1}", ", \"sort\": {\"$search\": {\"query\": \"zor\", \"prefix\": true, \"path\": \"title\"}}",
+                                             ", \"sort\": {\"$search\": {\"query\": \"zor\", \"prefix\": true, \"path\": \"title\", \"maxExpansions\": 2}}" })
+            {
+                for (int pageSize : new int[]{ 1, 2, 1000 })
+                {
+                    assertThat(idsOfPages(select("{\"filter\": " + ids + sort + '}', 1000), pageSize)).as(sort).containsExactlyInAnyOrder("k7", "k108", "k209");
+                    assertThat(idsOfPages(select("{\"filter\": {\"$or\": [" + ids + ", {\"price\": 300}]}" + sort + '}', 1000), pageSize)).as(sort).containsExactlyInAnyOrder("k7", "k108", "k209", "k300");
+                    assertThat(idsOfPages(select("{\"filter\": {\"price\": {\"$lt\": 9}, \"$not\": " + ids + "}" + sort + '}', 1000), pageSize)).as(sort)
+                                                                                                                                         .containsExactlyInAnyOrder("k0", "k1", "k2", "k3", "k4", "k5", "k6", "k8");
+                    assertThat(idsOfPages(select("{\"filter\": {\"_id\": {\"$in\": []}}" + sort + '}', 1000), pageSize)).as(sort).isEmpty();
+                }
+            }
+            // k7 is zorha, k108 zorif and k209 zorjk, and a word of six letters can have two edits
+            String near = "{\"filter\": " + ids + ", \"sort\": {\"$search\": {\"query\": \"%s\", \"fuzzy\": {\"maxEdits\": 2}, \"path\": \"title\", \"maxExpansions\": 2}}}";
+            assertThat(idsOfPages(select(String.format(near, "zorhb"), 1000), 2)).containsExactly("k7");
+            assertThat(idsOfPages(select(String.format(near, "zorhaf"), 1000), 2)).containsExactly("k7", "k108");
+            flush();
+        }
+    }
+
+    /**
+     * To find the rows of many partitions takes more than the small limit of the search for the words that aren't among the best ones, which would be left out then.
+     */
+    @Test
+    public void testOtherWordsInManyPartitions()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 1200; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"title\": \"zor%c%c\"}", 'a' + i % 20, 'a' + i / 20 % 2));
+        flush();
+        String select = select("{\"sort\": {\"$search\": {\"query\": \"zor\", \"prefix\": true, \"path\": \"title\", \"maxExpansions\": 2}}}", 1000)
+                        .replace("WHERE ", IntStream.range(0, 1200).mapToObj(i -> "'k" + i + '\'').collect(Collectors.joining(", ", "WHERE id IN (", ") AND ")));
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
+                                                        .set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 40_000_000))
+        {
+            assertThat(page(select, 1000, null)).hasSize(1000);
+            assertThat(lastWarnings).isEmpty();
+        }
+    }
+
+    /**
+     * No sstable has the keys, though they are among those that it could have, so nothing but its filter is asked.
+     */
+    @Test
+    public void testStepsOfKeysThatAreNotThere()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int sstable = 0; sstable < 3; sstable++)
+        {
+            for (int i = 0; i < 200; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + sstable + '_' + i, "{\"price\": " + i + '}');
+            flush();
+        }
+        String select = select(IntStream.range(0, 1000).mapToObj(i -> "\"none" + i + '"').collect(Collectors.joining(", ", "{\"filter\": {\"_id\": {\"$in\": [", "]}}, \"sort\": {\"price\": 1}}")), 10);
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+        {
+            assertThatThrownBy(() -> page(select, 10, null)).hasMessageContaining("is too expensive.");
+        }
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 250_000))
+        {
+            assertThat(page(select, 10, null)).isEmpty();
+        }
+    }
+
+    /**
+     * The table keeps the larger one of two documents with the same write time. Of writes at the same time the index can get the other one last.
+     */
+    @Test
+    public void testNamedRowWithTwoDocumentsOfOneTime()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"tenant\": 1, \"price\": " + i + '}');
+        execute("INSERT INTO %s (id, doc) VALUES ('twice', '{\"tenant\": 2, \"price\": 5}') USING TIMESTAMP 1000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        JsonIndex json = (JsonIndex) cfs.indexManager.getIndexByName(index);
+        try (WriteContext context = cfs.keyspace.getWriteHandler().createContextForIndexing())
+        {
+            Index.Indexer indexer = json.indexerFor(cfs.decorateKey(ByteBufferUtil.bytes("twice")), RegularAndStaticColumns.of(json.column()), null, context, IndexTransaction.Type.UPDATE,
+                                                    cfs.getCurrentMemtable());
+            indexer.begin();
+            indexer.insertRow(BTreeRow.singleCellRow(Clustering.EMPTY, BufferCell.live(json.column(), 1000, ByteBufferUtil.bytes("{\"tenant\": 1, \"price\": 7}"))));
+            indexer.finish();
+            indexer.afterPut();
+        }
+        for (int state = 0; state < 2; state++)
+        {
+            for (String sort : new String[]{ "", ", \"sort\": {\"price\": 1}", ", \"sort\": {\"price\": -1}" })
+            {
+                assertThat(idsOfPages(select("{\"filter\": {\"_id\": {\"$in\": [\"twice\", \"k7\"]}}" + sort + '}', 10), 10)).as(sort).containsExactlyInAnyOrder("twice", "k7");
+                assertThat(idsOfPages(select("{\"filter\": {\"tenant\": 2, \"_id\": {\"$in\": [\"twice\", \"k7\"]}}" + sort + '}', 10), 10)).as(sort).containsExactly("twice");
+                assertThat(idsOfPages(select("{\"filter\": {\"tenant\": 1, \"_id\": {\"$in\": [\"twice\", \"k7\"]}}" + sort + '}', 10), 10)).as(sort).containsExactly("k7");
+            }
+            flush();
+        }
+    }
+
+    /**
+     * A search finds what was there when it began, also if a newer document of the row has come since.
+     */
+    @Test
+    public void testNamedRowWrittenDuringASearch() throws Exception
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"price\": " + i + '}');
+        AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        JsonExpression expression = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"price\": 1}}"));
+        List<AbstractBounds<PartitionPosition>> partitions = new ArrayList<>();
+        for (String id : List.of("k7", "k1008", "k2009"))
+        {
+            DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes(id));
+            partitions.add(new Bounds<>(key, key));
+        }
+        partitions.sort((left, right) -> left.left.compareTo(right.left));
+        try (SortedEntries entries = json.sortedEntries(expression, partitions, null, 10, steps -> {}))
+        {
+            execute("INSERT INTO %s (id, doc) VALUES ('k1008', '{\"price\": 5000}')");
+            List<String> found = new ArrayList<>();
+            for (SortedEntries.Entry entry = entries.next(); entry != null; entry = entries.next())
+                found.add(ByteBufferUtil.string(entry.place.key.partitionKey.getKey()));
+            assertThat(found).containsExactly("k7", "k1008", "k2009");
+        }
+    }
+
+    private void assertRowsRead(String expression, int most, String... expected)
+    {
+        Histogram reads = getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram();
+        long before = reads.getCount();
+        assertThat(page(select(expression, 1000), 1000, null)).extracting(row -> row.id).as(expression).containsExactlyInAnyOrder(expected);
+        assertThat(reads.getCount() - before).as(expression).isBetween((long) expected.length, (long) most);
+    }
+
+    /**
+     * The keys that a filter names are few rows beside a wide condition, also when each row needs only one of both.
+     */
+    @Test
+    public void testFewRowsOfNamedKeysOrAnotherCondition()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        Set<Integer> named = new TreeSet<>();
+        for (int i = 0; i < 3500; i += 7)
+            named.add(i);
+        String keys = named.stream().map(i -> "\"k" + i + '"').collect(Collectors.joining(", ", "{\"_id\": {\"$in\": [", "]}}"));
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"tenant\": %d, \"shelf\": \"s%d\", \"title\": \"zor%c\"}", i % 2, i % 100, 'a' + i % 20));
+
+        String ofTenant = "{\"tenant\": 1, \"$or\": [" + keys + ", {\"shelf\": \"s5\"}]";
+        String match = "{\"title\": {\"$match\": {\"query\": \"zorb\", \"fuzzy\": {}}}}";
+        for (int state = 0; state < 2; state++)
+        {
+            for (String words : new String[]{ "\"query\": \"zor\", \"prefix\": true", "\"query\": \"zorb\", \"fuzzy\": {}" })
+            {
+                assertAllWordsCount(ofTenant + '}', words, i -> i % 2 == 1 && (named.contains(i) || i % 100 == 5));
+                assertAllWordsCount(ofTenant + ", \"$and\": [" + match + "]}", words, i -> i % 2 == 1 && (named.contains(i) || i % 100 == 5));
+                assertAllWordsCount("{\"$or\": [{\"$and\": [{\"shelf\": \"s6\"}, " + match + "]}, " + keys + "]}", words, i -> named.contains(i) || i % 100 == 6);
+                assertAllWordsCount("{\"tenant\": 1, \"$and\": [" + keys + "]}", words, i -> i % 2 == 1 && named.contains(i));
+            }
+            flush();
+        }
+    }
+
+    private void assertAllWordsCount(String filter, String words, IntPredicate isExpected)
+    {
+        String select = select("{\"filter\": " + filter + ", \"sort\": {\"$search\": {" + words + ", \"path\": \"title\", \"maxExpansions\": 2}}}", 1000);
+        List<String> expected = IntStream.range(0, 3000).filter(isExpected).mapToObj(i -> "k" + i).collect(Collectors.toList());
+        assertThat(page(select, 1000, null)).extracting(row -> row.id).as(filter).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private void assertAllWordsCount(int rows)
+    {
+        String select = select("{\"filter\": {\"tenant\": 1}, \"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}", 1000);
+        assertThat(page(select, 1000, null)).hasSize(rows);
+    }
+
+    /**
+     * A path has its number in the weights, which means another path in an index with other options.
+     */
+    @Test
+    public void testPagingStateOfAnIndexWithOtherOptions()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        createRows(SearchExamples.PRODUCTS);
+        String create = "CREATE CUSTOM INDEX other_options ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': '";
+        byte[] state = null;
+        // the last two cut the word in the same way
+        for (String options : new String[]{ "title, brand'}", "brand, title'}", "title, brand'}", "title, brand', 'index_analyzer': 'english'}" })
+        {
+            index = createIndex(create + options);
+            String query = select("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"brand\"]}}}", 10);
+            if (state != null)
+                assertStateRefused(query, state);
+            assertThat(page(query, 1, null)).hasSize(1);
+            state = lastState;
+            assertThat(page(query, 1, state)).hasSize(1);
+            dropIndex("DROP INDEX %s." + index);
+        }
+    }
+
+    /**
+     * Fewer of the words of a prefix than the search allows fit into the message.
+     */
+    @Test
+    public void testLongWords()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 25; i++)
+        {
+            StringBuilder title = new StringBuilder();
+            for (int j = 0; j < 25; j++)
+                title.append("zor").append((char) ('a' + i)).append((char) ('a' + j)).append("q".repeat(200)).append(' ');
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + title + "\"}");
+        }
+        String search = select("{\"sort\": {\"$search\": {\"query\": \"zor\", \"path\": \"title\", \"prefix\": true}}}", 100);
+        assertThat(idsOfPages(search, 2)).hasSize(25).doesNotHaveDuplicates();
+        assertThat(page(search, 100, null)).hasSize(25);
+        assertThat(lastWarnings).isEmpty();
+    }
+
+    @Test
+    public void testTitleWithAChosenWordAndAnotherCompletion()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('both', '{\"title\": \"apple apply\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('one', '{\"title\": \"apple\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('other', '{\"title\": \"apricot\"}')");
+
+        String query = select("{\"sort\": {\"$search\": {\"query\": \"app\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}", 10);
+        assertThat(idsOfPages(query, 2)).containsExactlyInAnyOrder("one", "both");
+    }
+
+    /**
+     * The rows of the best words come first when too many match a pattern, on all pages of the same ones, and the client gets their
+     * hashes alone.
+     */
+    @Test
+    public void testPagesOfChosenWords()
+    {
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            createTenants();
+            for (int i = 0; i < 5; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"shoesecret\"}')", "often" + i);
+            for (int i = 0; i < 4; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"shoelace\"}')", "lace" + i);
+            if (isFlushed)
+                flush();
+
+            String query = select("{\"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}", 100);
+            List<String> ids = new ArrayList<>();
+            byte[] state = null;
+            do
+            {
+                page(query, 2, state).forEach(row -> ids.add(row.id));
+                assertThat(lastWarnings).isEmpty();
+                state = lastState;
+                if (state != null)
+                    assertThat(new String(state, StandardCharsets.ISO_8859_1)).doesNotContain("secret").doesNotContain("shoelace");
+                // soon the most frequent one
+                for (int i = 0; i < 3; i++)
+                    execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"shoenew\"}')", "new" + ids.size() + '-' + i);
+            }
+            while (state != null);
+            assertThat(ids).hasSize(100).doesNotHaveDuplicates();
+            assertThat(ids.subList(0, 9)).allMatch(id -> id.startsWith("often") || id.startsWith("lace"));
+        }
+    }
+
+    @Test
+    public void testCountsAfterCompaction()
+    {
+        for (long seed = firstSeed(); seed < firstSeed() + 4; seed++)
+        {
+            createTableWithIndex(RandomTextTable.INDEX_OPTIONS);
+            RandomTextTable writes = new RandomTextTable(new Random(seed), 30);
+            JsonTableModel table = new JsonTableModel();
+            for (int i = 0; i < 200; i++)
+            {
+                write(table, writes.write());
+                if (i % 80 == 0)
+                    flush();
+            }
+            flush();
+            compact();
+            for (int i = 0; i < 40; i++)
+            {
+                TextModel.Search search = writes.query().search;
+                if (search != null)
+                    assertThat(counts(search)).as("seed %s, %s", seed, search.sort()).isEqualTo(TextModel.Counts.of(search, table.rows()));
+            }
+        }
+    }
+
+    @Test
+    public void testRandomWritesAndSearches()
+    {
+        for (long seed = firstSeed(); seed < firstSeed() + 9; seed++)
+            runRandom(seed);
+    }
+
+    private void runRandom(long seed)
+    {
+        JsonTableModel table = createTableForRandomQueries(seed % 3 == 0);
+        createTextIndex(RandomTextTable.INDEX_OPTIONS);
+        Random random = new Random(seed);
+        RandomTextTable writes = new RandomTextTable(random, 5 + random.nextInt(60));
+        for (int round = 0; round < 10; round++)
+        {
+            for (int i = random.nextInt(60); i > 0; i--)
+                write(table, writes.write());
+            int step = random.nextInt(10);
+            if (step < 5)
+                flush();
+            else if (step == 5)
+                compact();
+            for (int i = 0; i < 15; i++)
+            {
+                boolean oneCompletion = i == 0 && seed % 3 == 0;
+                Query query = oneCompletion ? RandomTextTable.oneCompletion() : writes.query();
+                int pageSize = oneCompletion ? 1 : PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
+                String message = "seed " + seed + ", round " + round + ", pages of " + pageSize + ", " + query;
+                if (query.search == null)
+                {
+                    List<Row> rows = new ArrayList<>();
+                    byte[] state = null;
+                    do
+                    {
+                        rows.addAll(page(query.cql(index), pageSize, state));
+                        state = lastState;
+                    }
+                    while (state != null);
+                    JsonTableModel.assertSameRows(message, query.select(table.rows()), rows);
+                    continue;
+                }
+
+                TextModel model = new TextModel(query.search, counts(query.search), query.isInParts());
+                Row last = null;
+                int remaining = query.limit;
+                byte[] state = null;
+                do
+                {
+                    List<Row> page = page(query.cql(index), pageSize, state);
+                    model.assertPage(message + ", " + remaining + " left", query.filter(table.rows()), last, Math.min(pageSize, remaining), page);
+                    last = page.isEmpty() ? last : page.get(page.size() - 1);
+                    remaining -= page.size();
+                    state = lastState;
+                    if (state == null && page.size() == pageSize)
+                        assertThat(remaining).as(message).isZero();
+                    for (int j = random.nextInt(9) - 5; j > 0; j--)
+                        write(table, writes.write());
+                }
+                while (state != null);
+            }
+        }
+    }
+}

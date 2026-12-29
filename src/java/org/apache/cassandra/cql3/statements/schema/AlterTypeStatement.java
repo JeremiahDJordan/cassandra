@@ -40,6 +40,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -210,7 +211,7 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
 
         /**
          * The indexes whose keys have values of the type, which they encode with the type they were created with:
-         * storage-attached indexes on a table with the type in its clustering, and legacy indexes keyed by values of
+         * storage-attached and JSON indexes on a table with the type in its clustering, and legacy indexes keyed by values of
          * the type.
          */
         private static Collection<String> findIndexesReferencingTypeInKey(KeyspaceMetadata keyspace, UserType userType)
@@ -222,7 +223,8 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                 for (IndexMetadata index : table.indexes)
                 {
                     boolean inKey = index.isCustom()
-                                    ? typeInClustering && StorageAttachedIndex.isStorageAttachedIndexClass(index.getIndexClassName())
+                                    ? typeInClustering && (StorageAttachedIndex.isStorageAttachedIndexClass(index.getIndexClassName())
+                                                           || JsonIndex.class.getName().equals(index.getIndexClassName()))
                                     : CassandraIndex.indexCfsMetadata(table, index).partitionKeyType.referencesUserType(userType.name);
                     if (inKey)
                         indexes.add(ColumnIdentifier.maybeQuote(index.name) + " on " + table);

@@ -36,6 +36,7 @@ public class IndexMetrics extends AbstractMetrics
     public final Gauge ssTableCellCount;
     public final Gauge liveMemtableIndexWriteCount;
     public final Gauge diskUsedBytes;
+    public final Gauge ssTablesWithoutIndex;
     public final Gauge memtableOnHeapIndexBytes;
     public final Gauge memtableOffHeapIndexBytes;
     public final Gauge indexFileCacheBytes;
@@ -77,6 +78,7 @@ public class IndexMetrics extends AbstractMetrics
         memtableOnHeapIndexBytes = Metrics.register(createMetricName("MemtableOnHeapIndexBytes"), context::estimatedOnHeapMemIndexMemoryUsed);
         memtableOffHeapIndexBytes = Metrics.register(createMetricName("MemtableOffHeapIndexBytes"), context::estimatedOffHeapMemIndexMemoryUsed);
         diskUsedBytes = Metrics.register(createMetricName("DiskUsedBytes"), context::diskUsage);
+        ssTablesWithoutIndex = Metrics.register(createMetricName("SSTablesWithoutIndex"), () -> context.sstablesWithoutIndex().size());
         indexFileCacheBytes = Metrics.register(createMetricName("IndexFileCacheBytes"), context::indexFileCacheSize);
     }
 }

@@ -467,6 +467,49 @@ public abstract class SSTable
         return new HashSet<>(components);
     }
 
+    /**
+     * Unregisters and registers custom components with a single write of the TOC, so that at any time it lists either
+     * all of the old ones or all of the new ones, and update size tracking
+     *
+     * @param removed collection of components to be removed
+     * @param added collection of components to be added
+     * @param tracker used to update on-disk size metrics
+     */
+    public synchronized void replaceComponents(Collection<Component> removed, Collection<Component> added, @Nullable Tracker tracker)
+    {
+        Set<Component> componentsToAdd = new HashSet<>(added);
+        componentsToAdd.removeAll(components);
+        Set<Component> componentsToRemove = new HashSet<>(removed);
+        componentsToRemove.removeAll(added);
+        Lock lock = TOC_LOCKS.get(descriptor);
+        lock.lock();
+        try
+        {
+            Set<Component> registered = componentsInTOC();
+            componentsToRemove.retainAll(registered);
+            for (Component component : added)
+            {
+                if (!registered.contains(component))
+                    componentsToAdd.add(component);
+            }
+            boolean isChanged = registered.removeAll(componentsToRemove);
+            isChanged |= registered.addAll(added);
+            if (isChanged)
+                TOCComponent.rewriteTOC(descriptor, registered);
+        }
+        finally
+        {
+            lock.unlock();
+        }
+        Set<Component> replaced = new HashSet<>(components);
+        replaced.removeAll(removed);
+        replaced.addAll(added);
+        components = ImmutableSet.copyOf(replaced);
+
+        updateComponentsTracking(componentsToRemove, tracker, -1);
+        updateComponentsTracking(componentsToAdd, tracker, 1);
+    }
+
     private void updateComponentsTracking(Collection<Component> toUpdate, Tracker tracker, long multiplier)
     {
         if (tracker == null)

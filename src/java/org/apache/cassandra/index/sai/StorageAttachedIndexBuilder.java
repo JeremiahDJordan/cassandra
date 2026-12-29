@@ -38,6 +38,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -76,6 +78,7 @@ import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyReader;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1050,8 +1053,32 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             return;
         }
 
-        long previousBytesRead = 0;
+        long[] previousBytesRead = new long[1];
+        scanPartitions(sstable, dataFile, indexWriter, numberEmptyStaticRows, 0, () -> {
+            checkStopRequested(indexDescriptor);
+            return true;
+        }, bytesRead -> {
+            bytesProcessed += bytesRead - previousBytesRead[0];
+            previousBytesRead[0] = bytesRead;
+        });
+    }
 
+    /**
+     * Scans the partitions of {@code sstable} from {@code dataFile} into {@code writer}.
+     *
+     * @param rowsBetweenChecks if positive, re-checks {@code shouldContinue} and reports progress every so many rows
+     * @return {@code false} if {@code shouldContinue} returned {@code false}
+     */
+    public static boolean scanPartitions(SSTableReader sstable,
+                                         RandomAccessReader dataFile,
+                                         SSTableFlushObserver writer,
+                                         boolean numberEmptyStaticRows,
+                                         int rowsBetweenChecks,
+                                         BooleanSupplier shouldContinue,
+                                         LongConsumer onBytesRead) throws IOException
+    {
+        boolean hasStaticColumns = sstable.metadata().hasStaticColumns();
+        int rows = 0;
         // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
         // read the key of partitions without a row index entry (BTI) from the data file through the chunk cache, which a
         // scan must not populate.
@@ -1059,39 +1086,47 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         {
             while (!keys.isExhausted())
             {
-                checkStopRequested(indexDescriptor);
+                if (!shouldContinue.getAsBoolean())
+                    return false;
 
                 DecoratedKey key = sstable.decorateKey(keys.key());
                 long position = keys.dataPosition();
 
-                indexWriter.startPartition(key, position, position);
+                writer.startPartition(key, position, position);
 
                 dataFile.seek(position);
-                ByteBufferUtil.readWithShortLength(dataFile); // key
+                ByteBufferUtil.skipShortLength(dataFile);
 
                 try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
                 {
-                    // If the row has statics attached, it has to be indexed separately. This goes through staticRow,
-                    // like a flush or a compaction does, which skips an empty static row (the static row of a
-                    // partition without one), unless the build has to number empty static rows like the existing
-                    // per-SSTable components do.
-                    if (metadata.hasStaticColumns())
+                    if (!partition.partitionLevelDeletion().isLive())
+                        writer.partitionLevelDeletion(partition.partitionLevelDeletion());
+
+                    if (hasStaticColumns)
                     {
                         if (numberEmptyStaticRows)
-                            indexWriter.nextUnfilteredCluster(partition.staticRow());
+                            writer.nextUnfilteredCluster(partition.staticRow());
                         else
-                            indexWriter.staticRow(partition.staticRow());
+                            writer.staticRow(partition.staticRow());
                     }
 
                     while (partition.hasNext())
-                        indexWriter.nextUnfilteredCluster(partition.next());
+                    {
+                        writer.nextUnfilteredCluster(partition.next());
+                        if (rowsBetweenChecks > 0 && ++rows % rowsBetweenChecks == 0)
+                        {
+                            onBytesRead.accept(dataFile.getFilePointer());
+                            if (!shouldContinue.getAsBoolean())
+                                return false;
+                        }
+                    }
                 }
 
                 long bytesRead = keys.advance() ? keys.dataPosition() : sstable.uncompressedLength();
-                bytesProcessed += bytesRead - previousBytesRead;
-                previousBytesRead = bytesRead;
+                onBytesRead.accept(bytesRead);
             }
         }
+        return true;
     }
 
     /**
@@ -1123,7 +1158,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
                 DecoratedKey key = sstable.decorateKey(keys.key());
                 dataFile.seek(keys.dataPosition());
-                ByteBufferUtil.readWithShortLength(dataFile); // key
+                ByteBufferUtil.skipShortLength(dataFile); // key
                 try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
                 {
                     if (!partition.staticRow().isEmpty())
