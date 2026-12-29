@@ -104,6 +104,12 @@ and system_schema.views is text, as in Apache Cassandra 4.1, 5.0 and 6.0.
       after `nodetool cms initialize` and refuses non-default auto_repair options until then if that layout
       lacks the column.
 
+In CASSANDRA_4, CASSANDRA_5 and CASSANDRA_6, the transaction logs of sstables (files named *_txn_*.log in the data
+directories) are written so that Apache Cassandra can complete them after a crash. It can't complete those that an
+earlier release has left in CASSANDRA_4. It deletes the log and keeps replaced or incomplete sstables, or refuses to
+start. Before going back to Apache Cassandra with such logs, stop the node, run this release's
+`sstableutil --cleanup <keyspace> <table>` for each table that has them, and check that they are gone.
+
 CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES
 ================================================
 
@@ -1395,6 +1401,16 @@ Upgrading
       HCD 1.2 nodes and nodes in HCD_1 or CASSANDRA_4 store such expirations in formats that read them back as
       invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter apply the limit of the mode they write for, as
       the offline tools do: one whose configuration sets UPGRADING keeps the 2038 limit.
+    - In the storage compatibility modes UPGRADING and NONE, the time that a transaction log has for an SSTable leaves out
+      its index files and its table of contents, as an index build can write them later. CASSANDRA_4, CASSANDRA_5,
+      CASSANDRA_6, HCD_2 and the DSE modes write this time as before, so that the release the node goes back to can
+      complete the logs.
+    - In storage_compatibility_mode HCD_1, SSTable transaction logs have the names and times that DataStax 4.0 writes, so
+      it can complete those of a node that was killed. Earlier 5.0 releases left logs that it ignores, named
+      bti-cc_txn_*.log, or refuses. Before going back to 4.0 or changing the mode, stop the node and look for files named
+      *_txn_*.log in its data directories. If there are any, complete them in HCD_1 with this release's
+      sstableutil --cleanup <keyspace> <table>, and check that they are gone. A start in HCD_1 is refused
+      if such a log has an SSTable with a number as its identifier whose Statistics.db was written again after the log.
     - A node that ran an earlier release with -Dcassandra.trie_index_format_version=da and SAI on-disk version aa
       (-Dcassandra.sai.latest.version=aa, or a version selector that selects it) wrote wrong entries for some values
       of DESC bigint clustering columns into the SAI indexes of its "da" sstables, so that queries on those columns

@@ -61,8 +61,13 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_6;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -86,8 +91,8 @@ public class DseTransactionLogsTest
     private static final int STATS_OLDER = 4;
     private static final int DATA_NEWEST = 5;
     private static final int DATA_NEWER = 6;
-    private static final String AS_DSE_MODE_WRITES_IT = "with updateTime based on the stats file, as DSE and this " +
-                                                        "software in a DSE mode write it";
+    private static final String AS_DSE_MODE_WRITES_IT = "with updateTime based on the stats file, as DataStax 4.0, " +
+                                                        "DSE and this software in their modes write it";
     /** A record of a log DSE 5.1.51 wrote: its type, path, update time, number of files and checksum. */
     private static final Pattern DSE_51_RECORD =
         Pattern.compile("(ADD|REMOVE|COMMIT):\\[(.*),(\\d+),(\\d+)\\]\\[(\\d+)\\]");
@@ -128,6 +133,7 @@ public class DseTransactionLogsTest
     public void theNameHasNoFormatAndTheTypeCompactionInDse6Mode()
     {
         TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+        DatabaseDescriptor.setStorageCompatibilityMode(NONE);
         assertThat(LogFile.fileName(BTI_BB, OperationType.MAJOR_COMPACTION, id))
         .isEqualTo("bti-bb_txn_majorcompaction_" + id + ".log");
         assertThat(LogFile.fileName(BTI_BB, OperationType.FLUSH, id)).isEqualTo("bti-bb_txn_flush_" + id + ".log");
@@ -375,10 +381,10 @@ public class DseTransactionLogsTest
 
     /**
      * In DSE_5_1 a record names its sstable by the path without the trailing component separator, as DSE 5.1 does; in
-     * the DSE 6 modes by the path with it, as DSE 6 does; otherwise by its URI.
+     * the DSE 6 and Apache Cassandra modes by the path with it, and otherwise by its URI.
      */
     @Test
-    public void theRecordsNameTheAbsolutePathOfTheSSTableInTheDseModes()
+    public void theRecordsNameTheAbsolutePathOfTheSSTableInTheDseAndCassandraModes()
     {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         SSTableReader sstable = MockSchema.sstable(1, 128, cfs);
@@ -388,9 +394,91 @@ public class DseTransactionLogsTest
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             String path = sstable.descriptor.baseFile().absolutePath();
-            String expected = mode.isDse51() ? path : mode.isDse6() ? path + Component.SEPARATOR : uri;
+            boolean withSeparator = mode.isDse6() || mode == CASSANDRA_4 || mode == CASSANDRA_5 || mode == CASSANDRA_6;
+            String expected = mode.isDse51() ? path : withSeparator ? path + Component.SEPARATOR : uri;
             for (LogRecord.Type type : List.of(LogRecord.Type.ADD, LogRecord.Type.REMOVE))
                 assertThat(LogRecord.make(type, sstable).absolutePath()).as("%s %s", mode, type).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    public void theRecordsInTheCassandraModesNameThePathWithoutSymbolicLinks() throws IOException
+    {
+        File directory = new File(Files.createTempDirectory("data")).toCanonical();
+        File link = new File(directory.parentPath(), directory.name() + "-link");
+        Files.createSymbolicLink(link.toPath(), directory.toPath());
+        try
+        {
+            for (StorageCompatibilityMode mode : List.of(CASSANDRA_4, CASSANDRA_5, CASSANDRA_6))
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                String record = DseTransactionLogs.recordPath(link.toPath().resolve("nb-1-big-").toUri().toString());
+                assertThat(record).as("%s", mode).isEqualTo(directory.toPath().resolve("nb-1-big-").toString());
+            }
+        }
+        finally
+        {
+            link.delete();
+            directory.delete();
+        }
+    }
+
+    @Test
+    public void theLogNamesInTheCassandraModesAreOnesApacheCassandraReads()
+    {
+        TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+        Version nb = BigFormat.getInstance().getVersion("nb");
+        Version oa = BigFormat.getInstance().getVersion("oa");
+        Version pa = BigFormat.getInstance().getVersion("pa");
+        Version da = BtiFormat.getInstance().getVersion("da");
+        Version ea = BtiFormat.getInstance().getVersion("ea");
+        for (OperationType type : OperationType.values())
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_4);
+            assertThat(LogFile.fileName(nb, type, id)).isEqualTo("nb_txn_compaction_" + id + ".log");
+            DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_5);
+            assertThat(LogFile.fileName(oa, type, id)).isEqualTo("oa_txn_compaction_" + id + ".log");
+            assertThat(LogFile.fileName(da, type, id)).isEqualTo("bti-da_txn_compaction_" + id + ".log");
+            DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_6);
+            assertThat(LogFile.fileName(pa, type, id)).isEqualTo("pa_txn_compaction_" + id + ".log");
+            assertThat(LogFile.fileName(ea, type, id)).isEqualTo("bti-ea_txn_compaction_" + id + ".log");
+        }
+    }
+
+    @Test
+    public void logsNamingPathsAndUrisAreCompletedInEveryMode() throws IOException
+    {
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            for (StorageCompatibilityMode writer : List.of(CASSANDRA_4, CASSANDRA_5, CASSANDRA_6, StorageCompatibilityMode.NONE))
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(writer);
+                DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+                SSTableReader input = MockSchema.sstable(1, 128, MockSchema.newCFS(KEYSPACE));
+                SSTableReader output = MockSchema.sstable(2, 128, MockSchema.newCFS(KEYSPACE));
+                List<File> logs;
+                try (LogFile log = new LogFile(OperationType.MAJOR_COMPACTION, LifecycleTransaction.newId()))
+                {
+                    log.add(output);
+                    log.addAll(LogRecord.Type.REMOVE, List.of(input));
+                    log.commit();
+                    logs = log.getFilePaths();
+                }
+
+                assertThat(logs).hasSize(2);
+                String expected = writer == StorageCompatibilityMode.NONE ? input.descriptor.baseFileUri()
+                                                                          : input.descriptor.baseFile().absolutePath();
+                for (File log : logs)
+                    assertThat(Files.readAllLines(log.toPath())).as("%s", writer)
+                                                                .anyMatch(line -> line.startsWith("REMOVE:[" + expected + "-,"));
+
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertThat(LogTransaction.removeUnfinishedLeftovers(List.of(input.descriptor.directory,
+                                                                           output.descriptor.directory))).as("%s", mode).isTrue();
+                assertThat(LogTransactionTest.getAllFilePaths(input)).noneMatch(File::exists);
+                assertThat(LogTransactionTest.getAllFilePaths(output)).allMatch(File::exists);
+                assertThat(logs).noneMatch(File::exists);
+            }
         }
     }
 
@@ -790,7 +878,7 @@ public class DseTransactionLogsTest
     }
 
     @Test
-    public void theRemoveRecordTakesTheStatsFileButNoTemporaryFileOnlyInDse6Mode()
+    public void theRemoveRecordTakesTheStatsFileButNoTemporaryFileInDse6Mode()
     {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         SSTableReader input = MockSchema.sstable(1, 128, cfs);
@@ -800,6 +888,7 @@ public class DseTransactionLogsTest
         assertThat(temporary.createFileIfNotExists()).isTrue();
         assertThat(temporary.trySetLastModified(others + 10 * SECOND)).isTrue();
 
+        DatabaseDescriptor.setStorageCompatibilityMode(NONE);
         LogRecord noneRemove = LogRecord.make(LogRecord.Type.REMOVE, input);
         LogRecord noneAdd = LogRecord.make(LogRecord.Type.ADD, input);
         assertThat(noneRemove.updateTime).isEqualTo(others);
@@ -829,7 +918,7 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenInDse6ModeIsCompletedAtTheNextStartAfterTheFlagDrop() throws IOException
     {
-        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, modeBefore, 0, true);
+        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, NONE, 0, true);
         // the warning this software has always given for a record with the stats file's time, and no DSE 6 line
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.WARN &&
                                          e.getFormattedMessage().startsWith("Found a legacy log record ") &&
@@ -844,7 +933,7 @@ public class DseTransactionLogsTest
     public void aCommittedTransactionWrittenWithoutTheModeIsCompletedInDse6Mode() throws IOException
     {
         // written without the stats file's time (NONE, or a build before DSE 6 compatibility mode wrote it)
-        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(modeBefore, DSE_6_8, 0, true);
+        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(NONE, DSE_6_8, 0, true);
         assertThat(logged).noneMatch(e -> e.getFormattedMessage().contains("with updateTime based on the stats file"));
     }
 
@@ -852,7 +941,7 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenWithoutTheModeIsCompletedInDse51Mode() throws IOException
     {
-        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(modeBefore, DSE_5_1, 0, true);
+        List<ILoggingEvent> logged = startOnACommittedMajorCompaction(NONE, DSE_5_1, 0, true);
         assertThat(logged).noneMatch(e -> e.getFormattedMessage().contains("with updateTime based on the stats file"));
     }
 
@@ -872,7 +961,7 @@ public class DseTransactionLogsTest
     {
         // the trade-off of the stats file's time: this software's check without the mode is unchanged, and refuses the
         // record, as DSE 6 does; started again in DSE_6, the node accepts and completes it
-        startOnACommittedMajorCompaction(DSE_6_8, modeBefore, STATS_WRITTEN_AGAIN, false);
+        startOnACommittedMajorCompaction(DSE_6_8, NONE, STATS_WRITTEN_AGAIN, false);
     }
 
     @Test
@@ -902,13 +991,13 @@ public class DseTransactionLogsTest
 
     /**
      * A major compaction committed in {@code writeMode} whose input's deletion never ran, as a stop that drops the tidy
-     * leaves it, the input's stats file written 5 s after its other files before the transaction (as a level change
-     * does), then the start of this software, in {@code startMode}, on the table directory. Before the start, when
-     * {@code change} is {@link #STATS_WRITTEN_AGAIN}, the stats file is written again 5 s later still; when it is
-     * {@link #OTHER_FILES_RESTORED}, the other files of the input are 10 s newer than the record; when it is
-     * {@link #TEMPORARY_FILE_NEWER}, a temporary stats file 15 s newer than the record is left next to the input; when
-     * it is {@link #STATS_OLDER}, the stats file is put back 3 s older than the record. If {@code completes}, the start
-     * deletes the input and the log, and keeps the output; otherwise it refuses the log and keeps them all.
+     * leaves it, the input's TOC written 2 s and its stats file 5 s after its other files before the transaction (as an
+     * index build and a level change do), then the start of this software, in {@code startMode}, on the table directory.
+     * Before the start, when {@code change} is {@link #STATS_WRITTEN_AGAIN}, the stats file is written again 5 s later
+     * still; when it is {@link #OTHER_FILES_RESTORED}, the other files of the input are 10 s newer than the record; when
+     * it is {@link #TEMPORARY_FILE_NEWER}, a temporary stats file 15 s newer than the record is left next to the input;
+     * when it is {@link #STATS_OLDER}, the stats file is put back 3 s older than the record. If {@code completes}, the
+     * start deletes the input and the log, and keeps the output; otherwise it refuses the log and keeps them all.
      *
      * @return what {@link LogFile} and {@link DseTransactionLogs} logged during the start
      */
@@ -923,6 +1012,8 @@ public class DseTransactionLogsTest
         SSTableReader output = MockSchema.sstable(2, 128, cfs);
         File directory = input.descriptor.directory;
         long others = latestModificationOfAllButTheStatsFile(input);
+        // an index build lists its files later
+        assertThat(input.descriptor.fileFor(Components.TOC).trySetLastModified(others + 2 * SECOND)).isTrue();
         File stats = statsFile(input, others + 5 * SECOND);
 
         LogTransaction txn = new LogTransaction(OperationType.MAJOR_COMPACTION, LifecycleTransaction.newId());
@@ -932,20 +1023,25 @@ public class DseTransactionLogsTest
         List<File> logs = txn.logFiles();
         assertThat(logs).hasSize(1);
         // the name: the version alone in DSE_6 mode (that of the selected format, which the unit tests do not switch to
-        // DSE's bb, and which a test target can choose), and the type DSE 6 accepts; the format too without the mode,
-        // unless it is big
+        // DSE's bb, and which a test target can choose), and the type DSE 6 accepts; without the mode the format too,
+        // unless it is big or in HCD_1
         Version version = DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion();
-        String prefix = writeMode.isDse6() || BigFormat.is(version.format) ? version.toString()
-                                                                           : version.toFormatAndVersionString();
+        String prefix = writeMode.isDse6() || writeMode == HCD_1 || BigFormat.is(version.format) ? version.toString()
+                                                                                                 : version.toFormatAndVersionString();
         String type = writeMode.isDse6() ? "compaction" : "majorcompaction";
         assertThat(logs.get(0).name()).isEqualTo(prefix + "_txn_" + type + '_' + txn.id() + ".log");
-        // the remove record's update time: in DSE 6 compatibility mode the stats file's, the latest of all the input's
-        // files, as DSE 6 computes it; otherwise the latest of the others
+        // the remove record's update time: in DSE 6 compatibility mode and HCD_1 the stats file's, the latest of all the
+        // input's files, as DSE 6 computes it; in the other modes that can go back to an earlier major version or to
+        // Apache Cassandra the TOC's, and otherwise the latest of the files that never change
+        long expected = others;
+        if (writeMode.isDse6() || writeMode == HCD_1)
+            expected = stats.lastModified();
+        else if (writeMode.isBefore(6) || writeMode == CASSANDRA_6)
+            expected = others + 2 * SECOND;
         assertThat(Files.readAllLines(logs.get(0).toPath())).extracting(LogRecord::make)
                                                             .filteredOn(r -> r.type == LogRecord.Type.REMOVE)
                                                             .extracting(r -> r.updateTime)
-                                                            .containsExactly(writeMode.isDse6() ? stats.lastModified()
-                                                                                                : others);
+                                                            .containsExactly(expected);
         Set<File> inputFiles = LogTransactionTest.getAllFilePaths(input);
         inputFiles.add(stats);
         Set<File> outputFiles = LogTransactionTest.getAllFilePaths(output);

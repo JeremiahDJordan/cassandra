@@ -48,13 +48,17 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LogRecord.Type;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -215,8 +219,7 @@ final class LogFile implements AutoCloseable
             {
                 String key = record.absolutePath.get();
                 existingFiles = recordFiles.getOrDefault(key, Collections.emptyList());
-                // DSE compatibility: a record naming a path finds its files by the URI, in every mode
-                // (DseTransactionLogs)
+                // A record naming a path finds its files by the URI in every mode.
                 if (existingFiles.isEmpty() && DseTransactionLogs.isPathRecord(key))
                     existingFiles = recordFiles.getOrDefault(DseTransactionLogs.uriOfRecordPath(key),
                                                              Collections.emptyList());
@@ -302,25 +305,30 @@ final class LogFile implements AutoCloseable
         // on disk right now and make sure the information still matches. We don't want to delete
         // files by mistake if the user has copied them from backup and forgot to remove a txn log
         // file that obsoleted the very same files. So we check the latest update time and make sure
-        // it matches. Because we delete files from oldest to newest, the latest update time should
-        // always match.
+        // it matches. Because we delete files from oldest to newest at a start, the latest update time
+        // should always match then, or be 0 when only files that can change are left.
         record.status.onDiskRecord = record.withExistingFiles(existingFiles);
         // we can have transaction files with mismatching updateTime resolutions due to switching between jdk8 and jdk11, truncate both to be consistent:
         if (truncateMillis(record.updateTime) != truncateMillis(record.status.onDiskRecord.updateTime) && record.status.onDiskRecord.updateTime > 0)
         {
-            // DSE compatibility: remove records written in a DSE mode take the stats file's time (DseTransactionLogs)
-            if (DseCompat.writesForDse() && DseTransactionLogs.isDseRemoveRecord(record, existingFiles))
+            // DSE compatibility: remove records written in HCD_1 or a DSE mode take the stats file's time (DseTransactionLogs)
+            if ((DseCompat.writesForDse() || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1)
+                && DseTransactionLogs.isDseRemoveRecord(record, existingFiles))
                 return;
 
-            // handle the case where we have existing broken transaction file on disk, where the update time is
-            // based on the stats file. This is just for the first upgrade, patched versions never base the update
-            // time on the stats file.
-            LogRecord statsIncluded = LogRecord.make(record.type, existingFiles, existingFiles.size(), record.absolutePath(), true);
-            if (truncateMillis(statsIncluded.updateTime) == truncateMillis(record.updateTime))
+            // An earlier release bases the update time on the index files and the TOC, too, and HCD_1 and a DSE mode on
+            // the stats file as well, as do existing broken transaction files on disk.
+            for (LogRecord.TimeOf timeOf : LogRecord.TimeOf.values())
             {
-                logger.warn("Found a legacy log record {} with updateTime based on the stats file, ignoring to allow startup to continue", record);
+                if (truncateMillis(updateTime(record, existingFiles, timeOf)) != truncateMillis(record.updateTime))
+                    continue;
+                if (timeOf == LogRecord.TimeOf.ALL_FILES)
+                    logger.warn("Found a legacy log record {} with updateTime based on the stats file, ignoring to allow startup to continue", record);
                 return;
             }
+
+            if (isDeletionCutOff(record, existingFiles) || isIndexBuiltLater(record, existingFiles))
+                return;
 
             record.setError(String.format("Unexpected files detected for sstable [%s]: " +
                                           "last update time [%tc] (%d) should have been [%tc] (%d)",
@@ -330,6 +338,49 @@ final class LogFile implements AutoCloseable
                                           record.updateTime,
                                           record.updateTime));
         }
+    }
+
+    private static long updateTime(LogRecord record, List<File> existingFiles, LogRecord.TimeOf timeOf)
+    {
+        return LogRecord.make(record.type, existingFiles, existingFiles.size(), record.absolutePath(), timeOf).updateTime;
+    }
+
+    /**
+     * Earlier releases deleted the data file first, so a stop could leave older files without the newest one. Without
+     * the data file there is nothing to protect, unless somebody has put a newer file there.
+     */
+    private static boolean isDeletionCutOff(LogRecord record, List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA)
+                return false;
+        }
+        return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= truncateMillis(record.updateTime);
+    }
+
+    /**
+     * An index build can go on after a record that has the time of an index file or the TOC, and write newer ones. The
+     * number of an sstable can be used again, so files with one can also be those of another sstable that was restored.
+     */
+    private static boolean isIndexBuiltLater(LogRecord record, List<File> existingFiles)
+    {
+        if (hasNumber(existingFiles))
+            return false;
+
+        long recorded = truncateMillis(record.updateTime);
+        return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= recorded
+               && truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.ALL_BUT_STATS)) > recorded;
+    }
+
+    static boolean hasNumber(List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA && SequenceBasedSSTableId.Builder.instance.isUniqueIdentifier(file.name().split("-")[1]))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -545,8 +596,8 @@ final class LogFile implements AutoCloseable
     {
         StringBuilder str = new StringBuilder();
         str.append('[');
-        // DSE compatibility: the name on disk, which differs from getFileName() for a log written in another mode
-        str.append(DseCompat.writesForDse() ? nameOnDisk() : getFileName());
+        // the name on disk, which differs from getFileName() for a log written in another mode
+        str.append(nameOnDisk());
         str.append(" in ");
         str.append(replicas.getDirectories());
         str.append(']');
@@ -591,10 +642,16 @@ final class LogFile implements AutoCloseable
         if (DseCompat.writesForDse())
             return DseTransactionLogs.fileName(version, id);
 
+        // Apache Cassandra refuses unknown operation types. Only the records decide which files to delete.
+        if (DseTransactionLogs.writesForApache())
+            type = OperationType.COMPACTION;
+
         // For pre-5.0 versions, only BigFormat is supported, and the file name includes only the version string.
         // To retain the ability to downgrade to 4.x, we keep the old file naming scheme for BigFormat sstables
-        // and add format names for other formats as they are supported only in 5.0 and above.
-        return StringUtils.join(BigFormat.is(version.format) ? version.toString() : version.toFormatAndVersionString(), LogFile.SEP, // remove version and separator when downgrading to 4.x is becomes unsupported
+        // and add format names for other formats as they are supported only in 5.0 and above, and in DataStax 4.0,
+        // which has the old naming scheme for them, too.
+        boolean isOldName = BigFormat.is(version.format) || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1;
+        return StringUtils.join(isOldName ? version.toString() : version.toFormatAndVersionString(), LogFile.SEP, // remove version and separator when downgrading to 4.x is becomes unsupported
                                 "txn", LogFile.SEP,
                                 type.fileName, LogFile.SEP,
                                 id.toString(), LogFile.EXT);
