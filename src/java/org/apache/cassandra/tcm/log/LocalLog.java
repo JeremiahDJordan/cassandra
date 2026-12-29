@@ -71,6 +71,8 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
+import io.netty.util.concurrent.FastThreadLocal;
+
 import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.NON_DAEMON;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Interrupts.UNSYNCHRONIZED;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.SAFE;
@@ -95,6 +97,8 @@ import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
 public abstract class LocalLog implements Closeable
 {
     private static final Logger logger = LoggerFactory.getLogger(LocalLog.class);
+
+    private static final FastThreadLocal<Boolean> executingCommitted = new FastThreadLocal<>();
 
     protected final AtomicReference<ClusterMetadata> committed;
     // Indicates that, during process startup, the intial replay of persisted log entries has been performed
@@ -485,6 +489,35 @@ public abstract class LocalLog implements Closeable
     abstract void runOnce(DurationSpec durationSpec) throws TimeoutException;
     abstract void processPending();
 
+    /**
+     * Executes a transformation that is already committed to the metadata log. Every node must apply it, so while it
+     * runs {@link #isExecutingCommitted()} lets it handle a failure local to this node, such as a function this node
+     * cannot compile, instead of rejecting the transformation.
+     */
+    public static Transformation.Result executeCommitted(Transformation transform, ClusterMetadata prev)
+    {
+        if (isExecutingCommitted())
+            return transform.execute(prev);
+        executingCommitted.set(true);
+        try
+        {
+            return transform.execute(prev);
+        }
+        finally
+        {
+            executingCommitted.remove();
+        }
+    }
+
+    /**
+     * @return true if the current thread is executing a committed transformation, which must not fail for a reason
+     * local to this node
+     */
+    public static boolean isExecutingCommitted()
+    {
+        return Boolean.TRUE.equals(executingCommitted.get());
+    }
+
     private Entry peek()
     {
         Map.Entry<Entry, Boolean> e = pending.firstEntry();
@@ -539,7 +572,7 @@ public abstract class LocalLog implements Closeable
 
                     try
                     {
-                        transformed = pendingEntry.transform.execute(prev);
+                        transformed = executeCommitted(pendingEntry.transform, prev);
                     }
                     catch (Throwable t)
                     {
@@ -753,51 +786,26 @@ public abstract class LocalLog implements Closeable
             if (executor.isTerminated())
                 throw new IllegalStateException("Global log follower has shutdown");
 
+            // The runnable takes the condition out of subscriber before it processes the pending entries and signals it
+            // afterwards. Whichever condition is there, ours or another thread's, therefore covers all entries that are
+            // pending at this point.
             Condition ours = Condition.newOneTimeCondition();
-            for (int i = 0; i < 2; i++)
+            Condition current = runnable.subscriber.compareAndExchange(null, ours);
+            if (current == null)
             {
-                Condition current = runnable.subscriber.get();
-
-                // If another thread has already initiated the follower runnable to execute, this will be non-null.
-                // If so, we'll wait for it to ensure that the inflight, partial execution of the runnable's loop is
-                // complete.
-                if (current != null)
-                {
-                    if (duration == null)
-                    {
-
-                        current.awaitThrowUncheckedOnInterrupt();
-                    }
-                    else if (!current.awaitThrowUncheckedOnInterrupt(duration.to(TimeUnit.MILLISECONDS), TimeUnit.MILLISECONDS))
-                    {
-                        throw new TimeoutException(String.format("Timed out waiting for follower to run at least once. " +
-                                                                 "Pending is %s and current is now at epoch %s.",
-                                                                 pending.keySet().stream().map((re) -> re.epoch).collect(Collectors.toList()),
-                                                                 metadata().epoch));
-                    }
-                }
-
-                // Either the runnable was already running (but we cannot know at what point in its processing it
-                // was when we started to wait on the current condition), or the runnable was not running when we
-                // entered this loop.
-                // If the CAS here succeeds, we know that waiting on our condition will guarantee a full
-                // execution of the runnable.
-                // If we fail to CAS, that's also ok as it means another thread beat us to it and we can just go around
-                // again and wait for the condition _it_ set to complete as this also guarantees a full execution of the
-                // runnable's loop.
-
-                // If we reach this point on our second iteration we can exit, even if current was null both times
-                // as it means that the condition we lost the CAS to on the first iteration has completed and therefore
-                // a full execution of the runnable has completed.
-                if (i == 1)
-                    return;
-
-                if (runnable.subscriber.compareAndSet(null, ours))
-                {
-                    runnable.logNotifier.signalAll();
-                    ours.awaitThrowUncheckedOnInterrupt();
-                    return;
-                }
+                runnable.logNotifier.signalAll();
+                ours.awaitThrowUncheckedOnInterrupt();
+            }
+            else if (duration == null)
+            {
+                current.awaitThrowUncheckedOnInterrupt();
+            }
+            else if (!current.awaitThrowUncheckedOnInterrupt(duration.to(TimeUnit.MILLISECONDS), TimeUnit.MILLISECONDS))
+            {
+                throw new TimeoutException(String.format("Timed out waiting for follower to run at least once. " +
+                                                         "Pending is %s and current is now at epoch %s.",
+                                                         pending.keySet().stream().map((re) -> re.epoch).collect(Collectors.toList()),
+                                                         metadata().epoch));
             }
         }
 

@@ -29,6 +29,7 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture; // checkstyle: permit this import
 import java.util.concurrent.ExecutionException;
@@ -62,11 +63,13 @@ import org.apache.cassandra.schema.Difference;
 import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.tcm.serialization.LongTextSerializer;
 import org.apache.cassandra.tcm.serialization.UDTAwareMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static com.google.common.collect.Iterables.any;
@@ -145,13 +148,17 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     "java/lang/Process.class",
     "java/lang/ProcessBuilder.class",
     "java/lang/ProcessEnvironment.class",
+    "java/lang/ProcessHandle",
     "java/lang/ProcessImpl.class",
     "java/lang/Runnable.class",
     "java/lang/Runtime.class",
     "java/lang/Shutdown.class",
+    "java/lang/StackWalker",
     "java/lang/Thread.class",
     "java/lang/ThreadGroup.class",
     "java/lang/ThreadLocal.class",
+    "java/lang/classfile/",
+    "java/lang/foreign/", // the Security Manager does not mediate the foreign function and memory API
     "java/lang/instrument/",
     "java/lang/invoke/",
     "java/lang/management/",
@@ -252,8 +259,20 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
         }
         catch (InvalidRequestException e)
         {
-            return createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, e);
+            UDFunction broken = createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, e);
+            String signature = broken.signature();
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, signature, 1, TimeUnit.MINUTES,
+                             "Function {} cannot be used on this node: {}", signature, e.getMessage());
+            return broken;
         }
+    }
+
+    /**
+     * @return the keyspace, name and argument types, which identify one overload, e.g. {@code ks.f(int, text)}
+     */
+    public String signature()
+    {
+        return elementKeyspace() + '.' + elementName();
     }
 
     public static UDFunction create(FunctionName name,
@@ -289,6 +308,12 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     {
         return new UDFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body)
         {
+            @Override
+            public boolean isBroken()
+            {
+                return true;
+            }
+
             protected ExecutorService executor()
             {
                 return ImmediateExecutor.INSTANCE;
@@ -549,7 +574,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             }
             catch (ExecutionException e1)
             {
-                Throwable c = e.getCause();
+                Throwable c = e1.getCause();
                 if (c instanceof RuntimeException)
                     throw (RuntimeException) c;
                 throw new RuntimeException(c);
@@ -582,6 +607,40 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
     public boolean isAggregate()
     {
         return false;
+    }
+
+    /**
+     * @return true if this function is in the schema but could not be loaded on this node, see {@link #createBrokenFunction}
+     */
+    public boolean isBroken()
+    {
+        return false;
+    }
+
+    /**
+     * @return the reasons the bytecode sandbox would reject this function, if this node uses the Security Manager
+     * sandbox; empty otherwise
+     */
+    public Set<String> bytecodeSandboxErrors()
+    {
+        return Collections.emptySet();
+    }
+
+    /**
+     * @return the functions the bytecode sandbox would reject, each with the reasons
+     */
+    public static List<String> rejectedByBytecodeSandbox(UserFunctions functions)
+    {
+        List<String> rejected = new ArrayList<>();
+        for (UserFunction function : functions)
+        {
+            if (!(function instanceof UDFunction))
+                continue;
+            Set<String> errors = ((UDFunction) function).bytecodeSandboxErrors();
+            if (!errors.isEmpty())
+                rejected.add(((UDFunction) function).signature() + ": " + errors);
+        }
+        return rejected;
     }
 
     public boolean isCalledOnNullInput()
@@ -730,16 +789,22 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
 
         protected Class<?> findClass(String name) throws ClassNotFoundException
         {
-            if (!secureResource(name.replace('.', '/') + ".class"))
-                throw new ClassNotFoundException(name);
+            checkAllowed(name);
             return insecureClassLoader.loadClass(name);
         }
 
-        public Class<?> loadClass(String name) throws ClassNotFoundException
+        // loadClass(String) delegates here, and the child loader that defines UDF classes calls this overload
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException
+        {
+            checkAllowed(name);
+            return super.loadClass(name, resolve);
+        }
+
+        private static void checkAllowed(String name) throws ClassNotFoundException
         {
             if (!secureResource(name.replace('.', '/') + ".class"))
                 throw new ClassNotFoundException(name);
-            return super.loadClass(name);
         }
     }
 
@@ -749,7 +814,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
         {
             out.writeUTF(t.name().keyspace);
             out.writeUTF(t.name().name);
-            out.writeUTF(t.body());
+            LongTextSerializer.instance.serialize(t.body(), out, version);
             out.writeUTF(t.language());
             out.writeUTF(t.returnType().asCQL3Type().toString());
             out.writeBoolean(t.isCalledOnNullInput());
@@ -768,7 +833,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             String keyspace = in.readUTF();
             String name = in.readUTF();
             FunctionName fn = new FunctionName(keyspace, name);
-            String body = in.readUTF();
+            String body = LongTextSerializer.instance.deserialize(in, version);
             String language = in.readUTF();
             AbstractType<?> returnType = CQLTypeParser.parse(keyspace, in.readUTF(), types).udfType();
             boolean isCalledOnNullInput = in.readBoolean();
@@ -782,14 +847,16 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             for (int i = 0; i < argumentTypeCount; i++)
                 argTypes.add(CQLTypeParser.parse(keyspace, in.readUTF(), types).udfType());
 
-            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body);
+            // Deserializing committed metadata must not fail on this node, so a function that cannot be loaded here
+            // becomes a broken function.
+            return UDFunction.tryCreate(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body);
         }
 
         public long serializedSize(UDFunction t, Version version)
         {
             long size = sizeof(t.name().keyspace);
             size += sizeof(t.name().name);
-            size += sizeof(t.body());
+            size += LongTextSerializer.instance.serializedSize(t.body(), version);
             size += sizeof(t.language());
             size += sizeof(t.returnType().asCQL3Type().toString());
             size += sizeof(t.isCalledOnNullInput());
