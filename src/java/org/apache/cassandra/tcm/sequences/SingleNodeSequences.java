@@ -137,7 +137,10 @@ public interface SingleNodeSequences
                               "Resume with nodetool decommission or abort with nodetool abortdecommission.");
         }
         if (!skipAccordWait)
+        {
             AccordDecommission.markStale(self);
+            AccordDecommission.notifyReady();
+        }
         broadcastLeft(metadata, self, getBroadcastAddressAndPort(), tokens);
         if (shutdownNetworking)
             StorageService.instance.shutdownNetworking();
