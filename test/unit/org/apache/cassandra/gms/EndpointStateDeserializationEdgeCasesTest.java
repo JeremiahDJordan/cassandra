@@ -193,8 +193,7 @@ public class EndpointStateDeserializationEdgeCasesTest
      * Scenario: Normal case where NATIVE_ADDRESS_AND_PORT contains both IP and port.
      * 
      * Expected behavior:
-     * - Should extract only the port for NATIVE_TRANSPORT_PORT
-     * - This verifies the fix doesn't break the normal case
+     * - Should extract the address for RPC_ADDRESS and the port for NATIVE_TRANSPORT_PORT
      */
     @Test
     public void testNativeAddressAndPortWithPortDelimiter()
@@ -210,9 +209,12 @@ public class EndpointStateDeserializationEdgeCasesTest
         for (Map.Entry<ApplicationState, VersionedValue> e : filtered)
             filteredMap.put(e.getKey(), e.getValue());
 
-        assertEquals("Should have one entry", 
-                     1, 
+        assertEquals("Should have two entries", 
+                     2, 
                      filteredMap.size());
+        assertEquals("RPC_ADDRESS should contain only the address",
+                     "127.0.0.1",
+                     filteredMap.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("NATIVE_TRANSPORT_PORT should contain only the port", 
                      "9042", 
                      filteredMap.get(DSE__NATIVE_TRANSPORT_PORT).value);

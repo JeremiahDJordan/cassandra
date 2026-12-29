@@ -243,13 +243,14 @@ public class EndpointStateTest
 
         assertEquals("10.0.0.1", filtered.get(DSE__INTERNAL_IP).value);
         assertEquals("7000", filtered.get(DSE__STORAGE_PORT).value);
+        assertEquals("127.0.0.1", filtered.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("9042", filtered.get(DSE__NATIVE_TRANSPORT_PORT).value);
         assertEquals(states.get(ApplicationState.STATUS_WITH_PORT).value, filtered.get(DSE__STATUS).value);
         assertFalse(filtered.containsKey(ApplicationState.SSTABLE_VERSIONS));
         assertFalse(filtered.containsKey(ApplicationState.INDEX_STATUS));
         assertEquals("datacenter1", filtered.get(ApplicationState.DC).value);
         assertEquals("u:0.5", filtered.get(DSE__DISK_USAGE).value);
-        assertEquals(6, filtered.size());
+        assertEquals(7, filtered.size());
     }
 
     @Test
@@ -265,8 +266,9 @@ public class EndpointStateTest
 
         assertEquals(InetAddress.getByName("2001:db8::1").getHostAddress(), filtered.get(DSE__INTERNAL_IP).value);
         assertEquals("7000", filtered.get(DSE__STORAGE_PORT).value);
+        assertEquals(InetAddress.getByName("2001:db8::2").getHostAddress(), filtered.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("9042", filtered.get(DSE__NATIVE_TRANSPORT_PORT).value);
-        assertEquals(3, filtered.size());
+        assertEquals(4, filtered.size());
     }
 
     @Test
@@ -299,6 +301,31 @@ public class EndpointStateTest
         assertEquals(DSE__STATUS, filtered.iterator().next().getKey());
         assertEquals(states.get(ApplicationState.STATUS).value, filtered.iterator().next().getValue().value);
         assertEquals(states.get(ApplicationState.STATUS).version, filtered.iterator().next().getValue().version);
+    }
+
+    @Test
+    public void testAddressesSentOnceToOlderNodes() throws UnknownHostException
+    {
+        InetAddressAndPort internal = InetAddressAndPort.getByName("10.0.0.1:7000");
+        InetAddressAndPort nativeAddress = InetAddressAndPort.getByName("127.0.0.1:9042");
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(internal));
+        states.put(ApplicationState.INTERNAL_IP, valueFactory.internalIP(internal.address));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(nativeAddress));
+        states.put(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(nativeAddress.address));
+
+        Set<Map.Entry<ApplicationState, VersionedValue>> filtered =
+            EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_30);
+
+        assertEquals(4, filtered.size());
+        for (Map.Entry<ApplicationState, VersionedValue> entry : filtered)
+        {
+            if (entry.getKey() == ApplicationState.INTERNAL_IP || entry.getKey() == ApplicationState.RPC_ADDRESS)
+            {
+                assertEquals(states.get(entry.getKey()).value, entry.getValue().value);
+                assertEquals(states.get(entry.getKey()).version, entry.getValue().version);
+            }
+        }
     }
 
     @Test
