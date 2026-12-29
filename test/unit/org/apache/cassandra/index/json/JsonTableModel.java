@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -293,15 +294,24 @@ public final class JsonTableModel
 
     private static Comparator<Row> order(Query query, Comparator<Row> tieBreak)
     {
+        return order(query, tieBreak, column -> Comparator.comparing(row -> bytes(row.id), ByteBufferUtil::compareUnsigned));
+    }
+
+    private static Comparator<Row> order(Query query, Comparator<Row> tieBreak, Function<String, Comparator<Row>> byColumn)
+    {
         if (query.sort == null)
             return tieBreak;
         Comparator<Row> order = tieBreak;
         for (int i = query.sort.fields().size() - 1; i >= 0; i--)
         {
             SortOrder.Field field = query.sort.fields().get(i);
-            Comparator<Row> byValue = field.path.equals("ref")
-                                      ? Comparator.comparingInt(row -> ReferenceExample.rank(row.doc))
-                                      : (left, right) -> Arrays.compareUnsigned(sortKey(left, field.path), sortKey(right, field.path));
+            Comparator<Row> byValue;
+            if (field.keyColumn != null)
+                byValue = byColumn.apply(field.keyColumn);
+            else if (field.path.equals("ref"))
+                byValue = Comparator.comparingInt(row -> ReferenceExample.rank(row.doc));
+            else
+                byValue = (left, right) -> Arrays.compareUnsigned(sortKey(left, field.path), sortKey(right, field.path));
             order = (field.isDescending ? byValue.reversed() : byValue).thenComparing(order);
         }
         return order;
@@ -320,10 +330,20 @@ public final class JsonTableModel
      */
     public static List<Row> select(Collection<Row> rows, Query query, Comparator<Row> order)
     {
+        return inOrder(rows, query, order(query, order));
+    }
+
+    static List<Row> select(Collection<Row> rows, Query query, Comparator<Row> tieBreak, Function<String, Comparator<Row>> byColumn)
+    {
+        return inOrder(rows, query, order(query, tieBreak, byColumn));
+    }
+
+    private static List<Row> inOrder(Collection<Row> rows, Query query, Comparator<Row> order)
+    {
         Predicate<Row> matches = matcher(query);
         List<Row> result = rows.stream()
                                .filter(row -> row.doc != null && matches.test(row))
-                               .sorted(order(query, order))
+                               .sorted(order)
                                .collect(Collectors.toList());
         return query.limit == 0 || query.limit >= result.size() ? result : result.subList(0, query.limit);
     }

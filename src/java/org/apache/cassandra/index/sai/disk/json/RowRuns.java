@@ -27,7 +27,7 @@ import org.apache.cassandra.index.sai.disk.PostingList;
 final class RowRuns
 {
     /** For each run the first row and the one after the last, ascending. */
-    private final int[] bounds;
+    final int[] bounds;
     final int rows;
 
     private RowRuns(int[] bounds, int rows)

@@ -487,6 +487,7 @@ public class RowIndexTest extends JsonIndexTester
         String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, c vector<float, 2>)");
         index = createIndex(create);
+        assertInvalidMessage("name the column itself", "SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"$key.id\": 1}}')");
         assertInvalidMessage("The index has no column other", "SELECT * FROM %s WHERE expr(" + index + ", '{\"filter\": {\"other.a\": 1}}')");
         assertInvalidMessage("The index has no column c", "SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"c\": 1}}')");
         CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(false);

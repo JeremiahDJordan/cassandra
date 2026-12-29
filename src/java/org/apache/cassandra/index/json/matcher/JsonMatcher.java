@@ -70,7 +70,8 @@ public final class JsonMatcher
         if (sort != null)
         {
             for (SortOrder.Field field : sort.fields())
-                paths.add(EscapedPaths.split(field.path));
+                if (field.keyColumn == null)
+                    paths.add(EscapedPaths.split(field.path));
         }
         if (sort != null && sort.search() != null)
             addPaths(sort.search());

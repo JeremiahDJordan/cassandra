@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.KeyColumns;
+import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.SortOrder;
 
 /**
@@ -43,16 +45,24 @@ final class SortKeys
     }
 
     @Nullable
-    byte[] get(SortOrder order, int row)
+    byte[] get(SortOrder order, int row, @Nullable KeyColumns keys, RowKey key)
     {
+        boolean hasPath = false;
         byte[][] values = new byte[order.fields().size()][];
         for (int i = 0; i < values.length; i++)
         {
+            if (keys != null && keys.isKey(i))
+            {
+                values[i] = keys.value(i, key);
+                continue;
+            }
+            hasPath = true;
             values[i] = get(order.fields().get(i).path, row);
             if (values[i] == null || values[i] == NOT_VALID)
                 return values[i];
         }
-        return order.join(values);
+        // A key alone does not tell us whether the document is valid.
+        return hasPath ? order.join(values) : null;
     }
 
     void put(String path, int row, byte[] sortKey)

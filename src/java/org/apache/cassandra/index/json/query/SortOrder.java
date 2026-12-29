@@ -37,9 +37,17 @@ public final class SortOrder
     {
         public final String path;
         public final boolean isDescending;
+        @Nullable
+        public final String keyColumn;
 
         Field(String path, boolean isDescending)
         {
+            this(path, isDescending, null);
+        }
+
+        Field(String path, boolean isDescending, @Nullable String keyColumn)
+        {
+            this.keyColumn = keyColumn;
             this.path = path;
             this.isDescending = isDescending;
         }
@@ -138,11 +146,11 @@ public final class SortOrder
     }
 
     /**
-     * @return whether to compare the sort keys in descending order. Scores and keys of several fields compare in ascending order
+     * @return whether to compare the sort keys in descending order. Scores and keys with several fields or key columns compare in ascending order
      */
     public boolean isDescending()
     {
-        return fields.size() == 1 && fields.get(0).isDescending;
+        return fields.size() == 1 && fields.get(0).keyColumn == null && fields.get(0).isDescending;
     }
 
     public List<Field> fields()

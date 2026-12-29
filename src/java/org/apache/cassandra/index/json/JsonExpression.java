@@ -19,6 +19,7 @@ package org.apache.cassandra.index.json;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -85,20 +86,24 @@ public final class JsonExpression extends RowFilter.CustomExpression
         @Nullable
         private final PathLookup[] sortPaths;
         @Nullable
+        private final KeyColumns keyColumns;
+        @Nullable
         private volatile byte[] filterKey;
 
-        private Parsed(IdConditions conditions, TextPaths textPaths)
+        private Parsed(TableMetadata table, IdConditions conditions, TextPaths textPaths)
         {
             this.conditions = conditions;
             this.matcher = new JsonMatcher(conditions, textPaths.forQuery(conditions.expression()));
             SortOrder sort = conditions.expression().sort();
+            keyColumns = KeyColumns.of(table, sort);
             if (sort == null || !sort.isByPath())
                 sortPaths = null;
             else
             {
                 sortPaths = new PathLookup[sort.fields().size()];
                 for (int i = 0; i < sortPaths.length; i++)
-                    sortPaths[i] = new PathLookup(EscapedPaths.split(sort.fields().get(i).path));
+                    if (sort.fields().get(i).keyColumn == null)
+                        sortPaths[i] = new PathLookup(EscapedPaths.split(sort.fields().get(i).path));
             }
         }
 
@@ -225,7 +230,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         try
         {
             QueryExpression query = parse();
-            current = new Parsed(new IdConditions(query, idType), textPaths);
+            current = new Parsed(table, new IdConditions(query, idType), textPaths);
         }
         catch (InvalidExpressionException e)
         {
@@ -259,6 +264,18 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public IdConditions conditions()
     {
         return parsed().conditions;
+    }
+
+    @Nullable
+    public KeyColumns keyColumns()
+    {
+        return parsed().keyColumns;
+    }
+
+    public Comparator<SortedPlace> order()
+    {
+        KeyColumns keys = keyColumns();
+        return keys == null ? SortedPlace.comparator(query().sort().isDescending()) : keys;
     }
 
     @Override
@@ -374,7 +391,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public JsonExpression withoutNamedKeys(Set<ByteBuffer> named)
     {
         IdConditions rest = conditions().withoutNamedKeys(named);
-        return rest == conditions() ? this : new JsonExpression(this, new Parsed(rest, textPaths), rankedText);
+        return rest == conditions() ? this : new JsonExpression(this, new Parsed(table, rest, textPaths), rankedText);
     }
 
     /**
@@ -382,7 +399,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
      */
     public JsonExpression withoutFilter()
     {
-        return new JsonExpression(this, new Parsed(conditions().withoutFilter(), textPaths), rankedText);
+        return new JsonExpression(this, new Parsed(table, conditions().withoutFilter(), textPaths), rankedText);
     }
 
     @Override
@@ -467,9 +484,9 @@ public final class JsonExpression extends RowFilter.CustomExpression
         MatchedDocument document = live == null || !live.isLive(nowInSec) ? null : live.parse(parsed().matcher, nowInSec);
         if (document == null)
             return null;
-        byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document) : null;
+        byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(key, document) : null;
         work.spend(Ints.saturatedCast((long) SearchSteps.wordsRead(document.analyzedWords()) + SearchSteps.wordsTested(document.wordsOfPhrases())));
-        return sortKey == null ? null : new SortedPlace(sortKey, key);
+        return sortKey == null ? null : new SortedPlace(compact(sortKey), key);
     }
 
     /**
@@ -477,23 +494,29 @@ public final class JsonExpression extends RowFilter.CustomExpression
      * text isn't valid or isn't found by the search that gives the order
      */
     @Nullable
-    public byte[] sortKey(RowDocument document)
+    public byte[] sortKey(@Nullable RowKey key, RowDocument document)
     {
         MatchedDocument parsed = document.parse(parsed().matcher, 0);
-        return parsed == null ? null : sortKey(parsed);
+        return parsed == null ? null : sortKey(key, parsed);
+    }
+
+    public byte[] compact(byte[] sortKey)
+    {
+        KeyColumns keys = keyColumns();
+        return keys == null ? sortKey : keys.compact(sortKey);
     }
 
     @Nullable
-    private byte[] sortKey(MatchedDocument document)
+    private byte[] sortKey(@Nullable RowKey key, MatchedDocument document)
     {
         PathLookup[] paths = parsed().sortPaths;
         if (paths != null)
         {
-            if (paths.length == 1)
+            if (paths.length == 1 && paths[0] != null)
                 return Encodings.sortKey(paths[0].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
             byte[][] values = new byte[paths.length][];
             for (int i = 0; i < paths.length; i++)
-                values[i] = Encodings.sortKey(paths[i].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
+                values[i] = paths[i] == null ? keyColumns().value(i, key) : Encodings.sortKey(paths[i].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
             return query().sort().join(values);
         }
         if (scorer == null)

@@ -723,6 +723,8 @@ public final class MemorySearch
                                         StepCounter steps)
     throws IOException
     {
+        if (fields != null && fields[0].startsWithKey())
+            return byKey(conditions, start, limit, steps);
         byte[] prefix = SegmentKeys.prefix(path, SegmentKeys.VALUE);
         SortedKeys keys = SortedKeys.of(prefix, conditions);
         if (keys.isEmpty())
@@ -826,6 +828,21 @@ public final class MemorySearch
             }
         }
 
+        List<SortedSearch.Hit> hits = new ArrayList<>(best.size());
+        addInOrder(hits, best);
+        return hits;
+    }
+
+    private List<SortedSearch.Hit> byKey(List<SegmentCondition> conditions, @Nullable SortedSearch.Start start, int limit, StepCounter steps) throws IOException
+    {
+        PriorityQueue<Place> best = new PriorityQueue<>(Comparator.reverseOrder());
+        List<SegmentCondition> filter = conditions.isEmpty() ? List.of(SegmentCondition.isDocument()) : conditions;
+        for (int i = 0; i < shards.size(); i++)
+        {
+            RowIterator rows = shards.get(i).matching(filter, null, false, steps).iterator();
+            for (int row = rows.next(); row != RowIterator.END; row = rows.next())
+                keep(best, new SortedSearch.Hit(i, row, null), start, limit);
+        }
         List<SortedSearch.Hit> hits = new ArrayList<>(best.size());
         addInOrder(hits, best);
         return hits;

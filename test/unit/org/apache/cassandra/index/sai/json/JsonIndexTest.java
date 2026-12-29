@@ -180,6 +180,32 @@ public class JsonIndexTest extends JsonIndexTester
     }
 
     @Test
+    public void testSortByKeyBesideDeletions()
+    {
+        createTable("CREATE TABLE %s (k int, c int, doc text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        createJsonIndex();
+        for (int c = 0; c < 50; c++)
+            execute("INSERT INTO %s (k, c, doc) VALUES (1, ?, ?)", c, "{\"n\": " + c % 2 + '}');
+        flush();
+        execute("DELETE FROM %s WHERE k = 1 AND c = 48");
+        flush();
+        execute("DELETE FROM %s WHERE k = 2");
+        flush();
+        for (String filter : new String[]{ "", "\"filter\": {\"n\": 0}, " })
+        {
+            for (int direction : new int[]{ 1, -1 })
+            {
+                String select = "SELECT c FROM %s WHERE expr(" + index + ", '{" + filter + "\"sort\": {\"$key.c\": " + direction + "}}') AND k IN (1, 2)";
+                List<Integer> expected = IntStream.range(0, 50).filter(c -> c != 48 && (filter.isEmpty() || c % 2 == 0)).boxed().collect(Collectors.toList());
+                if (direction < 0)
+                    Collections.reverse(expected);
+                assertThat(executeNetWithPaging(select, 7).all()).extracting(row -> row.getInt(0)).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
     public void testChangedAndDeletedDocuments()
     {
         createTableWithIndex();
@@ -791,6 +817,101 @@ public class JsonIndexTest extends JsonIndexTester
             {
                 SortedSearch.testsOfWalk = -1;
             }
+        }
+    }
+
+    @Test
+    public void testPriceThenKey()
+    {
+        createTableWithIndex();
+        String prefix = "long".repeat(100);
+        insert(prefix + "b", "{\"price\": 1, \"last\": 0}");
+        insert("z", "{\"price\": 0}");
+        insert("c", "{\"price\": 1}");
+        flush();
+        insert(prefix + "a", "{\"price\": 1, \"last\": 1}");
+        insert("a", "{\"price\": 1}");
+        SortOrder order = JsonTableModel.byFields("\"price\": 1, \"$key.id\": 1, \"last\": 1");
+        for (int i = 0; i < 3; i++)
+        {
+            assertThat(ids(order, 1)).containsExactly("z", "a", "c", prefix + "a", prefix + "b");
+            if (i == 0)
+                flush();
+            else if (i == 1)
+                compact();
+        }
+        String first = "expr(" + index + ", '{\"sort\": {\"$key.id\": 1}}')";
+        assertRefused(first, "starts with a partition key column");
+        assertRefused(first.replace("$key.id", "$key.missing"), "Unknown key column");
+        assertRefused(first.replace("$key.id", "$key.note"), "Unknown key column");
+        assertRefused(first.replace("\"$key.id\": 1", "\"$key.id\": 1, \"$key.id\": -1"), "Duplicate member name");
+    }
+
+    @Test
+    public void testTupleKeyWithNullAndEmptyComponents()
+    {
+        createTable("CREATE TABLE %s (k frozen<tuple<int, int, int>> PRIMARY KEY, id int, doc text)");
+        disableCompaction();
+        createJsonIndex();
+        execute("INSERT INTO %s (k, id, doc) VALUES ((1, null, 2), 0, '{\"price\":1,\"n\":0}')");
+        flush();
+        execute("INSERT INTO %s (k, id, doc) VALUES ((1, blobAsInt(0x), 2), 1, '{\"price\":1,\"n\":1}')");
+        flush();
+        // The two keys tie in byte-comparable order, so the third field decides.
+        for (int direction : new int[]{ 1, -1 })
+        {
+            String sort = "{\"sort\":{\"price\":1,\"$key.k\":" + direction + ",\"n\":1}}";
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + sort + "')";
+            assertThat(executeNetWithPaging(select, 1).all()).extracting(row -> row.getInt(0)).containsExactly(0, 1);
+        }
+    }
+
+    @Test
+    public void testSortByPartsOfPartitionKey() throws Throwable
+    {
+        String older = "ff000000-0000-1000-8000-000000000001";
+        String newer = "00000000-0001-1000-8000-000000000001";
+        for (String[] pair : new String[][]{ { "uuid", older, "00000000-0000-4000-8000-000000000001" },
+                                             { "timeuuid", older, newer }, { "inet", "'10.0.0.2'", "'10.0.0.11'" },
+                                             { "decimal", "-10.20", "-2.5" }, { "varint", "-1", "9223372036854775808" },
+                                             { "text", "''", "'x'" } })
+        {
+            createTable("CREATE TABLE %s (tenant text, k " + pair[0] + ", id int, doc text, PRIMARY KEY ((tenant, k)))");
+            disableCompaction();
+            createJsonIndex();
+            for (int i = 0; i < 4; i++)
+            {
+                execute("INSERT INTO %s (tenant, k, id, doc) VALUES (?, " + pair[1 + i % 2] + ", ?, '{\"price\":1}')", i < 2 ? "b" : "a", i);
+                if (i == 1)
+                    flush();
+            }
+            String sort = "{\"sort\":{\"price\":1,\"$key.k\":1,\"$key.tenant\":-1}}";
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + sort + "')";
+            beforeAndAfterFlush(() -> assertThat(executeNetWithPaging(select, 1).all()).extracting(row -> row.getInt(0)).containsExactly(0, 2, 1, 3));
+        }
+    }
+
+    @Test
+    public void testManyEqualPrices()
+    {
+        createTableWithIndex();
+        Random random = new Random(89);
+        JsonTableModel model = new JsonTableModel();
+        for (int i = 0; i < 400; i++)
+        {
+            Write write = Write.insert("k" + i, "{\"price\": " + random.nextInt(3) + "}", null, 1000 + i);
+            model.apply(write);
+            execute(write.cql, write.values);
+            if (i % 90 == 89)
+                flush();
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            SortOrder sort = JsonTableModel.byFields("\"price\": 1, \"$key.id\": " + (i % 2 == 0 ? -1 : 1));
+            Query query = new Query(i % 3 == 0 ? "{\"price\": 2}" : null, sort, 0);
+            JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, i == 0 ? 1 : 1 + random.nextInt(50)));
+            if (i == 2)
+                compact();
         }
     }
 

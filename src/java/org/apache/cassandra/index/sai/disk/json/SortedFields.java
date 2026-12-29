@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.json;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,6 +29,8 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.KeyColumns;
+import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -50,6 +53,15 @@ public final class SortedFields
         byte[] read(int input, int row) throws IOException;
     }
 
+    public interface Keys
+    {
+        RowKey get(int input, int row) throws IOException;
+    }
+
+    @Nullable
+    final KeyColumns keyColumns;
+    @Nullable
+    private final Keys keys;
     private final SortOrder order;
     private final Documents documents;
     private final byte[][] prefixes;
@@ -57,12 +69,25 @@ public final class SortedFields
 
     public SortedFields(SortOrder order, Documents documents, SearchLimit work)
     {
+        this(order, documents, work, null, null);
+    }
+
+    public SortedFields(SortOrder order, Documents documents, SearchLimit work, @Nullable KeyColumns keyColumns, @Nullable Keys keys)
+    {
+        this.keyColumns = keyColumns;
+        this.keys = keys;
         this.order = order;
         this.documents = documents;
         this.steps = new StepCounter(work);
         prefixes = new byte[order.fields().size()][];
         for (int i = 0; i < prefixes.length; i++)
-            prefixes[i] = SegmentKeys.prefix(order.fields().get(i).path, SegmentKeys.VALUE);
+            if (!isKey(i))
+                prefixes[i] = SegmentKeys.prefix(order.fields().get(i).path, SegmentKeys.VALUE);
+    }
+
+    boolean isKey(int i)
+    {
+        return keyColumns != null && keyColumns.isKey(i);
     }
 
     public void finish()
@@ -89,6 +114,11 @@ public final class SortedFields
             this.table = table;
             this.disk = disk;
             this.memory = memory;
+        }
+
+        boolean startsWithKey()
+        {
+            return isKey(0);
         }
 
         private Column column(int field) throws IOException
@@ -150,26 +180,99 @@ public final class SortedFields
         {
             if (count == 0)
                 return;
-            Column second = column(1);
-            int asked = 0;
-            if (disk.isAsking())
+            int[] ranks = null;
+            if (isKey(1))
             {
-                asked = second.askForRanks(rows, count);
-                disk.startAsked();
+                if (disk.isAsking())
+                {
+                    table.askForPlaces(rows, count);
+                    disk.startAsked();
+                    table.askForKeys(rows, count);
+                    disk.startAsked();
+                }
             }
-            int[] ranks = second.ranks(rows, count, asked);
-            steps.add((long) count * SearchSteps.ENTRY);
+            else
+            {
+                Column second = column(1);
+                int asked = 0;
+                if (disk.isAsking())
+                {
+                    asked = second.askForRanks(rows, count);
+                    disk.startAsked();
+                }
+                ranks = second.ranks(rows, count, asked);
+                steps.add((long) count * SearchSteps.ENTRY);
+            }
             for (int i = 0; i < count; i++)
             {
                 Place place = candidate(rows[i], firstRanks == null, first);
                 if (firstRanks != null)
                     place.ranks[0] = firstRanks[i] + 1;
-                place.ranks[1] = ranks[i] + 1;
+                if (ranks != null)
+                    place.ranks[1] = ranks[i] + 1;
                 keep(place, start, limit);
             }
         }
 
-        private void keep(Place place, @Nullable SortedSearch.Start start, int limit) throws IOException
+        /** Within a partition the first clustering column is already in order, in one direction or the other. */
+        void partition(int first, int end, SegmentFilter filter, @Nullable SortedSearch.Start start, int limit) throws IOException
+        {
+            boolean descending = order.fields().get(0).isDescending;
+            boolean backward = keyColumns.first().type.isReversed() != descending;
+            int skip = 0;
+            if (start != null && start.fields != null)
+            {
+                // The first value can tie, so include the whole run at the page boundary.
+                int high = end - first;
+                while (skip < high)
+                {
+                    int mid = (skip + high) >>> 1;
+                    int row = backward ? end - 1 - mid : first + mid;
+                    byte[] value = candidate(row, false, null).value(0);
+                    if (SortedKeys.compareValues(value, start.fields[0], descending) < 0)
+                        skip = mid + 1;
+                    else
+                        high = mid;
+                }
+            }
+            if (backward)
+            {
+                // Look up words in ascending order within a block so their lists needn't restart for each row.
+                int[] matched = new int[SegmentMatches.ROWS_FOR_A_PAGE];
+                for (int to = end - skip; to > first; to -= matched.length)
+                {
+                    int count = 0;
+                    int from = Math.max(first, to - matched.length);
+                    steps.add((long) (to - from) * SearchSteps.ENTRY);
+                    for (int row = from; row < to; row++)
+                        if (filter.matches(row))
+                            matched[count++] = row;
+                    while (count > 0)
+                        if (!take(matched[--count], descending, start, limit))
+                            return;
+                }
+            }
+            else
+            {
+                for (int row = first + skip; row < end; row++)
+                {
+                    steps.add(SearchSteps.ENTRY);
+                    if (filter.matches(row) && !take(row, descending, start, limit))
+                        return;
+                }
+            }
+        }
+
+        private boolean take(int row, boolean descending, @Nullable SortedSearch.Start start, int limit) throws IOException
+        {
+            Place place = candidate(row, false, null);
+            if (best.size() == limit && SortedKeys.compareValues(place.value(0), best.peek().value(0), descending) > 0)
+                return false;
+            keep(place, start, limit);
+            return true;
+        }
+
+        void keep(Place place, @Nullable SortedSearch.Start start, int limit) throws IOException
         {
             if (start != null && !place.isAfter(start))
                 return;
@@ -212,15 +315,19 @@ public final class SortedFields
             private final int[] ranks = new int[prefixes.length];
             @Nullable
             private byte[][] whole;
+            private RowKey key;
+            private ByteBuffer partition;
 
             private void set(int row, boolean walked, @Nullable byte[] first)
             {
                 Arrays.fill(values, null);
                 Arrays.fill(ranks, 0);
                 whole = null;
+                key = null;
+                partition = null;
                 this.row = row;
                 this.walked = walked;
-                if (walked)
+                if (walked && !isKey(0))
                     values[0] = first == null ? MISSING : first;
             }
 
@@ -239,8 +346,29 @@ public final class SortedFields
                 return ranks[i] - 1;
             }
 
+            private ByteBuffer partition() throws IOException
+            {
+                if (partition == null)
+                {
+                    steps.add(SearchSteps.ENTRY_OF_SEVERAL);
+                    partition = table.key(row);
+                }
+                return partition;
+            }
+
             private byte[] value(int i) throws IOException
             {
+                if (isKey(i))
+                {
+                    if (values[i] == null)
+                    {
+                        steps.add(SearchSteps.ENTRY_OF_SEVERAL);
+                        if (key == null)
+                            key = keys.get(input, row);
+                        values[i] = keyColumns.value(i, key);
+                    }
+                    return values[i];
+                }
                 if (values[i] == null)
                 {
                     Column column = column(i);
@@ -293,7 +421,9 @@ public final class SortedFields
                     for (int i = 0; i < values.length; i++)
                     {
                         int c;
-                        if (disk != null && (i != 0 || !walked))
+                        if (keyColumns != null && keyColumns.canComparePartitions(i))
+                            c = keyColumns.comparePartitions(i, partition(), start.key);
+                        else if (disk != null && (i != 0 || !walked) && !isKey(i))
                         {
                             Column column = column(i);
                             c = column.compareToStart(rank(i), start.fields[i]);
@@ -317,7 +447,9 @@ public final class SortedFields
                     for (int i = 0; i < values.length; i++)
                     {
                         int c;
-                        if (disk != null && (i != 0 || !walked))
+                        if (keyColumns != null && keyColumns.canComparePartitions(i))
+                            c = keyColumns.comparePartitions(i, partition(), other.partition());
+                        else if (disk != null && (i != 0 || !walked) && !isKey(i))
                         {
                             int rank = rank(i);
                             c = Integer.compare(rank, other.rank(i));
@@ -346,7 +478,7 @@ public final class SortedFields
             private byte[] first() throws IOException
             {
                 byte[] value = value(0);
-                return Arrays.equals(value, MISSING) ? null : SegmentKeys.cut(value);
+                return isKey(0) ? value : Arrays.equals(value, MISSING) ? null : SegmentKeys.cut(value);
             }
 
             SortedSearch.Hit hit() throws IOException

@@ -281,6 +281,15 @@ public final class QueryExpressionParser
         Number number = direction.kind() == Kind.NUMBER ? ((NumberValue) direction).canonical() : null;
         if (!(number instanceof Long) || Math.abs((Long) number) != 1)
             throw InvalidExpressionException.at(pathPosition, "Neither 1 nor -1");
+        if (path.startsWith("$key."))
+        {
+            if (columns != null)
+                throw InvalidExpressionException.at(pathPosition, "For an index of rows, name the column itself without $key.");
+            List<String> parts = segments(path, pathPosition);
+            if (parts.size() != 2 || parts.get(1).isEmpty())
+                throw InvalidExpressionException.at(pathPosition, "Expected one column name after $key.");
+            return new SortOrder.Field(path, (Long) number < 0, parts.get(1));
+        }
         Field field = parseField(path, pathPosition);
         if (field.isId)
             throw unsupported("a sort on " + SpecialNames.ID, pathPosition);
@@ -498,20 +507,23 @@ public final class QueryExpressionParser
         return false;
     }
 
-    private Field parseField(String name, ValuePath position) throws InvalidExpressionException
+    private static List<String> segments(String name, ValuePath position) throws InvalidExpressionException
     {
-        if (name.isEmpty())
-            throw InvalidExpressionException.at(position, "Empty path");
-        List<String> segments;
         try
         {
-            segments = EscapedPaths.split(name);
+            return EscapedPaths.split(name);
         }
         catch (IllegalArgumentException e)
         {
             throw InvalidExpressionException.at(position, "An ampersand must be followed by a dot or an ampersand");
         }
+    }
 
+    private Field parseField(String name, ValuePath position) throws InvalidExpressionException
+    {
+        if (name.isEmpty())
+            throw InvalidExpressionException.at(position, "Empty path");
+        List<String> segments = segments(name, position);
         String first = segments.get(0);
         if (columns != null && !columns.containsKey(first))
             throw InvalidExpressionException.at(position, "The index has no column " + first);

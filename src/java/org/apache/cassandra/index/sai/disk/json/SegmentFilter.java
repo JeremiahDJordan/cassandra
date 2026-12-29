@@ -162,6 +162,11 @@ public final class SegmentFilter implements RowFilter, Closeable
         return cost;
     }
 
+    double matchingRows()
+    {
+        return SegmentMatches.countInRuns(matches);
+    }
+
     @Override
     public RowIterator rows() throws IOException
     {

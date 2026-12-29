@@ -33,6 +33,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
+import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -127,7 +128,7 @@ public final class SortedSearch
         private final boolean isBeforeValue;
         private final long token;
         @Nullable
-        private final ByteBuffer key;
+        final ByteBuffer key;
         @Nullable
         private final ByteBuffer clustering;
 
@@ -353,6 +354,8 @@ public final class SortedSearch
         this.fields = fields;
         try
         {
+            if (fields != null && fields.isKey(0))
+                return byKey();
             askForLookups();
             for (int i = 0; i < inputs.size(); i++)
             {
@@ -861,6 +864,56 @@ public final class SortedSearch
             hits.add(best.poll());
         Collections.reverse(hits.subList(from, hits.size()));
         return true;
+    }
+
+    private List<Hit> byKey() throws IOException
+    {
+        PriorityQueue<Hit> best = new PriorityQueue<>((a, b) -> compareFields(b, a));
+        List<SegmentCondition> filter = conditions.isEmpty() ? List.of(SegmentCondition.isDocument()) : conditions;
+        for (int i = 0; i < inputs.size(); i++)
+        {
+            Input input = inputs.get(i);
+            TableRows table = input.tableRows;
+            int[] runs = input.runs == null ? new int[]{ 0, input.segment.rowCount() } : input.runs.bounds;
+            try (SegmentFilter matches = new SegmentFilter(input.segment, table, filter, runs, work);
+                 SortedFields.Rows rows = fields.new Rows(i, table, input.segment, null))
+            {
+                int count = input.runs == null ? input.segment.rowCount() : input.runs.rows;
+                double matching = matches.matchingRows();
+                boolean ordered = fields.keyColumns.first().isClusteringColumn() && fields.keyColumns.first().position() == 0;
+                if (ordered && limit * (double) count < matching * matching)
+                {
+                    // One run can include adjacent partitions.
+                    for (int j = 0; j < runs.length; j += 2)
+                    {
+                        int first = runs[j];
+                        while (first < runs[j + 1])
+                        {
+                            int end = Math.min(runs[j + 1], table.firstRowAfter(table.token(first), table.key(first)));
+                            rows.partition(first, end, matches, start, limit);
+                            first = end;
+                        }
+                    }
+                }
+                else
+                {
+                    RowIterator candidates = matches.rows();
+                    for (int row = candidates.next(); row != RowIterator.END; row = candidates.next())
+                        if (matches.matches(row))
+                            rows.keep(rows.candidate(row, false, null), start, limit);
+                }
+                for (Hit hit : rows.take())
+                {
+                    best.add(hit);
+                    if (best.size() > limit)
+                        best.poll();
+                }
+            }
+        }
+        while (!best.isEmpty())
+            hits.add(best.poll());
+        Collections.reverse(hits);
+        return hits;
     }
 
     private int compareFields(Hit a, Hit b)

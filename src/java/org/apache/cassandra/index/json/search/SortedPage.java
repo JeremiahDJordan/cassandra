@@ -261,7 +261,7 @@ final class SortedPage
         this.consistency = consistency;
         this.deadline = deadline;
         this.requests = requests;
-        this.order = SortedPlace.comparator(expression.query().sort().isDescending());
+        this.order = expression.order();
         this.candidates = new TreeMap<>(order);
         this.results = new TreeMap<>(order);
         this.isOneReplica = plans.size() == 1 && plans.get(0).contacts().size() == 1;

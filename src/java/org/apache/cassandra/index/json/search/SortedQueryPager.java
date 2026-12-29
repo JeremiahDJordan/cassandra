@@ -172,6 +172,12 @@ public final class SortedQueryPager implements QueryPager
     private SortedQueryPager(PartitionRangeReadCommand command, @Nullable SinglePartitionReadCommand.Group group, @Nullable NamedPartitions partitions, @Nullable PagingState state)
     {
         this(command, group, partitions, AbstractJsonIndex.expression(command));
+        if (partitions == null && expression.keyColumns() != null && expression.keyColumns().first() != null && expression.conditions().restriction() == null)
+        {
+            if (expression.keyColumns().first().isPartitionKey())
+                throw new InvalidRequestException("This release does not support a sort that starts with a partition key column over unnamed partitions");
+            throw new InvalidRequestException("A sort that starts with a clustering column needs named partitions");
+        }
         if (command.limits().isGroupByLimit())
             throw new InvalidRequestException("GROUP BY is not supported by a sorted query on a JSON index");
         if (search != null && command.limits().count() == DataLimits.NO_LIMIT)
@@ -711,7 +717,7 @@ public final class SortedQueryPager implements QueryPager
                     throw invalidState();
             }
             last = SearchBatch.readPlaceOfState(in, command.metadata().comparator);
-            if (expression.query().sort().fields().size() > 1)
+            if (expression.query().sort().fields().size() > 1 || expression.keyColumns() != null)
                 expression.query().sort().split(last.sortKey);
             if (in.available() > 0 || last.sortKey.length == 0 || (search != null && !isScore(last.sortKey)))
                 throw invalidState();

@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -94,6 +95,92 @@ import static org.junit.Assume.assumeFalse;
  */
 public class JsonClusteringsTest extends JsonClusteringsTester
 {
+    @Test
+    public void testFewMatchesInClusteringOrder()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        int size = 16000;
+        List<Integer> rare = new ArrayList<>();
+        for (int c = 0; c < size; c++)
+        {
+            boolean match = c % 997 == 0;
+            if (match)
+                rare.add(c);
+            String body = match ? "{\"title\":\"common rare\", \"price\":1}" : "{\"title\":\"common\", \"price\":0}";
+            execute("INSERT INTO %s (k, c, body) VALUES (0, ?, ?)", c, body);
+        }
+        flush();
+        // Well below one filter test per row, including the reads of the page.
+        try (WithProperties limit = withStepLimit(150_000))
+        {
+            for (int direction : new int[]{ 1, -1 })
+            {
+                for (String filter : List.of("\"price\": 1", "\"price\": {\"$gt\": 0}", "\"title\": {\"$match\": \"rare\"}", "\"title\": {\"$match\": \"common\"}"))
+                {
+                    boolean all = filter.contains("common");
+                    List<Integer> expected = new ArrayList<>(rare);
+                    if (all)
+                    {
+                        expected.clear();
+                        for (int i = 0; i < 20; i++)
+                            expected.add(direction > 0 ? i : size - 1 - i);
+                    }
+                    else if (direction < 0)
+                        Collections.reverse(expected);
+                    String expr = "{\"filter\": {" + filter + "}, \"sort\": {\"$key.c\": " + direction + "}}";
+                    String query = "SELECT c FROM %s WHERE k = 0 AND expr(" + index + ", '" + expr + "') LIMIT 20";
+                    for (int page : new int[]{ 1, 10 })
+                    {
+                        List<Integer> found = new ArrayList<>();
+                        for (com.datastax.driver.core.Row row : executeNetWithPaging(query, page))
+                            found.add(row.getInt(0));
+                        assertThat(found).as(query).isEqualTo(expected);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSortByClusteringThenPartition()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC)");
+        disableCompaction();
+        createTenantsIndex();
+        for (int k : new int[]{ -1, 2 })
+        {
+            for (int i = -30; i <= 30; i++)
+                execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?)", k, i, "{\"price\": 1}");
+            if (k == -1)
+                flush();
+        }
+        String byKey = "{\"sort\": {\"$key.c\": 1, \"$key.k\": -1}}";
+        String query = "SELECT k, c FROM %s WHERE expr(" + index + ", '" + byKey + "')";
+        assertRefused(query, "needs named partitions");
+        for (int i = 0; i < 2; i++)
+        {
+            for (boolean descending : new boolean[]{ false, true })
+            {
+                String order = descending ? query.replace("\"$key.c\": 1", "\"$key.c\": -1") : query;
+                List<String> expected = new ArrayList<>();
+                List<String> found = new ArrayList<>();
+                for (int c = -30; c <= 30; c++)
+                    for (int k : new int[]{ 2, -1 })
+                        expected.add(k + "/" + (descending ? -c : c));
+                for (com.datastax.driver.core.Row row : executeNetWithPaging(order + " AND k IN (-1, 2)", 3))
+                    found.add(row.getInt(0) + "/" + row.getInt(1));
+                assertThat(found).isEqualTo(expected);
+            }
+            if (i == 0)
+            {
+                flush();
+                compact();
+            }
+        }
+    }
+
     @Test
     public void testRandomRowsOfTenants()
     {

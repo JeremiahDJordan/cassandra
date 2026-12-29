@@ -56,7 +56,7 @@ public final class RandomTenantTable
         TEXTS("text", false, "d0", "d1", "d2", "d3"),
         TEXTS_DESCENDING("text", true, "", "a", "a b", "é"),
         TIMESTAMPS("timestamp", false, "1969-12-31T23:59:59.999Z", "1970-01-01T00:00:00.000Z", "2026-12-27T01:02:03.004Z", "2026-12-27T01:02:03.005Z"),
-        UUIDS_DESCENDING("uuid", true, "0a000000-0000-4000-8000-000000000001", "7f000000-0000-4000-8000-000000000001", "80000000-0000-4000-8000-000000000001", "ff000000-0000-4000-8000-000000000001"),
+        UUIDS_DESCENDING("uuid", true, "ff000000-0000-1000-8000-000000000001", "00000000-0001-1000-8000-000000000001", "80000000-0000-4000-8000-000000000001", "ff000000-0000-4000-8000-000000000001"),
         TIMEUUIDS("timeuuid", false, "00000001-0000-1000-8000-000000000001", "00000000-0001-1000-8000-000000000001", "00000000-0000-1001-8000-000000000001", "00000005-0000-1001-8000-000000000001");
 
         private final String type;
@@ -242,12 +242,22 @@ public final class RandomTenantTable
         for (int i = random.nextInt(4) == 0 ? 2 : 1; i > 0; i--)
             tenants.add(tenant());
         if (random.nextInt(3) == 0)
-            return new Query(docs, query, Set.of(), Set.of());
+            return new Query(docs, byKey(query, false), Set.of(), Set.of());
         Set<Integer> buckets = new TreeSet<>();
         // one of them has no partition
         for (int i = 1 + random.nextInt(BUCKETS); i > 0; i--)
             buckets.add(random.nextInt(BUCKETS + 1));
-        return new Query(docs, query, tenants, buckets);
+        return new Query(docs, byKey(query, true), tenants, buckets);
+    }
+
+    private JsonTableModel.Query byKey(JsonTableModel.Query query, boolean named)
+    {
+        if (query.sort == null || random.nextInt(3) != 0)
+            return query;
+        String doc = (docs == Docs.UUIDS_DESCENDING ? "\"ref\": " : "\"price\": ") + (random.nextBoolean() ? 1 : -1);
+        String key = "\"$key.doc\": " + (random.nextBoolean() ? 1 : -1);
+        String fields = named && random.nextBoolean() ? key + ", " + doc : doc + ", " + key;
+        return new JsonTableModel.Query(query.filter, JsonTableModel.byFields(fields + ", \"$key.bucket\": -1, \"$key.chunk\": 1"), query.limit);
     }
 
     private static String id(List<Comparable<?>> key)
@@ -285,7 +295,23 @@ public final class RandomTenantTable
     {
         List<String> ids = rows.keySet().stream().map(RandomTenantTable::id).collect(Collectors.toList());
         Comparator<Row> inTable = Comparator.comparingInt(row -> ids.indexOf(row.id));
-        return JsonTableModel.select(rows(query), query.query, query.query.sort == null && !query.tenants.isEmpty() ? inTable : Comparator.<Row>comparingLong(row -> token(row.id)).thenComparing(inTable));
+        Comparator<Row> order = query.query.sort == null && !query.tenants.isEmpty() ? inTable : Comparator.<Row>comparingLong(row -> token(row.id)).thenComparing(inTable);
+        return JsonTableModel.select(rows(query), query.query, order, this::byColumn);
+    }
+
+    private Comparator<Row> byColumn(String column)
+    {
+        switch (column)
+        {
+            case "bucket":
+                return Comparator.comparingInt(row -> Integer.parseInt(row.id.split("/")[1]));
+            case "doc":
+                return Comparator.comparingInt(row -> docs.values.indexOf(row.id.split("/")[2]));
+            case "chunk":
+                return Comparator.comparing(row -> new BigDecimal(row.id.split("/")[3]));
+            default:
+                throw new AssertionError(column);
+        }
     }
 
     private static long token(String id)

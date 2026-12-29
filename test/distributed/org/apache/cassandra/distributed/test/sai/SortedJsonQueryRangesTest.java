@@ -93,7 +93,8 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
         }
         for (int i = 0; i < 6; i++)
         {
-            Query query = RandomJsonTable.severalFields(random);
+            Query query = i < 4 ? RandomJsonTable.severalFields(random)
+                                : new Query(null, JsonTableModel.byFields("\"group\": 1, \"$key.id\": " + (i == 4 ? 1 : -1)), 0);
             int size = i == 0 ? 1 : i == 1 ? 50 : 1 + random.nextInt(50);
             List<Row> expected = model.select(query);
             List<Row> found = new ArrayList<>();

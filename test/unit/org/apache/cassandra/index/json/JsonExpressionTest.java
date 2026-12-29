@@ -174,7 +174,7 @@ public class JsonExpressionTest extends JsonCQLTester
                     float score = scorer.score(whole.text());
                     expected = Float.isNaN(score) ? null : SortedPlace.scoreKey(score);
                 }
-                assertThat(expression.sortKey(new ColumnDocuments(doc).documentOf(key.partitionKey, live))).as("%s on %s", query, row).isEqualTo(expected);
+                assertThat(expression.sortKey(key, new ColumnDocuments(doc).documentOf(key.partitionKey, live))).as("%s on %s", query, row).isEqualTo(expected);
                 assertThat(expression.place(key, live, NOW)).as("%s on %s", query, row)
                                                           .isEqualTo(matches && expected != null ? new SortedPlace(expected, key) : null);
             }
@@ -187,7 +187,7 @@ public class JsonExpressionTest extends JsonCQLTester
         createTableWithIndex();
         JsonExpression expression = expression("{\"sort\":{\"price\":1}}");
         Row row = BTreeRow.singleCellRow(Clustering.EMPTY, BufferCell.live(currentTableMetadata().getColumn(ByteBufferUtil.bytes("doc")), 1, ByteBufferUtil.bytes("{\"price\":1,\"other\":[{\"name\":\"bad\\q\"}]}")));
-        assertThat(expression.sortKey(new ColumnDocuments(currentTableMetadata().getColumn(ByteBufferUtil.bytes("doc"))).documentOf(null, row))).isNull();
+        assertThat(expression.sortKey(null, new ColumnDocuments(currentTableMetadata().getColumn(ByteBufferUtil.bytes("doc"))).documentOf(null, row))).isNull();
     }
 
     @Test
