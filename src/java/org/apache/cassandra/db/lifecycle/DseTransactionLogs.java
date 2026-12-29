@@ -66,6 +66,7 @@ final class DseTransactionLogs
      * Whether a remove record's time, which differs from that of the files without the stats file, is one this mode
      * writes: the latest time of the files with the stats file, or between the other files' latest and the stats
      * file's, the stats file having been rewritten since (CASSANDRA-18119). Other times, as restored files give, fail.
+     * Without a DSE mode the second case fails for files with a number, which could be those of another sstable.
      */
     static boolean isDseRemoveRecord(LogRecord record, List<File> existingFiles)
     {
@@ -83,11 +84,12 @@ final class DseTransactionLogs
         long time = LogFile.truncateMillis(record.updateTime);
         if (time == LogFile.truncateMillis(Math.max(others, stats)))
         {
-            logger.debug("Found a log record {} with updateTime based on the stats file, as DSE and this software " +
-                         "in a DSE mode write it", record);
+            logger.debug("Found a log record {} with updateTime based on the stats file, as DataStax 4.0, " +
+                         "DSE and this software in their modes write it", record);
             return true;
         }
-        if (LogFile.truncateMillis(others) < time && time < LogFile.truncateMillis(stats))
+        boolean canBeWrittenAgain = DseCompat.writesForDse() || !LogFile.hasNumber(existingFiles);
+        if (canBeWrittenAgain && LogFile.truncateMillis(others) < time && time < LogFile.truncateMillis(stats))
         {
             logger.debug("Found a log record {} with updateTime based on the stats file, which was written again since",
                          record);
