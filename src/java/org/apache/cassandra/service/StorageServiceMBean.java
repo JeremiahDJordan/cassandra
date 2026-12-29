@@ -580,6 +580,10 @@ public interface StorageServiceMBean extends NotificationEmitter
      */
     public void removeNode(String token);
     public void removeNode(String token, boolean force);
+    /**
+     * @param skipAccordWait Remove the node without waiting until Accord no longer needs it.
+     */
+    public void removeNode(String token, boolean force, boolean skipAccordWait);
     public void abortRemoveNode(String nodeId);
 
     public void assassinateEndpoint(String addr);

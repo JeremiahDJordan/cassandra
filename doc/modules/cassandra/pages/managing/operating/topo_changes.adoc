@@ -207,8 +207,19 @@ Both waits fail if Accord hasn't caught up with the cluster metadata
 within `accord.expire_epoch_wait`. Run `nodetool decommission` again then.
 
 The same goes for a node that has left without this wait, through
-`nodetool removenode`, `nodetool assassinate` or `--skip-accord-wait`. It
-can't respond any more, but the epochs from before still need it.
+`nodetool assassinate` or `--skip-accord-wait`. It can't respond any more,
+but the epochs from before still need it.
+
+`nodetool removenode` marks the node stale before it removes it. If it
+returns a range to a node that lost it shortly before, for example because
+the removed node had just joined, it waits before its first step until all
+other replicas of these tables have responded. `nodetool removenode status`
+on the node that runs the command says if it waits. To stop it, run
+`nodetool abortremovenode --node <node id>`. If the wait has failed, or the
+node that runs the command was restarted meanwhile, run this as well before
+the node is removed again. The removal is refused if too few replicas would
+remain, as with a replication factor of 1 or 2, or if other replicas that
+it needs are down.
 
 A node that doesn't return can be marked stale with `nodetool accord
 mark_stale`, and is then not waited for. This is not possible if fewer
