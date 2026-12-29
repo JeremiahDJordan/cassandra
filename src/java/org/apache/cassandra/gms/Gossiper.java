@@ -1909,7 +1909,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
      * process also known as "empty", this is done for host replacement to be able to replace downed hosts that are
      * in the ring but have no state in gossip (see CASSANDRA-16213).
      *
-     * This method is different than {@link #examineGossiper(List, List, Map)} with respect to how "empty" states are
+     * This method is different than {@link #examineGossiper(List, List, Map, InetAddressAndPort)} with respect to how "empty" states are
      * dealt with; they are kept.
      */
     Map<InetAddressAndPort, EndpointState> examineShadowState()
@@ -1965,9 +1965,11 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
      *
      * When a {@link EndpointState} is "empty" then it is filtered out and not added to the delta state (see CASSANDRA-16213).
      */
-    void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList, Map<InetAddressAndPort, EndpointState> deltaEpStateMap)
+    void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList,
+                         Map<InetAddressAndPort, EndpointState> deltaEpStateMap, InetAddressAndPort from)
     {
         assert !gDigestList.isEmpty() : "examineGossiper called with empty digest list";
+        boolean sendAllOwnStates = sendsAllOwnStates(from);
         for ( GossipDigest gDigest : gDigestList )
         {
             int remoteGeneration = gDigest.getGeneration();
@@ -1992,7 +1994,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
                     /* we request everything from the gossiper */
                     requestAll(gDigest, deltaGossipDigestList, remoteGeneration);
                 }
-                else if (remoteGeneration < localGeneration || FBUtilities.getBroadcastAddressAndPort().equals(gDigest.getEndpoint()))
+                else if (remoteGeneration < localGeneration || (sendAllOwnStates && FBUtilities.getBroadcastAddressAndPort().equals(gDigest.getEndpoint())))
                 {
                     /* send all data with generation = localgeneration and version > -1 */
                     sendAll(gDigest, deltaEpStateMap, HeartBeatState.EMPTY_VERSION);
@@ -2023,6 +2025,16 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
                 requestAll(gDigest, deltaGossipDigestList, remoteGeneration);
             }
         }
+    }
+
+    /**
+     * Whether a peer that asks for newer states of this node gets all of them (CASSANDRA-19983). DSE 6 would handle
+     * each of them as a change. Its version is 11 after a handshake, and the one that DSE gossips otherwise.
+     */
+    static boolean sendsAllOwnStates(InetAddressAndPort peer)
+    {
+        Integer version = MessagingService.instance().versions.getRawIfKnown(peer);
+        return version == null || (version >= MessagingService.VERSION_40 && version < MessagingService.VERSION_DSE_68);
     }
 
     public void start(int generationNumber)
