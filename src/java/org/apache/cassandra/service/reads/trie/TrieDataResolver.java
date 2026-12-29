@@ -30,9 +30,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
@@ -72,12 +76,15 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
@@ -95,6 +102,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// The initial responses belong to the caller; the follow-up responses fetched here are released before returning.
 public final class TrieDataResolver
 {
+    private static final Logger logger = LoggerFactory.getLogger(TrieDataResolver.class);
     static final byte[] EMPTY_BYTES = new byte[0];
     private static final ByteBuffer[] NO_NAMES = new ByteBuffer[0];
     private static final int[] NO_INDEXES = new int[0];
@@ -1519,11 +1527,24 @@ public final class TrieDataResolver
                     continue;
                 try
                 {
-                    dispatch.response = TrieDeletionCheckExecutor.execute(createDeletionCheck(dispatch));
-                    if (dispatch.response.status != TrieDeletionCheckResponse.Status.OK)
-                        retryStatus.compareAndSet(null, dispatch.response.status);
+                    ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
+                    if (cfs != null && !cfs.isReadyToServeData() && !SchemaConstants.isLocalSystemKeyspace(metadata.keyspace))
+                    {
+                        logger.error("Cannot service trie deletion checks while bootstrapping!");
+                        failure.compareAndSet(null, new ReadFailureException(
+                            consistencyLevel, succeeded.get(), dispatches.size(), false,
+                            Collections.singletonMap(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.UNKNOWN)));
+                    }
                     else
-                        succeeded.incrementAndGet();
+                    {
+                        dispatch.response = cfs == null
+                                            ? TrieDeletionCheckResponse.retry(TrieDeletionCheckResponse.Status.SCHEMA_CHANGED_RETRY)
+                                            : TrieDeletionCheckExecutor.execute(createDeletionCheck(dispatch), cfs);
+                        if (dispatch.response.status != TrieDeletionCheckResponse.Status.OK)
+                            retryStatus.compareAndSet(null, dispatch.response.status);
+                        else
+                            succeeded.incrementAndGet();
+                    }
                 }
                 catch (Throwable t)
                 {

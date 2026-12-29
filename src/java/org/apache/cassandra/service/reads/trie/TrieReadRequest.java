@@ -62,6 +62,7 @@ import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
 import org.apache.cassandra.sensors.RequestSensors;
@@ -591,8 +592,15 @@ final class TrieReadRequest
         boolean stored = false;
         try
         {
+            ColumnFamilyStore store = Keyspace.openAndGetStore(cmd.metadata());
+            if (!store.isReadyToServeData() && !SchemaConstants.isLocalSystemKeyspace(cmd.metadata().keyspace))
+            {
+                logger.error("Cannot service trie reads while bootstrapping!");
+                recordFailure(self, RequestFailureReason.UNKNOWN, null);
+                return;
+            }
             long startNanos = Clock.Global.nanoTime();
-            localRsp = executeLocally(cmd, responseUse, requestTime, deadlineNanos);
+            localRsp = executeLocally(cmd, store, responseUse, requestTime, deadlineNanos);
             executionTimes.accumulate(Context.from(cmd), Type.READ_EXECUTION_TIME, Clock.Global.nanoTime() - startNanos);
             if (Clock.Global.nanoTime() >= deadlineNanos)
             {
@@ -721,17 +729,16 @@ final class TrieReadRequest
         return warningContext;
     }
 
-    private static TrieReadResponse executeLocally(ReadCommand cmd, ResponseUse responseUse, Dispatcher.RequestTime requestTime, long deadlineNanos)
+    private static TrieReadResponse executeLocally(ReadCommand cmd, ColumnFamilyStore store, ResponseUse responseUse, Dispatcher.RequestTime requestTime, long deadlineNanos)
     {
         long timeoutNanos = Math.max(1L, deadlineNanos - requestTime.startedAtNanos());
         cmd.setMonitoringTime(requestTime.startedAtNanos(), false, timeoutNanos, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
-        ColumnFamilyStore cfs = Keyspace.openAndGetStore(cmd.metadata());
         TrieReadResponse response = null;
         try
         {
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                response = TrieLocalReadExecutor.execute(cmd, cfs, controller, responseUse, TrieReadMergeResolver.tableSchemaVersion(cmd.metadata()));
+                response = TrieLocalReadExecutor.execute(cmd, store, controller, responseUse, TrieReadMergeResolver.tableSchemaVersion(cmd.metadata()));
             }
             return response;
         }

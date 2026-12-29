@@ -26,10 +26,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import javax.management.ObjectName;
 
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import com.datastax.driver.core.SimpleStatement;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -49,11 +49,14 @@ import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
@@ -70,10 +73,17 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.IsBootstrappingException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.io.sstable.DefaultStorageHandler;
+import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.StorageHandler;
+import org.apache.cassandra.io.sstable.StorageHandlerFactory;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
@@ -83,6 +93,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
@@ -101,8 +112,10 @@ import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -110,8 +123,24 @@ import static org.junit.Assert.fail;
 /// sstable format.
 public class TrieSaiReadTest extends SAITester
 {
-    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
-                                                                              StorageCompatibilityMode.NONE.name());
+    private static WithProperties properties;
+    private static volatile Set<String> notReadyTables = Collections.emptySet();
+
+    public static final class ReadinessStorageHandlerFactory implements StorageHandlerFactory
+    {
+        @Override
+        public StorageHandler create(SSTable.Owner owner, TableMetadataRef metadata, Directories directories, Tracker dataTracker)
+        {
+            return new DefaultStorageHandler(owner, metadata, directories, dataTracker)
+            {
+                @Override
+                public boolean isReady()
+                {
+                    return !notReadyTables.contains(metadata.keyspace + '.' + metadata.name) && super.isReady();
+                }
+            };
+        }
+    }
 
     private static final String ANN = "SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
     private static final String ANN_WITH_VECTOR = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
@@ -121,17 +150,30 @@ public class TrieSaiReadTest extends SAITester
     private final List<Message.Response> responsesToRelease = new ArrayList<>();
 
     @BeforeClass
-    public static void setupNetwork() throws Exception
+    public static void setUpClass()
     {
+        properties = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                              StorageCompatibilityMode.NONE.name())
+                                         .set(CassandraRelevantProperties.REMOTE_STORAGE_HANDLER_FACTORY,
+                                              ReadinessStorageHandlerFactory.class.getName());
+        SAITester.setUpClass();
         requireNetwork();
-        startJMXServer();
-        createMBeanServerConnection();
+        try
+        {
+            startJMXServer();
+            createMBeanServerConnection();
+        }
+        catch (Exception e)
+        {
+            throw new RuntimeException(e);
+        }
     }
 
     @AfterClass
     public static void restoreStorageCompatMode()
     {
-        PROPERTIES.close();
+        if (properties != null)
+            properties.close();
     }
 
     @Before
@@ -144,6 +186,7 @@ public class TrieSaiReadTest extends SAITester
     @After
     public void restoreFlags()
     {
+        notReadyTables = Collections.emptySet();
         releaseTrackedResponses();
         DatabaseDescriptor.setTrieReadPathEnabled(savedTrieReadPath);
         DatabaseDescriptor.setTrieNativeProtocolEnabled(savedTrieNativeProtocol);
@@ -1289,5 +1332,68 @@ public class TrieSaiReadTest extends SAITester
                              "SELECT pk, ck FROM %s WHERE price = blobAsInt(0x)");
         assertInvalidMessage(IndexContext.MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE,
                              "SELECT pk, ck FROM %s WHERE tag = 1 ORDER BY price ASC LIMIT 3 WITH included_indexes = {" + priceIdx + ',' + tagIdx + '}');
+    }
+
+    /// Local trie range, filtered SAI range, and top-k reads fail while the table is not ready to serve data.
+    @Test
+    public void testLocalReadsRefusedWhenTableNotReady() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, meta text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(meta) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 6; i++)
+        {
+            double angle = Math.toRadians(6 * i);
+            execute("INSERT INTO %s (pk, ck, v, meta) VALUES (?, ?, ?, ?)",
+                    i % 3, i, vector((float) Math.cos(angle), (float) Math.sin(angle)), "m" + i);
+        }
+        flush();
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        String plainRange = "SELECT pk, ck, meta FROM %s LIMIT 5";
+        String filteredRange = "SELECT pk, ck, meta FROM %s WHERE meta = 'm0'";
+        String topKRange = ANN;
+        String topKSingle = "SELECT pk, ck, meta FROM %s WHERE pk = 0 ORDER BY v ANN OF [1.0, 0.0] LIMIT 2";
+
+        assertEquals(5, executeNet(plainRange).all().size());
+        assertEquals(1, executeNet(filteredRange).all().size());
+        assertEquals(5, executeNet(topKRange).all().size());
+        assertEquals(2, executeNet(topKSingle).all().size());
+
+        QueryState nonTrieState = new QueryState(ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042)));
+        notReadyTables = Set.of(KEYSPACE + '.' + currentTable(), "system.local", "system.peers");
+        try
+        {
+            assertFalse(getCurrentColumnFamilyStore().isReadyToServeData());
+            assertFalse(Keyspace.open("system").getColumnFamilyStore("local").isReadyToServeData());
+            assertFalse(Keyspace.open("system").getColumnFamilyStore("peers").isReadyToServeData());
+
+            for (String query : Arrays.asList(plainRange, filteredRange, topKRange))
+            {
+                assertThrows(ReadFailureException.class, () -> executeCql(trieState(), query, PageSize.NONE, null));
+                assertThrows(ReadFailureException.class, () -> executeCql(nonTrieState, query, PageSize.NONE, null));
+                assertThrows(ReadFailureException.class, () -> execute(query));
+            }
+            assertThrows(ReadFailureException.class, () -> {
+                SinglePartitionReadCommand cmd = (SinglePartitionReadCommand) readCommand(topKSingle);
+                try (TrieReadResult res = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution()))
+                {
+                    assertNotNull(res);
+                }
+            });
+            assertThrows(IsBootstrappingException.class, () -> executeCql(trieState(), topKSingle, PageSize.NONE, null));
+
+            // Local system tables remain readable while not ready.
+            assertEquals(1, execute("SELECT cluster_name FROM system.local WHERE key = 'local'").size());
+            assertNotNull(execute("SELECT * FROM system.peers"));
+        }
+        finally
+        {
+            notReadyTables = Collections.emptySet();
+        }
+        assertTrue(getCurrentColumnFamilyStore().isReadyToServeData());
+        assertEquals(5, executeNet(topKRange).all().size());
     }
 }
