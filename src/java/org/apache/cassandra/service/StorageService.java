@@ -177,6 +177,7 @@ import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.topology.AccordDecommission;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget;
@@ -3734,18 +3735,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         ClusterMetadata metadata = ClusterMetadata.current();
         StringBuilder sb = new StringBuilder();
         boolean found = false;
-        for (Map.Entry<NodeId, NodeState> stateEntry : metadata.directory.states.entrySet())
+        for (NodeId nodeId : metadata.directory.states.keySet())
         {
-            NodeId nodeId = stateEntry.getKey();
-            NodeState state = stateEntry.getValue();
-            if (state == NodeState.LEAVING)
+            // before its first step the node is still JOINED
+            MultiStepOperation<?> seq = metadata.inProgressSequences.get(nodeId);
+            if (seq != null && seq.kind() == MultiStepOperation.Kind.REMOVE)
             {
-                MultiStepOperation<?> seq = metadata.inProgressSequences.get(nodeId);
-                if (seq != null && seq.kind() == MultiStepOperation.Kind.REMOVE)
-                {
-                    sb.append("Removing node ").append(nodeId.toUUID()).append(" (").append(metadata.directory.endpoint(nodeId)).append(')').append(": ").append(seq.status());
-                    found = true;
-                }
+                sb.append("Removing node ").append(nodeId.toUUID()).append(" (").append(metadata.directory.endpoint(nodeId)).append(')').append(": ").append(seq.status());
+                if (AccordDecommission.waiting.contains(seq))
+                    sb.append(", waiting for Accord to retire the earlier epochs, see system_views.accord_epochs");
+                found = true;
             }
         }
         if (!found)
@@ -3779,8 +3778,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void removeNode(String hostIdString, boolean force)
     {
+        removeNode(hostIdString, force, false);
+    }
+
+    @Override
+    public void removeNode(String hostIdString, boolean force, boolean skipAccordWait)
+    {
         NodeId toRemove = NodeId.fromString(hostIdString);
-        SingleNodeSequences.removeNode(toRemove, force);
+        SingleNodeSequences.removeNode(toRemove, force, skipAccordWait);
     }
 
     public void abortRemoveNode(String nodeId)
