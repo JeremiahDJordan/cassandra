@@ -47,10 +47,12 @@ import org.slf4j.LoggerFactory;
 
 import accord.api.ProtocolModifiers;
 import accord.api.Tracing;
+import accord.coordinate.CheckInvalidated;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
 import accord.coordinate.CoordinationFailed;
 import accord.coordinate.KeyBarriers;
+import accord.coordinate.Preempted;
 import accord.coordinate.Rejected;
 import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
@@ -189,6 +191,7 @@ import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.local.durability.DurabilityService.SyncRemote.All;
 import static accord.messages.SimpleReply.Ok;
+import static accord.primitives.Txn.Kind.EphemeralRead;
 import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.primitives.TxnId.MediumPath.NoMediumPath;
@@ -1313,24 +1316,43 @@ public class AccordService implements IAccordService, Shutdownable
     private void coordinate(TxnId txnId, Txn txn, long minEpoch, long minHlc, long deadlineNanos, AccordResult<TxnResult> result, int remainingAttempts)
     {
         node.coordinate(txnId, txn, minEpoch, deadlineNanos).begin((success, fail) -> {
-            if (fail == null || remainingAttempts == 1 || !isOnlyTooOld(fail) || result.isDone() || nanoTime() - deadlineNanos >= 0)
-            {
+            if (fail == null || remainingAttempts == 1 || result.isDone() || nanoTime() - deadlineNanos >= 0)
                 result.accept((TxnResult) success, fail);
-                return;
-            }
-
-            try
-            {
-                TxnId retryId = node.nextTxnId(minEpoch, minHlc, txn);
-                result.retryAs(retryId);
-                coordinate(retryId, txn, minEpoch, minHlc, deadlineNanos, result, remainingAttempts - 1);
-            }
-            catch (Throwable t)
-            {
-                t.addSuppressed(fail);
-                result.accept(null, t);
-            }
+            else if (isOnlyTooOld(fail))
+                coordinateAgain(txn, minEpoch, minHlc, deadlineNanos, result, remainingAttempts - 1, fail);
+            else if (!canBeTooOld(fail) || txnId.is(EphemeralRead)) // replicas don't keep an ephemeral read
+                result.accept(null, fail);
+            else
+                CheckInvalidated.checkInvalidated(node, txnId, AccordResult.findCoordinationFailed(fail).homeKey()).invoke((isInvalidated, checkFailure) -> {
+                    if (checkFailure != null)
+                        fail.addSuppressed(checkFailure);
+                    if (checkFailure == null && isInvalidated)
+                        coordinateAgain(txn, minEpoch, minHlc, deadlineNanos, result, remainingAttempts - 1, fail);
+                    else
+                        result.accept(null, fail);
+                });
         });
+    }
+
+    private void coordinateAgain(Txn txn, long minEpoch, long minHlc, long deadlineNanos, AccordResult<TxnResult> result, int remainingAttempts, Throwable refused)
+    {
+        if (result.isDone() || nanoTime() - deadlineNanos >= 0)
+        {
+            result.accept(null, refused);
+            return;
+        }
+
+        try
+        {
+            TxnId retryId = node.nextTxnId(minEpoch, minHlc, txn);
+            result.retryAs(retryId);
+            coordinate(retryId, txn, minEpoch, minHlc, deadlineNanos, result, remainingAttempts);
+        }
+        catch (Throwable t)
+        {
+            t.addSuppressed(refused);
+            result.accept(null, t);
+        }
     }
 
     /**
@@ -1350,6 +1372,12 @@ public class AccordService implements IAccordService, Shutdownable
     {
         CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
         return failed instanceof Rejected && ((Rejected) failed).isInvalidated() && !((Rejected) failed).isOverloaded();
+    }
+
+    private static boolean canBeTooOld(Throwable fail)
+    {
+        CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
+        return failed instanceof Preempted || (failed instanceof Rejected && !((Rejected) failed).isOverloaded());
     }
 
     @Override
