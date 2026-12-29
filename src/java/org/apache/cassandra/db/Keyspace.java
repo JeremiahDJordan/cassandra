@@ -63,6 +63,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaProvider;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -194,6 +195,18 @@ public class Keyspace
     public KeyspaceMetadata getMetadata()
     {
         return metadataRef.get();
+    }
+
+    /**
+     * The placements of a cluster metadata belong to the replication settings that its schema has, and
+     * {@link #getMetadata()} can return later ones.
+     *
+     * @return this keyspace's metadata in the given cluster metadata, or the current one if that hasn't the keyspace
+     */
+    public KeyspaceMetadata getMetadata(ClusterMetadata metadata)
+    {
+        KeyspaceMetadata keyspaceMetadata = metadata.schema.getKeyspaces().getNullable(getName());
+        return keyspaceMetadata == null ? getMetadata() : keyspaceMetadata;
     }
 
     public Collection<ColumnFamilyStore> getColumnFamilyStores()

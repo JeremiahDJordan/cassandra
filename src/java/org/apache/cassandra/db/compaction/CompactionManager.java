@@ -780,7 +780,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     public AllSSTableOpStatus performCleanup(final ColumnFamilyStore cfStore, int jobs) throws InterruptedException, ExecutionException
     {
         assert !cfStore.isIndex();
-        Keyspace keyspace = cfStore.keyspace;
 
         if (!StorageService.instance.isJoined())
         {
@@ -792,27 +791,21 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                                   //        SortedTableVerifier to make sure system_cluster_metadata is empty for non-CMS instances
         final boolean hasIndexes = cfStore.indexManager.hasIndexes();
 
-        // if local ranges is empty, it means no data should remain
-        // we only consider write placements during cleanup as range movements always ensure
-        // overlap between new replicas accepting reads and old replicas accepting writes
-        ClusterMetadata cm = ClusterMetadata.current();
-        DataPlacement placement = cm.placement(keyspace.getMetadata().params.replication);
-        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
-        RangesAtEndpoint localWrites = placement.writes.byEndpoint().get(local);
-        // TODO review: Hack to get local partitioner not to fail out because it's handled very poorly with data placements
-        IPartitioner partitioner = cfStore.getPartitioner();
-        if (partitioner.getClass() == LocalPartitioner.class)
-            localWrites = RangesAtEndpoint.of(Replica.fullReplica(local, new Range<>(partitioner.getMinimumToken(), partitioner.getMinimumToken())));
-
-        final Set<Range<Token>> allRanges = new HashSet<>(localWrites.ranges());
-        final Set<Range<Token>> transientRanges = new HashSet<>(localWrites.onlyTransient().ranges());
-        final Set<Range<Token>> fullRanges = new HashSet<>(localWrites.onlyFull().ranges());
-
         return parallelAllSSTableOperation(cfStore, new OneSSTableOperation()
         {
+            private Set<Range<Token>> allRanges;
+            private Set<Range<Token>> transientRanges;
+
             @Override
             public Iterable<SSTableReader> filterSSTables(LifecycleTransaction transaction)
             {
+                // The node can get ranges, and flush data of them, until the sstables are marked compacting, which waits
+                // for running compactions to stop. Ranges read before that wouldn't have them.
+                RangesAtEndpoint localWrites = localWriteRanges(cfStore);
+                allRanges = new HashSet<>(localWrites.ranges());
+                transientRanges = new HashSet<>(localWrites.onlyTransient().ranges());
+                Set<Range<Token>> fullRanges = new HashSet<>(localWrites.onlyFull().ranges());
+
                 List<SSTableReader> sortedSSTables = Lists.newArrayList(transaction.originals());
                 Iterator<SSTableReader> sstableIter = sortedSSTables.iterator();
                 int totalSSTables = 0;
@@ -852,6 +845,23 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                 doCleanupOne(cfStore, txn, cleanupStrategy, allRanges, hasIndexes);
             }
         }, jobs, OperationType.CLEANUP);
+    }
+
+    /**
+     * If the returned ranges are empty, it means no data should remain. We only consider write placements during cleanup as
+     * range movements always ensure overlap between new replicas accepting reads and old replicas accepting writes.
+     */
+    private static RangesAtEndpoint localWriteRanges(ColumnFamilyStore cfStore)
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        // TODO review: Hack to get local partitioner not to fail out because it's handled very poorly with data placements
+        IPartitioner partitioner = cfStore.getPartitioner();
+        if (partitioner.getClass() == LocalPartitioner.class)
+            return RangesAtEndpoint.of(Replica.fullReplica(local, new Range<>(partitioner.getMinimumToken(), partitioner.getMinimumToken())));
+
+        ClusterMetadata metadata = ClusterMetadata.current();
+        DataPlacement placement = metadata.placement(cfStore.keyspace.getMetadata(metadata).params.replication);
+        return placement.writes.byEndpoint().get(local);
     }
 
     public AllSSTableOpStatus performGarbageCollection(final ColumnFamilyStore cfStore, TombstoneOption tombstoneOption, int jobs) throws InterruptedException, ExecutionException
@@ -1407,10 +1417,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         for (Map.Entry<ColumnFamilyStore,Descriptor> entry : descriptors.entrySet())
         {
             ColumnFamilyStore cfs = entry.getKey();
-            Keyspace keyspace = cfs.keyspace;
-            final RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
-            final Set<Range<Token>> allRanges = replicas.ranges();
-            final Set<Range<Token>> transientRanges = replicas.onlyTransient().ranges();
             boolean hasIndexes = cfs.indexManager.hasIndexes();
             SSTableReader sstable = lookupSSTable(cfs, entry.getValue());
 
@@ -1420,6 +1426,10 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             }
             else
             {
+                // read after the sstable was found, as in performCleanup
+                RangesAtEndpoint localWrites = localWriteRanges(cfs);
+                Set<Range<Token>> allRanges = localWrites.ranges();
+                Set<Range<Token>> transientRanges = localWrites.onlyTransient().ranges();
                 CleanupStrategy cleanupStrategy = CleanupStrategy.get(cfs, allRanges, transientRanges, sstable.isRepaired(), FBUtilities.nowInSeconds());
                 try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.CLEANUP))
                 {
