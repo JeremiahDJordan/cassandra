@@ -620,7 +620,8 @@ public class RankedTextTest extends JsonSAITester
 
     public static boolean isFull(long usedBytes)
     {
-        return usedBytes > fullAt;
+        // a flush that reads the documents again can begin before the write has failed
+        return usedBytes > fullAt && !Thread.currentThread().getName().contains("MemtableFlushWriter");
     }
 
     private static ActionBuilder.ConditionsBuilder when(String method)
