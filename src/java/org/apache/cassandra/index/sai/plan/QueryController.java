@@ -267,10 +267,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
         }
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
-        var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(ranges),
-                                                 avgCellsPerRow(),
-                                                 avgRowSizeInBytes(),
-                                                 cfs.getLiveSSTables().size());
+        Plan.TableMetrics tableMetrics = computeTableMetrics(ranges);
         this.planFactory = new Plan.Factory(cfs.metadata.keyspace, tableMetrics, this, command.rowFilter().indexHints);
         this.optimizerOptions = command.rowFilter().optimizerOptions;
     }
@@ -843,30 +840,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         return queryViews.computeIfAbsent(context,
                                           c -> new QueryView.Builder(c, mergeRange, keyInFilters).build());
-    }
-
-    private float avgCellsPerRow()
-    {
-        long cells = 0;
-        long rows = 0;
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-        {
-            rows += sstable.getTotalRows();
-            cells += sstable.getEstimatedCellPerPartitionCount().mean() * sstable.getEstimatedCellPerPartitionCount().count();
-        }
-        return rows == 0 ? 0.0f : ((float) cells) / rows;
-    }
-
-    private float avgRowSizeInBytes()
-    {
-        long totalLength = 0;
-        long rows = 0;
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-        {
-            rows += sstable.getTotalRows();
-            totalLength += sstable.uncompressedLength();
-        }
-        return rows == 0 ? 0.0f : ((float) totalLength) / rows;
     }
 
     public FilterTree buildFilter()
@@ -1890,22 +1863,40 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Returns the total count of rows in the sstables which overlap with any of the given ranges
-     * and the rows in the memtables restricted to the queried token ranges. Token ranges are
-     * approximated to full shards, according to the way how TrieMemtableIndex shards the indexes.
+     * Computes table-level metrics for query planning in a single pass over live SSTables.
+     * Available rows include memtable row estimates and the total rows of each live SSTable
+     * that overlaps any of the given ranges, counted at most once per SSTable.
      */
-    private long estimateTotalAvailableRows(List<DataRange> ranges)
+    private Plan.TableMetrics computeTableMetrics(List<DataRange> ranges)
     {
-        long rows = 0;
+        long availableRows = 0;
         for (Memtable memtable : cfs.getAllMemtables())
-            rows += Memtable.estimateRowCount(memtable);
+            availableRows += Memtable.estimateRowCount(memtable);
 
-        for (SSTableReader sstable : cfs.getLiveSSTables())
+        Collection<SSTableReader> liveSSTables = cfs.getLiveSSTables();
+        long sstableRows = 0;
+        long cells = 0;
+        long totalLength = 0;
+        int sstableCount = 0;
+        for (SSTableReader sstable : liveSSTables)
+        {
+            sstableCount++;
+            long rows = sstable.getTotalRows();
+            sstableRows += rows;
+            cells += sstable.getEstimatedCellPerPartitionCount().mean() * sstable.getEstimatedCellPerPartitionCount().count();
+            totalLength += sstable.uncompressedLength();
             for (DataRange range : ranges)
+            {
                 if (RangeUtil.intersects(sstable, range.keyRange()))
-                    rows += sstable.getTotalRows();
-
-        return rows;
+                {
+                    availableRows += rows;
+                    break;
+                }
+            }
+        }
+        float avgCellsPerRow = sstableRows == 0 ? 0.0f : ((float) cells) / sstableRows;
+        float avgRowSizeInBytes = sstableRows == 0 ? 0.0f : ((float) totalLength) / sstableRows;
+        return new Plan.TableMetrics(availableRows, avgCellsPerRow, avgRowSizeInBytes, sstableCount);
     }
 
     private static AbstractBounds<PartitionPosition> merge(List<DataRange> ranges)
