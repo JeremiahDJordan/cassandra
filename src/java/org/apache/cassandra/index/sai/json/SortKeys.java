@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.query.SortOrder;
+
 /**
  * Where some documents of a segment are in the order of the paths that queries sorted by. A document doesn't change, so this is known from its first read on.
  */
@@ -38,6 +40,19 @@ final class SortKeys
     {
         Map<Integer, byte[]> rows = rowsByPath.get(path);
         return rows == null ? null : rows.get(row);
+    }
+
+    @Nullable
+    byte[] get(SortOrder order, int row)
+    {
+        byte[][] values = new byte[order.fields().size()][];
+        for (int i = 0; i < values.length; i++)
+        {
+            values[i] = get(order.fields().get(i).path, row);
+            if (values[i] == null || values[i] == NOT_VALID)
+                return values[i];
+        }
+        return order.join(values);
     }
 
     void put(String path, int row, byte[] sortKey)

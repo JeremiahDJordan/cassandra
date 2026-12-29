@@ -59,6 +59,7 @@ import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -453,6 +454,43 @@ public class SegmentTest
         finally
         {
             Injections.deleteAll();
+        }
+    }
+
+    @Test
+    public void testColdRanksOfTiedRows() throws Exception
+    {
+        assumeTrue(isCached);
+        String[] documents = new String[60_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"n\":" + row + ",\"same\":1" + (row % 1000 == 0 || row == documents.length - 1 ? ",\"few\":1}" : "}");
+        SegmentFiles files = new SegmentFiles(write(documents));
+        File ranks = files.file(SegmentFiles.Component.RANKS).toCanonical();
+        // Run the reads on the calling thread so that a slow prefetch can't count as a miss.
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, false);
+             Prefetches request = PrefetchesTest.limitedTo(32L * PageAware.PAGE_SIZE);
+             SegmentReader segment = new SegmentReader(files.forSearches()).forSearch(request))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            List<SegmentCondition> conditions = List.of(SegmentCondition.exists("few"));
+            long[] cold = new long[3];
+            for (int i = 0; i < cold.length; i++)
+            {
+                String path = i == 0 ? "n" : "same";
+                SortedSearch.Way way = i == 2 ? SortedSearch.Way.WALK : SortedSearch.Way.COLUMN;
+                SortedFields fields = i == 0 ? null : new SortedFields(JsonTableModel.byFields("\"same\": 1, \"n\": 1"), (input, row) -> null, steps -> {});
+                // Only rank pages are cold. A read of a page already asked for doesn't count as a miss.
+                new SortedSearch(inputs, path, false, conditions, null, 10, way).search(fields);
+                ChunkCache.instance.invalidateFileNow(ranks);
+                long misses = ChunkCache.instance.metrics.misses();
+                List<SortedSearch.Hit> hits = new SortedSearch(inputs, path, false, conditions, null, 10, way).search(fields);
+                assertThat(hits).extracting(hit -> hit.row).containsExactly(0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000);
+                assertThat(ChunkCache.instance.sizeOfFile(ranks)).isGreaterThan(10);
+                cold[i] = ChunkCache.instance.metrics.misses() - misses;
+            }
+            assertThat(cold[0]).as("one column").isLessThanOrEqualTo(1);
+            assertThat(cold[1]).as("two columns").isLessThanOrEqualTo(cold[0]);
+            assertThat(cold[2]).as("walk over a tie").isLessThanOrEqualTo(cold[0]);
         }
     }
 

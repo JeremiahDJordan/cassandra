@@ -882,12 +882,14 @@ New features
     - JSON indexes find the documents of a text column by the values at their paths. After CREATE CUSTOM INDEX
       books_by_doc ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', the query SELECT id FROM books
       WHERE expr(books_by_doc, '{"filter": {"year": {"$gte": 2020}}, "sort": {"year": -1}}') LIMIT 10 returns the
-      latest ten books since 2020. An expression has a filter, a sort or both. A sort is by the value at a path, by the
+      latest ten books since 2020. An expression has a filter, a sort or both. A sort is by up to eight paths, by the
       words of a text ("$search", for the paths in the index option text_paths) or by the similarity to a vector in
-      another column of the table ("$vector"). A write is refused if its document has more than 1,000,000 different
-      words and pieces of strings for patterns, or more than 32,000,000 bytes of them, which an ngram analyzer can make
-      of a text of a few hundred KB. With a custom analyzer a document of less than 20,000 bytes isn't checked,
-      or one of fewer bytes if paths have sources, as below.
+      another column of the table ("$vector"). A sort by paths takes them in the order written, each ascending (1)
+      or descending (-1). For example, {"sort": {"year": -1, "title": 1}} puts the latest books first and those
+      of the same year in order of title. Ties are in token and primary key order. A write is refused if its document
+      has more than 1,000,000 different words and pieces of strings for patterns, or more than 32,000,000 bytes of
+      them, which an ngram analyzer can make of a text of a few hundred KB. With a custom analyzer a document of less
+      than 20,000 bytes isn't checked, or one of fewer bytes if paths have sources, as below.
       The options index_analyzer and query_analyzer are for all text_paths. A path has its own ones with a dot and
       the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
       index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as

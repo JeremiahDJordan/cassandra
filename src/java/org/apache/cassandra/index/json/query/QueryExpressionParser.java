@@ -252,18 +252,32 @@ public final class QueryExpressionParser
         ObjectValue paths = (ObjectValue) value;
         if (paths.size() == 0)
             return null;
-        if (paths.size() > 1)
-            throw unsupported("a sort on several paths", position);
+        if (paths.size() > SortOrder.MAX_FIELDS)
+            throw InvalidExpressionException.at(position, "More than " + SortOrder.MAX_FIELDS + " sort fields");
 
-        String path = paths.name(0);
-        ValuePath pathPosition = position.member(path);
-        JsonValue direction = paths.value(0);
-        if (path.equals(VECTOR))
-            return new SortOrder(parseVector(direction, pathPosition), 0);
-        if (path.equals(TextOperands.SEARCH))
-            return texts.search(direction, pathPosition);
-        if (direction.kind() == Kind.STRING)
-            return texts.shortSearch(path, direction, pathPosition);
+        List<SortOrder.Field> fields = new ArrayList<>(paths.size());
+        for (int i = 0; i < paths.size(); i++)
+        {
+            String path = paths.name(i);
+            ValuePath pathPosition = position.member(path);
+            JsonValue direction = paths.value(i);
+            if (path.equals(VECTOR) || path.equals(TextOperands.SEARCH) || direction.kind() == Kind.STRING)
+            {
+                if (paths.size() > 1)
+                    throw InvalidExpressionException.at(position, "A sort by " + (path.equals(VECTOR) ? VECTOR : "text score") + " cannot have other fields");
+                if (path.equals(VECTOR))
+                    return new SortOrder(parseVector(direction, pathPosition), 0);
+                if (path.equals(TextOperands.SEARCH))
+                    return texts.search(direction, pathPosition);
+                return texts.shortSearch(path, direction, pathPosition);
+            }
+            fields.add(sortField(path, direction, pathPosition));
+        }
+        return new SortOrder(fields);
+    }
+
+    private SortOrder.Field sortField(String path, JsonValue direction, ValuePath pathPosition) throws InvalidExpressionException
+    {
         Number number = direction.kind() == Kind.NUMBER ? ((NumberValue) direction).canonical() : null;
         if (!(number instanceof Long) || Math.abs((Long) number) != 1)
             throw InvalidExpressionException.at(pathPosition, "Neither 1 nor -1");
@@ -272,7 +286,7 @@ public final class QueryExpressionParser
             throw unsupported("a sort on " + SpecialNames.ID, pathPosition);
         if (field.hasOnlyExistence)
             throw InvalidExpressionException.at(pathPosition, "No sort is possible on this path");
-        return new SortOrder(EscapedPaths.join(field.segments), (Long) number < 0);
+        return new SortOrder.Field(EscapedPaths.join(field.segments), (Long) number < 0);
     }
 
     /**

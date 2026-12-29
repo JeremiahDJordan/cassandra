@@ -83,7 +83,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         private final JsonMatcher matcher;
         /** Of a sort by a path. */
         @Nullable
-        private final PathLookup sortPath;
+        private final PathLookup[] sortPaths;
         @Nullable
         private volatile byte[] filterKey;
 
@@ -92,7 +92,14 @@ public final class JsonExpression extends RowFilter.CustomExpression
             this.conditions = conditions;
             this.matcher = new JsonMatcher(conditions, textPaths.forQuery(conditions.expression()));
             SortOrder sort = conditions.expression().sort();
-            this.sortPath = sort == null || !sort.isByPath() ? null : new PathLookup(EscapedPaths.split(sort.path()));
+            if (sort == null || !sort.isByPath())
+                sortPaths = null;
+            else
+            {
+                sortPaths = new PathLookup[sort.fields().size()];
+                for (int i = 0; i < sortPaths.length; i++)
+                    sortPaths[i] = new PathLookup(EscapedPaths.split(sort.fields().get(i).path));
+            }
         }
 
         private ByteBuffer filterKey()
@@ -479,8 +486,16 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Nullable
     private byte[] sortKey(MatchedDocument document)
     {
-        if (parsed().sortPath != null)
-            return Encodings.sortKey(parsed().sortPath.find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
+        PathLookup[] paths = parsed().sortPaths;
+        if (paths != null)
+        {
+            if (paths.length == 1)
+                return Encodings.sortKey(paths[0].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
+            byte[][] values = new byte[paths.length][];
+            for (int i = 0; i < paths.length; i++)
+                values[i] = Encodings.sortKey(paths[i].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
+            return query().sort().join(values);
+        }
         if (scorer == null)
             throw new IllegalStateException("The words of the search have no weights yet");
         float score = scorer.score(document.text());

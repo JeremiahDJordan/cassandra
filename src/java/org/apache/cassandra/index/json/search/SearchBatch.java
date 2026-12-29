@@ -32,6 +32,7 @@ import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -49,7 +50,7 @@ public final class SearchBatch
     /** The values of a clustering have at most 64 KB together, and twice as many bytes in this form if all are escaped. */
     private static final int MAX_CLUSTERING_BYTES = 4 * FBUtilities.MAX_UNSIGNED_SHORT;
     /** Of a string, with the byte of its type. */
-    private static final int MAX_SORT_KEY_BYTES = 1 + AbstractJsonIndex.SORT_KEY_BYTES;
+    private static final int MAX_SORT_KEY_BYTES = SortOrder.MAX_FIELDS * (2 * (1 + AbstractJsonIndex.SORT_KEY_BYTES) + 2);
 
     /**
      * A row of the replica that matches.

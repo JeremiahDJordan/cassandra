@@ -16,22 +16,36 @@
 
 package org.apache.cassandra.index.json.query;
 
+import java.util.Arrays;
+import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 
 /**
- * The order of a sorted query by a path, the score of a text search or the similarity to a vector.
- * For a path or a text search, ties are broken by the token and the primary key.
+ * The order of a sorted query by paths, the score of a text search or the similarity to a vector.
+ * For paths or a text search, ties are broken by the token and the primary key.
  */
 public final class SortOrder
 {
     public static final int MAX_CANDIDATES = 1000;
 
-    @Nullable
-    private final String path;
-    private final boolean isDescending;
+    public static final int MAX_FIELDS = 8;
+
+    public static final class Field
+    {
+        public final String path;
+        public final boolean isDescending;
+
+        Field(String path, boolean isDescending)
+        {
+            this.path = path;
+            this.isDescending = isDescending;
+        }
+    }
+
+    private final List<Field> fields;
     @Nullable
     private final TextQuery search;
     @Nullable
@@ -43,7 +57,12 @@ public final class SortOrder
      */
     public SortOrder(String path, boolean isDescending)
     {
-        this(path, isDescending, null, null, 0);
+        this(List.of(new Field(path, isDescending)));
+    }
+
+    SortOrder(List<Field> fields)
+    {
+        this(List.copyOf(fields), null, null, 0);
     }
 
     /**
@@ -51,7 +70,7 @@ public final class SortOrder
      */
     SortOrder(TextQuery search)
     {
-        this(null, false, search, null, 0);
+        this(List.of(), search, null, 0);
     }
 
     /**
@@ -61,13 +80,12 @@ public final class SortOrder
      */
     SortOrder(float[] vector, int candidates)
     {
-        this(null, false, null, vector, candidates);
+        this(List.of(), null, vector, candidates);
     }
 
-    private SortOrder(@Nullable String path, boolean isDescending, @Nullable TextQuery search, @Nullable float[] vector, int candidates)
+    private SortOrder(List<Field> fields, @Nullable TextQuery search, @Nullable float[] vector, int candidates)
     {
-        this.path = path;
-        this.isDescending = isDescending;
+        this.fields = fields;
         this.search = search;
         this.vector = vector;
         this.candidates = candidates;
@@ -78,7 +96,7 @@ public final class SortOrder
      */
     public boolean isByPath()
     {
-        return path != null;
+        return !fields.isEmpty();
     }
 
     /**
@@ -114,16 +132,88 @@ public final class SortOrder
      */
     public String path()
     {
-        if (path == null)
+        if (fields.isEmpty())
             throw new IllegalStateException("A search has no path to sort by");
-        return path;
+        return fields.get(0).path;
     }
 
     /**
-     * @return whether the sort keys are descending. Those of a score are ascending
+     * @return whether to compare the sort keys in descending order. Scores and keys of several fields compare in ascending order
      */
     public boolean isDescending()
     {
-        return isDescending;
+        return fields.size() == 1 && fields.get(0).isDescending;
+    }
+
+    public List<Field> fields()
+    {
+        return fields;
+    }
+
+    /**
+     * Ends each value with two zero bytes, escaping a zero in the value with a one. Complementing the end too
+     * puts a longer string before its prefix in descending order.
+     */
+    public byte[] join(byte[][] values)
+    {
+        int length = 2 * values.length;
+        for (byte[] value : values)
+        {
+            length += value.length;
+            for (byte b : value)
+                if (b == 0)
+                    length++;
+        }
+        byte[] key = new byte[length];
+        int at = 0;
+        for (int i = 0; i < values.length; i++)
+        {
+            byte mask = (byte) (fields.get(i).isDescending ? -1 : 0);
+            for (byte b : values[i])
+            {
+                key[at++] = (byte) (b ^ mask);
+                if (b == 0)
+                    key[at++] = (byte) (1 ^ mask);
+            }
+            key[at++] = mask;
+            key[at++] = mask;
+        }
+        return key;
+    }
+
+    /** The values of a place in a sort by several paths. */
+    public byte[][] split(byte[] key)
+    {
+        byte[][] values = new byte[fields.size()][];
+        byte[] value = new byte[key.length];
+        int at = 0;
+        for (int i = 0; i < values.length; i++)
+        {
+            byte mask = (byte) (fields.get(i).isDescending ? -1 : 0);
+            int size = 0;
+            while (true)
+            {
+                if (at == key.length)
+                    throw new IllegalArgumentException("Missing end of sort field");
+                byte b = (byte) (key[at++] ^ mask);
+                if (b == 0)
+                {
+                    if (at == key.length)
+                        throw new IllegalArgumentException("Missing end of sort field");
+                    byte next = (byte) (key[at++] ^ mask);
+                    if (next == 0)
+                        break;
+                    if (next != 1)
+                        throw new IllegalArgumentException("Invalid escape in sort field");
+                }
+                value[size++] = b;
+            }
+            if (size == 0)
+                throw new IllegalArgumentException("Empty sort field");
+            values[i] = Arrays.copyOf(value, size);
+        }
+        if (at != key.length)
+            throw new IllegalArgumentException("Too many sort fields");
+        return values;
     }
 }

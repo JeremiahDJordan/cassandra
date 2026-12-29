@@ -67,8 +67,11 @@ public final class JsonMatcher
         this.filter = test(idConditions.expression().filter(), idConditions, idConditions.type());
         this.maxNumberLength = idConditions.expression().maxNumberLength();
         SortOrder sort = idConditions.expression().sort();
-        if (sort != null && sort.isByPath())
-            paths.add(EscapedPaths.split(sort.path()));
+        if (sort != null)
+        {
+            for (SortOrder.Field field : sort.fields())
+                paths.add(EscapedPaths.split(field.path));
+        }
         if (sort != null && sort.search() != null)
             addPaths(sort.search());
     }

@@ -570,10 +570,16 @@ public final class MemorySearch
         /**
          * @return the number of rows, without those of later documents
          */
-        private int read(MemoryRows value, int[] target)
+        private int read(MemoryRows value, int[] target, @Nullable RowSlices.Reader reader)
         {
-            value.copyTo(target, 0, segment.slices());
-            int size = value.count;
+            int size;
+            if (reader == null)
+            {
+                value.copyTo(target, 0, segment.slices());
+                size = value.count;
+            }
+            else
+                size = reader.next(target);
             while (size > 0 && target[size - 1] >= rows)
                 size--;
             return size;
@@ -650,10 +656,30 @@ public final class MemorySearch
     private static final int MAX_TIMES_EXPECTED = 8;
 
     private final List<Shard> shards;
+    @Nullable
+    private final SortedFields.Rows[] fields;
+    private Place candidate;
 
     public MemorySearch(List<Shard> shards)
     {
+        this(shards, null);
+    }
+
+    private MemorySearch(List<Shard> shards, @Nullable SortedFields.Rows[] fields)
+    {
         this.shards = shards;
+        this.fields = fields;
+    }
+
+    public MemorySearch withFields(SortedFields order)
+    {
+        SortedFields.Rows[] fields = new SortedFields.Rows[shards.size()];
+        for (int i = 0; i < fields.length; i++)
+        {
+            Shard shard = shards.get(i);
+            fields[i] = order.new Rows(i, shard.tableRows, null, shard.segment);
+        }
+        return new MemorySearch(shards, fields);
     }
 
     private static ByteComparable key(byte[] key)
@@ -854,31 +880,37 @@ public final class MemorySearch
                 Walk walk = queue.poll();
                 // each row is looked for among those of the filter
                 steps.add(SearchSteps.walked(key.length) + (long) (walk.matching == null ? SearchSteps.ENTRY : SearchSteps.ROW_TESTED) * walk.rows.count);
-                if (rows.length < walk.rows.count)
-                    rows = new int[walk.rows.count];
-                int size = walk.shard.read(walk.rows, rows);
-                tested += size;
-                if (walk.matching == null)
-                    size = walk.shard.tableRows.withoutDead(rows, size);
-                for (int i = 0; i < size; i++)
+                int count = fields == null ? walk.rows.count : Math.min(walk.rows.count, RowSlices.LONGEST);
+                if (rows.length < count)
+                    rows = new int[count];
+                RowSlices.Reader reader = count == walk.rows.count ? null : walk.shard.segment.slices().new Reader(walk.rows.start, walk.rows.count);
+                do
                 {
-                    if (walk.matching != null && !walk.matching.contains(rows[i]))
-                        continue;
-                    if (value == null)
-                        value = Arrays.copyOfRange(key, prefix.length, key.length);
-                    SortedSearch.Hit hit = new SortedSearch.Hit(walk.position, rows[i], value);
-                    if (!isStart && firstHit == null && group.isEmpty())
+                    int size = walk.shard.read(walk.rows, rows, reader);
+                    tested += size;
+                    if (walk.matching == null)
+                        size = walk.shard.tableRows.withoutDead(rows, size);
+                    for (int i = 0; i < size; i++)
                     {
-                        firstHit = hit;
-                        continue;
+                        if (walk.matching != null && !walk.matching.contains(rows[i]))
+                            continue;
+                        if (value == null)
+                            value = Arrays.copyOfRange(key, prefix.length, key.length);
+                        SortedSearch.Hit hit = new SortedSearch.Hit(walk.position, rows[i], value);
+                        if (fields == null && !isStart && firstHit == null && group.isEmpty())
+                        {
+                            firstHit = hit;
+                            continue;
+                        }
+                        if (firstHit != null)
+                        {
+                            keep(group, firstHit, null, limit - hits.size());
+                            firstHit = null;
+                        }
+                        keep(group, hit, isStart ? start : null, limit - hits.size());
                     }
-                    if (firstHit != null)
-                    {
-                        keep(group, firstHit, null, limit - hits.size());
-                        firstHit = null;
-                    }
-                    keep(group, hit, isStart ? start : null, limit - hits.size());
                 }
+                while (reader != null && reader.hasNext());
                 if (walk.next())
                     queue.add(walk);
             }
@@ -892,23 +924,32 @@ public final class MemorySearch
 
     private void keep(PriorityQueue<Place> best, SortedSearch.Hit hit, @Nullable SortedSearch.Start start, int limit) throws IOException
     {
-        Place place = new Place(hit, shards.get(hit.input).tableRows);
-        if (start != null && !start.isBefore(place.token, place.tableRows, hit.row))
+        SortedFields.Rows.Place full = fields == null ? null : fields[hit.input].candidate(hit.row, true, hit.value);
+        if (full != null && candidate == null)
+            candidate = new Place();
+        Place place = full == null ? new Place() : candidate;
+        place.set(hit, shards.get(hit.input).tableRows, full);
+        if (start != null && !(full == null ? start.isBefore(place.token, place.tableRows, hit.row) : full.isAfter(start)))
             return;
-        if (best.size() == limit)
+        if (best.size() == limit && best.comparator().compare(place, best.peek()) <= 0)
+            return;
+        Place replaced = best.size() == limit ? best.poll() : null;
+        if (full != null)
         {
-            if (best.comparator().compare(place, best.peek()) <= 0)
-                return;
-            best.poll();
+            fields[hit.input].kept(replaced != null && replaced.hit.input == hit.input ? replaced.full : null);
+            candidate = replaced;
         }
         best.add(place);
     }
 
-    private static void addInOrder(List<SortedSearch.Hit> hits, PriorityQueue<Place> best)
+    private static void addInOrder(List<SortedSearch.Hit> hits, PriorityQueue<Place> best) throws IOException
     {
         int first = hits.size();
         while (!best.isEmpty())
-            hits.add(best.poll().hit);
+        {
+            Place place = best.poll();
+            hits.add(place.full == null ? place.hit : place.full.hit());
+        }
         Collections.reverse(hits.subList(first, hits.size()));
     }
 
@@ -936,20 +977,27 @@ public final class MemorySearch
      */
     private static final class Place implements Comparable<Place>
     {
-        private final SortedSearch.Hit hit;
-        private final TableRows tableRows;
-        private final long token;
+        private SortedSearch.Hit hit;
+        private TableRows tableRows;
+        private long token;
 
-        private Place(SortedSearch.Hit hit, TableRows tableRows) throws IOException
+        @Nullable
+        private SortedFields.Rows.Place full;
+
+        private void set(SortedSearch.Hit hit, TableRows tableRows, @Nullable SortedFields.Rows.Place full) throws IOException
         {
+            this.full = full;
             this.hit = hit;
             this.tableRows = tableRows;
-            this.token = tableRows.token(hit.row);
+            if (full == null)
+                token = tableRows.token(hit.row);
         }
 
         @Override
         public int compareTo(Place other)
         {
+            if (full != null)
+                return full.compareTo(other.full);
             if (token != other.token)
                 return Long.compare(token, other.token);
             try

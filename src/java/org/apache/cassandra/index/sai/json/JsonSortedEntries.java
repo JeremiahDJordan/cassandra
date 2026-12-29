@@ -34,8 +34,11 @@ import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.Encodings;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
+import org.apache.cassandra.index.sai.disk.json.SortedFields;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
 import org.apache.cassandra.tracing.Tracing;
 
@@ -53,6 +56,8 @@ final class JsonSortedEntries extends BatchedEntries
 
     private final JsonIndexGroup group;
     private final String path;
+    @Nullable
+    private final SortOrder fields;
     private final boolean isDescending;
 
     private final List<SortedSearch.Input> inputs = new ArrayList<>();
@@ -68,8 +73,10 @@ final class JsonSortedEntries extends BatchedEntries
         super(cfs, group, expression, ranges, SortedPlace.comparator(expression.query().sort().isDescending()), after, limit,
               ConditionChoice.Read.IN_ORDER, work);
         this.group = group;
-        this.path = expression.query().sort().path();
-        this.isDescending = expression.query().sort().isDescending();
+        SortOrder sort = expression.query().sort();
+        this.path = sort.path();
+        this.fields = sort.fields().size() > 1 ? sort : null;
+        this.isDescending = sort.fields().get(0).isDescending;
         this.start = after == null ? null : start(after);
         this.batch = Math.min(MAX_BATCH, Math.max(FIRST_BATCH, conditions.reads(Math.min(limit, FIRST_BATCH))));
         try
@@ -98,8 +105,15 @@ final class JsonSortedEntries extends BatchedEntries
         }
     }
 
-    private static SortedSearch.Start start(SortedPlace after)
+    private SortedSearch.Start start(SortedPlace after)
     {
+        if (fields != null)
+        {
+            byte[][] values = fields.split(after.sortKey);
+            RowKey key = after.key;
+            return SortedSearch.Start.afterFields(typedValue(values[0]), values, key.partitionKey.getToken().getLongValue(),
+                                                  key.partitionKey.getKey(), key.clusteringBytes());
+        }
         byte[] value = typedValue(after.sortKey);
         // the rows with the same start of a string aren't in the order of their places
         return value != null && SegmentKeys.isCut(value)
@@ -126,7 +140,12 @@ final class JsonSortedEntries extends BatchedEntries
     @Override
     boolean hasExactPlace(SortedPlace place)
     {
-        return !SegmentKeys.isCut(SegmentKeys.cut(place.sortKey));
+        if (fields == null)
+            return !SegmentKeys.isCut(SegmentKeys.cut(place.sortKey));
+        for (byte[] value : fields.split(place.sortKey))
+            if (SegmentKeys.isCut(SegmentKeys.cut(value)))
+                return false;
+        return true;
     }
 
     @Override
@@ -160,7 +179,7 @@ final class JsonSortedEntries extends BatchedEntries
     {
         if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
             return;
-        byte[] sortKey = known.get(path, hit.row);
+        byte[] sortKey = fields == null ? known.get(path, hit.row) : known.get(fields, hit.row);
         if (sortKey == SortKeys.NOT_VALID)
             return;
         if (sortKey == null)
@@ -173,7 +192,16 @@ final class JsonSortedEntries extends BatchedEntries
             sortKey = hasDocument ? expression.sortKey(document) : null;
             // a newer document may have come after the view was taken, so nothing else finds the row at its place
             if (hasDocument && document.timestamp() == hit.timestamp)
-                known.put(path, hit.row, sortKey == null ? SortKeys.NOT_VALID : sortKey);
+            {
+                if (fields == null || sortKey == null)
+                    known.put(path, hit.row, sortKey == null ? SortKeys.NOT_VALID : sortKey);
+                else
+                {
+                    byte[][] values = fields.split(sortKey);
+                    for (int i = 0; i < values.length; i++)
+                        known.put(fields.fields().get(i).path, hit.row, values[i]);
+                }
+            }
             else
                 rejected(hit.found(MISSING), partition.partitionLevelDeletion(), row);
             if (sortKey == null)
@@ -189,6 +217,21 @@ final class JsonSortedEntries extends BatchedEntries
     {
         List<Hit> hits = hits(batch);
         boolean isLast = hits.size() < batch;
+        if (fields != null)
+        {
+            for (Hit hit : hits)
+                if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
+                    found.add(hit.found(hit.value));
+            if (isLast)
+                isOver = true;
+            else
+            {
+                Hit last = hits.get(hits.size() - 1);
+                start = start(new SortedPlace(last.value, last.key));
+            }
+            batch = Math.min(2 * batch, MAX_BATCH);
+            return;
+        }
         int size = 0;
         while (size < hits.size() && !hits.get(size).isCut())
             size++;
@@ -311,6 +354,15 @@ final class JsonSortedEntries extends BatchedEntries
         view.askForKeys(searched, rows);
     }
 
+    @Nullable
+    private byte[] readSortKey(RowKey key)
+    {
+        work.readRows(1);
+        Row row = row(read(key), key);
+        RowDocument document = row == null ? null : documents.documentOf(key.partitionKey, row);
+        return document != null && !document.isDeletion() ? expression.sortKey(document) : null;
+    }
+
     /**
      * @return the next ones in order, fewer than the limit only at the end
      */
@@ -318,7 +370,10 @@ final class JsonSortedEntries extends BatchedEntries
     {
         List<Hit> onDisk = new ArrayList<>();
         SortedSearch search = new SortedSearch(inputs, path, isDescending, conditions.lookedUp(), start, limit, work);
-        List<SortedSearch.Hit> hitsOnDisk = search.search();
+        SortedFields onSegments = fields == null ? null : new SortedFields(fields, (input, row) -> readSortKey(segments.get(input).rowKey(row)), work);
+        List<SortedSearch.Hit> hitsOnDisk = search.search(onSegments);
+        if (onSegments != null)
+            onSegments.finish();
         Tracing.trace("Found {} of {} entries of the path {} in {} segments, tested {} rows in order and collected {}",
                       hitsOnDisk.size(), limit, path, inputs.size(), search.tested(), search.collected());
         if (!search.unknownRows().isEmpty())
@@ -327,16 +382,21 @@ final class JsonSortedEntries extends BatchedEntries
         for (SortedSearch.Hit hit : hitsOnDisk)
         {
             JsonIndexView.Segment segment = segments.get(hit.input);
-            onDisk.add(new Hit(hit.value, segment.rowKey(hit.row), segment, hit.row, segment.timestamp(hit.row)));
+            onDisk.add(new Hit(fields == null ? hit.value : hit.sortKey, segment.rowKey(hit.row), segment, hit.row, segment.timestamp(hit.row)));
             // nearly each of them can be in another page, and the pages of a batch can take long
             segment.spendOnKeyPages(work);
         }
         List<Hit> inMemory = new ArrayList<>();
-        for (SortedSearch.Hit hit : view.memory().page(path, isDescending, conditions.lookedUp(), start, limit, work))
+        SortedFields onShards = fields == null ? null : new SortedFields(fields, (input, row) -> readSortKey(view.shards().get(input).documents.rowKey(row)), work);
+        MemorySearch memtables = onShards == null ? view.memory() : view.memory().withFields(onShards);
+        for (SortedSearch.Hit hit : memtables.page(path, isDescending, conditions.lookedUp(), start, limit, work))
         {
             JsonIndexView.Shard shard = view.shards().get(hit.input);
-            inMemory.add(new Hit(hit.value, shard.documents.rowKey(hit.row), shard, hit.row, shard.documents.timestamp(hit.row)));
+            inMemory.add(new Hit(fields == null ? hit.value : hit.sortKey, shard.documents.rowKey(hit.row), shard, hit.row, shard.documents.timestamp(hit.row)));
         }
+
+        if (onShards != null)
+            onShards.finish();
 
         List<Hit> hits = new ArrayList<>(Math.min(limit, onDisk.size() + inMemory.size()));
         int disk = 0;
@@ -357,7 +417,7 @@ final class JsonSortedEntries extends BatchedEntries
         else
             byValue = Arrays.compareUnsigned(left.value, right.value);
         if (byValue != 0)
-            return isDescending ? -byValue : byValue;
+            return fields == null && isDescending ? -byValue : byValue;
         return left.key.compareTo(right.key);
     }
 }

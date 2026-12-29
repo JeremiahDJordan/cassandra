@@ -99,8 +99,14 @@ public class QueryExpressionParserTest
         assertSort("{\"sort\": {\"a&.b\": -1.0}, \"filter\": {\"c\": 1}}", "a&.b", true);
 
         assertInvalid("{\"sort\": [{\"a\": 1}]}", "Not an object with a path, at path 'sort'");
-        assertInvalid("{\"sort\": {\"a\": 1, \"b\": 1}}",
-                      "This release does not support a sort on several paths, at path 'sort'");
+        SortOrder several = parse("{\"sort\": {\"z\": -1, \"a\": 1}}").sort();
+        assertThat(several.fields()).extracting(field -> field.path).containsExactly("z", "a");
+        assertThat(several.fields()).extracting(field -> field.isDescending).containsExactly(true, false);
+        assertInvalid("{\"sort\": {\"a\": 1, \"b\": 0}}", "Neither 1 nor -1, at path 'sort.b'");
+        assertInvalid("{\"sort\": {\"a\": 1, \"b\": 1, \"c\": 1, \"d\": 1, \"e\": 1, \"f\": 1, \"g\": 1, \"h\": 1, \"i\": 1}}",
+                      "More than 8 sort fields, at path 'sort'");
+        assertInvalid("{\"sort\": {\"a\": 1, \"$vector\": [1]}}", "A sort by $vector cannot have other fields, at path 'sort'");
+        assertInvalid("{\"sort\": {\"a\": \"words\", \"b\": 1}}", "A sort by text score cannot have other fields, at path 'sort'");
         for (String direction : List.of("0", "2", "true", "null", "[1]"))
             assertInvalid("{\"sort\": {\"a\": " + direction + "}}", "Neither 1 nor -1, at path 'sort.a'");
         assertThatThrownBy(() -> parse("{\"sort\": {\"a&\": 1}}")).isInstanceOf(InvalidExpressionException.class);

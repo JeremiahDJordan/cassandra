@@ -214,7 +214,7 @@ public class TextOperandsTest
         for (String type : new String[]{ "\"other\"", "true", "null" })
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": " + type + "}}}", "Neither \"best_fields_per_word\" nor \"cross_fields\"");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"red\", \"type\": \"cross_fields\"}}}}", "Unknown key");
-        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "a sort on several paths");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "text score cannot have other fields");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"fuzzy\": {}, \"maxExpansions\": 201}}}", "from 1 to 200");
         TextQuery query = search("{\"$search\": {\"query\": \"green red\", \"path\": \"title\", \"fuzzy\": {}, \"prefix\": true, \"maxExpansions\": 1000}}");
         assertThat(query.maxExpansions(query.words().get(0))).isEqualTo(200);

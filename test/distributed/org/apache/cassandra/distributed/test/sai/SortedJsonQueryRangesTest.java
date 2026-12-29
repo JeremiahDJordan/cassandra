@@ -78,6 +78,49 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
     }
 
     @Test
+    public void testSeveralSortFields()
+    {
+        createTable(cluster, "NONE", "{}", JsonIndex.class.getName());
+        JsonTableModel model = new JsonTableModel();
+        Random random = new Random(83);
+        for (int i = 0; i < 80; i++)
+        {
+            Write write = RandomJsonTable.withSeveralFields(random, i);
+            cluster.get(1).coordinator().execute(write.withLiterals(table), ConsistencyLevel.ALL);
+            model.apply(write);
+            if (i % 30 == 29)
+                cluster.forEach(node -> node.flush(KEYSPACE));
+        }
+        for (int i = 0; i < 6; i++)
+        {
+            Query query = RandomJsonTable.severalFields(random);
+            int size = i == 0 ? 1 : i == 1 ? 50 : 1 + random.nextInt(50);
+            List<Row> expected = model.select(query);
+            List<Row> found = new ArrayList<>();
+            byte[] state = null;
+            do
+            {
+                Object[] page = pageRows(cluster, 1 + random.nextInt(NODES), query(query.expression()), ConsistencyLevel.QUORUM, size, state);
+                found.addAll((List<Row>) page[0]);
+                state = (byte[]) page[1];
+                if (found.size() == size && state != null)
+                {
+                    Write delete = Write.deleteRow(expected.remove(expected.size() - 1).id, 5000 + i);
+                    cluster.get(1).coordinator().execute(delete.withLiterals(table), ConsistencyLevel.ALL);
+                    model.apply(delete);
+                    if (i == 0)
+                    {
+                        String name = table.substring(KEYSPACE.length() + 1);
+                        cluster.forEach(node -> node.forceCompact(KEYSPACE, name));
+                    }
+                }
+            }
+            while (state != null);
+            JsonTableModel.assertSameRows(query.toString(), expected, found);
+        }
+    }
+
+    @Test
     public void testSeveralTokensForEachNode()
     {
         ConsistencyLevel[] levels = { ConsistencyLevel.QUORUM, ConsistencyLevel.ALL };

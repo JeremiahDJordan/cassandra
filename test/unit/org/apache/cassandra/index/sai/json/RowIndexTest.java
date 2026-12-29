@@ -468,6 +468,20 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     @Test
+    public void testPagesByTwoColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, price int)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int i = -2; i <= 2; i++)
+            execute("INSERT INTO %s (id, price) VALUES (?, ?)", i, Math.abs(i));
+        String select = "SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1, \"id\": -1}}')";
+        beforeAndAfterFlush(() -> {
+            for (int pageSize : PAGE_SIZES)
+                assertThat(executeNetWithPaging(select, pageSize).all()).extracting(row -> row.getInt(0)).containsExactly(0, 1, -1, 2, -2);
+        });
+    }
+
+    @Test
     public void testRefused() throws Throwable
     {
         String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";

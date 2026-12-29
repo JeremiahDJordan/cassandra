@@ -212,7 +212,12 @@ public final class JsonTableModel
             if (filter != null)
                 members.add("\"filter\": " + filter);
             if (sort != null)
-                members.add("\"sort\": {\"" + sort.path() + "\": " + (sort.isDescending() ? -1 : 1) + '}');
+            {
+                List<String> fields = new ArrayList<>();
+                for (SortOrder.Field field : sort.fields())
+                    fields.add("\"" + field.path + "\": " + (field.isDescending ? -1 : 1));
+                members.add("\"sort\": {" + String.join(", ", fields) + '}');
+            }
             return '{' + String.join(", ", members) + '}';
         }
 
@@ -290,10 +295,16 @@ public final class JsonTableModel
     {
         if (query.sort == null)
             return tieBreak;
-        Comparator<Row> byKey = query.sort.path().equals("ref")
-                                ? Comparator.comparingInt(row -> ReferenceExample.rank(row.doc))
-                                : (left, right) -> Arrays.compareUnsigned(sortKey(left, query.sort), sortKey(right, query.sort));
-        return (query.sort.isDescending() ? byKey.reversed() : byKey).thenComparing(tieBreak);
+        Comparator<Row> order = tieBreak;
+        for (int i = query.sort.fields().size() - 1; i >= 0; i--)
+        {
+            SortOrder.Field field = query.sort.fields().get(i);
+            Comparator<Row> byValue = field.path.equals("ref")
+                                      ? Comparator.comparingInt(row -> ReferenceExample.rank(row.doc))
+                                      : (left, right) -> Arrays.compareUnsigned(sortKey(left, field.path), sortKey(right, field.path));
+            order = (field.isDescending ? byValue.reversed() : byValue).thenComparing(order);
+        }
+        return order;
     }
 
     /**
@@ -335,13 +346,30 @@ public final class JsonTableModel
         }
     }
 
+    public static SortOrder byFields(String fields)
+    {
+        try
+        {
+            return QueryExpressionParser.parseStatement(bytes("{\"sort\": {" + fields + "}}"), MAX_NUMBER_LENGTH, Texts.NO_PATHS).sort();
+        }
+        catch (InvalidExpressionException e)
+        {
+            throw new AssertionError(fields, e);
+        }
+    }
+
     static byte[] sortKey(Row row, SortOrder sort)
+    {
+        return sortKey(row, sort.path());
+    }
+
+    private static byte[] sortKey(Row row, String path)
     {
         try
         {
             JsonValue value = DocumentParser.parse(bytes(row.doc), MAX_NUMBER_LENGTH, DocumentParser.UNLIMITED_VALUES).root();
             // without the lookup of the index, so that a mistake in it shows
-            for (String segment : EscapedPaths.split(sort.path()))
+            for (String segment : EscapedPaths.split(path))
             {
                 if (value instanceof JsonValue.ArrayValue)
                     value = segment.matches("0|[1-9][0-9]{0,8}") && Integer.parseInt(segment) < value.size() ? ((JsonValue.ArrayValue) value).element(Integer.parseInt(segment)) : null;

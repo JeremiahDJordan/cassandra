@@ -62,6 +62,7 @@ import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
+import org.apache.cassandra.index.json.RandomJsonTable;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.InvalidJsonException;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -736,6 +737,140 @@ public class JsonIndexTest extends JsonIndexTester
     private static String nested(int levels, String end)
     {
         return "{\"a\": ".repeat(levels) + end + "}".repeat(levels);
+    }
+
+    @Test
+    public void testCutFirstPathWhenTheWalkStops()
+    {
+        createTableWithIndex();
+        String prefix = "x".repeat(140);
+        JsonTableModel model = new JsonTableModel();
+        for (int i = 0; i < 100; i++)
+        {
+            String name = (i < 10 ? "a" : "b") + prefix + i % 3;
+            Write write = Write.insert("k" + i, "{\"name\":\"" + name + "\",\"n\":" + i + '}', null, 1000 + i);
+            execute(write.cql, write.values);
+            model.apply(write);
+        }
+        flush();
+        Write newer = Write.updateDoc("k2", "{\"name\":\"b" + prefix + "0\",\"n\":200}", 2000);
+        execute(newer.cql, newer.values);
+        model.apply(newer);
+        Query query = new Query("{\"n\":{\"$gte\":0}}", JsonTableModel.byFields("\"name\":1,\"n\":-1"), 0);
+        for (long tests : new long[]{ 0, 15, -1 })
+        {
+            SortedSearch.testsOfWalk = tests;
+            try
+            {
+                JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, 17));
+            }
+            finally
+            {
+                SortedSearch.testsOfWalk = -1;
+            }
+        }
+    }
+
+    @Test
+    public void testOrderOfSeveralPaths()
+    {
+        createTableWithIndex();
+        String start = "x".repeat(140);
+        insert("cheap", "{\"price\": 1, \"name\": \"ab\"}");
+        insert("first", "{\"price\": 2, \"name\": \"" + start + "a\"}");
+        insert("missing", "{\"price\": 2}");
+        flush();
+        insert("last", "{\"price\": 2, \"name\": \"" + start + "b\"}");
+        insert("null", "{\"price\": 2, \"name\": null}");
+        insert("prefix", "{\"price\": 1, \"name\": \"a\"}");
+        Query query = new Query(null, JsonTableModel.byFields("\"price\": 1, \"name\": -1"), 0);
+        for (int i = 0; i < 3; i++)
+        {
+            assertThat(ids(query, 1)).containsExactly("cheap", "prefix", "last", "first", "null", "missing");
+            if (i == 0)
+                flush();
+            else if (i == 1)
+                compact();
+        }
+    }
+
+    @Test
+    public void testSeveralPathsAndPages()
+    {
+        createTableWithIndex();
+        Random random = new Random(107);
+        JsonTableModel model = new JsonTableModel();
+        for (int i = 0; i < 180; i++)
+        {
+            Write write = RandomJsonTable.withSeveralFields(random, i);
+            execute(write.cql, write.values);
+            model.apply(write);
+            if (i % 50 == 49)
+                flush();
+        }
+        for (int i = 0; i < 12; i++)
+        {
+            if (i == 6)
+                compact();
+            Query query = RandomJsonTable.severalFields(random);
+            int size = i == 0 ? 1 : i == 1 ? 50 : 1 + random.nextInt(50);
+            JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, size));
+        }
+        Query few = new Query("{\"number\": {\"$gte\": 9300}}", JsonTableModel.byFields("\"group\": -1, \"value\": 1"), 0);
+        for (long tests : new long[]{ 0, 30, -1 })
+        {
+            SortedSearch.testsOfWalk = tests;
+            try
+            {
+                JsonTableModel.assertSameRows(few.toString(), model.select(few), select(few, 1));
+            }
+            finally
+            {
+                SortedSearch.testsOfWalk = -1;
+            }
+        }
+
+        Query ties = new Query(null, JsonTableModel.byFields("\"group\": 1, \"value\": -1"), 0);
+        List<Row> expected = model.select(ties);
+        var page = executeNetWithPaging(ties.cql(index), 7);
+        List<Row> actual = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : page)
+        {
+            actual.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
+            if (actual.size() == 7)
+            {
+                Write delete = Write.deleteRow(expected.get(30).id, 5000);
+                Write update = Write.updateDoc(expected.get(70).id, "{\"group\": 4}", 5001);
+                for (Write write : List.of(delete, update))
+                {
+                    execute(write.cql, write.values);
+                    model.apply(write);
+                }
+                flush();
+                compact();
+            }
+        }
+        JsonTableModel.assertSameRows(ties.toString(), model.select(ties), actual);
+    }
+
+    @Test
+    public void testEightLongFields()
+    {
+        createTableWithIndex();
+        String prefix = "\\u0000".repeat(255);
+        List<String> paths = new ArrayList<>();
+        List<String> fields = new ArrayList<>();
+        for (int i = 0; i < 8; i++)
+        {
+            paths.add("\"v" + i + "\": " + (i % 2 == 0 ? 1 : -1));
+            fields.add("\"v" + i + "\": \"" + prefix + (i == 7 ? "%s" : "a") + "\"");
+        }
+        String doc = "{" + String.join(", ", fields) + "}";
+        insert("first", String.format(doc, "b"));
+        flush();
+        insert("second", String.format(doc, "a"));
+        Query query = new Query(null, JsonTableModel.byFields(String.join(", ", paths)), 0);
+        assertThat(ids(query, 1)).containsExactly("first", "second");
     }
 
     /**

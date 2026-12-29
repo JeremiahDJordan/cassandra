@@ -170,6 +170,26 @@ public class SortedQueryPagerTest extends JsonCQLTester
     }
 
     @Test
+    public void testBrokenPlaceOfSeveralPaths() throws IOException
+    {
+        createManyRows(5);
+        PartitionRangeReadCommand command = command("{\"sort\":{\"n\":1,\"price\":-1}}", "");
+        SortedQueryPager pager = new SortedQueryPager(command, null);
+        String id = page(pager, command).get(1);
+        RowKey key = RowKey.of(command.metadata().partitioner.decorateKey(ByteBufferUtil.bytes(id)));
+        for (byte[] broken : new byte[][]{ { 1, 0 }, { 1, 0, 2 }, { 1, 0, 0 }, { 1, 0, 0, -1, -1 } })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                out.write(pager.state().partitionKey.duplicate().limit(SortedQueryPager.STATE_HEADER_BYTES));
+                SearchBatch.writePlace(new SortedPlace(broken, key), out);
+                PagingState changed = withHash(pager, out.toByteArray());
+                assertThatThrownBy(() -> new SortedQueryPager(command, changed)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("paging state");
+            }
+        }
+    }
+
+    @Test
     public void testPagingStateOfAnotherQuery()
     {
         createRows();

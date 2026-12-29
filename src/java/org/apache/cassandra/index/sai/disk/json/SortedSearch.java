@@ -99,8 +99,18 @@ public final class SortedSearch
         @Nullable
         public final byte[] value;
 
+        /** For several fields only, in ascending byte order. */
+        @Nullable
+        public final byte[] sortKey;
+
         Hit(int input, int row, @Nullable byte[] value)
         {
+            this(input, row, value, null);
+        }
+
+        Hit(int input, int row, @Nullable byte[] value, @Nullable byte[] sortKey)
+        {
+            this.sortKey = sortKey;
             this.input = input;
             this.row = row;
             this.value = value;
@@ -121,8 +131,12 @@ public final class SortedSearch
         @Nullable
         private final ByteBuffer clustering;
 
-        private Start(@Nullable byte[] value, boolean isBeforeValue, long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering)
+        @Nullable
+        final byte[][] fields;
+
+        private Start(@Nullable byte[] value, boolean isBeforeValue, long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering, @Nullable byte[][] fields)
         {
+            this.fields = fields;
             this.value = value;
             this.isBeforeValue = isBeforeValue;
             this.token = token;
@@ -137,7 +151,12 @@ public final class SortedSearch
          */
         public static Start after(@Nullable byte[] value, long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering)
         {
-            return new Start(value, false, token, key, clustering);
+            return new Start(value, false, token, key, clustering, null);
+        }
+
+        public static Start afterFields(@Nullable byte[] value, byte[][] fields, long token, ByteBuffer key, ByteBuffer clustering)
+        {
+            return new Start(value, false, token, key, clustering, fields);
         }
 
         /**
@@ -145,7 +164,7 @@ public final class SortedSearch
          */
         public static Start at(@Nullable byte[] value)
         {
-            return new Start(value, true, Long.MIN_VALUE, null, null);
+            return new Start(value, true, Long.MIN_VALUE, null, null, null);
         }
 
         /**
@@ -219,6 +238,8 @@ public final class SortedSearch
     @VisibleForTesting
     public static volatile long testsOfWalk = -1;
 
+    @Nullable
+    private SortedFields fields;
     private final List<Input> inputs;
     private final byte[] prefix;
     private final boolean isDescending;
@@ -324,6 +345,12 @@ public final class SortedSearch
 
     public List<Hit> search() throws IOException
     {
+        return search(null);
+    }
+
+    public List<Hit> search(@Nullable SortedFields fields) throws IOException
+    {
+        this.fields = fields;
         try
         {
             askForLookups();
@@ -590,7 +617,7 @@ public final class SortedSearch
             // of many rows with one value the page may need only the first ones
             boolean isStart = start != null && group.get(0).isAt(start.value);
             batch = (int) Math.min(batch, budgetOfWalk - tested);
-            if (isStart || groupSize > Math.min(Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch), budgetOfWalk - tested - size))
+            if (isStart || fields != null && groupSize > 1 || groupSize > Math.min(Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch), budgetOfWalk - tested - size))
             {
                 if (!walked.isEmpty())
                     last = finishBatch(walked);
@@ -766,8 +793,10 @@ public final class SortedSearch
                 if (value == null)
                     segment.cursor.release();
                 if (rows != PostingList.EMPTY)
-                    streams.add(new GroupRows(segment, rows, isStart));
+                    streams.add(new GroupRows(segment, rows, isStart && fields == null));
             }
+            if (fields != null)
+                return walkFields(streams, value, isStart);
             PriorityQueue<GroupRows> queue = new PriorityQueue<>(Math.max(1, streams.size()));
             queue.addAll(streams);
             while (!queue.isEmpty() && hits.size() < limit)
@@ -794,6 +823,58 @@ public final class SortedSearch
         finally
         {
             FileUtils.closeQuietly(streams);
+        }
+    }
+
+    /**
+     * The last row with this value can be the first by the next field. Each segment keeps only as many
+     * as are still wanted, and the best of those go to the page.
+     */
+    private boolean walkFields(List<GroupRows> streams, @Nullable byte[] value, boolean isStart) throws IOException
+    {
+        int wanted = limit - hits.size();
+        PriorityQueue<Hit> best = new PriorityQueue<>((a, b) -> compareFields(b, a));
+        for (GroupRows stream : streams)
+        {
+            SortedFields.Rows rows = stream.segment.fields();
+            while (stream.testMore())
+            {
+                if (isGivenUp())
+                {
+                    rows.clear();
+                    return false;
+                }
+                rows.tied(stream.matches, stream.found, null, value, isStart ? start : null, wanted);
+            }
+            for (Hit hit : rows.take())
+            {
+                best.add(hit);
+                if (best.size() > wanted)
+                    best.poll();
+            }
+        }
+        int from = hits.size();
+        while (!best.isEmpty())
+            hits.add(best.poll());
+        Collections.reverse(hits.subList(from, hits.size()));
+        return true;
+    }
+
+    private int compareFields(Hit a, Hit b)
+    {
+        int c = Arrays.compareUnsigned(a.sortKey, b.sortKey);
+        if (c != 0)
+            return c;
+        Input left = inputs.get(a.input);
+        Input right = inputs.get(b.input);
+        try
+        {
+            c = Long.compare(left.tableRows.token(a.row), right.tableRows.token(b.row));
+            return c != 0 ? c : compareKeys(left, a.row, right, b.row);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -918,7 +999,7 @@ public final class SortedSearch
     {
         List<Searched> waiting = inOrderOfBounds();
         Comparator<Searched> order = (a, b) -> {
-            int result = compareValues(a.bestValue, b.bestValue);
+            int result = fields == null ? compareValues(a.bestValue, b.bestValue) : Arrays.compareUnsigned(a.bestKey, b.bestKey);
             if (result != 0)
                 return result;
             result = Long.compare(a.bestToken, b.bestToken);
@@ -967,7 +1048,7 @@ public final class SortedSearch
             if (queue.isEmpty())
                 break;
             Searched segment = queue.poll();
-            hits.add(new Hit(segment.position, segment.bestRow, segment.bestValue));
+            hits.add(new Hit(segment.position, segment.bestRow, segment.bestValue, segment.bestKey));
             if (segment.nextBest())
                 queue.add(segment);
         }
@@ -1148,7 +1229,8 @@ public final class SortedSearch
         {
             if (value == null || !isOneValue)
                 value = valueOf(next);
-            hits.add(new Hit(segment.position, segment.batchRows[next++], value));
+            int row = segment.batchRows[next++];
+            hits.add(fields == null ? new Hit(segment.position, row, value) : segment.fields().hit(row, value));
         }
 
         private byte[] lastValue() throws IOException
@@ -1393,6 +1475,16 @@ public final class SortedSearch
         private byte[] bound;
         private int bestRow;
         private byte[] bestValue;
+        private byte[] bestKey;
+        private SortedFields.Rows sortedRows;
+
+        private SortedFields.Rows fields()
+        {
+            if (sortedRows == null)
+                sortedRows = fields.new Rows(position, input.tableRows, reader, null);
+            return sortedRows;
+        }
+
         private long bestToken;
 
         private Searched(int position, Input input)
@@ -1726,6 +1818,12 @@ public final class SortedSearch
         private boolean startCollecting() throws IOException
         {
             isCollected = true;
+            if (fields != null)
+            {
+                collectedRows = new int[ROWS_COLLECTED_AT_ONCE];
+                testsOfCandidates = SegmentMatches.inOrderOfTests(matches.subList(1, matches.size()));
+                return true;
+            }
             column = reader.column(prefix, cursor);
             if (column == null)
             {
@@ -1781,9 +1879,10 @@ public final class SortedSearch
             collected += collectedCount;
         }
 
-        private void askForRanks()
+        private void askForRanks() throws IOException
         {
-            ranksAsked = column.askForRanks(collectedRows, 0, collectedCount);
+            ranksAsked = fields == null ? column.askForRanks(collectedRows, 0, collectedCount)
+                                        : fields().askForRanks(collectedRows, collectedCount);
         }
 
         /**
@@ -1793,6 +1892,11 @@ public final class SortedSearch
          */
         private boolean takeCollected() throws IOException
         {
+            if (fields != null)
+            {
+                fields().collect(collectedRows, collectedCount, ranksAsked, start, limit - hits.size());
+                return isLastRead;
+            }
             int[] ranks = column.ranks(collectedRows, collectedCount, ranksAsked);
             for (int i = 0; i < collectedCount; i++)
             {
@@ -1808,8 +1912,14 @@ public final class SortedSearch
             return isLastRead;
         }
 
-        private void takeBest()
+        private void takeBest() throws IOException
         {
+            if (fields != null)
+            {
+                bestWithoutColumn = fields().take();
+                bestCount = bestWithoutColumn.size();
+                return;
+            }
             if (bestPlaces == null)
                 return;
             bestCount = bestPlaces.size();
@@ -1949,6 +2059,7 @@ public final class SortedSearch
                 Hit hit = bestWithoutColumn.get(bestWithoutColumn.size() - 1 - bestCount);
                 bestRow = hit.row;
                 bestValue = hit.value;
+                bestKey = hit.sortKey;
             }
             else
             {
@@ -1992,7 +2103,7 @@ public final class SortedSearch
         public void close()
         {
             closeConditions();
-            FileUtils.closeQuietly(cursor, cursorOfValues, column);
+            FileUtils.closeQuietly(cursor, cursorOfValues, column, sortedRows);
         }
     }
 

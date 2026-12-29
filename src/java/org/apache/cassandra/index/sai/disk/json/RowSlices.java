@@ -31,7 +31,7 @@ final class RowSlices
     /** Rows of the first slice. */
     private static final int FIRST = 3;
     /** Rows of the longest slices. */
-    private static final int LONGEST = 1023;
+    static final int LONGEST = 1023;
     /** 3 + 7 + 15 + 31 + 63 + 127 + 255 + 511. */
     private static final int ROWS_BEFORE_THE_LONGEST = 1012;
 
@@ -124,6 +124,38 @@ final class RowSlices
             rows.add(block, place, place + Math.min(left, length));
             if (left > length)
                 slice = block[place + length];
+        }
+    }
+
+    /** One slice at a time, for a walk over a large group of equal values. */
+    final class Reader
+    {
+        private int slice;
+        private int left;
+        private int length = FIRST;
+
+        Reader(int start, int count)
+        {
+            slice = start;
+            left = count;
+        }
+
+        boolean hasNext()
+        {
+            return left > 0;
+        }
+
+        int next(int[] rows)
+        {
+            int[] block = blocks[slice >>> BLOCK_SHIFT];
+            int place = slice & BLOCK_MASK;
+            int size = Math.min(left, length);
+            System.arraycopy(block, place, rows, 0, size);
+            left -= size;
+            if (left > 0)
+                slice = block[place + length];
+            length = longer(length);
+            return size;
         }
     }
 

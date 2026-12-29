@@ -364,6 +364,25 @@ public final class RandomJsonTable
         return '"' + text + '"';
     }
 
+    public static Write withSeveralFields(Random random, int i)
+    {
+        String[] values = { "null", "true", "[]", "{}", "1", "0", "-1", "\"a\"", "\"a\\u0000\"", "\"ab\"",
+                            "9007199254740992", "9007199254740993", quote(LONG_TEXT + random.nextInt(10)) };
+        String doc = "{\"group\": " + random.nextInt(3) + ", \"number\": " + random.nextInt(10000) +
+                     (random.nextInt(4) == 0 ? "" : ", \"value\": " + values[random.nextInt(values.length)]) + "}";
+        return Write.insert("k" + i, doc, null, 1000 + i);
+    }
+
+    public static Query severalFields(Random random)
+    {
+        List<String> paths = new ArrayList<>(List.of("value", "group", "number"));
+        Collections.shuffle(paths, random);
+        List<String> sort = new ArrayList<>();
+        for (String path : paths)
+            sort.add(quote(path) + (random.nextBoolean() ? ": 1" : ": -1"));
+        return new Query(null, JsonTableModel.byFields(String.join(", ", sort)), 0);
+    }
+
     public Query query()
     {
         if (random.nextInt(8) == 0)
@@ -376,10 +395,21 @@ public final class RandomJsonTable
         // with a single key the rows are told apart by their clusterings, and a filter can't name them
         if (keys > 1 && random.nextInt(6) == 0)
             filter = filter == null ? named() : "{\"$and\": [" + filter + ", " + named() + "]}";
-        SortOrder sort = random.nextInt(3) == 0
-                         ? null
-                         : new SortOrder(SORT_PATHS[random.nextInt(SORT_PATHS.length)], random.nextBoolean());
+        SortOrder sort = random.nextInt(3) == 0 ? null : sort();
         return new Query(filter, sort, random.nextInt(3) == 0 ? 1 + random.nextInt(30) : 0);
+    }
+
+    private SortOrder sort()
+    {
+        if (random.nextInt(4) != 0)
+            return new SortOrder(SORT_PATHS[random.nextInt(SORT_PATHS.length)], random.nextBoolean());
+
+        List<String> paths = new ArrayList<>(List.of(SORT_PATHS));
+        Collections.shuffle(paths, random);
+        List<String> fields = new ArrayList<>();
+        for (int i = 2 + random.nextInt(2); i > 0; i--)
+            fields.add(quote(paths.get(i - 1)) + (random.nextBoolean() ? ": 1" : ": -1"));
+        return JsonTableModel.byFields(String.join(", ", fields));
     }
 
     /**

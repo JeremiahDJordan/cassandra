@@ -1025,7 +1025,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertRefused("{\"sort\": {" + search + "}}", 0, "COUNT(*)");
         String count = select("{\"sort\": {" + search + "}}", 10).replace("id, doc, note", "count(*)");
         assertThatThrownBy(() -> executeNet(count)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("COUNT(*)");
-        assertRefused("{\"sort\": {" + search + ", \"price\": 1}}", 10, "several paths");
+        assertRefused("{\"sort\": {" + search + ", \"price\": 1}}", 10, "text score cannot have other fields");
         for (String value : new String[]{ "{\"sku\": \"red\"}", "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"sku\"]}}" })
             assertRefused("{\"sort\": " + value + '}', 10, "sku");
         assertRefused("{\"filter\": {\"title, sku\": {\"$match\": \"red\"}}}", 10, "sku");
