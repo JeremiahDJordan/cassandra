@@ -54,6 +54,9 @@ public final class MemoryText implements TextSource, RowText
     private static final int RECORD_SHIFT = 3;
 
     private static final int NOT_FOUND = -1;
+    /** Of a place in the table. The bits above it are the first ones of the hash, so that most other words needn't be compared. */
+    private static final int NUMBER_BITS = 28;
+    private static final int NUMBER_MASK = (1 << NUMBER_BITS) - 1;
     private static final int MAX_PATHS = 256;
     private static final int PAGE_SHIFT = 12;
     private static final int PAGE_MASK = (1 << PAGE_SHIFT) - 1;
@@ -80,7 +83,7 @@ public final class MemoryText implements TextSource, RowText
 
     private final long maxBytes;
     private final PathLengths[] lengths;
-    /** Of the words, 1 more than its number, by the hash of its path and bytes. At most half of the places are used. */
+    /** Of the words, 1 more than its number and some bits of its hash, by the hash of its path and bytes. At most half of the places are used. */
     private volatile int[][] table = { new int[FIRST_PAGE] };
     private volatile int[][] records = new int[4][];
     private volatile byte[][] blocks = new byte[4][];
@@ -267,7 +270,7 @@ public final class MemoryText implements TextSource, RowText
         long slices = Math.min(LONGEST_SLICE * wordCount, FIRST_SLICE * wordCount + 2L * used);
         // the end of a block stays free when something doesn't fit into it
         long newBlocks = (bytes + slices) / (BLOCK_SIZE - LONGEST_SLICE) + 2 + SHORT_BLOCKS;
-        if (used + newBlocks * BLOCK_SIZE > maxBytes)
+        if (used + newBlocks * BLOCK_SIZE > maxBytes || words + wordCount >= NUMBER_MASK)
             throw new IllegalStateException("No space for " + wordCount + " more words in a memtable of a JSON index, which has " + used + " bytes of them");
     }
 
@@ -294,7 +297,7 @@ public final class MemoryText implements TextSource, RowText
         int place = hash & mask;
         while (places[place >>> PAGE_SHIFT][place & PAGE_MASK] != 0)
             place = place + 1 & mask;
-        places[place >>> PAGE_SHIFT][place & PAGE_MASK] = number + 1;
+        places[place >>> PAGE_SHIFT][place & PAGE_MASK] = hash >>> NUMBER_BITS << NUMBER_BITS | number + 1;
     }
 
     private void addRow(int number, int row, int frequency)
@@ -473,7 +476,9 @@ public final class MemoryText implements TextSource, RowText
         for (int i = 0; i < numbers.length; i++)
         {
             int place = hashes[i] & mask;
-            numbers[i] = places[place >>> PAGE_SHIFT][place & PAGE_MASK] - 1;
+            int entry = places[place >>> PAGE_SHIFT][place & PAGE_MASK];
+            // the number of another word is as good as one that isn't known yet
+            numbers[i] = entry == 0 ? NOT_FOUND : entry >>> NUMBER_BITS == hashes[i] >>> NUMBER_BITS ? (entry & NUMBER_MASK) - 1 : Integer.MAX_VALUE;
         }
         // 0 for a word that has to be looked for at the next places
         int[] addresses = new int[numbers.length];
@@ -515,10 +520,11 @@ public final class MemoryText implements TextSource, RowText
     {
         int mask = size(places) - 1;
         int place = hash & mask;
-        int found;
-        while ((found = places[place >>> PAGE_SHIFT][place & PAGE_MASK]) != 0)
+        int entry;
+        while ((entry = places[place >>> PAGE_SHIFT][place & PAGE_MASK]) != 0)
         {
-            if (found <= known && isWord(found - 1, path, bytes))
+            int found = entry & NUMBER_MASK;
+            if (entry >>> NUMBER_BITS == hash >>> NUMBER_BITS && found <= known && isWord(found - 1, path, bytes))
                 return found - 1;
             place = place + 1 & mask;
         }
@@ -553,7 +559,7 @@ public final class MemoryText implements TextSource, RowText
      */
     public boolean isNearlyFull()
     {
-        return used > maxBytes / 4 * 3;
+        return used > maxBytes / 4 * 3 || words > NUMBER_MASK / 4 * 3;
     }
 
     private long countBytes()
