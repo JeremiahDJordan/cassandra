@@ -71,6 +71,14 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
         assertWarns(() -> select(RANGE_SELECT, ConsistencyLevel.SERIAL), WARNING);
     }
 
+    @Test
+    public void testMapEntry() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, int>)");
+        assertValid(() -> select("SELECT * FROM %s WHERE m['a'] != 1 AND m['a'] != 5 ALLOW FILTERING", ConsistencyLevel.QUORUM));
+        assertWarns(() -> select("SELECT * FROM %s WHERE m['a'] != 1 AND m['b'] != 5 ALLOW FILTERING", ConsistencyLevel.QUORUM), WARNING);
+    }
+
     private void select(String query, ConsistencyLevel cl)
     {
         try
