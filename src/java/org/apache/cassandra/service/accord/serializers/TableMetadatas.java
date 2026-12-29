@@ -361,12 +361,12 @@ public abstract class TableMetadatas extends AbstractList<TableId>
         @Override
         public TableMetadata deserialize(DataInputPlus in) throws IOException
         {
-            if (ids.length == 1)
-                return metadatas[0];
-
-            int index = in.readUnsignedVInt32();
+            int index = ids.length == 1 ? 0 : in.readUnsignedVInt32();
             TableMetadata metadata = metadatas[index];
+            // we can receive a transaction before we know of its epoch, in which the table was created
             if (metadata == null)
+                metadata = Schema.instance.getTableMetadata(ids[index]);
+            if (metadata == null && ids.length > 1)
                 throw new UnknownTableException("Unknown table", ids[index]);
             return metadata;
         }

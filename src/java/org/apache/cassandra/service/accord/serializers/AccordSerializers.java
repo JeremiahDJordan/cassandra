@@ -84,7 +84,11 @@ public class AccordSerializers
         @Override
         public ColumnMetadata deserialize(TableMetadata table, DataInputPlus in) throws IOException
         {
-            return table.getColumnById(in.readUnsignedVInt32());
+            int uniqueId = in.readUnsignedVInt32();
+            // we can receive a transaction before we know of its epoch, in which the column was added
+            if (!table.hasColumnId(uniqueId))
+                table = Schema.instance.getExistingTableMetadata(table.id);
+            return table.getColumnById(uniqueId);
         }
 
         @Override
