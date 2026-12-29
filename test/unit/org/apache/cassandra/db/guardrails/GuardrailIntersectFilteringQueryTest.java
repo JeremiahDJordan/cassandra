@@ -48,12 +48,36 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
     @Test
     public void testLocalQuorumWithOneLocalReplica() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION, true))
-        {
-            schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1, 'datacenter2': 1}");
-            assertValid(() -> execute(userClientState, "SELECT * FROM %s WHERE a = 1 AND b = 2 ALLOW FILTERING", ConsistencyLevel.LOCAL_QUORUM));
-            assertWarns(() -> select("a = 1 AND b = 2"), WARNING);
-        }
+        replicateToTwoDatacenters();
+        assertValid(() -> select("a = 1 AND b = 2", ConsistencyLevel.LOCAL_QUORUM));
+        assertWarns(() -> select("a = 1 AND b = 2"), WARNING);
+    }
+
+    @Test
+    public void testSerialRead() throws Throwable
+    {
+        replicateToTwoDatacenters();
+        assertValid(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.LOCAL_SERIAL));
+        assertWarns(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.SERIAL), WARNING);
+    }
+
+    @Test
+    public void testReadsThroughAccord() throws Throwable
+    {
+        replicateToTwoDatacenters();
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int) WITH transactional_mode = 'full'");
+        assertValid(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.QUORUM));
+        dropTable("DROP TABLE %s");
+
+        // only serial reads of a partition are executed by Accord
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int) WITH transactional_mode = 'mixed_reads'");
+        assertValid(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.SERIAL));
+        assertWarns(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.QUORUM), WARNING);
+        assertWarns(() -> select("a = 1 AND b = 2", ConsistencyLevel.SERIAL), WARNING);
+        createIndex("CREATE CUSTOM INDEX ON %s (a) USING 'StorageAttachedIndex'");
+        assertValid(() -> select("k = 0 AND a = 1 AND b = 2", ConsistencyLevel.SERIAL));
+        dropTable("DROP TABLE %s");
     }
 
     @Test
@@ -81,11 +105,24 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
         assertWarns(() -> select("m['a'] > 1 AND m['b'] < 5"), WARNING);
     }
 
+    private void replicateToTwoDatacenters()
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION, true))
+        {
+            schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1, 'datacenter2': 1}");
+        }
+    }
+
     private void select(String where)
+    {
+        select(where, ConsistencyLevel.QUORUM);
+    }
+
+    private void select(String where, ConsistencyLevel consistency)
     {
         try
         {
-            execute(userClientState, "SELECT * FROM %s WHERE " + where + " ALLOW FILTERING", ConsistencyLevel.QUORUM);
+            execute(userClientState, "SELECT * FROM %s WHERE " + where + " ALLOW FILTERING", consistency);
         }
         catch (UnavailableException e)
         {
