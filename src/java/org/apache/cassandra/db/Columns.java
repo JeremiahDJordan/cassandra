@@ -18,6 +18,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.AbstractCollection;
 import java.util.Collection;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.UnknownColumnException;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -510,12 +512,21 @@ public class Columns extends AbstractCollection<ColumnMetadata> implements Colle
                         column = metadata.getDroppedColumn(name);
 
                         if (column == null)
-                            throw new RuntimeException("Unknown column " + UTF8Type.instance.getString(name) + " during deserialization");
+                            throw unknownColumn(name);
                     }
                     builder.add(column);
                 }
                 return new Columns(builder.build());
             }
+        }
+
+        /**
+         * Unchecked, as an IOException while hints or batches are read means that their data can't be read
+         */
+        private static UncheckedIOException unknownColumn(ByteBuffer name)
+        {
+            String message = "Unknown column " + UTF8Type.instance.getString(name) + " during deserialization";
+            return new UncheckedIOException(message, new UnknownColumnException(message));
         }
 
         /**
