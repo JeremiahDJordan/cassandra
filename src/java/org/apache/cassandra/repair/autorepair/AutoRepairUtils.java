@@ -901,14 +901,15 @@ public class AutoRepairUtils
             return true;
         }
 
+        ClusterMetadata metadata = ClusterMetadata.current();
         // For each replication strategy, determine if host being repaired is a replica of the local node.
         for (Map.Entry<AbstractReplicationStrategy, List<String>> entry : replicationStrategies.entrySet())
         {
             AbstractReplicationStrategy replicationStrategy = entry.getKey();
-            EndpointsByRange endpointsByRange = replicationStrategy.getRangeAddresses(ClusterMetadata.current());
+            EndpointsByRange endpointsByRange = replicationStrategy.getRangeAddresses(metadata);
 
             // get ranges of the eligible address for the given replication strategy.
-            RangesAtEndpoint rangesAtEndpoint = StorageService.instance.getReplicas(replicationStrategy, eligibleBroadcastAddress);
+            RangesAtEndpoint rangesAtEndpoint = replicationStrategy.getAddressReplicas(metadata, eligibleBroadcastAddress);
             for (Replica replica : rangesAtEndpoint)
             {
                 // get the endpoints involved in this range.
