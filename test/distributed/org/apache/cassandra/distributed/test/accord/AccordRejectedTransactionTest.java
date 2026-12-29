@@ -200,7 +200,9 @@ public class AccordRejectedTransactionTest extends TestBaseImpl
             cluster.get(2).runOnInstance(() -> Hold.isUnknown = true);
             Assertions.assertThatThrownBy(() -> cluster.coordinator(2).execute(INSERT, ConsistencyLevel.QUORUM))
                       .hasStackTraceContaining("WriteTimeoutException");
-            Awaitility.await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertRows(cluster.coordinator(1).execute(SELECT, ConsistencyLevel.SERIAL), row(1, 1)));
+            // the read can time out before the transaction has been recovered
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).ignoreExceptions()
+                      .untilAsserted(() -> assertRows(cluster.coordinator(1).execute(SELECT, ConsistencyLevel.SERIAL), row(1, 1)));
         }
     }
 
@@ -278,6 +280,7 @@ public class AccordRejectedTransactionTest extends TestBaseImpl
                            .withInstanceInitializer(Hold::install)
                            .withConfig(c -> c.with(NETWORK, GOSSIP)
                                              .set("paxos_variant", "v2")
+                                             .set("cas_contention_timeout", "10s")
                                              .set("native_transport_timeout", "60s")
                                              .set("read_request_timeout", "30s")
                                              .set("write_request_timeout", "30s")).start(), 3);
