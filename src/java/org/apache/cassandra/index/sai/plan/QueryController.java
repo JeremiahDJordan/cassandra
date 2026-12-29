@@ -641,6 +641,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             for (Expression expression : exclusions)
             {
+                if (!expression.canSubtractMatches())
+                    continue;
                 QueryView view = getQueryView(expression.context);
                 if (view.sstableIndexes.size() != 1 || hasMemtableData(view))
                     continue;

@@ -130,6 +130,8 @@ public class GeoShapeIndexTest extends SAITester
         {
             conditions.add(randomCondition(random, polygons, shapes) + " AND v < 30");
             conditions.add('(' + randomCondition(random, polygons, shapes) + " OR " + randomCondition(random, polygons, shapes) + ')');
+            conditions.add("NOT (" + randomCondition(random, polygons, shapes) + ')');
+            conditions.add("NOT (" + randomCondition(random, polygons, shapes) + ") AND " + randomCondition(random, polygons, shapes));
         }
 
         assertSameRowsAsWithoutIndex(index, conditions, rows);

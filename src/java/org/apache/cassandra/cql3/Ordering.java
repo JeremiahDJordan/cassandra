@@ -300,7 +300,7 @@ public class Ordering
         @Override
         public SingleRestriction toRestriction()
         {
-            return new GeoRestriction(column, GeoRestriction.Kind.NEAREST, List.of(point));
+            return new GeoRestriction(column, GeoRestriction.Kind.NEAREST, List.of(point), false);
         }
 
         @Override

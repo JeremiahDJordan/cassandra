@@ -69,6 +69,7 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
             {
                 SAIUtil.setNonStrictReplicaFiltering(cluster.get(node), true);
                 assertRows(select(cluster, node, NEAR_AMSTERDAM + " AND kind = 'city'"), row(1));
+                assertRows(select(cluster, node, "NOT (" + NEAR_AMSTERDAM + ") AND kind = 'city'"), row(2));
             }
         }
     }
@@ -78,6 +79,8 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
         for (int node = 1; node <= 2; node++)
         {
             assertRows(select(cluster, node, NEAR_AMSTERDAM), row(1));
+            assertRows(select(cluster, node, "NOT (" + NEAR_AMSTERDAM + ")"), row(2));
+            assertRows(select(cluster, node, "kind = 'city' AND NOT (" + NEAR_AMSTERDAM + ")"), row(2));
             assertRows(select(cluster, node, "kind = 'city' AND GEO_WITHIN(loc, 'POLYGON((2 48, 3 48, 3 49, 2 49, 2 48))')"), row(2));
             assertRows(select(cluster, node, "kind = 'city' AND (GEO_WITHIN_BOX(loc, '" + PARIS + "', '" + PARIS + "') OR " + NEAR_AMSTERDAM + ") AND k = 2"), row(2));
         }

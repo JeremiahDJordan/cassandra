@@ -377,7 +377,7 @@ public class SSTableIndex implements Comparable<SSTableIndex>
 
         assert expression.getOp() == Expression.Op.NOT_MATCH;
         // An expired or deleted term can still have a posting.
-        if (sstable.mayHaveTombstones() || expression.hasUnindexedEmptyValue())
+        if (!expression.canSubtractMatches() || sstable.mayHaveTombstones() || expression.hasUnindexedEmptyValue())
             return candidates;
 
         KeyRangeIntersectionIterator.Builder matches = KeyRangeIntersectionIterator.builder().withTimeoutChecks(context);

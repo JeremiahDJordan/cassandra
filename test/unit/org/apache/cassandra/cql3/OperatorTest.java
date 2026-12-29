@@ -68,6 +68,7 @@ public class OperatorTest
         codes.put(Operator.NOT_TOKEN_LIKE, 128);
         codes.put(Operator.NOT_REGEX, 129);
         codes.put(Operator.NOT_FUZZY, 130);
+        codes.put(Operator.NOT_GEO, 131);
         for (Map.Entry<Operator, Integer> entry : codes.entrySet())
         {
             Operator operator = entry.getKey();

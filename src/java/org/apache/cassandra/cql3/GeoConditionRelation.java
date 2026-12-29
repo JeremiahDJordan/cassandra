@@ -34,10 +34,21 @@ public final class GeoConditionRelation extends GeoRelation
 
     public GeoConditionRelation(ColumnIdentifier entity, GeoRestriction.Kind kind, List<Term.Raw> arguments)
     {
-        super(entity);
+        this(entity, kind, arguments, false);
+    }
+
+    private GeoConditionRelation(ColumnIdentifier entity, GeoRestriction.Kind kind, List<Term.Raw> arguments, boolean isNegated)
+    {
+        super(entity, isNegated);
         this.kind = kind;
         this.arguments = arguments;
-        this.relationType = Operator.GEO;
+        this.relationType = isNegated ? Operator.NOT_GEO : Operator.GEO;
+    }
+
+    @Override
+    public GeoRelation negated()
+    {
+        return new GeoConditionRelation(entity, kind, arguments, true);
     }
 
     @Override
@@ -55,7 +66,7 @@ public final class GeoConditionRelation extends GeoRelation
     @Override
     public Relation renameIdentifier(ColumnIdentifier from, ColumnIdentifier to)
     {
-        return entity.equals(from) ? new GeoConditionRelation(to, kind, arguments) : this;
+        return entity.equals(from) ? new GeoConditionRelation(to, kind, arguments, isNegated) : this;
     }
 
     @Override
@@ -64,13 +75,13 @@ public final class GeoConditionRelation extends GeoRelation
         StringBuilder builder = new StringBuilder(function()).append('(').append(entity.toCQLString());
         for (Term.Raw argument : arguments)
             builder.append(", ").append(argument);
-        return builder.append(')').toString();
+        return toCQLString(builder.append(')').toString());
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(kind, entity, arguments);
+        return Objects.hash(kind, entity, arguments, isNegated);
     }
 
     @Override
@@ -83,6 +94,6 @@ public final class GeoConditionRelation extends GeoRelation
             return false;
 
         GeoConditionRelation that = (GeoConditionRelation) o;
-        return kind == that.kind && entity.equals(that.entity) && arguments.equals(that.arguments);
+        return kind == that.kind && isNegated == that.isNegated && entity.equals(that.entity) && arguments.equals(that.arguments);
     }
 }

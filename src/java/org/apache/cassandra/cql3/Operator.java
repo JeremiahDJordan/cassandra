@@ -668,6 +668,24 @@ public enum Operator
         {
             return !FUZZY.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
         }
+    },
+
+    /**
+     * The negation of a function of a place.
+     */
+    NOT_GEO(131)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT GEO";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
     };
 
     /**
@@ -731,7 +749,7 @@ public enum Operator
     }
 
     /**
-     * Returns the operator that this one negates if it is the negation of a pattern operator, or this one otherwise.
+     * Returns the operator that this one negates if it is the negation of a pattern or of a function of a place, or this one otherwise.
      */
     public Operator withoutNegation()
     {
@@ -745,6 +763,7 @@ public enum Operator
             case NOT_TOKEN_LIKE: return TOKEN_LIKE;
             case NOT_REGEX: return REGEX;
             case NOT_FUZZY: return FUZZY;
+            case NOT_GEO: return GEO;
             default: return this;
         }
     }
@@ -769,7 +788,7 @@ public enum Operator
     }
 
     /**
-     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX} or {@code FUZZY}.
+     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX}, {@code FUZZY} or a function of a place.
      */
     public boolean isNegatedPattern()
     {

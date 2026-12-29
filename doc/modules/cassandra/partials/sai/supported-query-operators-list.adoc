@@ -30,6 +30,7 @@ produce tokens when reanalyzed during filtering, so they are not matched)
 * Lines and polygons (`'LineStringType'` and `'PolygonType'`): `GEO_WITHIN(column, polygon)`,
 `GEO_WITHIN_BOX(column, southwest, northeast)` and `GEO_INTERSECTS(column, polygon)`, and for polygons
 `GEO_CONTAINS(column, point)`
+* `NOT (...)` around a geo condition on points, lines or polygons, which also finds the rows without one
 * `ORDER BY ... ASC` and `DESC` on a regular column with a non-analyzed index, except `decimal`, `varint`, `inet`,
 geospatial types and collections
 * `AND`, `OR` and parentheses to combine these restrictions

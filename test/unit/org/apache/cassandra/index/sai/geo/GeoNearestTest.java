@@ -33,7 +33,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -457,12 +456,10 @@ public class GeoNearestTest extends SAITester
             assertInvalidMessage(StatementRestrictions.SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE, select + "ORDER BY " + order + " LIMIT 1");
         assertInvalidMessage("SAI based ordering on column loc of type", select + "ORDER BY n, loc LIMIT 1");
         assertInvalidMessage("score() can only be selected", "SELECT k, score() FROM %s ORDER BY " + distance + " LIMIT 1");
-        for (String condition : List.of(distance + " < 5", "GEO_WITHIN_BOX(loc, 'POINT(1 1)', 'POINT(2 2)')"))
-            assertInvalidThrow(SyntaxException.class, select + "WHERE NOT (" + condition + ") ALLOW FILTERING");
     }
 
     @Test
-    public void testWithNegatedPattern() throws Throwable
+    public void testWithNegation() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType', name text)");
         createGeoIndex();
@@ -476,6 +473,7 @@ public class GeoNearestTest extends SAITester
         beforeAndAfterFlush(() -> {
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE GEO_DISTANCE(loc, 'POINT(0 0)') < 5000 AND NOT (name LIKE 'a%%')"), row(2), row(3));
             assertRows(execute("SELECT k FROM %s WHERE NOT (name LIKE 'a%%') ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)') LIMIT 5"), row(2), row(3), row(4));
+            assertRows(execute("SELECT k FROM %s WHERE NOT (GEO_DISTANCE(loc, 'POINT(0 0)') < 3000) ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)') LIMIT 5"), row(3), row(4));
         });
     }
 }

@@ -252,6 +252,7 @@ public abstract class Relation
             case ANALYZER_MATCHES:
                 return newAnalyzerMatchesRestriction(table, boundNames);
             case GEO:
+            case NOT_GEO:
                 return newGeoRestriction(table, boundNames);
             default: throw invalidRequest("Unsupported \"!=\" relation: %s", this);
         }

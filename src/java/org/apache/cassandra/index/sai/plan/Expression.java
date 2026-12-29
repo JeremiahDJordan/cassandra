@@ -125,6 +125,7 @@ public class Expression
                 case ANALYZER_MATCHES:
                     return MATCH;
                 case NOT_ANALYZER_MATCHES:
+                case NOT_GEO:
                     return NOT_MATCH;
                 case IS_NULL:
                     return IS_NULL;
@@ -302,6 +303,15 @@ public class Expression
     {
         assert operation == Op.GEO : "Geo predicate requested for operation " + operation;
         return ((RowFilter.GeoExpression) unindexed).predicate();
+    }
+
+    /**
+     * Whether the index finds exactly the rows that this {@link Op#NOT_MATCH} negates. It finds more places than those
+     * that a function of a place matches.
+     */
+    public boolean canSubtractMatches()
+    {
+        return unindexed == null;
     }
 
     public boolean isLiteral()
@@ -955,7 +965,7 @@ public class Expression
             return String.format("Expression{name: %s, op: %s, pattern: %s}",
                                  context.getColumnName(), operation, negatedPattern.toString(redact));
 
-        if (operation == Op.GEO)
+        if (unindexed instanceof RowFilter.GeoExpression)
             return String.format("Expression{%s}", unindexed.toCQLString(redact ? Redaction.REDACT : Redaction.NONE));
 
         return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s%s}",

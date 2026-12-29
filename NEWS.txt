@@ -555,6 +555,10 @@ New features
       longitude and latitude, and a shape on an edge is inside. No line or polygon crosses the date line, and longitudes
       180 and -180 aren't the same place for them. Empty shapes, and those with a point that isn't on the earth, match
       nothing. With an index, writes of the latter are refused.
+    - NOT around one of these geo conditions, as in NOT (GEO_DISTANCE(col, point) < 5000), returns the live rows that the
+      condition doesn't, those without a place included, as with the negation of a pattern. It isn't supported on
+      vector<float, 2> columns. SAI serves it with the indexes on geometric types, and reads all rows if no other
+      condition finds fewer. It needs the same nodes as the conditions.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

@@ -47,8 +47,9 @@ public class GeoExpressionSerializationTest
 {
     private static final int VERSION = MessagingService.VERSION_DS_23;
 
-    // the kind (101), the column loc and the operator (114, or 115 for an order)
+    // the kind (101), the column loc and the operator (114, 131 for a negation, or 115 for an order)
     private static final String PREFIX = "65" + "00036c6f63" + "00000072";
+    private static final String NOT_PREFIX = "65" + "00036c6f63" + "00000083";
     private static final String ORDER_PREFIX = "65" + "00036c6f63" + "00000073";
 
     private static TableMetadata table;
@@ -101,6 +102,22 @@ public class GeoExpressionSerializationTest
     {
         assertSerialized(PREFIX + "11" + "06" + "4013000000000000" + "404a000000000000",
                          GeoPredicate.contains(point("POINT(4.75 52)")), "GEO_CONTAINS(loc, 'POINT (4.75 52)')");
+    }
+
+    @Test
+    public void testNegation() throws IOException
+    {
+        String point = "11" + "06" + "4013000000000000" + "404a000000000000";
+        RowFilter.Expression negated = deserialize(NOT_PREFIX + point);
+        assertThat(negated.toCQLString(Redaction.NONE)).isEqualTo("NOT (GEO_CONTAINS(loc, 'POINT (4.75 52)'))");
+        assertThat(negated).isNotEqualTo(deserialize(PREFIX + point)).isEqualTo(filter(GeoPredicate.contains(point("POINT(4.75 52)")), true).expressions().get(0));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            RowFilter.Expression.serializer.serialize(negated, out, VERSION);
+            assertThat(ByteBufferUtil.bytesToHex(out.asNewBuffer())).isEqualTo(NOT_PREFIX + point);
+        }
+        // the negation of an order
+        assertThatThrownBy(() -> deserialize(NOT_PREFIX + "11" + "07" + "4013000000000000" + "404a000000000000")).hasMessageContaining("Unexpected operator of a geo function: NOT GEO");
     }
 
     @Test
@@ -213,8 +230,13 @@ public class GeoExpressionSerializationTest
 
     private static RowFilter filter(GeoPredicate predicate)
     {
+        return filter(predicate, false);
+    }
+
+    private static RowFilter filter(GeoPredicate predicate, boolean isNegated)
+    {
         RowFilter.Builder builder = new RowFilter.Builder(false, null, IndexHints.NONE);
-        builder.addGeoExpression(table.getColumn(ByteBufferUtil.bytes("loc")), predicate);
+        builder.addGeoExpression(table.getColumn(ByteBufferUtil.bytes("loc")), predicate, isNegated);
         return builder.build();
     }
 

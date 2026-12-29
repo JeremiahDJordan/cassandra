@@ -158,6 +158,10 @@ public class GeoIndexTest extends SAITester
             conditions.add(randomCondition(random, places) + " AND " + randomCondition(random, places));
             conditions.add(randomCondition(random, places) + " AND v < 30");
             conditions.add('(' + randomCondition(random, places) + " OR " + randomCondition(random, places) + ')');
+            conditions.add("NOT (" + randomCondition(random, places) + ')');
+            conditions.add("NOT (" + randomCondition(random, places) + ") AND " + randomCondition(random, places));
+            conditions.add("NOT (" + randomCondition(random, places) + ") AND v < 30");
+            conditions.add("(NOT (" + randomCondition(random, places) + ") OR v < 30)");
         }
 
         assertSameRowsAsWithoutIndex(index, conditions);
@@ -284,6 +288,26 @@ public class GeoIndexTest extends SAITester
         });
     }
 
+    /**
+     * The index has the same key for places that are less than about a centimeter apart.
+     */
+    @Test
+    public void testNegationWithPlacesOfOneKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType', kind text)");
+        createGeoIndex("");
+        createIndex("CREATE CUSTOM INDEX ON %s(kind) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, loc, kind) VALUES (1, 'POINT(1 1)', 'city')");
+        execute("INSERT INTO %s (k, loc, kind) VALUES (2, 'POINT(1 1.000000001)', 'city')");
+        execute("INSERT INTO %s (k, loc, kind) VALUES (3, 'POINT(1 1.01)', 'tower')");
+        execute("INSERT INTO %s (k, kind) VALUES (4, 'city')");
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (GEO_DISTANCE(loc, 'POINT(1 1)') <= 0)"), row(2), row(3), row(4));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (GEO_DISTANCE(loc, 'POINT(1 1)') <= 0) AND kind = 'city'"), row(2), row(4));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (GEO_WITHIN_BOX(loc, 'POINT(1 1)', 'POINT(1 1)')) AND GEO_DISTANCE(loc, 'POINT(1 1)') < 100"), row(2));
+        });
+    }
+
     @Test
     public void testStaticColumn() throws Throwable
     {
@@ -293,6 +317,8 @@ public class GeoIndexTest extends SAITester
         execute("INSERT INTO %s (k, c) VALUES (1, 2)");
         execute("INSERT INTO %s (k, c, loc) VALUES (2, 1, '" + PARIS + "')");
         beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE GEO_DISTANCE(loc, '" + AMSTERDAM + "') < 1000"), row(1, 1), row(1, 2)));
+        execute("INSERT INTO %s (k, c) VALUES (3, 1)");
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT k, c FROM %s WHERE NOT (GEO_DISTANCE(loc, '" + AMSTERDAM + "') < 1000)"), row(2, 1), row(3, 1)));
         assertInvalidMessage("got longitude 200.0 and latitude 10.0", "UPDATE %s SET loc = 'POINT(200 10)' WHERE k = 1");
     }
 

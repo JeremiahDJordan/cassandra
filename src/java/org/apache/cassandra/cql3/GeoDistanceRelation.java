@@ -49,10 +49,21 @@ public class GeoDistanceRelation extends GeoRelation
 
     public GeoDistanceRelation(ColumnIdentifier entity, Term.Raw point, Operator type, Term.Raw distance)
     {
-        super(entity);
+        this(entity, point, type, distance, false);
+    }
+
+    private GeoDistanceRelation(ColumnIdentifier entity, Term.Raw point, Operator type, Term.Raw distance, boolean isNegated)
+    {
+        super(entity, isNegated);
         this.point = point;
         this.relationType = type;
         this.distance = distance;
+    }
+
+    @Override
+    public GeoRelation negated()
+    {
+        return new GeoDistanceRelation(entity, point, operator(), distance, true);
     }
 
     @Override
@@ -77,6 +88,9 @@ public class GeoDistanceRelation extends GeoRelation
         if (!(columnDef.type instanceof VectorType) || ((VectorType<?>) columnDef.type).dimension != 2)
             throw invalidRequest("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns");
 
+        if (isNegated)
+            throw invalidRequest("NOT is not supported with GEO_DISTANCE on vector columns");
+
         Term pointTerm = toTerm(Collections.singletonList(columnDef), point, table.keyspace, boundNames);
 
         ColumnSpecification vectorRadius = new ColumnSpecification(columnDef.ksName, columnDef.cfName,
@@ -91,19 +105,19 @@ public class GeoDistanceRelation extends GeoRelation
         if (!entity.equals(from))
             return this;
 
-        return new GeoDistanceRelation(to, point, operator(), distance);
+        return new GeoDistanceRelation(to, point, operator(), distance, isNegated);
     }
 
     @Override
     public String toCQLString()
     {
-        return String.format("GEO_DISTANCE(%s, %s) %s %s", entity.toCQLString(), point, relationType, distance);
+        return toCQLString(String.format("GEO_DISTANCE(%s, %s) %s %s", entity.toCQLString(), point, relationType, distance));
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(relationType, entity, point, distance);
+        return Objects.hash(relationType, entity, point, distance, isNegated);
     }
 
     @Override
@@ -117,6 +131,7 @@ public class GeoDistanceRelation extends GeoRelation
 
         GeoDistanceRelation geoDistanceRelation = (GeoDistanceRelation) o;
         return relationType == geoDistanceRelation.relationType
+               && isNegated == geoDistanceRelation.isNegated
                && entity.equals(geoDistanceRelation.entity)
                && point.equals(geoDistanceRelation.point)
                && distance.equals(geoDistanceRelation.distance);

@@ -297,7 +297,9 @@ public class FilterTree
             return RowFilter.SimpleExpression.hasLiveValue(row, column, now) == (filter.getOp() == Expression.Op.IS_NOT_NULL);
         if (filter.unindexed != null)
         {
-            return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
+            if (row == null)
+                return filter.unindexed.operator().selectsNulls();
+            return filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
         else if (TypeUtil.isNonFrozenCollection(column.type))
         {

@@ -214,6 +214,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE NOT (b FUZZY 'abc'~1)", "The NOT FUZZY operator");
         queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(loc, 'POINT(1 1)') < 1000 ALLOW FILTERING", "GEO_DISTANCE");
         queries.put("SELECT * FROM %s WHERE GEO_WITHIN_BOX(loc, 'POINT(1 1)', 'POINT(2 2)') ALLOW FILTERING", "GEO_WITHIN_BOX");
+        queries.put("SELECT * FROM %s WHERE NOT (GEO_DISTANCE(loc, 'POINT(1 1)') < 1000) ALLOW FILTERING", "NOT GEO_DISTANCE");
 
         // check every query before failing, to report all of them
         List<String> failures = new ArrayList<>();

@@ -38,10 +38,22 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
 public abstract class GeoRelation extends Relation
 {
     protected final ColumnIdentifier entity;
+    protected final boolean isNegated;
 
-    protected GeoRelation(ColumnIdentifier entity)
+    protected GeoRelation(ColumnIdentifier entity, boolean isNegated)
     {
         this.entity = entity;
+        this.isNegated = isNegated;
+    }
+
+    /**
+     * @return the relation that this one is without {@code NOT}, with it
+     */
+    public abstract GeoRelation negated();
+
+    protected String toCQLString(String condition)
+    {
+        return isNegated ? "NOT (" + condition + ')' : condition;
     }
 
     /**
@@ -69,7 +81,7 @@ public abstract class GeoRelation extends Relation
         List<Term> terms = new ArrayList<>(arguments.size());
         for (int i = 0; i < arguments.size(); i++)
             terms.add(toTerm(Collections.singletonList(kind.argument(column, i)), arguments.get(i), table.keyspace, boundNames));
-        return new GeoRestriction(column, kind, terms);
+        return new GeoRestriction(column, kind, terms, isNegated);
     }
 
     public Term.Raw getValue()

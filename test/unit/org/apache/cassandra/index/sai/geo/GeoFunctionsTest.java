@@ -100,11 +100,33 @@ public class GeoFunctionsTest extends SAITester
         });
     }
 
+    /**
+     * The rows without a place, those whose place isn't on the earth, and those outside.
+     */
+    @Test
+    public void testNegation() throws Throwable
+    {
+        beforeAndAfterFlush(() -> {
+            assertPlaces("NOT (GEO_DISTANCE(loc, '" + AMSTERDAM + "') < 50000)", 3, 4, 5, 6, 7, 8, 9);
+            assertPlaces("NOT (GEO_DISTANCE(loc, '" + AMSTERDAM + "') <= 0)", 2, 3, 4, 5, 6, 7, 8, 9);
+            assertPlaces("NOT (GEO_DISTANCE(loc, '" + AMSTERDAM + "') < 0)", 1, 2, 3, 4, 5, 6, 7, 8, 9);
+            assertPlaces("NOT (GEO_WITHIN(loc, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))'))", 3, 4, 5, 6, 7, 8, 9);
+            assertPlaces("NOT (GEO_WITHIN_BOX(loc, 'POINT(-180 -90)', 'POINT(180 90)'))", 6, 7, 8);
+            assertPlaces("NOT (GEO_WITHIN_BOX(loc, 'POINT(-180 -90)', 'POINT(180 90)')) AND loc IS NOT NULL", 7, 8);
+
+            String near = "GEO_DISTANCE(loc, '" + AMSTERDAM + "') < 600000";
+            assertPlaces(near + " AND NOT (GEO_DISTANCE(loc, '" + UTRECHT + "') < 10)", 1, 3);
+            assertPlaces("NOT (" + near + ") AND kind = 'city' AND NOT (GEO_DISTANCE(loc, '" + SUVA + "') < 10)", 5, 6, 7, 8, 9);
+            assertPlaces("NOT (" + near + ") OR kind = 'tower'", 3, 4, 5, 6, 7, 8, 9);
+        });
+    }
+
     @Test
     public void testStaticColumn() throws Throwable
     {
         execute("UPDATE %s SET home = '" + PARIS + "' WHERE k = 1");
         assertRows(execute("SELECT k, c FROM %s WHERE GEO_DISTANCE(home, '" + PARIS + "') < 10 ALLOW FILTERING"), row(1, 0));
+        assertPlaces("NOT (GEO_DISTANCE(home, '" + PARIS + "') < 10)", 2, 3, 4, 5, 6, 7, 8, 9);
     }
 
     @Test
@@ -186,6 +208,10 @@ public class GeoFunctionsTest extends SAITester
         assertInvalid("loc cannot be restricted by more than one relation if it includes an Equal", "loc = 'POINT(0 0)' AND GEO_WITHIN_BOX(loc, 'POINT(0 0)', 'POINT(1 0)')");
         assertInvalid("GEO_WITHIN is only supported on 'PointType', 'LineStringType' and 'PolygonType' columns, and kind has type text", "GEO_WITHIN(kind, 'POLYGON((0 0, 1 0, 1 1, 0 0))')");
         assertInvalid("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns", "GEO_DISTANCE(kind, 'POINT(0 0)') < 1");
+        assertInvalid("> cannot be used with the GEO_DISTANCE function", "NOT (GEO_DISTANCE(loc, 'POINT(0 0)') > 1)");
+        assertInvalid("loc cannot be restricted by both GEO_DISTANCE and another operator", "NOT (GEO_DISTANCE(loc, 'POINT(0 0)') < 1) AND loc = 'POINT(0 0)'");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+        assertInvalid("NOT is not supported with GEO_DISTANCE on vector columns", "NOT (GEO_DISTANCE(v, [1, 2]) < 1000)");
 
         createTable("CREATE TABLE %s (k int, c 'PointType', PRIMARY KEY (k, c))");
         assertInvalid("GEO_WITHIN_BOX is not supported on the PRIMARY KEY column c", "GEO_WITHIN_BOX(c, 'POINT(2 48)', 'POINT(5 53)')");
@@ -195,7 +221,8 @@ public class GeoFunctionsTest extends SAITester
     public void testMaterializedViews() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c 'PointType', loc 'PointType', v int, PRIMARY KEY (k, c))");
-        for (String condition : new String[]{ "c = geo_point(1.0, 2.0)", "c IS NOT NULL AND GEO_WITHIN_BOX(loc, 'POINT(1 2)', 'POINT(3 4)')" })
+        for (String condition : new String[]{ "c = geo_point(1.0, 2.0)", "c IS NOT NULL AND GEO_WITHIN_BOX(loc, 'POINT(1 2)', 'POINT(3 4)')",
+                                               "c IS NOT NULL AND NOT (GEO_WITHIN_BOX(loc, 'POINT(1 2)', 'POINT(3 4)'))" })
             assertInvalidMessage("cannot contain geo functions of geometric types",
                                  "CREATE MATERIALIZED VIEW " + KEYSPACE + ".geo_view AS SELECT * FROM %s WHERE k IS NOT NULL AND " + condition + " PRIMARY KEY (c, k)");
     }
@@ -227,9 +254,10 @@ public class GeoFunctionsTest extends SAITester
     @Test
     public void testNamesAreNotReserved() throws Throwable
     {
-        createTable("CREATE TABLE %s (geo_within int PRIMARY KEY, geo_within_box int, geo_point int)");
+        createTable("CREATE TABLE %s (geo_within int PRIMARY KEY, geo_within_box int, geo_point int, geo_contains text)");
         execute("INSERT INTO %s (geo_within, geo_within_box, geo_point) VALUES (1, 2, 3)");
         assertRows(execute("SELECT geo_within, geo_within_box, geo_point FROM %s WHERE geo_within = 1 AND geo_within_box = 2 ALLOW FILTERING"), row(1, 2, 3));
+        assertRows(execute("SELECT geo_within FROM %s WHERE NOT (geo_contains LIKE 'a%%') ALLOW FILTERING"), row(1));
 
         // the case of an unquoted name doesn't matter, as before they were keywords
         execute("CREATE FUNCTION " + KEYSPACE + ".GEO_WITHIN (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'");

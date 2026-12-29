@@ -119,18 +119,20 @@ public final class GeoRestriction extends SingleColumnRestriction
 
     private final Kind kind;
     private final List<Term> arguments;
+    private final boolean isNegated;
     private final List<GeoRestriction> others;
 
-    public GeoRestriction(ColumnMetadata column, Kind kind, List<Term> arguments)
+    public GeoRestriction(ColumnMetadata column, Kind kind, List<Term> arguments, boolean isNegated)
     {
-        this(column, kind, arguments, List.of());
+        this(column, kind, arguments, isNegated, List.of());
     }
 
-    private GeoRestriction(ColumnMetadata column, Kind kind, List<Term> arguments, List<GeoRestriction> others)
+    private GeoRestriction(ColumnMetadata column, Kind kind, List<Term> arguments, boolean isNegated, List<GeoRestriction> others)
     {
         super(column);
         this.kind = kind;
         this.arguments = arguments;
+        this.isNegated = isNegated;
         this.others = others;
     }
 
@@ -157,7 +159,7 @@ public final class GeoRestriction extends SingleColumnRestriction
                                ANNOptions annOptions,
                                IndexHints indexHints)
     {
-        filter.addGeoExpression(columnDef, bind(options));
+        filter.addGeoExpression(columnDef, bind(options), isNegated);
         for (GeoRestriction other : others)
             other.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
     }
@@ -186,7 +188,7 @@ public final class GeoRestriction extends SingleColumnRestriction
     @Override
     public String toString()
     {
-        return String.format("%s(%s)", kind.function, arguments);
+        return String.format(isNegated ? "NOT (%s(%s))" : "%s(%s)", kind.function, arguments);
     }
 
     @Override
@@ -197,7 +199,7 @@ public final class GeoRestriction extends SingleColumnRestriction
 
         List<GeoRestriction> merged = new ArrayList<>(others);
         merged.add((GeoRestriction) otherRestriction);
-        return new GeoRestriction(columnDef, kind, arguments, merged);
+        return new GeoRestriction(columnDef, kind, arguments, isNegated, merged);
     }
 
     @Override

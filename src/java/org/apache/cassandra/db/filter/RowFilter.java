@@ -1637,9 +1637,9 @@ public class RowFilter
             }
         }
 
-        public void addGeoExpression(ColumnMetadata def, GeoPredicate predicate)
+        public void addGeoExpression(ColumnMetadata def, GeoPredicate predicate, boolean isNegated)
         {
-            add(new GeoExpression(def, predicate));
+            add(new GeoExpression(def, predicate, isNegated));
         }
 
         public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
@@ -2608,7 +2608,7 @@ public class RowFilter
                 return "ORDER BY on several columns";
 
             if (expression.kind() == Kind.GEO)
-                return ((GeoExpression) expression).predicate.function() + " on a geometric column";
+                return (operator == Operator.NOT_GEO ? "NOT " : "") + ((GeoExpression) expression).predicate.function() + " on a geometric column";
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -3082,7 +3082,7 @@ public class RowFilter
                         ByteBuffer searchVector = ByteBufferUtil.readWithShortLength(in);
                         return new GeoDistanceExpression(column, searchVector, boundaryOperator, distance);
                     case GEO:
-                        GeoExpression expression = new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)));
+                        GeoExpression expression = new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)), operator == Operator.NOT_GEO);
                         if (operator != expression.operator())
                             throw new IOException("Unexpected operator of a geo function: " + operator);
                         return expression;
@@ -3900,9 +3900,9 @@ public class RowFilter
     {
         private final GeoPredicate predicate;
 
-        private GeoExpression(ColumnMetadata column, GeoPredicate predicate)
+        private GeoExpression(ColumnMetadata column, GeoPredicate predicate, boolean isNegated)
         {
-            super(column, predicate.order() == null ? Operator.GEO : Operator.GEO_ORDER, predicate.serialized());
+            super(column, predicate.order() != null ? Operator.GEO_ORDER : isNegated ? Operator.NOT_GEO : Operator.GEO, predicate.serialized());
             this.predicate = predicate;
         }
 
@@ -3915,13 +3915,15 @@ public class RowFilter
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
-            return foundValue != null && foundValue.hasRemaining() && predicate.matches(column.type, foundValue);
+            boolean matches = foundValue != null && foundValue.hasRemaining() && predicate.matches(column.type, foundValue);
+            return matches != (operator == Operator.NOT_GEO);
         }
 
         @Override
         public String toCQLString(Redaction redaction)
         {
-            return predicate.toCQLString(column.name, redaction);
+            String condition = predicate.toCQLString(column.name, redaction);
+            return operator == Operator.NOT_GEO ? "NOT (" + condition + ')' : condition;
         }
 
         @Override
