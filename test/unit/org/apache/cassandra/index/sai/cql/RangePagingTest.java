@@ -42,8 +42,8 @@ public class RangePagingTest extends SAITester.Versioned
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> data()
     {
-        // Partition-aware, and the V2 and V9 row-aware primary key maps.
-        return List.of(new Object[]{ Version.AA }, new Object[]{ Version.EC }, new Object[]{ Version.GA });
+        // Partition-aware, and the V2, V9, and V10 row-aware primary key maps.
+        return List.of(new Object[]{ Version.AA }, new Object[]{ Version.EC }, new Object[]{ Version.GA }, new Object[]{ Version.JA });
     }
 
     private final Injections.Counter keys = Injections.newCounter("PagingKeys")

@@ -49,6 +49,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
+import com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -110,9 +111,11 @@ public class TrieMemoryIndex extends MemoryIndex
     private static final int MINIMUM_QUEUE_SIZE = 128;
     // key ranges of places up to this size are read instead of divided
     private static final int MAX_KEYS_OF_SMALL_RANGE = 128;
+    private static final int INTEGER_CACHE_LOW = -128;
     private static final int INTEGER_CACHE_HIGH = 127;
     private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
     private static final long DOC_LENGTHS_ENTRY_OVERHEAD = measureDocLengthsEntryOverhead();
+    private static final long DOC_LENGTHS_NODE_SIZE = measureDocLengthsNodeSize();
     private static final ClassValue<AtomicLong> SHALLOW_SIZES = new ClassValue<AtomicLong>()
     {
         @Override
@@ -128,6 +131,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private final PrimaryKeysRemover primaryKeysRemover;
     private final SeenPrimaryKeys seenPrimaryKeys = new SeenPrimaryKeys();
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
+    private int maxDocLengthsSize;
     private DecoratedKey lastPartitionKey;
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
@@ -186,7 +190,7 @@ public class TrieMemoryIndex extends MemoryIndex
 
     public synchronized Map<PrimaryKey, Integer> getDocLengths()
     {
-        return docLengths;
+        return Maps.transformValues(docLengths, TrieMemoryIndex::decodeTokenCount);
     }
 
     public boolean hasSkippedTerms()
@@ -388,18 +392,26 @@ public class TrieMemoryIndex extends MemoryIndex
     // A row with several values (collection elements) has the document length of the last; only BM25 uses it
     private void recordAddedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
     {
-        Integer previous = docLengths.put(primaryKey, tokenCount);
+        Integer previous = docLengths.get(primaryKey);
         totalTermCount += tokenCount;
         if (previous == null)
         {
+            boolean chargePk = primaryKey.partitionKey() != lastPartitionKey;
+            if (chargePk)
+                lastPartitionKey = primaryKey.partitionKey();
+            int encoded = encodeTokenCount(tokenCount, chargePk);
+            docLengths.put(primaryKey, encoded);
             indexedRows++;
-            onHeapAllocationsTracker.accept(DOC_LENGTHS_ENTRY_OVERHEAD
-                                            + primaryKeyHeapSize(primaryKey)
-                                            + boxedIntegerHeapSize(tokenCount));
+            onHeapAllocationsTracker.accept(newDocLengthEntryOverhead()
+                                            + primaryKeyHeapSize(primaryKey, chargePk)
+                                            + boxedIntegerHeapSize(encoded));
         }
         else
         {
-            long boxedDelta = boxedIntegerHeapSize(tokenCount) - boxedIntegerHeapSize(previous.intValue());
+            int prevEncoded = previous.intValue();
+            int encoded = encodeTokenCount(tokenCount, prevEncoded < 0);
+            docLengths.put(primaryKey, encoded);
+            long boxedDelta = boxedIntegerHeapSize(encoded) - boxedIntegerHeapSize(prevEncoded);
             if (boxedDelta != 0)
                 onHeapAllocationsTracker.accept(boxedDelta);
         }
@@ -408,19 +420,27 @@ public class TrieMemoryIndex extends MemoryIndex
     // Only the new value of an update sets the document length
     private void recordUpdatedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
     {
-        Integer previous = docLengths.put(primaryKey, tokenCount);
+        Integer previous = docLengths.get(primaryKey);
         if (previous == null)
         {
+            boolean chargePk = primaryKey.partitionKey() != lastPartitionKey;
+            if (chargePk)
+                lastPartitionKey = primaryKey.partitionKey();
+            int encoded = encodeTokenCount(tokenCount, chargePk);
+            docLengths.put(primaryKey, encoded);
             indexedRows++;
             totalTermCount += tokenCount;
-            onHeapAllocationsTracker.accept(DOC_LENGTHS_ENTRY_OVERHEAD
-                                            + primaryKeyHeapSize(primaryKey)
-                                            + boxedIntegerHeapSize(tokenCount));
+            onHeapAllocationsTracker.accept(newDocLengthEntryOverhead()
+                                            + primaryKeyHeapSize(primaryKey, chargePk)
+                                            + boxedIntegerHeapSize(encoded));
         }
         else
         {
-            totalTermCount += tokenCount - previous;
-            long boxedDelta = boxedIntegerHeapSize(tokenCount) - boxedIntegerHeapSize(previous.intValue());
+            int prevEncoded = previous.intValue();
+            int encoded = encodeTokenCount(tokenCount, prevEncoded < 0);
+            docLengths.put(primaryKey, encoded);
+            totalTermCount += tokenCount - decodeTokenCount(prevEncoded);
+            long boxedDelta = boxedIntegerHeapSize(encoded) - boxedIntegerHeapSize(prevEncoded);
             if (boxedDelta != 0)
                 onHeapAllocationsTracker.accept(boxedDelta);
         }
@@ -431,12 +451,37 @@ public class TrieMemoryIndex extends MemoryIndex
         Integer previous = docLengths.remove(primaryKey);
         if (previous != null)
         {
+            int prevEncoded = previous.intValue();
             indexedRows--;
-            totalTermCount -= previous;
-            onHeapAllocationsTracker.accept(-(DOC_LENGTHS_ENTRY_OVERHEAD
-                                              + primaryKeyHeapSize(primaryKey)
-                                              + boxedIntegerHeapSize(previous.intValue())));
+            totalTermCount -= decodeTokenCount(prevEncoded);
+            if (docLengths.isEmpty())
+                lastPartitionKey = null;
+            onHeapAllocationsTracker.accept(-(DOC_LENGTHS_NODE_SIZE
+                                              + primaryKeyHeapSize(primaryKey, prevEncoded < 0)
+                                              + boxedIntegerHeapSize(prevEncoded)));
         }
+    }
+
+    private long newDocLengthEntryOverhead()
+    {
+        int size = docLengths.size();
+        if (size > maxDocLengthsSize)
+        {
+            maxDocLengthsSize = size;
+            return DOC_LENGTHS_ENTRY_OVERHEAD;
+        }
+        return DOC_LENGTHS_NODE_SIZE;
+    }
+
+    private static int encodeTokenCount(int tokenCount, boolean chargedPk)
+    {
+        assert tokenCount >= 0;
+        return chargedPk ? ~tokenCount : tokenCount;
+    }
+
+    private static int decodeTokenCount(int encoded)
+    {
+        return encoded < 0 ? ~encoded : encoded;
     }
 
     @Override
@@ -504,7 +549,7 @@ public class TrieMemoryIndex extends MemoryIndex
 
     private static long boxedIntegerHeapSize(int value)
     {
-        return value > INTEGER_CACHE_HIGH ? BOXED_INTEGER_SIZE : 0;
+        return value < INTEGER_CACHE_LOW || value > INTEGER_CACHE_HIGH ? BOXED_INTEGER_SIZE : 0;
     }
 
     private static long measureDocLengthsEntryOverhead()
@@ -520,6 +565,18 @@ public class TrieMemoryIndex extends MemoryIndex
         return Math.round((deep - empty - (entries + 1L) * intSize) / (double) entries);
     }
 
+    private static long measureDocLengthsNodeSize()
+    {
+        Integer value = Integer.valueOf(1);
+        Integer secondKey = Integer.valueOf(2);
+        HashMap<Integer, Integer> map = new HashMap<>(16);
+        map.put(value, value);
+        long oneEntry = ObjectSizes.measureDeep(map);
+        map.put(secondKey, value);
+        long twoEntries = ObjectSizes.measureDeep(map);
+        return twoEntries - oneEntry - ObjectSizes.measure(secondKey);
+    }
+
     private static long shallowSize(Object o)
     {
         AtomicLong cached = SHALLOW_SIZES.get(o.getClass());
@@ -532,13 +589,12 @@ public class TrieMemoryIndex extends MemoryIndex
         return size;
     }
 
-    private long primaryKeyHeapSize(PrimaryKey primaryKey)
+    private long primaryKeyHeapSize(PrimaryKey primaryKey, boolean includePartitionKey)
     {
         long size = shallowSize(primaryKey);
-        DecoratedKey partitionKey = primaryKey.partitionKey();
-        if (partitionKey != lastPartitionKey)
+        if (includePartitionKey)
         {
-            lastPartitionKey = partitionKey;
+            DecoratedKey partitionKey = primaryKey.partitionKey();
             size += shallowSize(partitionKey) + partitionKey.getToken().getHeapSize();
             ByteBuffer key = partitionKey.getKey();
             if (key.isDirect())

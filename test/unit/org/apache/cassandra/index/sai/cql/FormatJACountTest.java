@@ -688,9 +688,9 @@ public class FormatJACountTest extends SAITester
         String collectionGuardrailIndex = createSAIIndex("vals", null);
         try
         {
-            execute("INSERT INTO %s (pk, ck, vals) VALUES (1, 0, {?, 'short'})", longValue);
+            execute("INSERT INTO %s (pk, ck, vals) VALUES (1, 0, ?)", set(longValue, "short"));
             Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
-            execute("UPDATE %s SET vals = {'short'} WHERE pk = 1 AND ck = 0");
+            execute("UPDATE %s SET vals = ? WHERE pk = 1 AND ck = 0", Collections.singleton("short"));
         }
         finally
         {

@@ -761,6 +761,66 @@ public class TrieMemoryIndexTest
         assertHeapWithinTolerance("wide partitions (shared 1 KiB DecoratedKey)", wideReported.get(), wideActual, 0.15);
     }
 
+    @Test
+    public void testSharedAndFreshDecoratedKeyRemovalAccounting()
+    {
+        String keyStr = "k".repeat(1024);
+        int rows = 1_000;
+
+        // Add with one shared DecoratedKey, remove with a fresh equal DecoratedKey per row.
+        IndexContext ctx1 = newIndexContext(UTF8Type.instance, Int32Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(ctx1);
+        TrieMemoryIndex sharedToFresh = new TrieMemoryIndex(ctx1);
+        long before1 = measuredUsedOnHeap(sharedToFresh);
+        AtomicLong reported1 = new AtomicLong();
+
+        DecoratedKey sharedPk = makeKey(table, keyStr);
+        for (int r = 0; r < rows; r++)
+        {
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            sharedToFresh.add(sharedPk, ck, UTF8Type.instance.decompose("alpha beta" + r), reported1::addAndGet, offHeap -> {});
+        }
+        assertEquals(rows, sharedToFresh.getDocLengths().size());
+        for (Integer len : sharedToFresh.getDocLengths().values())
+            assertEquals(Integer.valueOf(2), len);
+        assertHeapWithinTolerance("shared add", reported1.get(), measuredUsedOnHeap(sharedToFresh) - before1, 0.15);
+
+        for (int r = 0; r < rows; r++)
+        {
+            DecoratedKey freshPk = makeKey(table, keyStr);
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            sharedToFresh.update(freshPk, ck, UTF8Type.instance.decompose("alpha beta" + r), null, reported1::addAndGet, offHeap -> {}, null);
+        }
+        assertEquals(0, sharedToFresh.getDocLengths().size());
+        assertTrue("Reported heap must remain positive after shared->fresh removals: " + reported1.get(), reported1.get() > 0);
+        assertHeapWithinTolerance("shared add -> fresh remove", reported1.get(), measuredUsedOnHeap(sharedToFresh) - before1, 0.15);
+
+        // Add with a fresh equal DecoratedKey per row, remove with one shared DecoratedKey.
+        IndexContext ctx2 = newIndexContext(UTF8Type.instance, Int32Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(ctx2);
+        TrieMemoryIndex freshToShared = new TrieMemoryIndex(ctx2);
+        long before2 = measuredUsedOnHeap(freshToShared);
+        AtomicLong reported2 = new AtomicLong();
+
+        for (int r = 0; r < rows; r++)
+        {
+            DecoratedKey freshPk = makeKey(table, keyStr);
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            freshToShared.add(freshPk, ck, UTF8Type.instance.decompose("alpha beta" + r), reported2::addAndGet, offHeap -> {});
+        }
+        assertHeapWithinTolerance("fresh add", reported2.get(), measuredUsedOnHeap(freshToShared) - before2, 0.15);
+
+        DecoratedKey sharedRemovePk = makeKey(table, keyStr);
+        for (int r = 0; r < rows; r++)
+        {
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            freshToShared.update(sharedRemovePk, ck, UTF8Type.instance.decompose("alpha beta" + r), null, reported2::addAndGet, offHeap -> {}, null);
+        }
+        assertEquals(0, freshToShared.getDocLengths().size());
+        assertTrue("Reported heap must remain positive after fresh->shared removals: " + reported2.get(), reported2.get() > 0);
+        assertHeapWithinTolerance("fresh add -> shared remove", reported2.get(), measuredUsedOnHeap(freshToShared) - before2, 0.15);
+    }
+
     private static long measuredUsedOnHeap(TrieMemoryIndex index)
     {
         return METER.measureDeep(index) - index.unusedReservedOnHeapMemory();
