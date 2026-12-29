@@ -57,6 +57,7 @@ import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.ReplicaSchemaRetry;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.service.accord.txn.TxnResult;
@@ -95,6 +96,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     final PartitionRangeReadCommand command;
     final boolean enforceStrictLiveness;
     final ReadCoordinator readCoordinator;
+    final ReplicaSchemaRetry schemaRetry;
 
     protected DataLimits.Counter counter;
     private PartitionIterator sentQueryIterator;
@@ -153,6 +155,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         this.maxConcurrencyFactor = maxConcurrencyFactor;
         this.totalRangeCount = totalRangeCount;
         this.requestTime = requestTime;
+        this.schemaRetry = new ReplicaSchemaRetry(requestTime);
         this.readTracker = readTracker;
 
         enforceStrictLiveness = command.metadata().enforceStrictLiveness();
@@ -429,6 +432,8 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         {
             private ClusterMetadata lastClusterMetadata = ClusterMetadata.current();
             private PartitionIterator delegate = attempt.apply(lastClusterMetadata);
+            private int pausesWhenSent = schemaRetry.pauses();
+            private boolean hasReturned;
 
             @Override
             public void close()
@@ -459,8 +464,15 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
                         logger.debug("Retrying range read now that coordinator has caught up to cluster metadata");
                         Tracing.trace("Got {} from range reads, will retry", e);
                     }
+                    catch (ReadFailureException e)
+                    {
+                        // a retry starts from the beginning of the range
+                        if (hasReturned || !schemaRetry.pauseBeforeRetry(e, command, pausesWhenSent))
+                            throw e;
+                    }
                     // Fetch the next epoch to retry
                     lastClusterMetadata = ClusterMetadata.current();
+                    pausesWhenSent = schemaRetry.pauses();
                     delegate = attempt.apply(lastClusterMetadata);
                 }
             }
@@ -468,6 +480,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
             @Override
             public RowIterator next()
             {
+                hasReturned = true;
                 return delegate.next();
             }
         };

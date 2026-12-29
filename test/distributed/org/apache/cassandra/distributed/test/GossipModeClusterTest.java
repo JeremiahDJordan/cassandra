@@ -67,6 +67,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.FAILURE_RSP;
 import static org.apache.cassandra.net.Verb.MUTATION_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
@@ -318,6 +319,35 @@ public class GossipModeClusterTest extends TestBaseImpl
             assertTrue(System.nanoTime() - start < MINUTES.toNanos(1));
             await().atMost(1, MINUTES).until(() -> isViewBuilt(node));
             assertEquals(1, node.logs().grep("Failed to get schema to converge before building view " + KEYSPACE + ".mv").getResult().size());
+        }
+    }
+
+    /**
+     * A write with a new column is sent again if the schema change reaches the replicas after it.
+     */
+    @Test
+    public void testWriteBeforeSchemaPush() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            CountDownLatch refused = new CountDownLatch(2);
+            cluster.filters().verbs(SCHEMA_PUSH_REQ.id).from(1).messagesMatching((from, to, message) -> {
+                Uninterruptibles.awaitUninterruptibly(refused, 1, MINUTES);
+                return false;
+            }).drop();
+            cluster.filters().verbs(FAILURE_RSP.id).to(1).messagesMatching((from, to, message) -> {
+                refused.countDown();
+                return false;
+            }).drop();
+            cluster.filters().verbs(SCHEMA_PULL_REQ.id).drop();
+
+            cluster.get(1).schemaChangeInternal(withKeyspace("ALTER TABLE %s.tbl ADD a int"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, a) VALUES (0, 1)"), ConsistencyLevel.QUORUM);
+            assertEquals(0, refused.getCount());
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT a FROM %s.tbl WHERE k = 0"), ConsistencyLevel.ALL), row(1));
         }
     }
 

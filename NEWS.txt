@@ -2289,8 +2289,10 @@ Upgrading
       be read. Add WITH transactional_mode = 'off' or WITH transactional_migration_from = 'none' to copy these tables.
     - A replica that gets a read or write with a new column which it doesn't know yet refuses it with the reason
       UNKNOWN_COLUMN instead of UNKNOWN. Once the cluster metadata service is initialized, it also fetches the missing
-      schema change at once. The request fails if too few other replicas are left, so wait for schema agreement after an
-      ALTER TABLE before you use a new column.
+      schema change at once. If too few other replicas are left, the coordinator sends reads and writes with a new column
+      or table again after a short pause, up to five times within the request's timeout. Counter writes, conditional
+      updates, logged batches and writes to tables with materialized views or triggers can still fail, so wait for schema
+      agreement after a schema change before you use a new column or table in them.
 
 Deprecation
 -----------

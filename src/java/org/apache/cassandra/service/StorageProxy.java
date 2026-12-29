@@ -1599,12 +1599,13 @@ public class StorageProxy implements StorageProxyMBean
             }
 
             // wait for writes.  throws TimeoutException if necessary
+            ReplicaSchemaRetry schemaRetry = new ReplicaSchemaRetry(requestTime);
             for (int i = 0; i < responseHandlers.length; i++)
             {
                 if (mutations.get(i) instanceof CounterMutation)
                     awaitCounterWrite((CounterMutation) mutations.get(i), responseHandlers[i], localDataCenter, requestTime, metrics);
                 else
-                    responseHandlers[i].get();
+                    awaitWrite((Mutation) mutations.get(i), responseHandlers[i], consistencyLevel, localDataCenter, plainWriteType, requestTime, schemaRetry);
             }
 
             writeTracker.onDone();
@@ -1702,6 +1703,36 @@ public class StorageProxy implements StorageProxyMBean
             toHint.add(mutation);
         }
         return toHint;
+    }
+
+    /**
+     * Waits for a write, and sends it again if replicas don't know its table or columns yet
+     */
+    private static void awaitWrite(Mutation mutation,
+                                   AbstractWriteResponseHandler<IMutation> responseHandler,
+                                   ConsistencyLevel consistencyLevel,
+                                   String localDataCenter,
+                                   WriteType writeType,
+                                   Dispatcher.RequestTime requestTime,
+                                   ReplicaSchemaRetry schemaRetry)
+    {
+        int pausesWhenSent = 0;
+        while (true)
+        {
+            try
+            {
+                responseHandler.get();
+                return;
+            }
+            catch (WriteFailureException e)
+            {
+                // a write at ANY succeeds with a hint
+                if (consistencyLevel == ConsistencyLevel.ANY || !schemaRetry.pauseBeforeRetry(e, mutation, pausesWhenSent))
+                    throw e;
+                pausesWhenSent = schemaRetry.pauses();
+                responseHandler = mutator.mutateStandard(mutation, consistencyLevel, localDataCenter, standardWritePerformer, null, writeType, requestTime);
+            }
+        }
     }
 
     /**
@@ -3499,6 +3530,35 @@ public class StorageProxy implements StorageProxyMBean
         return iterator;
     }
 
+    private static PartitionIterator fetchRowsWithRetry(SinglePartitionReadCommand.Group group,
+                                                        ConsistencyLevel consistencyLevel,
+                                                        ReadCoordinator coordinator,
+                                                        Dispatcher.RequestTime requestTime,
+                                                        QueryInfoTracker.ReadTracker readTracker)
+    {
+        ReplicaSchemaRetry schemaRetry = new ReplicaSchemaRetry(requestTime);
+        List<SinglePartitionReadCommand> queries = group.queries;
+        while (true)
+        {
+            try
+            {
+                return fetchRows(queries, consistencyLevel, coordinator, requestTime, readTracker);
+            }
+            catch (ReadFailureException e)
+            {
+                // the queries of a group only differ in their partition
+                if (!schemaRetry.pauseBeforeRetry(e, queries.get(0), schemaRetry.pauses()))
+                    throw e;
+
+                // a local read of the failed attempt can still be using the commands
+                List<SinglePartitionReadCommand> copies = new ArrayList<>(queries.size());
+                for (SinglePartitionReadCommand query : queries)
+                    copies.add(query.copy());
+                queries = copies;
+            }
+        }
+    }
+
     @SuppressWarnings("resource")
     private static PartitionIterator readRegular(SinglePartitionReadCommand.Group group,
                                                  ConsistencyLevel consistencyLevel,
@@ -3511,7 +3571,7 @@ public class StorageProxy implements StorageProxyMBean
         long start = nanoTime();
         try
         {
-            return fetchRows(group.queries, consistencyLevel, coordinator, requestTime, readTracker);
+            return fetchRowsWithRetry(group, consistencyLevel, coordinator, requestTime, readTracker);
         }
         catch (UnavailableException e)
         {

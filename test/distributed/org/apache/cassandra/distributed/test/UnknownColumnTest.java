@@ -16,58 +16,160 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.tcm.ClusterMetadata;
 
-import static org.apache.cassandra.Util.spinUntilTrue;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 
 /**
- * A replica gets a request that contains a column or table which it doesn't know yet
+ * Two of three replicas get a request that contains a column or table which they don't know yet
  */
 @RequiresClusterMetadataService
 public class UnknownColumnTest extends TestBaseImpl
 {
     @Test
-    public void testReplicaCatchesUp() throws Throwable
+    public void testReplicasCatchUp() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(NETWORK, GOSSIP)).start()))
+        try (Cluster cluster = start())
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+            assertRows(execute(cluster, "SELECT k, v, a FROM %s.tbl WHERE k = 0"), row(0, 0, null));
 
-            assertRefusedOnce(cluster, "ALTER TABLE %s.tbl ADD a text", "SELECT * FROM %s.tbl WHERE k = 0", "UNKNOWN_COLUMN");
-            // messages of several frames
-            String large = StringUtils.repeat('a', 200_000);
-            assertRefusedOnce(cluster, "ALTER TABLE %s.tbl ADD b text", "INSERT INTO %s.tbl (k, b) VALUES (0, '" + large + "')", "UNKNOWN_COLUMN");
-            assertRefusedOnce(cluster, "CREATE TABLE %s.tbl2 (k int PRIMARY KEY, v text)", "INSERT INTO %s.tbl2 (k, v) VALUES (0, '" + large + "')", "UNKNOWN_TABLE");
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD b text");
+            assertRows(execute(cluster, "SELECT k, v, a, b FROM %s.tbl"), row(0, 0, null, null));
 
-            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT b FROM %s.tbl WHERE k = 0"), ConsistencyLevel.ALL), row(large));
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD c text");
+            execute(cluster, "INSERT INTO %s.tbl (k, c) VALUES (0, 'c')");
+
+            // a message of several frames
+            String large = StringUtils.repeat('d', 200_000);
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD d text");
+            execute(cluster, "INSERT INTO %s.tbl (k, d) VALUES (0, '" + large + "')");
+
+            changeSchema(cluster, "CREATE TABLE %s.tbl2 (k int PRIMARY KEY, v text)");
+            execute(cluster, "INSERT INTO %s.tbl2 (k, v) VALUES (0, '" + large + "')");
+
+            cluster.filters().reset();
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v, a, b, c, d FROM %s.tbl"), ConsistencyLevel.ALL), row(0, 0, null, null, "c", large));
+            assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT k, v FROM %s.tbl2"), ConsistencyLevel.ALL), row(0, large));
         }
     }
 
-    private static void assertRefusedOnce(Cluster cluster, String schemaChange, String statement, String reason)
+    @Test
+    public void testPausesAreSharedByPartitions() throws Throwable
     {
-        // node 2 only learns of the change if it fetches it
+        try (Cluster cluster = start())
+        {
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+
+            // one pause for each partition would exceed the timeout
+            StringBuilder batch = new StringBuilder("BEGIN UNLOGGED BATCH ");
+            for (int k = 0; k < 200; k++)
+                batch.append("INSERT INTO %1$s.tbl (k, a) VALUES (").append(k).append(", 'a'); ");
+            execute(cluster, batch.append("APPLY BATCH").toString());
+
+            assertRows(execute(cluster, "SELECT count(a) FROM %s.tbl"), row(200L));
+        }
+    }
+
+    @Test
+    public void testTopK() throws Throwable
+    {
+        try (Cluster cluster = start())
+        {
+            // each node has only a part of the data, so all of them are asked
+            cluster.schemaChange("CREATE KEYSPACE ks1 WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            cluster.schemaChange("CREATE TABLE ks1.tbl (k int PRIMARY KEY, v vector<float, 2>)");
+            cluster.schemaChange("CREATE CUSTOM INDEX ON ks1.tbl(v) USING 'StorageAttachedIndex'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, "ks1");
+            for (int k = 0; k < 10; k++)
+                execute(cluster, "INSERT INTO ks1.tbl (k, v) VALUES (" + k + ", [1, " + k + "])");
+
+            changeSchema(cluster, "ALTER TABLE ks1.tbl ADD a text");
+            assertEquals(10, execute(cluster, "SELECT k, a FROM ks1.tbl ORDER BY v ANN OF [1, 1] LIMIT 10").length);
+        }
+    }
+
+    @Test
+    public void testReplicasStayBehind() throws Throwable
+    {
+        try (Cluster cluster = start())
+        {
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+            cluster.filters().verbs(Verb.TCM_FETCH_PEER_LOG_REQ.id).drop();
+
+            AtomicInteger requests = countWrites(cluster, () -> {});
+            assertUnknownColumn(cluster, "INSERT INTO %s.tbl (k, a) VALUES (0, 'a')");
+            // to two nodes, with five retries
+            assertEquals(12, requests.get());
+        }
+    }
+
+    @Test
+    public void testNoRetryIfColumnIsDropped() throws Throwable
+    {
+        try (Cluster cluster = start())
+        {
+            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+            cluster.filters().verbs(Verb.TCM_FETCH_PEER_LOG_REQ.id).drop();
+
+            AtomicInteger requests = countWrites(cluster, () -> execute(cluster, "ALTER TABLE %s.tbl DROP a"));
+            assertUnknownColumn(cluster, "INSERT INTO %s.tbl (k, a) VALUES (0, 'a')");
+            assertEquals(2, requests.get());
+        }
+    }
+
+    private static AtomicInteger countWrites(Cluster cluster, Runnable onFirst)
+    {
+        AtomicInteger requests = new AtomicInteger();
+        // a refused message isn't decoded, so inbound filters don't see it
+        cluster.filters().outbound().verbs(Verb.MUTATION_REQ.id).from(1).messagesMatching((from, to, message) -> {
+            if (requests.incrementAndGet() == 1)
+                onFirst.run();
+            return false;
+        }).drop();
+        return requests;
+    }
+
+    // nodes 2 and 3 only learn of the change if they fetch it
+    private static void changeSchema(Cluster cluster, String statement)
+    {
+        cluster.filters().reset();
         cluster.filters()
                .inbound()
                .verbs(Verb.TCM_REPLICATION.id, Verb.TCM_NOTIFY_REQ.id, Verb.GOSSIP_DIGEST_SYN.id, Verb.GOSSIP_DIGEST_ACK.id, Verb.GOSSIP_DIGEST_ACK2.id)
-               .to(2)
+               .to(2, 3)
                .drop();
-        cluster.coordinator(1).execute(withKeyspace(schemaChange), ConsistencyLevel.ONE);
-        assertThatThrownBy(() -> cluster.coordinator(1).execute(withKeyspace(statement), ConsistencyLevel.ALL)).hasMessageContaining(reason);
+        execute(cluster, statement);
+    }
 
-        long epoch = cluster.get(1).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
-        cluster.get(2).runOnInstance(() -> spinUntilTrue(() -> ClusterMetadata.current().epoch.getEpoch() >= epoch, 10));
-        cluster.filters().reset();
-        cluster.coordinator(1).execute(withKeyspace(statement), ConsistencyLevel.ALL);
+    private static Cluster start() throws Throwable
+    {
+        Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "4s")).start());
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+        cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (0, 0)"), ConsistencyLevel.ALL);
+        return cluster;
+    }
+
+    private static Object[][] execute(Cluster cluster, String statement)
+    {
+        return cluster.coordinator(1).execute(withKeyspace(statement), ConsistencyLevel.QUORUM);
+    }
+
+    private static void assertUnknownColumn(Cluster cluster, String statement)
+    {
+        assertThatThrownBy(() -> execute(cluster, statement)).hasMessageContaining("UNKNOWN_COLUMN");
     }
 }

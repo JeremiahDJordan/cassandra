@@ -31,6 +31,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -106,6 +107,28 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
             plan = replicaPlans.next();
         }
 
+        rangesQueried += plan.vnodeCount();
+        batchesRequested++;
+
+        while (true)
+        {
+            SingleRangeResponse response = sendRequests(plan);
+            try
+            {
+                // waits for the nodes
+                response.hasNext();
+                return response;
+            }
+            catch (ReadFailureException e)
+            {
+                if (!schemaRetry.pauseBeforeRetry(e, command, schemaRetry.pauses()))
+                    throw e;
+            }
+        }
+    }
+
+    private SingleRangeResponse sendRequests(ReplicaPlan.ForRangeRead plan)
+    {
         // A node may still have data of ranges that it doesn't replicate anymore, so it has to know those it does
         Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = contacts.replicatedRanges;
         replicatedRanges.forEach(command::validateReplicatedRanges);
@@ -125,9 +148,6 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
             MessagingService.instance().sendWithCallback(message, endpoint, handler);
             nodes++;
         }
-
-        rangesQueried += plan.vnodeCount();
-        batchesRequested++;
 
         Tracing.trace("Submitted scanning all ranges requests to {} nodes", nodes);
 
