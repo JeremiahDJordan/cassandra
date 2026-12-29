@@ -86,7 +86,7 @@ public abstract class RequestBookkeeping
     public OverloadedException newOverloaded(@Nullable TxnId txnId, Seekables<?, ?> keysOrRanges)
     {
         markFailure();
-        return new OverloadedException("Accord rejected the request as too many earlier transactions on its keys have not been applied yet: " + describe(txnId, keysOrRanges));
+        return new OverloadedException("Accord rejected the request because too many earlier transactions on its keys have not been applied yet, or because it reached the replicas too late: " + describe(txnId, keysOrRanges));
     }
 
     private static RequestTimeoutException newTimeout(TxnId txnId, ThrowsExceptionType type, Seekables<?, ?> keysOrRanges)
