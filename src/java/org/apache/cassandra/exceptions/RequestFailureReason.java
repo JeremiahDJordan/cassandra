@@ -56,12 +56,6 @@ public enum RequestFailureReason
     INDEX_BUILD_IN_PROGRESS                 (503),
     ;
 
-    static
-    {
-        // Load RequestFailure class to check that all request failure reasons are handled
-        RequestFailure.init();
-    }
-
     public static final Serializer serializer = new Serializer();
 
     public final int code;

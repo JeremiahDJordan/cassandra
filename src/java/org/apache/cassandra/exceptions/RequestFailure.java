@@ -66,9 +66,6 @@ public class RequestFailure
             forReason(reason);
     }
 
-    // Allow RequestFailureReason to force class load to check failure reasons are handled
-    public static void init() {}
-
     public static final IVersionedSerializer<RequestFailure> serializer = new IVersionedSerializer<RequestFailure>()
     {
         @Override
