@@ -1937,7 +1937,7 @@ transparent_data_encryption_options:
 # can't evaluate them or may miss rows. CREATE INDEX of a storage-attached index on blob values is rejected while any
 # node, even down, is below DS 22, as such nodes don't support blob indexes, and of one with an analyzer on map entries
 # or on a point, line or polygon column while any node is below DS 23 or on DataStax 6.0, as such nodes don't support
-# them.
+# them. A JSON index is neither created nor searched while such a node is below DS 24 or on DataStax 6.0.
 # This setting can also be set at runtime through the StorageService MBean (setNewFeaturePeerVersionCheck). It doesn't
 # change the refusals of the DSE compatibility modes.
 # - messaging: the messaging versions of the nodes are checked.

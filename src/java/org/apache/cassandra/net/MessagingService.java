@@ -236,10 +236,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds trie commitlog/partition update serialization
         VERSION_DS_22(MessagingService.VERSION_DS_22, true), // adds LIKE semantics and blob indexes
         VERSION_DS_23(MessagingService.VERSION_DS_23, true), // adds trie table streaming, trie coordinator reads, REGEX and FUZZY
+        VERSION_DS_24(MessagingService.VERSION_DS_24, true), // adds JSON indexes
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
-        public static final Version CURRENT = VERSION_DS_23; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
+        public static final Version CURRENT = VERSION_DS_24; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
         public final boolean supportsExtendedDeletionTime;
@@ -294,8 +295,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_21 = 111; // adds trie commitlog/partition update serialization
     public static final int VERSION_DS_22 = 112; // adds LIKE semantics and blob indexes
     public static final int VERSION_DS_23 = 113; // adds trie table streaming, trie coordinator reads, REGEX and FUZZY
+    public static final int VERSION_DS_24 = 114; // adds JSON indexes and the messages of their searches
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_DS_23;
+    public static final int maximum_version = VERSION_DS_24;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
@@ -404,10 +406,20 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether the nodes on the given messaging version have JSON indexes and know the messages of their searches. A node
+     * closes the connection when it gets a message that it doesn't know. DataStax 6.0 doesn't have them.
+     */
+    public static boolean supportsJsonIndex(int version)
+    {
+        return version >= VERSION_DS_24 && version < VERSION_DS_30;
+    }
+
+    /**
      * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. {@link #VERSION_DS_23} adds messages, operators and
-     * optional parameters of the filter of a read, but keeps the stored data format of {@link #VERSION_DS_21}. Data
-     * written for storage and the checks that need the same serialization on both sides use this version.
+     * optional parameters of the filter of a read, and {@link #VERSION_DS_24} the messages of JSON indexes, but they keep
+     * the stored data format of {@link #VERSION_DS_21}. Data written for storage and the checks that need the same
+     * serialization on both sides use this version.
      */
     public static int serializationVersion(int version)
     {
@@ -416,6 +428,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             case VERSION_DS_22:
                 return VERSION_DS_20;
             case VERSION_DS_23:
+            case VERSION_DS_24:
                 return VERSION_DS_21;
             default:
                 return version;

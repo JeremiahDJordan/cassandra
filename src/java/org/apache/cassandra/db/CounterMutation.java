@@ -78,6 +78,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_24;
 import static org.apache.cassandra.net.MessagingService.VERSION_30;
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
@@ -548,6 +549,7 @@ public class CounterMutation implements IMutation
                 return serializedSizeDS20;
             case VERSION_DS_21:
             case VERSION_DS_23: // serialized as VERSION_DS_21
+            case VERSION_DS_24: // serialized as VERSION_DS_21
                 if (serializedSizeDS21 == 0)
                     serializedSizeDS21 = (int) serializer.serializedSize(this, VERSION_DS_21);
                 return serializedSizeDS21;

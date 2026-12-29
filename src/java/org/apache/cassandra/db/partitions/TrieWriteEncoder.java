@@ -88,7 +88,7 @@ public final class TrieWriteEncoder
     /// [TriePartitionUpdate#serializedAsMutation].
     public static boolean hasEncoding(int version)
     {
-        return version == MessagingService.VERSION_DS_21 || version == MessagingService.VERSION_DS_23;
+        return version == MessagingService.VERSION_DS_21 || version == MessagingService.VERSION_DS_23 || version == MessagingService.VERSION_DS_24;
     }
 
     /// Sets the length of the update in `mutation`, the serialization of one of a single update.

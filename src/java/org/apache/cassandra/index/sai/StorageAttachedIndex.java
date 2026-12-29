@@ -136,8 +136,6 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -637,18 +635,9 @@ public class StorageAttachedIndex implements Index
         if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
-        // The schema reaches every node: the endpoints with a host ID, which include the ring members, and the other
-        // peers known to Nodes, such as joining nodes. A node that is down gets it when it comes back, so a node whose
-        // version isn't known counts even when it's down.
-        List<InetAddressAndPort> peers = new ArrayList<>();
-        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
-        {
-            IPeerInfo peer = iter.next();
-            if (!peer.isRemoved())
-                peers.add(peer.getPeerAddressAndPort());
-        }
-        Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
-                                                              peers);
+        // A node that is down gets the schema when it comes back, so a node whose version isn't known counts even when
+        // it's down.
+        Set<InetAddressAndPort> nodes = DataStaxFeatureSupport.nodesOfSchemaChange(table.keyspace);
         if (hasPositionsOption)
         {
             Set<InetAddressAndPort> unsupported = new HashSet<>();

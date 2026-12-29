@@ -65,6 +65,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_24;
 import static org.apache.cassandra.net.MessagingService.instance;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_23;
@@ -1853,6 +1854,7 @@ public class Message<T>
                 return serializedSizeDS20;
             case VERSION_DS_21:
             case VERSION_DS_23: // serialized as VERSION_DS_21
+            case VERSION_DS_24: // serialized as VERSION_DS_21
                 if (serializedSizeDS21 == 0)
                     serializedSizeDS21 = (int) serializer.serializedSize(this, VERSION_DS_21);
                 return serializedSizeDS21;
@@ -1914,6 +1916,7 @@ public class Message<T>
                 return payloadSizeDS20;
             case VERSION_DS_21:
             case VERSION_DS_23: // serialized as VERSION_DS_21
+            case VERSION_DS_24: // serialized as VERSION_DS_21
                 if (payloadSizeDS21 < 0)
                     payloadSizeDS21 = serializer.payloadSize(this, VERSION_DS_21);
                 return payloadSizeDS21;

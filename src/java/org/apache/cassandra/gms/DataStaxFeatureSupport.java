@@ -17,6 +17,7 @@ package org.apache.cassandra.gms;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
 import java.util.function.IntPredicate;
 
@@ -28,6 +29,8 @@ import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
@@ -40,6 +43,32 @@ public final class DataStaxFeatureSupport
 {
     private DataStaxFeatureSupport()
     {
+    }
+
+    /**
+     * Returns the nodes that a read of the given keyspace at the given consistency level can contact, plus this node,
+     * that don't have JSON indexes (see {@link #nodesNotSupportingInAnyMode}).
+     */
+    public static Set<InetAddressAndPort> nodesWithoutJsonIndexForRead(String keyspace, ConsistencyLevel consistency)
+    {
+        return nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsJsonIndex);
+    }
+
+    /**
+     * Returns the nodes that a schema change of the given keyspace reaches, which is every node: the endpoints with a
+     * host ID, which include the ring members, and the other peers known to {@link Nodes}, such as joining nodes. A node
+     * that is down gets it when it comes back.
+     */
+    public static Set<InetAddressAndPort> nodesOfSchemaChange(String keyspace)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>(StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints());
+        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
+        {
+            IPeerInfo peer = iter.next();
+            if (!peer.isRemoved())
+                nodes.add(peer.getPeerAddressAndPort());
+        }
+        return nodes;
     }
 
     /**

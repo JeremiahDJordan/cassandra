@@ -76,7 +76,7 @@ public class TrieWriteEncoderTest extends CQLTester
 {
     private static final long TIMESTAMP = 1_000_000L;
     private static final long NOW = FBUtilities.nowInSeconds();
-    private static final int[] VERSIONS = { MessagingService.VERSION_DS_23, MessagingService.VERSION_DS_21, MessagingService.VERSION_40 };
+    private static final int[] VERSIONS = { MessagingService.VERSION_DS_24, MessagingService.VERSION_DS_23, MessagingService.VERSION_DS_21, MessagingService.VERSION_40 };
 
     private static StorageCompatibilityMode storageCompatibilityMode;
 

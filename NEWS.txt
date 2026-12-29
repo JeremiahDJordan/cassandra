@@ -868,13 +868,13 @@ Upgrading
       selected the skip-list memtable (SkipListMemtable) before. A node that keeps its earlier cassandra.yaml keeps
       the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
       configuration to `inherits: skiplist`.
-    - This release speaks messaging version DS 23 (113), which tells the other nodes that it supports LIKE and blob
-      indexes, SAI block compression, trie sstables and trie reads, and serializes partition updates as DS 21 (111),
+    - This release speaks messaging version DS 24 (114), which tells the other nodes that it supports JSON, LIKE and
+      blob indexes, SAI block compression, trie sstables and trie reads, and serializes partition updates as DS 21 (111),
       which can hold them in the trie encoding. It serializes everything as DS 20 (110) to the nodes of the earlier 5.0
       releases. Upgrade from an earlier 5.0 release in two rolling restarts:
       * first start 5.0.10 with -Dds.current_messaging_version=110. These nodes speak DS 20, so schema changes and
-        repairs work with the earlier releases, and a node can be rolled back. LIKE and blob indexes, SAI block
-        compression, trie reads and whole trie sstables in streams stay unavailable, as a node started with the option
+        repairs work with the earlier releases, and a node can be rolled back. JSON, LIKE and blob indexes, SAI
+        block compression, trie reads and whole trie sstables in streams stay unavailable, as a node started with the option
         counts as one that doesn't support them;
       * then, once every node runs 5.0.10, remove the option. Until every node is restarted without it, make no schema
         changes and run no repairs. Nodes with it, or with it set to 112, and nodes without it neither exchange schema
