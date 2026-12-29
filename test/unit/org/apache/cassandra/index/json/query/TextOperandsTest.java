@@ -197,6 +197,8 @@ public class TextOperandsTest
         assertThat(query.weight(1)).isEqualTo(0.5f);
         assertThat(query.path(1)).isEqualTo(2);
         assertThat(query.maxExpansions(query.words().get(0))).isEqualTo(7);
+        assertThat(query.hasRarityPerPath()).isFalse();
+        assertThat(search("{\"$search\": {\"query\": \"red\", \"path\": \"title\", \"rarityPerPath\": true}}").hasRarityPerPath()).isTrue();
     }
 
     @Test
@@ -208,6 +210,8 @@ public class TextOperandsTest
         for (String path : List.of("1", "[]", "{}", "[1]", "{\"title\": \"1\"}", "{\"title\": 0}", "{\"title\": 101}", "[\"title\", \"title\"]", "\"other\"", "\"\""))
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": " + path + "}}}", "");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"boost\": 1}}}", "does not support a boost");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"rarityPerPath\": 1}}}", "Not a boolean");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"red\", \"rarityPerPath\": true}}}}", "Unknown key");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "a sort on several paths");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"fuzzy\": {}, \"maxExpansions\": 201}}}", "from 1 to 200");
         TextQuery query = search("{\"$search\": {\"query\": \"green red\", \"path\": \"title\", \"fuzzy\": {}, \"prefix\": true, \"maxExpansions\": 1000}}");

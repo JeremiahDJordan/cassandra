@@ -55,13 +55,14 @@ final class TextOperands
     private static final String MAX_EDITS = "maxEdits";
     private static final String PREFIX_LENGTH = "prefixLength";
     private static final String MAX_EXPANSIONS = "maxExpansions";
+    private static final String RARITY_PER_PATH = "rarityPerPath";
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final String LIKE = "like";
     private static final String ESCAPE = "escape";
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
-    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS);
+    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, RARITY_PER_PATH);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
     private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score",
                                                                        "minimumShouldMatch", "a least number of words");
@@ -86,7 +87,7 @@ final class TextOperands
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, position), isNegated);
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, position), isNegated);
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
             return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
@@ -146,7 +147,7 @@ final class TextOperands
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         addPath(weights, path, 1, position);
-        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, position));
+        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, position));
     }
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
@@ -245,17 +246,19 @@ final class TextOperands
         boolean hasPrefix = prefix != null && ((BooleanValue) prefix).value();
         if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
+        JsonValue rarity = members.get(RARITY_PER_PATH);
+        boolean hasRarityPerPath = rarity != null && PatternOperands.bool(rarity, position.member(RARITY_PER_PATH));
         return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, areEditsExact, hasPrefix,
-                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), position);
+                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), hasRarityPerPath, position);
     }
 
     private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
-                            @Nullable Integer maxExpansions, ValuePath position) throws InvalidExpressionException
+                            @Nullable Integer maxExpansions, boolean hasRarityPerPath, ValuePath position) throws InvalidExpressionException
     {
         try
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
-                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions));
+                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, hasRarityPerPath));
         }
         catch (InvalidTextQueryException e)
         {

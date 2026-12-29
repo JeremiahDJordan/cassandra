@@ -127,6 +127,8 @@ public final class TextStatistics
                     statistics.addExpansions(query, word, i, all, limits[word], work);
             }
         }
+        for (int word = 0; query.hasRarityPerPath() && word < query.words().size(); word++)
+            statistics.addAtOtherPaths(query, word, all, limits[word], work);
         do
         {
             for (int word = 0; word < query.words().size(); word++)
@@ -295,20 +297,33 @@ public final class TextStatistics
     }
 
     /**
+     * @param isPerPath whether that has to be known for each path, and not only for all together
      * @return whether no other word of any node can be in more documents than the best one that all of them have named
      */
-    public boolean isBestKnown()
+    public boolean isBestKnown(boolean isPerPath)
+    {
+        if (!isPerPath)
+            return isBestKnown(0, documents.length);
+        for (int path = 0; path < documents.length; path++)
+        {
+            if (!isBestKnown(path, path + 1))
+                return false;
+        }
+        return true;
+    }
+
+    private boolean isBestKnown(int firstPath, int endPath)
     {
         for (int word = 0; word < rests.length; word++)
         {
             long best = 0;
             long possible = 0;
-            for (int path = 0; path < documents.length; path++)
+            for (int path = firstPath; path < endPath; path++)
                 possible = Math.max(possible, rests[word][path]);
             for (Map.Entry<byte[], long[]> term : terms.get(word).entrySet())
             {
                 long[] unknownOfTerm = unknown == null ? null : unknown.get(word).get(term.getKey());
-                for (int path = 0; path < documents.length; path++)
+                for (int path = firstPath; path < endPath; path++)
                 {
                     long unnamed = unknownOfTerm == null ? 0 : unknownOfTerm[path];
                     if (unnamed == 0)
@@ -381,6 +396,31 @@ public final class TextStatistics
             if (!Arrays.equals(expansion.word, itself))
                 addTerm(word, expansion.word, i, expansion.documents);
         }
+    }
+
+    /**
+     * Drops the terms after the best ones. The others get their counts at the paths where they aren't among the best.
+     */
+    private void addAtOtherPaths(TextQuery query, int word, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
+    {
+        // without a rest the path has named each word that it has
+        long[] rest = rests[word].clone();
+        keepBest(query.words().get(word), word, limit);
+        for (Map.Entry<byte[], long[]> entry : terms.get(word).entrySet())
+        {
+            long[] counts = entry.getValue();
+            for (int i = 0; i < counts.length; i++)
+            {
+                if (counts[i] > 0 || (rest[i] == 0 && !isStopped[word]) || !query.words().get(word).isAt(i))
+                    continue;
+                for (TextIndex index : all)
+                {
+                    work.spend(SearchSteps.LOOKUP);
+                    counts[i] += index.documents(query.path(i), entry.getKey());
+                }
+            }
+        }
+        termBytes = -1;
     }
 
     /**

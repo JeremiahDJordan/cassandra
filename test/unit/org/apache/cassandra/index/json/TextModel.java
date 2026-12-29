@@ -31,7 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.function.ToDoubleFunction;
+import java.util.function.ToDoubleBiFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -123,6 +123,7 @@ public final class TextModel
         public final boolean hasPrefix;
         /** 0 for the default. */
         private final int maxExpansions;
+        public final boolean hasRarityPerPath;
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix)
         {
@@ -131,6 +132,11 @@ public final class TextModel
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions)
         {
+            this(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, false);
+        }
+
+        public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, boolean hasRarityPerPath)
+        {
             this.text = text;
             this.paths = paths;
             this.isAll = isAll;
@@ -138,11 +144,12 @@ public final class TextModel
             this.prefixLength = prefixLength;
             this.hasPrefix = hasPrefix;
             this.maxExpansions = maxExpansions;
+            this.hasRarityPerPath = hasRarityPerPath;
         }
 
         private Search withAllWords()
         {
-            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200);
+            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, hasRarityPerPath);
         }
 
         private String members()
@@ -168,7 +175,7 @@ public final class TextModel
         public String sort()
         {
             String weights = paths.entrySet().stream().map(path -> '"' + path.getKey() + "\": " + path.getValue()).collect(Collectors.joining(", "));
-            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + ", \"path\": {" + weights + "}}}";
+            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + (hasRarityPerPath ? ", \"rarityPerPath\": true" : "") + ", \"path\": {" + weights + "}}}";
         }
     }
 
@@ -304,8 +311,8 @@ public final class TextModel
     private final Search search;
     private final List<String> words;
     private final boolean hasPrefix;
-    /** By word of the search: the weight of any word, 0 when it doesn't stand for the one of the search. */
-    private final List<ToDoubleFunction<String>> weights = new ArrayList<>();
+    /** By word of the search: the weight of any word at a path, 0 when it doesn't stand for the one of the search. */
+    private final List<ToDoubleBiFunction<String, String>> weights = new ArrayList<>();
     private final Map<String, Double> averageLengths = new HashMap<>();
     /** By word of the search: those that stand for it in the first part of the rows, {@code null} for all that match. */
     private final List<Set<String>> best = new ArrayList<>();
@@ -348,9 +355,24 @@ public final class TextModel
                                                .filter(entry -> near(position, entry.getKey()) > 0 && isBest(position, entry.getKey()))
                                                .mapToLong(entry -> most(entry.getValue()))
                                                .max().orElse(0);
-            double ofWord = rarity(count, all);
-            double ofOthers = rarity(most, all) * (count > 0 && 3 * count >= most ? 0.25 : 1);
-            weights.add(word -> word.equals(words.get(position)) ? ofWord : ofOthers * near(position, word));
+            double ofOthers = count > 0 && 3 * count >= most ? 0.25 : 1;
+            Map<String, Long> ofWord = new HashMap<>();
+            Map<String, Long> ofBest = new HashMap<>();
+            for (String path : search.paths.keySet())
+            {
+                counts.documentsWithWord.forEach((word, byPath) -> {
+                    if (word.equals(words.get(position)))
+                        ofWord.put(path, byPath.getOrDefault(path, 0L));
+                    if (near(position, word) > 0 && isBest(position, word))
+                        ofBest.merge(path, byPath.getOrDefault(path, 0L), Math::max);
+                });
+            }
+            weights.add((path, word) -> {
+                boolean isItself = word.equals(words.get(position));
+                double rarity = !search.hasRarityPerPath ? rarity(isItself ? count : most, all)
+                                                         : rarity((isItself ? ofWord : ofBest).getOrDefault(path, 0L), counts.documents.getOrDefault(path, 0L));
+                return isItself ? rarity : rarity * ofOthers * near(position, word);
+            });
         }
     }
 
@@ -393,7 +415,9 @@ public final class TextModel
 
     private static double rarity(long count, long all)
     {
-        return Math.max(0.001, Math.log(1 + (all - count + 0.5) / (count + 0.5)));
+        // replaced rows count too
+        double capped = Math.min(count, all);
+        return Math.max(0.001, Math.log(1 + (all - capped + 0.5) / (capped + 0.5)));
     }
 
     private static byte[] bytes(String word)
@@ -543,7 +567,7 @@ public final class TextModel
         int found = 0;
         for (int position = 0; position < weights.size(); position++)
         {
-            ToDoubleFunction<String> weightOf = weights.get(position);
+            ToDoubleBiFunction<String, String> weightOf = weights.get(position);
             double best = 0;
             for (Map.Entry<String, List<String>> text : texts.entrySet())
             {
@@ -555,7 +579,7 @@ public final class TextModel
                         continue;
                     long frequency = text.getValue().stream().filter(word::equals).count();
                     double tf = frequency / (frequency + 1.2 * (0.25 + 0.75 * rounded(text.getValue().size()) / average));
-                    best = Math.max(best, weightOf.applyAsDouble(word) * search.paths.get(text.getKey()) * tf);
+                    best = Math.max(best, weightOf.applyAsDouble(text.getKey(), word) * search.paths.get(text.getKey()) * tf);
                 }
             }
             if (best > 0)

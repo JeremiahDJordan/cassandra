@@ -264,7 +264,8 @@ public final class RankedText
      * The word itself has the rarity of its own count, which is the largest one that it has at a path. All other terms
      * have the one of the largest count among them and the word, so that a rare misspelling doesn't outrank what was
      * meant, and they weigh a quarter beside a word that is about as frequent as they are. A word that is much rarer is
-     * probably a misspelling that somebody else has made, too.
+     * probably a misspelling that somebody else has made, too. With a rarity for each path, the counts are those of the
+     * path. Whether a word is a misspelling still depends on all of them.
      * <p>
      * The number of documents is that of the path with the most texts, and no count is above it, as counts come from
      * several nodes and include replaced rows. A word without a document stays in the search, as a replica that wasn't
@@ -277,14 +278,18 @@ public final class RankedText
     {
         int[] paths = new int[query.pathCount()];
         float[] averageLengths = new float[paths.length];
-        long documents = 0;
+        long[] documents = new long[paths.length];
+        long largest = 0;
         for (int i = 0; i < paths.length; i++)
         {
             paths[i] = query.path(i);
+            documents[i] = statistics.documents(i);
             boolean hasTexts = statistics.documents(i) > 0 && statistics.length(i) > 0;
             averageLengths[i] = hasTexts ? (float) Math.max(1, statistics.length(i) / (double) statistics.documents(i)) : 1;
-            documents = Math.max(documents, statistics.documents(i));
+            largest = Math.max(largest, documents[i]);
         }
+        if (!query.hasRarityPerPath())
+            Arrays.fill(documents, largest);
 
         // fewer of the words that were chosen for a pattern if they are so long that they don't fit
         for (int maxChosen = TextQuery.MAX_EXPANSIONS; maxChosen > 0; maxChosen /= 2)
@@ -292,7 +297,7 @@ public final class RankedText
             List<Found> found = new ArrayList<>(query.words().size());
             for (int i = 0; i < query.words().size(); i++)
                 found.add(new Found(query, query.words().get(i), statistics.terms(i), statistics.isCut(i), isNarrow, maxChosen));
-            shareCounts(found);
+            shareCounts(found, query.hasRarityPerPath() ? paths : new int[0]);
             List<Word> words = new ArrayList<>(found.size());
             for (Found word : found)
                 words.add(weighted(query, word, paths, documents));
@@ -316,13 +321,17 @@ public final class RankedText
         /** Of the word itself, and of the most frequent one of all. */
         private long count;
         private long most;
+        /** The same by path. */
+        private final long[] counts;
+        private final long[] mosts;
 
         private Found(TextQuery query, TextQuery.Word word, Map<byte[], long[]> counts, boolean isCut, boolean isNarrow, int maxChosen)
         {
             this.word = word;
+            this.counts = new long[query.pathCount()];
             for (byte[] term : word.terms())
-                count = Math.max(count, largest(counts.get(term)));
-            most = count;
+                addLargest(this.counts, counts.get(term));
+            count = largest(this.counts);
             List<Expansion> found = word.pattern() == null ? Collections.emptyList() : found(word, counts);
             isChosen = word.pattern() != null && !isNarrow && (isCut || found.size() > query.maxExpansions(word));
             int limit = Math.min(maxChosen, query.maxExpansions(word));
@@ -332,15 +341,42 @@ public final class RankedText
                 found = found.subList(0, limit);
             }
             terms = found;
+            mosts = this.counts.clone();
             for (Expansion expansion : terms)
-                most = Math.max(most, largest(counts.get(expansion.word)));
+                addLargest(mosts, counts.get(expansion.word));
+            most = largest(mosts);
+        }
+
+        /**
+         * @param paths of the query if their counts are needed. Members of one object have the same
+         */
+        private void addLargest(Found other, int[] paths)
+        {
+            count = Math.max(count, other.count);
+            most = Math.max(most, other.most);
+            for (int i = 0; i < paths.length; i++)
+            {
+                for (int j = 0; j < paths.length; j++)
+                {
+                    if (paths[i] != paths[j])
+                        continue;
+                    counts[i] = Math.max(counts[i], other.counts[j]);
+                    mosts[i] = Math.max(mosts[i], other.mosts[j]);
+                }
+            }
+        }
+
+        private static void addLargest(long[] counts, long[] others)
+        {
+            for (int i = 0; i < counts.length; i++)
+                counts[i] = Math.max(counts[i], others[i]);
         }
     }
 
     /**
      * A word that is looked for in several members of objects is one word, as it is at several paths.
      */
-    private static void shareCounts(List<Found> all)
+    private static void shareCounts(List<Found> all, int[] paths)
     {
         boolean hasMember = false;
         for (Found found : all)
@@ -357,19 +393,13 @@ public final class RankedText
                     same.add(all.get(j));
             }
             for (Found other : same)
-            {
-                first.count = Math.max(first.count, other.count);
-                first.most = Math.max(first.most, other.most);
-            }
+                first.addLargest(other, paths);
             for (Found other : same)
-            {
-                other.count = first.count;
-                other.most = first.most;
-            }
+                other.addLargest(first, paths);
         }
     }
 
-    private static Word weighted(TextQuery query, Found found, int[] paths, long documents)
+    private static Word weighted(TextQuery query, Found found, int[] paths, long[] documents)
     {
         TextQuery.Word word = found.word;
         int[] places = new int[paths.length];
@@ -384,7 +414,8 @@ public final class RankedText
         for (int i = 0; i < size; i++)
         {
             pathsOf[i] = paths[places[i]];
-            weights[i] = (float) (idf(found.count, documents) * query.weight(places[i]));
+            long count = query.hasRarityPerPath() ? found.counts[places[i]] : found.count;
+            weights[i] = (float) (idf(count, documents[places[i]]) * query.weight(places[i]));
         }
         if (word.pattern() == null)
             return new Word(word, pathsOf, weights, new float[0], null, null);
@@ -399,7 +430,10 @@ public final class RankedText
         boolean isUsual = found.count > 0 && MUCH_RARER * found.count >= found.most;
         float[] otherWeights = new float[size];
         for (int i = 0; i < size; i++)
-            otherWeights[i] = (float) (idf(found.most, documents) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
+        {
+            long most = query.hasRarityPerPath() ? found.mosts[places[i]] : found.most;
+            otherWeights[i] = (float) (idf(most, documents[places[i]]) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
+        }
         return new Word(word, pathsOf, weights, otherWeights, found.isChosen ? others : null, null);
     }
 

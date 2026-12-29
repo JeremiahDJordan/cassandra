@@ -77,10 +77,11 @@ public final class TextQuery
         final boolean hasPrefix;
         /** 0 for the default, which each kind of word has for itself. */
         final int maxExpansions;
+        final boolean hasRarityPerPath;
 
         public Options(boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
         {
-            this(isAll, maxEdits, prefixLength, false, hasPrefix, maxExpansions);
+            this(isAll, maxEdits, prefixLength, false, hasPrefix, maxExpansions, false);
         }
 
         /**
@@ -91,8 +92,10 @@ public final class TextQuery
          * @param hasPrefix whether the last word of the query can be the start of a word. A single letter after another word is left out
          * @param maxExpansions the words that stand for one of the query in a ranked search. In a filter all of them do.
          * {@code null} for the default
+         * @param hasRarityPerPath whether a word is as rare as it is at each path, and not as at the one where most documents have it
          */
-        public Options(boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
+        public Options(boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix, @Nullable Integer maxExpansions,
+                       boolean hasRarityPerPath) throws InvalidTextQueryException
         {
             check("number of edits", maxEdits, 0, StringPattern.MAX_EDITS);
             check("length of the prefix", prefixLength, 0, MAX_PREFIX_LENGTH);
@@ -104,6 +107,7 @@ public final class TextQuery
             this.areEditsExact = areEditsExact;
             this.hasPrefix = hasPrefix;
             this.maxExpansions = maxExpansions == null ? 0 : maxExpansions;
+            this.hasRarityPerPath = hasRarityPerPath;
         }
 
         private static void check(String what, int value, int min, int max) throws InvalidTextQueryException
@@ -517,16 +521,23 @@ public final class TextQuery
     private final boolean isAll;
     /** 0 for the default. */
     private final int maxExpansions;
+    private final boolean hasRarityPerPath;
     /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
     private final double shareOfDefaults;
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
+    {
+        this(paths, weights, words, isAll, maxExpansions, false);
+    }
+
+    TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions, boolean hasRarityPerPath)
     {
         this.paths = paths;
         this.weights = weights;
         this.words = Collections.unmodifiableList(words);
         this.isAll = isAll;
         this.maxExpansions = maxExpansions;
+        this.hasRarityPerPath = hasRarityPerPath;
         long ofTerms = 0;
         long ofPatterns = 0;
         for (Word word : words)
@@ -574,6 +585,14 @@ public final class TextQuery
     public boolean isAll()
     {
         return isAll;
+    }
+
+    /**
+     * @return whether the weight of a word at a path comes from its count there, for which the counts of each word have to be known at all paths
+     */
+    public boolean hasRarityPerPath()
+    {
+        return hasRarityPerPath;
     }
 
     /**
@@ -803,6 +822,7 @@ public final class TextQuery
         public void serialize(TextQuery query, DataOutputPlus out, int version) throws IOException
         {
             out.writeBoolean(query.isAll);
+            out.writeBoolean(query.hasRarityPerPath);
             out.writeUnsignedVInt32(query.maxExpansions);
             out.writeUnsignedVInt32(query.paths.length);
             for (int i = 0; i < query.paths.length; i++)
@@ -819,6 +839,7 @@ public final class TextQuery
         public TextQuery deserialize(DataInputPlus in, int version) throws IOException
         {
             boolean isAll = in.readBoolean();
+            boolean hasRarityPerPath = in.readBoolean();
             int maxExpansions = CheckedInput.readNumber(in, MAX_EXPANSIONS);
             int[] paths = new int[CheckedInput.readCount(in, MAX_FIELDS)];
             float[] weights = new float[paths.length];
@@ -831,13 +852,13 @@ public final class TextQuery
             List<Word> words = new ArrayList<>(wordCount);
             for (int i = 0; i < wordCount; i++)
                 words.add(Word.deserialize(in));
-            return new TextQuery(paths, weights, words, isAll, maxExpansions);
+            return new TextQuery(paths, weights, words, isAll, maxExpansions, hasRarityPerPath);
         }
 
         @Override
         public long serializedSize(TextQuery query, int version)
         {
-            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
+            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeof(query.hasRarityPerPath) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
                         + TypeSizes.sizeofUnsignedVInt(query.paths.length) + TypeSizes.sizeofUnsignedVInt(query.words.size());
             for (int i = 0; i < query.paths.length; i++)
                 size += TypeSizes.sizeofUnsignedVInt(query.paths[i]) + TypeSizes.sizeof(query.weights[i]);

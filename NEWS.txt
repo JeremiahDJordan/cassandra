@@ -886,6 +886,10 @@ New features
       whole values, too. A search of several paths cuts its text with the analyzer of each path. For a search of all
       words a document needs each word of the text at one of the paths, as the analyzer of that path has it. A word
       that the analyzer of one of the paths leaves out, as a stop word, isn't needed then.
+      A sort by the words of several paths takes the best path of each word. A word counts more the fewer documents have it,
+      by the path where most have it. That suits paths that are parts of one thing, such as first and last names. With
+      "rarityPerPath": true in "$search" each path has its own counts, so that a word counts more at a path where it is
+      unusual, such as a common word in a title. The members of a path that ends with a wildcard are one path for this.
       A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
       isn't equal to them, and "$like" and "$fuzzy" don't find them. A UUID that a client writes as a plain string stays a
       string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans

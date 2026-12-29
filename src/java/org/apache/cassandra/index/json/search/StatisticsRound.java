@@ -167,7 +167,7 @@ public class StatisticsRound
         {
             TextStatistics ofBestWords = answer(Question.COUNTS_OF_START, null).statistics;
             // the choice of words needs more of them
-            if (ofBestWords.isBestKnown() && query.countsAllWords(ofBestWords, PageLimit.maxStepsOnStartedWords()))
+            if (ofBestWords.isBestKnown(query.hasRarityPerPath()) && query.countsAllWords(ofBestWords, PageLimit.maxStepsOnStartedWords()))
                 return ofBestWords;
         }
         return answer(Question.STATISTICS, null).statistics;

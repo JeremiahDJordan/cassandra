@@ -201,12 +201,12 @@ public class StartCountsTest
     public void testNodesWithOtherWords() throws Exception
     {
         TextPaths paths = Texts.paths("whitespace", "a", "b");
-        TextQuery query = paths.query("co", Map.of("a", 2f, "b", 1f), Texts.options(true, 0, true));
-        assertThat(query.hasStoredCounts()).isTrue();
         Random random = new Random(8);
         int known = 0;
         for (int round = 0; round < 120; round++)
         {
+            TextQuery query = paths.query("co", Map.of("a", 2f, "b", 1f), new TextQuery.Options(true, 0, 1, false, true, null, round % 3 == 0));
+            assertThat(query.hasStoredCounts()).isTrue();
             int words = 1 + random.nextInt(round % 2 == 0 ? 12 : round % 4 == 1 ? 200 : 1500);
             // in some rounds each part has its own frequent words
             boolean isEven = random.nextInt(3) > 0;
@@ -273,7 +273,7 @@ public class StartCountsTest
             // the words of several segments can be more than those of each one
             if (ofBest.needsChoice(query))
                 assertThat(ofAll.needsChoice(query)).as("round " + round).isTrue();
-            if (ofBest.isBestKnown())
+            if (ofBest.isBestKnown(query.hasRarityPerPath()))
             {
                 known++;
                 RankedText expected = RankedText.of(query, ofAll, true);
@@ -289,6 +289,43 @@ public class StartCountsTest
         }
         // in the others the nodes have too different words
         assertThat(known).isBetween(60, 119);
+    }
+
+    /**
+     * The best word of all is known, but not the best one of the second path.
+     */
+    @Test
+    public void testBestWordOfEachPath() throws Exception
+    {
+        TextPaths paths = Texts.paths("whitespace", "a", "b");
+        TextQuery query = paths.query("co", Map.of("a", 1f, "b", 1f), Texts.options(true, 0, true));
+        TextStatistics all = null;
+        for (String best : new String[]{ "cold", "cook" })
+        {
+            List<TextDocument> documents = new ArrayList<>();
+            for (int i = 0; i < 1000; i++)
+            {
+                StringBuilder text = new StringBuilder("x");
+                // more words than a node names, of which each has fewer documents
+                for (int word = 0; i < 20 && word < 20; word++)
+                    text.append(" co").append((char) ('a' + word)).append(best);
+                documents.add(Texts.document(paths, "{\"a\": \"coat\", \"b\": \"" + text + (i < 50 ? " " + best : "") + "\"}"));
+            }
+            TextBatch batch = new TextBatch(paths);
+            for (int row = 0; row < documents.size(); row++)
+                batch.add(row, documents.get(row));
+            try (TextSegment segment = segment(paths, batch))
+            {
+                TextStatistics ofNode = TextStatistics.ofStart(query, List.of(segment), new WordsAhead(List.of(), null, new RepeatableWork(steps -> {})), steps -> {});
+                assertThat(ofNode.isBestKnown(true)).isTrue();
+                if (all == null)
+                    all = ofNode;
+                else
+                    all.add(ofNode);
+            }
+        }
+        assertThat(all.isBestKnown(false)).isTrue();
+        assertThat(all.isBestKnown(true)).isFalse();
     }
 
     private static TextStatistics bestWords(TextQuery query, List<TextIndex> all) throws Exception
@@ -323,9 +360,9 @@ public class StartCountsTest
 
             WordsAhead ahead = new WordsAhead(List.of(), null, new RepeatableWork(steps -> {}));
             TextStatistics best = TextStatistics.ofStart(query, List.of(counted), ahead, steps -> {});
-            assertThat(best.isBestKnown()).isTrue();
+            assertThat(best.isBestKnown(false)).isTrue();
             best.addUnknownTerms(TextStatistics.ofStart(query, List.of(other), ahead, steps -> {}));
-            assertThat(best.isBestKnown()).isFalse();
+            assertThat(best.isBestKnown(false)).isFalse();
         }
     }
 
