@@ -57,6 +57,7 @@ import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.DseUpgradeGuards;
@@ -136,7 +137,16 @@ public class SSTableImporter
                         {
                             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
                             if (group != null)
-                                checkSAIComponentsComplete(descriptor, group);
+                            {
+                                try
+                                {
+                                    checkSAIComponentsComplete(descriptor, group);
+                                }
+                                finally
+                                {
+                                    invalidateFileSystemCache(descriptor, entry.getValue());
+                                }
+                            }
                         }
 
                         if (options.verifySSTables || options.verifyTokens)
@@ -321,6 +331,7 @@ public class SSTableImporter
         {
             if (sstable != null)
                 sstable.selfRef().release();
+            invalidateFileSystemCache(descriptor, components);
         }
         return targetDirectory == null ? cfs.getDirectories().getWriteableLocationToLoadFile(new File(descriptor.baseFileUri())) : targetDirectory;
     }
@@ -569,7 +580,18 @@ public class SSTableImporter
         {
             if (reader != null)
                 reader.selfRef().release();
+            invalidateFileSystemCache(descriptor, components);
         }
+    }
+
+    /**
+     * Forgets files at the source path. The tidier of a reader leaves out custom components, such as those of SAI, and
+     * files that have been moved already.
+     */
+    private static void invalidateFileSystemCache(Descriptor descriptor, Set<Component> components)
+    {
+        for (Component component : components)
+            StorageProvider.instance.invalidateFileSystemCache(descriptor.fileFor(component));
     }
 
     /**
