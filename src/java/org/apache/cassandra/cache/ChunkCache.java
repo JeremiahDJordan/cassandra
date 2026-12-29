@@ -25,6 +25,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture; // checkstyle: permit this import
 import java.util.concurrent.ConcurrentHashMap;
@@ -298,6 +299,15 @@ public class ChunkCache
         // Removing the name from the id map suffices -- the next time someone wants to read this file, it will get
         // assigned a fresh id.
         fileIdMap.remove(file);
+    }
+
+    /**
+     * @return the files that the cache knows by their names
+     */
+    @VisibleForTesting
+    public Set<File> files()
+    {
+        return fileIdMap.keySet();
     }
 
     /**

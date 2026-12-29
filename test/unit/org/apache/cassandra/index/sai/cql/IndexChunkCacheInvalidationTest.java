@@ -16,6 +16,9 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.Set;
+import java.util.stream.Collectors;
+
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -23,15 +26,18 @@ import org.junit.runners.Suite;
 import org.junit.runners.model.RunnerBuilder;
 
 import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_STORAGE_PROVIDER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -141,6 +147,38 @@ public class IndexChunkCacheInvalidationTest
             createNamedIndex("a");
             for (int k = 0; k < 100; k++)
                 assertRows(execute("SELECT k FROM %s WHERE a = ?", k), row(k));
+        }
+
+        /**
+         * The cache forgets the files of an sstable when they are deleted.
+         */
+        @Test
+        public void testFilesOfDeletedSSTables()
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+            disableCompaction();
+            createNamedIndex("a");
+            for (int k = 0; k < 10; k++)
+            {
+                execute("INSERT INTO %s (k, a) VALUES (?, ?)", k, k);
+                flush();
+                assertRows(execute("SELECT k FROM %s WHERE a = ?", k), row(k));
+            }
+            Set<File> files = filesOfIndexes();
+            assertThat(files).hasSizeGreaterThanOrEqualTo(10);
+            compact();
+            assertRows(execute("SELECT k FROM %s WHERE a = 5"), row(5));
+
+            LifecycleTransaction.waitForDeletions();
+            assertThat(files).noneMatch(File::exists);
+            assertThat(filesOfIndexes()).isNotEmpty().doesNotContainAnyElementsOf(files);
+        }
+
+        private Set<File> filesOfIndexes()
+        {
+            return ChunkCache.instance.files().stream()
+                                      .filter(file -> file.path().contains(currentTable()) && file.name().contains("SAI"))
+                                      .collect(Collectors.toSet());
         }
 
         private void createNamedIndex(String column)

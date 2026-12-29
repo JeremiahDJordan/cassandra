@@ -40,6 +40,7 @@ import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Directories;
@@ -276,6 +277,7 @@ final class LogTransaction extends AbstractLogTransaction
                 logger.trace("Deleting {}", file);
 
             Files.delete(file.toPath());
+            invalidateChunks(file);
         }
         catch (NoSuchFileException e)
         {
@@ -462,7 +464,19 @@ final class LogTransaction extends AbstractLogTransaction
         oldestFirst.sort(Comparator.comparingLong(lastModified::get));
 
         for (File file : oldestFirst)
+        {
             file.deleteIfExists();
+            invalidateChunks(file);
+        }
+    }
+
+    /**
+     * The files of custom components aren't among those that are invalidated with the sstable.
+     */
+    private static void invalidateChunks(File file)
+    {
+        if (DatabaseDescriptor.isDaemonInitialized() && ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFile(file);
     }
 
     static void rescheduleFailedDeletions()
