@@ -173,9 +173,19 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         queryContext.addSstablesHit(1);
         assert !isReleased();
 
-        try (KeyRangeIterator keyIterator = search(predicate, keyRange, queryContext, false))
+        try
         {
-            return keyIterator.getMaxKeys();
+            if (!predicate.getOp().isNullPredicate()
+                && predicate.getOp() != Expression.Op.NOT_MATCH
+                && !predicate.getOp().isNonEquality())
+            {
+                return searchableIndex.getMatchingRowsCount(predicate, keyRange, queryContext);
+            }
+
+            try (KeyRangeIterator keyIterator = search(predicate, keyRange, queryContext, false))
+            {
+                return keyIterator.getMaxKeys();
+            }
         }
         catch (Throwable e)
         {

@@ -94,6 +94,14 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
      */
     public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer) throws IOException;
 
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        try (KeyRangeIterator iterator = search(expression, keyRange, queryContext, false))
+        {
+            return iterator.getMaxKeys();
+        }
+    }
+
     /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when
      * (1) the WHERE predicate is either a partition restriction or a range restriction on the index,

@@ -150,8 +150,52 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     @Override
     public long count(Expression expression, QueryContext context) throws IOException
     {
-        byte[] term = ByteBufferUtil.getArray(expression.lower.value.encoded);
-        return reader.count(term, true, term, true, context);
+        if (expression.lower == null)
+            return 0L;
+        return exactCountEncoded(expression.lower.value.encoded, context);
+    }
+
+    @Override
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        if (expression.phrase() == null
+            && expression.lower != null
+            && (expression.getOp().isEquality() || expression.getOp() == Expression.Op.MATCH))
+        {
+            QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+            listener.onSegmentHit();
+            long startNanos = Clock.Global.nanoTime();
+            long count = count(expression, queryContext);
+            listener.onTraversalComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+            return count;
+        }
+        return super.getMatchingRowsCount(expression, keyRange, queryContext);
+    }
+
+    private long exactCountEncoded(ByteBuffer encoded, QueryContext context) throws IOException
+    {
+        if (isRawLiteral)
+        {
+            int len = encoded.remaining();
+            if (encoded.hasArray())
+                return reader.exactCount(encoded.array(), encoded.arrayOffset() + encoded.position(), len, context);
+            if (len <= SCRATCH_TERM_LIMIT)
+            {
+                byte[] scratch = DIRECT_TERM_SCRATCH.get();
+                if (scratch.length < len)
+                {
+                    scratch = new byte[Math.max(len, scratch.length * 2)];
+                    DIRECT_TERM_SCRATCH.set(scratch);
+                }
+                FastByteOperations.copy(encoded, encoded.position(), scratch, 0, len);
+                return reader.exactCount(scratch, 0, len, context);
+            }
+            byte[] bytes = ByteBufferUtil.getArray(encoded);
+            return reader.exactCount(bytes, 0, bytes.length, context);
+        }
+        ByteComparable bc = version.onDiskFormat().encodeForTrie(encoded, indexContext.getValidator());
+        byte[] termBytes = ByteSourceInverse.readBytes(bc.asComparableBytes(encodingVersion));
+        return reader.exactCount(termBytes, 0, termBytes.length, context);
     }
 
     @Override

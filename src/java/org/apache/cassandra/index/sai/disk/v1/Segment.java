@@ -146,6 +146,11 @@ public class Segment implements Closeable
         return index.search(expression, keyRange, context, defer);
     }
 
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        return index.getMatchingRowsCount(expression, keyRange, context);
+    }
+
     /**
      * Order the on-disk index synchronously and produce an iterator in score order
      *

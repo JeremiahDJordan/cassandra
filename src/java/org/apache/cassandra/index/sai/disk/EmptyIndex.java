@@ -102,6 +102,14 @@ public class EmptyIndex implements SearchableIndex
     }
 
     @Override
+    public long getMatchingRowsCount(Expression expression,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     QueryContext context) throws IOException
+    {
+        return 0L;
+    }
+
+    @Override
     public List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer,
                                                                   Expression slice,
                                                                   AbstractBounds<PartitionPosition> keyRange,

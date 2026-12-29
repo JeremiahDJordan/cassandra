@@ -63,6 +63,8 @@ public final class V10DictionaryReader implements Closeable
         final V10RebuffererPageSource source = new V10RebuffererPageSource();
         final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
         final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        final V10SectionB.BlockCursor secBCursor = new V10SectionB.BlockCursor();
+        final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
     }
 
     private static final FastThreadLocal<ExactMatchState> EXACT_MATCH_STATE = new FastThreadLocal<ExactMatchState>()
@@ -255,6 +257,64 @@ public final class V10DictionaryReader implements Closeable
         }
         finally
         {
+            view.clearBuffers();
+            view.releaseDirectDecomp();
+            view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
+            source.detach();
+        }
+    }
+
+    /**
+     * Exact point lookup returning the document frequency of {@code term}, or {@code 0} if absent.
+     */
+    public long exactCount(byte[] term, int termOff, int termLen, @Nullable QueryContext context) throws IOException
+    {
+        if (context != null)
+            context.checkpoint();
+
+        boolean checkFilter = !meta.isNumeric && meta.hasFilter();
+        long termHash = checkFilter ? V10SegmentFilter.hash64(term, termOff, termLen) : 0L;
+
+        ExactMatchState state = EXACT_MATCH_STATE.get();
+        V10RebuffererPageSource source = state.source;
+        V10BlockCodec.BlockView view = state.view;
+        source.attach(termsFile);
+        try
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            if (checkFilter && !V10SegmentFilter.mightContain(cursor, meta.filterStart, meta.filterBlockCount, termHash))
+                return 0L;
+
+            long bStart;
+            if (meta.numBlocks == 1)
+            {
+                bStart = meta.blocksStart;
+            }
+            else
+            {
+                floorBlock(cursor, term, termOff, termLen, state.loc);
+                bStart = meta.blocksStart + state.loc.relOffset;
+            }
+
+            V10BlockCodec.readBlock(cursor, bStart, meta.blocksEnd, meta.compression, view);
+            int entryIdx = meta.isNumeric
+                           ? V10NumericLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                           meta.fixedValueLength, term, termOff, termsPath)
+                           : V10StringLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                          term, termOff, termLen, termsPath);
+            if (entryIdx < 0)
+                return 0L;
+
+            state.secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+            if ((view.flags & V10BlockCodec.FLAG_ALL_SINGLETONS) != 0)
+                return 1L;
+            state.secBCursor.readEntry(entryIdx, state.entry);
+            return state.entry.docFreq();
+        }
+        finally
+        {
+            state.entry.clear();
+            state.secBCursor.clear();
             view.clearBuffers();
             view.releaseDirectDecomp();
             view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
@@ -613,6 +673,8 @@ public final class V10DictionaryReader implements Closeable
     {
         if (isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
             return 0L;
+        if (lower != null && lowerInclusive && upperInclusive && (lower == upper || (upper != null && Arrays.equals(lower, upper))))
+            return exactCount(lower, 0, lower.length, context);
         CountCollector collector = new CountCollector();
         collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
         return collector.count;

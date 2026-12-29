@@ -212,6 +212,20 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
+    public long getMatchingRowsCount(Expression expression,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     QueryContext context) throws IOException
+    {
+        long count = 0L;
+        for (Segment segment : segments)
+        {
+            if (segment.intersects(keyRange))
+                count += segment.getMatchingRowsCount(expression, keyRange, context);
+        }
+        return count;
+    }
+
+    @Override
     public List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer, Expression slice,
                                                                   AbstractBounds<PartitionPosition> keyRange,
                                                                   QueryContext context,

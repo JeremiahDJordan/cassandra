@@ -39,16 +39,23 @@ import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Plan;
@@ -1564,6 +1571,105 @@ public class BM25Test extends SAITester
         assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
         flush();
         assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+    }
+
+    @Test
+    public void testDocumentFrequencyCountsAcrossPostingTypesAndSegments() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // Cover singleton (1), inline (10), external (> 255), and missing (0) posting lists.
+        execute("INSERT INTO %s (k, v) VALUES (?, ?)", 0, "unique inline external external");
+        for (int k = 1; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "inline external");
+        for (int k = 10; k < 300; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "external filler");
+        for (int k = 300; k < 320; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "filler other");
+        flush();
+
+        IndexContext context = getIndexContext(index);
+        AbstractBounds<PartitionPosition> fullRange = AbstractBounds.unbounded(getCurrentColumnFamilyStore().getPartitioner());
+        assertDocumentFrequencies(context, fullRange, 1, 10, 300);
+
+        String disjunctiveQuery = "SELECT k, score() FROM %s ORDER BY v BM25 OF 'unique inline external absent' LIMIT 10 WITH bm25_options = {'operator': 'OR'}";
+        String conjunctiveQuery = "SELECT k, score() FROM %s ORDER BY v BM25 OF 'unique inline external' LIMIT 10";
+        Object[][] singleSegmentDisjunctive = getRows(execute(disjunctiveQuery));
+        assertEquals(10, singleSegmentDisjunctive.length);
+        assertEquals(0, singleSegmentDisjunctive[0][0]);
+        Object[][] singleSegmentConjunctive = getRows(execute(conjunctiveQuery));
+        assertEquals(1, singleSegmentConjunctive.length);
+        assertEquals(0, singleSegmentConjunctive[0][0]);
+        assertRows(execute("SELECT k FROM %s ORDER BY v BM25 OF 'unique absent' LIMIT 10"));
+
+        long original = SegmentBuilder.updateLastValidSegmentRowId(80);
+        try
+        {
+            compact();
+        }
+        finally
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(original);
+        }
+
+        SSTableIndex multiSegmentIndex = context.getView().getIndexes().iterator().next();
+        assertThat(multiSegmentIndex.getSegments().size()).isGreaterThan(1);
+        assertDocumentFrequencies(context, fullRange, 1, 10, 300);
+
+        // Restricted range covering only the first segment must count only that segment.
+        Segment firstSegment = multiSegmentIndex.getSegments().get(0);
+        AbstractBounds<PartitionPosition> firstSegmentRange = new Bounds<>(firstSegment.metadata.minKey.token().minKeyBound(),
+                                                                           firstSegment.metadata.maxKey.token().maxKeyBound());
+        Expression externalExpr = new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("external"));
+        QueryContext rangeCtx = new QueryContext();
+        long firstSegmentCount = multiSegmentIndex.getMatchingRowsCount(externalExpr, firstSegmentRange, rangeCtx);
+        try (KeyRangeIterator it = multiSegmentIndex.search(externalExpr, firstSegmentRange, new QueryContext(), false))
+        {
+            assertEquals(it.getMaxKeys(), firstSegmentCount);
+        }
+        assertEquals(1, rangeCtx.snapshot().sstablesHit);
+        assertEquals(1, rangeCtx.snapshot().segmentsHit);
+
+        if (testVersion.onOrAfter(Version.ED))
+        {
+            assertRows(execute(disjunctiveQuery), singleSegmentDisjunctive);
+            assertRows(execute(conjunctiveQuery), singleSegmentConjunctive);
+        }
+        else
+        {
+            assertEquals(0, getRows(execute(disjunctiveQuery))[0][0]);
+            assertEquals(0, getRows(execute(conjunctiveQuery))[0][0]);
+        }
+        assertRows(execute("SELECT k FROM %s ORDER BY v BM25 OF 'unique absent' LIMIT 10"));
+    }
+
+    private void assertDocumentFrequencies(IndexContext context, AbstractBounds<PartitionPosition> keyRange,
+                                           long expectedUnique, long expectedInline, long expectedExternal) throws Throwable
+    {
+        String[] terms = { "unique", "inline", "external", "absent" };
+        long[] expected = { expectedUnique, expectedInline, expectedExternal, 0L };
+        for (int i = 0; i < terms.length; i++)
+        {
+            Expression expr = new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose(terms[i]));
+            long actual = 0L;
+            long fromSearch = 0L;
+            for (SSTableIndex index : context.getView().getIndexes())
+            {
+                QueryContext countCtx = new QueryContext();
+                actual += index.getMatchingRowsCount(expr, keyRange, countCtx);
+                assertEquals(1, countCtx.snapshot().sstablesHit);
+                assertEquals(index.getSegments().size(), countCtx.snapshot().segmentsHit);
+                if (testVersion == Version.JA)
+                    assertEquals("JA count lookup should not decode postings for term " + terms[i], 0L, countCtx.snapshot().triePostingsDecodes);
+                try (KeyRangeIterator it = index.search(expr, keyRange, new QueryContext(), false))
+                {
+                    fromSearch += it.getMaxKeys();
+                }
+            }
+            assertEquals("Unexpected count for term " + terms[i], expected[i], actual);
+            assertEquals("Count mismatch vs search for term " + terms[i], fromSearch, actual);
+        }
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)
