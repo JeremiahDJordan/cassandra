@@ -198,6 +198,29 @@ final class JsonIndexView implements Closeable
         return group.comparisons.compare(this, snapshot, budget);
     }
 
+    @Nullable
+    String reasonToRead()
+    {
+        for (Memtable memtable : fragment.memtables)
+        {
+            if (memtable.hasExpiringData())
+                return "a memtable has expiring data";
+        }
+        for (Shard shard : shards)
+            if (shard.documents.hasFailed)
+                return "a memtable write failed during indexing";
+        for (Segment segment : segments)
+        {
+            if (segment.sstable.getMaxTTL() != Cell.NO_TTL)
+                return "an SSTable has expiring data";
+            SSTableReader.OpenReason reason = segment.sstable.openReason;
+            if (reason != SSTableReader.OpenReason.NORMAL && reason != SSTableReader.OpenReason.METADATA_CHANGE ||
+                segment.sstable.getDataFileSliceDescriptor().exists())
+                return "an SSTable is open in part";
+        }
+        return null;
+    }
+
     /** During a switch the old memtable can still have writes in flight. */
     boolean canCompareMemtables()
     {
@@ -1179,7 +1202,7 @@ final class JsonIndexView implements Closeable
         final MemtableDocuments.Shard documents;
         int end;
         private final List<DeadRows> replaced = new ArrayList<>();
-        private int[] notWhole = new int[0];
+        int[] notWhole = new int[0];
 
         @Override
         public long hash(int row)

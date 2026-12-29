@@ -20,6 +20,9 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
+
+import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
@@ -191,6 +194,53 @@ public final class RowSearch implements Closeable
         System.arraycopy(batch, next, found, 0, size);
         next += size;
         return size;
+    }
+
+    public double estimatedRows()
+    {
+        return SegmentMatches.countInRuns(matches);
+    }
+
+    public boolean coversSegment()
+    {
+        return runs.length == 2 && first == 0 && end == segment.rowCount() &&
+               matches.size() == 1 && matches.get(0).isList() && matches.get(0).count() == end;
+    }
+
+    /** A fresh exact search, before the caller removes the versions that lost the comparison. */
+    public int nextMatches(int[] scratch) throws IOException
+    {
+        assert isExact && untested == -1 && tested == 0;
+        batch = scratch;
+        batchSize = scratch.length;
+        for (int size = readRows(); size > 0; size = readRows())
+        {
+            work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
+            int hits = SegmentMatches.filterCandidates(matches, batch, size);
+            if (hits > 0)
+                return hits;
+        }
+        return 0;
+    }
+
+    /** A fresh exact search. The caller has compared the whole view, including the rows it will read separately. */
+    public long count(@Nullable BitSet excluded, int[] scratch) throws IOException
+    {
+        assert isExact && untested == -1 && tested == 0;
+        if (excluded == null && runs.length == 2 && first == 0 && end == segment.rowCount() &&
+            matches.size() == 1 && matches.get(0).isList())
+            return matches.get(0).count();
+
+        long count = 0;
+        for (int hits = nextMatches(scratch); hits > 0; hits = nextMatches(scratch))
+        {
+            if (excluded == null)
+                count += hits;
+            else
+                for (int i = 0; i < hits; i++)
+                    count += excluded.get(batch[i]) ? 0 : 1;
+        }
+        return count;
     }
 
     private int readRows() throws IOException

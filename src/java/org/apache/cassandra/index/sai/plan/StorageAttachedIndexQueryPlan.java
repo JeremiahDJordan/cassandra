@@ -97,7 +97,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
 
-public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
+public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
 {
     private static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexQueryPlan.class);
     private static final Comparator<SSTableIndex> SSTABLE_INDEX_ORDER =
@@ -295,7 +295,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     @Override
     public boolean uses(IndexMetadata index)
     {
-        return normalizingIndexes.contains(index) || Index.QueryPlan.super.uses(index);
+        return normalizingIndexes.contains(index) || Index.CountingQueryPlan.super.uses(index);
     }
 
     @Override
@@ -317,7 +317,9 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     /** A null consistency denotes internal execution, which reads only local data. */
-    public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    @Override
+    public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                                 @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
         if (indexes.size() != 1 || isTopK() || !command.limits().isUnlimited()
             || command.dataRange().isPaging() || !command.dataRange().isUnrestricted(command.metadata())
@@ -351,7 +353,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         return consistency == null || consistency == ConsistencyLevel.NODE_LOCAL ? null : command.executionController();
     }
 
-    static boolean readsOnlyLocalData(PartitionRangeReadCommand command, ConsistencyLevel consistency)
+    public static boolean readsOnlyLocalData(PartitionRangeReadCommand command, ConsistencyLevel consistency)
     {
         if (consistency == ConsistencyLevel.NODE_LOCAL)
             return true;
@@ -469,12 +471,17 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     /** A count from the indexes of SSTables. */
-    static abstract class IndexCount
+    public static abstract class IndexCount
     {
         /** The index that is being read, which an error names in the log. */
         SSTableIndex current;
 
-        abstract void run(QueryContext context) throws IOException;
+        protected abstract void run(QueryContext context) throws IOException;
+
+        protected boolean isComplete()
+        {
+            return true;
+        }
     }
 
     private static class RowCount extends IndexCount
@@ -490,7 +497,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         }
 
         @Override
-        void run(QueryContext context) throws IOException
+        protected void run(QueryContext context) throws IOException
         {
             for (SSTableIndex index : indexes)
             {
@@ -508,8 +515,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     /**
      * Runs a count in place of the given read, with the timeout, metrics, sensors and errors of a range read.
      */
-    static void runCount(IndexCount count, ColumnFamilyStore cfs, TableQueryMetrics queryMetrics, PartitionRangeReadCommand command,
-                         @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    public static void runCount(IndexCount count, ColumnFamilyStore cfs, @Nullable TableQueryMetrics queryMetrics, PartitionRangeReadCommand command,
+                                @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
     {
         long startNanos = Clock.Global.nanoTime();
         if (consistency != null)
@@ -523,12 +530,15 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         {
             count.run(context);
             context.checkpoint();
+            if (!count.isComplete())
+                return;
             if (consistency != null)
             {
                 command.complete();
                 trackSensors(command, Clock.Global.nanoTime() - startNanos);
             }
-            queryMetrics.recordCountPushdown();
+            if (queryMetrics != null)
+                queryMetrics.recordCountPushdown();
         }
         catch (Throwable t)
         {
@@ -543,10 +553,17 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                 throw timeout;
             }
             if (!Throwables.anyCauseMatches(t, c -> c instanceof IOException || c instanceof CorruptSSTableException || c instanceof FSReadError))
+            {
+                if (consistency != null && !count.isComplete())
+                    rangeMetrics.failures.mark();
                 throw Throwables.throwAsUncheckedException(t);
+            }
 
-            logger.error(count.current.getIndexContext().logMessage("Failed to count the rows of the index of SSTable {}"),
-                         count.current.getSSTable().getFilename(), t);
+            if (count.current == null)
+                logger.error("Failed to count the rows of {}", command.metadata(), t);
+            else
+                logger.error(count.current.getIndexContext().logMessage("Failed to count the rows of the index of SSTable {}"),
+                             count.current.getSSTable().getFilename(), t);
             JVMStabilityInspector.inspectThrowable(t);
             if (consistency == null)
                 throw Throwables.throwAsUncheckedException(t);
@@ -556,8 +573,9 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         }
         finally
         {
-            queryMetrics.record(context, command);
-            if (consistency != null)
+            if (queryMetrics != null)
+                queryMetrics.record(context, command);
+            if (consistency != null && count.isComplete())
             {
                 long latency = Clock.Global.nanoTime() - requestTime.startedAtNanos();
                 rangeMetrics.executionTimeMetrics.addNano(latency);
@@ -663,7 +681,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     @Override
     public void validate(ReadCommand command) throws InvalidRequestException
     {
-        Index.QueryPlan.super.validate(command);
+        Index.CountingQueryPlan.super.validate(command);
         validatePatterns(command.rowFilter().root(), command.rowFilter().indexHints);
 
         if (!isOrderingSupported() && allIndexesQueryable())

@@ -147,7 +147,6 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.plan.FacetIndexCount;
-import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -1427,13 +1426,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             return executeFacets(state, query, pager, options, pageSize, nowInSec, userLimit, requestTime, facetCounts);
 
         if (aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selectors.isCountStar()
-            && userOffset == NO_OFFSET && userLimit == NO_LIMIT && !parameters.isDistinct
+            && userOffset == NO_OFFSET && userLimit == NO_LIMIT && perPartitionLimit == null && !parameters.isDistinct
             && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
             && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
-            && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
+            && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof Index.CountingQueryPlan)
         {
-            StorageAttachedIndexQueryPlan plan = (StorageAttachedIndexQueryPlan) query.indexQueryPlan();
-            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, indexCountConsistency(pager, options, state), requestTime);
+            Index.CountingQueryPlan plan = (Index.CountingQueryPlan) query.indexQueryPlan();
+            ReadExecutionController local = pager instanceof Pager.InternalPager ? ((Pager.InternalPager) pager).executionController : null;
+            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, local, indexCountConsistency(pager, options, state), requestTime);
             if (count.isPresent())
             {
                 ResultSet result = new ResultSet(getResultMetadata().copy());

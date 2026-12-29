@@ -631,6 +631,8 @@ public enum CassandraRelevantProperties
      * those that search. By default as many as concurrent_reads. With 0 each search reads its rows one after the other.
      */
     JSON_INDEX_CONCURRENT_ROW_READS("cassandra.index.json.concurrent_row_reads"),
+    /** Whether to count matching JSON documents from the lists of the index where they give the exact count. */
+    JSON_INDEX_COUNT_FROM_LISTS("cassandra.index.json.count_from_lists", "true"),
     /**
      * Whether searches map the files of JSON indexes into memory. Otherwise they read them through the chunk cache. The files with the words follow disk_access_mode instead.
      * Only the default storage provider goes by this, another one decides itself how it opens the files.

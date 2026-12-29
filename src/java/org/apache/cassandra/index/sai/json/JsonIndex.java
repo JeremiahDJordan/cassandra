@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
@@ -34,10 +35,13 @@ import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -89,6 +93,7 @@ import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -578,6 +583,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                     documents.requestFlush(memtable);
             }
         };
+    }
+
+    @Override
+    protected OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    {
+        return JsonCount.tryCount(group, command, expression(command), local, consistency, requestTime);
     }
 
     @Override

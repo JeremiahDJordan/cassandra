@@ -314,6 +314,7 @@ public class ComparedRowsTest extends JsonSAITester
             assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
             assertThatThrownBy(() -> group.viewForComparison(List.of(range.keyRange()), true, cost -> { throw new IllegalStateException("deadline"); }))
             .hasMessage("deadline");
+            assertThat(group.viewForComparison(List.of(range.keyRange()), true, UNLIMITED, 0)).isNull();
             assertThat(waiting.isDone()).isFalse();
         }
         finally

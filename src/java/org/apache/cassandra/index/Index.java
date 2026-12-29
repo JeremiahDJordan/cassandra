@@ -28,6 +28,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
@@ -40,6 +41,7 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
@@ -77,6 +79,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.transport.Dispatcher;
 
 /**
  * Consisting of a top level Index interface and two sub-interfaces which handle read and write operations,
@@ -1286,6 +1289,13 @@ public interface Index
         {
             return true;
         }
+    }
+
+    interface CountingQueryPlan extends QueryPlan
+    {
+        /** An empty result leaves the count to the pager. A null consistency denotes an internal read. */
+        OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                              @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime);
     }
 
     /**

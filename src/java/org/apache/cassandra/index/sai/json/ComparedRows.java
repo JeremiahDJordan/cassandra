@@ -31,7 +31,9 @@ import javax.annotation.Nullable;
 import com.carrotsearch.hppc.IntArrayList;
 import com.carrotsearch.hppc.IntIntHashMap;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 import org.apache.cassandra.index.json.RowKey;
@@ -80,7 +82,13 @@ final class ComparedRows
 
     RowsToRead forCount(ExtraRows extra, SearchLimit work) throws IOException
     {
-        return new RowsToRead(extra, work);
+        return new RowsToRead(extra, work, true);
+    }
+
+    /** A document can win a tie only if it is one of the surviving versions. Look up tied keys as the scan finds them. */
+    RowsToRead forMatches(ExtraRows extra, SearchLimit work) throws IOException
+    {
+        return new RowsToRead(extra, work, false);
     }
 
     final class RowsToRead
@@ -89,14 +97,14 @@ final class ComparedRows
         private final Map<Source, SparseFixedBitSet> excluded = new IdentityHashMap<>();
         private long bytes;
 
-        private RowsToRead(ExtraRows extra, SearchLimit work) throws IOException
+        private RowsToRead(ExtraRows extra, SearchLimit work, boolean allDivisions) throws IOException
         {
-            // Even an extra row that was replaced names the whole key, including its other versions.
+            // A divided row can contribute cells even if its own version does not match. A replaced document cannot.
             for (Source source : parts.keySet())
             {
                 for (int row : extra.rows(source))
                 {
-                    if (row < parts.get(source).end)
+                    if (row < parts.get(source).end && (allDivisions || !replaced(source, row)))
                         add(source, row, work);
                 }
             }
@@ -129,6 +137,8 @@ final class ComparedRows
                     }
                 }
             }
+            if (!allDivisions)
+                return;
             for (Source source : parts.keySet())
             {
                 // The group numbers are not needed. Only check ties in the requested ranges.
@@ -151,6 +161,19 @@ final class ComparedRows
                         divide(source, row, work);
                 }
             }
+        }
+
+        boolean hasDivisions(Source source)
+        {
+            return parts.get(source).rows.length != 0;
+        }
+
+        boolean readIfDivided(Source source, int row, SearchLimit work) throws IOException
+        {
+            if (Arrays.binarySearch(parts.get(source).rows, row) < 0)
+                return false;
+            add(source, row, work);
+            return true;
         }
 
         private void divide(Source source, int row, SearchLimit work) throws IOException
@@ -189,6 +212,52 @@ final class ComparedRows
         {
             SparseFixedBitSet rows = excluded.get(source);
             return replaced(source, row) || rows != null && rows.get(row);
+        }
+
+        /** A mask takes a word for every 64 rows. Without one, each hit needs a lookup in each table of marks. */
+        boolean useLookups(Source source, double hits)
+        {
+            Part part = parts.get(source);
+            int probes = 0;
+            for (Prefix prefix = part.prefixes; prefix != null; prefix = prefix.next)
+                probes += 2; // A miss in a half-full linear probing table takes about two probes.
+            if (part.base != null && part.base.replaced != null && excluded.containsKey(source))
+                probes += 2;
+            return probes > 0 && hits * probes * Long.SIZE <= part.end;
+        }
+
+        /** When the only marks are from one memtable, its shards have disjoint keys. */
+        int countAll(Segment segment, SearchLimit work)
+        {
+            Part part = parts.get(segment);
+            List<Shard> shards = view.shards();
+            if (part.prefixes == null || part.base.replaced != null || excluded.containsKey(segment) ||
+                shards.get(0).memtable != shards.get(shards.size() - 1).memtable)
+                return -1;
+            int count = part.end;
+            for (Prefix prefix = part.prefixes; prefix != null; prefix = prefix.next)
+                count -= prefix.marks.include(null, prefix.end, work);
+            return count;
+        }
+
+        /** For a scan, combine all the marks once. A null result leaves a whole list to be counted from its header. */
+        @Nullable
+        BitSet maskFor(Source source, SearchLimit work) throws IOException
+        {
+            Part part = parts.get(source);
+            SparseFixedBitSet disk = part.base == null ? null : part.base.replaced;
+            SparseFixedBitSet extra = excluded.get(source);
+            if (part.prefixes == null && (disk == null || extra == null))
+                return disk == null ? extra : disk;
+            work.hold(source, this, 128L + part.end / 8);
+            FixedBitSet rows = new FixedBitSet(part.end);
+            if (disk != null)
+                rows.or(new BitSetIterator(disk, 0));
+            if (extra != null)
+                rows.or(new BitSetIterator(extra, 0));
+            for (Prefix prefix = part.prefixes; prefix != null; prefix = prefix.next)
+                prefix.marks.include(rows, prefix.end, work);
+            return rows;
         }
 
         Iterator<RowKey> keys()
@@ -235,7 +304,8 @@ final class ComparedRows
             SearchLimit work = budget.work;
             if (segments.isEmpty())
                 return OnDisk.EMPTY;
-            VersionPairs.lock(lock, work);
+            if (!budget.enter(lock))
+                return null;
             try
             {
                 OnDisk disk = snapshot.compared;

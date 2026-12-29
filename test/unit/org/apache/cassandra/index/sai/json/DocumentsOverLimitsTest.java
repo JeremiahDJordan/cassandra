@@ -386,6 +386,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         createJsonIndex();
         String query = "SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"kind\": \"y\"}}')";
         assertThatThrownBy(() -> executeNet(query)).isInstanceOf(ReadFailureException.class);
+        assertThatThrownBy(() -> executeNet(query.replace("SELECT id", "SELECT count(*)"))).isInstanceOf(ReadFailureException.class);
 
         execute("DELETE FROM %s WHERE id = 'k0'");
         flush();

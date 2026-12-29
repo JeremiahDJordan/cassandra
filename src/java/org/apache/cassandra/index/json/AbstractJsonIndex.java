@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
@@ -33,10 +34,12 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -85,6 +88,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -566,11 +570,24 @@ public abstract class AbstractJsonIndex implements Index
         return new JsonQueryPlan(filter);
     }
 
-    private final class JsonQueryPlan extends SingletonIndexQueryPlan
+    protected OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    {
+        return OptionalLong.empty();
+    }
+
+    private final class JsonQueryPlan extends SingletonIndexQueryPlan implements CountingQueryPlan
     {
         private JsonQueryPlan(RowFilter filter)
         {
             super(AbstractJsonIndex.this, filter);
+        }
+
+        @Override
+        public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+        {
+            return AbstractJsonIndex.this.tryCount(command, local, consistency, requestTime);
         }
 
         /**

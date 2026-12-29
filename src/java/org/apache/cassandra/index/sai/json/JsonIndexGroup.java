@@ -196,6 +196,13 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         }
     }
 
+    void onCount(boolean fromLists)
+    {
+        JsonQueryMetrics current = queryMetrics;
+        if (current != null)
+            (fromLists ? current.countedFromLists : current.countedByReading).inc();
+    }
+
     void onSearchEnd(SearchCounts search)
     {
         JsonQueryMetrics current = queryMetrics;
@@ -867,8 +874,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     @Nullable
     JsonIndexView viewForComparison(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work)
     {
+        return viewForComparison(ranges, readsValues, work, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 20);
+    }
+
+    /** Return null if the caller would rather read than wait longer for the write barrier. */
+    @Nullable
+    JsonIndexView viewForComparison(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work, long waitNanos)
+    {
         long start = nanoTime();
-        long wait = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 20;
         while (true)
         {
             if (cfs.getTracker().getView().liveMemtables.size() <= 1)
@@ -879,7 +892,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 view.close();
             }
             work.spend(0);
-            if (nanoTime() - start >= wait)
+            if (nanoTime() - start >= waitNanos)
                 return null;
             sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
         }

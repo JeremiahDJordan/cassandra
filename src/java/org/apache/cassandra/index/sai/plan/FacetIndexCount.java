@@ -202,7 +202,7 @@ public final class FacetIndexCount extends StorageAttachedIndexQueryPlan.IndexCo
     }
 
     @Override
-    void run(QueryContext context) throws IOException
+    protected void run(QueryContext context) throws IOException
     {
         for (int i = 0; i < sstables; i++)
         {

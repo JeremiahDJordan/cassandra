@@ -44,6 +44,8 @@ final class JsonQueryMetrics extends AbstractMetrics
     final Counter totalRowsReturned;
     final Counter totalQueriesCompleted;
     final Counter totalQueryTimeouts;
+    final Counter countedFromLists;
+    final Counter countedByReading;
 
     JsonQueryMetrics(String keyspace, String table, String index)
     {
@@ -59,6 +61,8 @@ final class JsonQueryMetrics extends AbstractMetrics
         totalRowsFetched = Metrics.counter(createMetricName("TotalRowsFetched", TableQueryMetrics.PerTable.METRIC_TYPE));
         totalRowsReturned = Metrics.counter(createMetricName("TotalRowsReturned", TableQueryMetrics.PerTable.METRIC_TYPE));
         totalQueriesCompleted = Metrics.counter(createMetricName("TotalQueriesCompleted", TableQueryMetrics.PerTable.METRIC_TYPE));
+        countedFromLists = Metrics.counter(createMetricName("CountedFromLists", TableQueryMetrics.PerTable.METRIC_TYPE));
+        countedByReading = Metrics.counter(createMetricName("CountedByReading", TableQueryMetrics.PerTable.METRIC_TYPE));
         totalQueryTimeouts = Metrics.counter(createMetricName("TotalQueryTimeouts", TableQueryMetrics.PerTable.METRIC_TYPE));
     }
 

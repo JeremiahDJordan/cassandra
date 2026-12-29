@@ -1,0 +1,726 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.JsonSAITester;
+import org.apache.cassandra.index.json.matcher.JsonMatcher;
+import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.sai.disk.json.MemorySegment;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.tracing.TracingTestImpl;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.SimpleClient;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_COUNT_FROM_LISTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+public class JsonCountTest extends JsonSAITester
+{
+    private static final String RED = "{\"title\": {\"$match\": \"red\"}}";
+    private static final String PREFIX = "{\"title\": {\"$match\": {\"query\": \"re\", \"prefix\": true}}}";
+    private static final String WORD_PATTERN = "{\"title\": {\"$match\": {\"like\": \"r%d\"}}}";
+    private static final String ANY_WORD = "{\"title\": {\"$match\": {\"like\": \"%\"}}}";
+    private static final String NO_WORD = "{\"$not\": " + ANY_WORD + '}';
+    private static final String NOT_RED = "{\"$not\": " + RED + '}';
+    private static final String NOT_PREFIX = "{\"$not\": " + PREFIX + '}';
+    private static final String NEITHER = "{\"$nor\": [" + RED + ", {\"title\": {\"$match\": \"blue\"}}]}";
+    private static final String MIXED = "{\"title, body\": {\"$match\": {\"query\": \"red running\", \"matchCriteria\": \"all\"}}}";
+    private static final String PHRASE = "{\"title\": {\"$phrase\": \"red shoes\"}}";
+    private static final String ELEMENT = "{\"n\": {\"$elemMatch\": {\"$gt\": 0, \"$lt\": 3}}}";
+    private static final String MISSING = "{\"n\": {\"$exists\": false}}";
+    private static final String NOT_TWO = "{\"n\": {\"$ne\": 2}}";
+    private static final String PARTIAL = "{\"" + "p".repeat(1100) + "\": 1, \"title\": \"red\", \"n\": 2}";
+    private final WithProperties settings = new WithProperties();
+    private String index;
+
+    @Before
+    public void setUpCount() throws Exception
+    {
+        startJMXServer();
+        createMBeanServerConnection();
+    }
+
+    @After
+    public void restoreSettings()
+    {
+        settings.close();
+    }
+
+    private void create(String analyzer)
+    {
+        createWithOptions("{'text_paths': 'title', 'index_analyzer': '" + analyzer + "'}");
+    }
+
+    private void createWithOptions(String options)
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() +
+                            "' WITH OPTIONS = " + options);
+    }
+
+    private long metric(String name)
+    {
+        return ((Number) getMetricValue(objectName(name, KEYSPACE, currentTable(), index, "TableQueryMetrics"))).longValue();
+    }
+
+    private void write(String id, long time, String document)
+    {
+        new RowUpdateBuilder(currentTableMetadata(), time, id).add("doc", document).build().applyUnsafe();
+    }
+
+    private long count(String filter)
+    {
+        return executeInternal("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
+    }
+
+    private void assertCount(String filter, long expected, int reads)
+    {
+        long lists = metric("CountedFromLists");
+        long fetched = metric("TotalRowsFetched");
+        assertThat(count(filter)).as(filter).isEqualTo(expected);
+        assertThat(metric("CountedFromLists") - lists).as(filter).isOne();
+        assertThat(metric("TotalRowsFetched") - fetched).as(filter).isEqualTo(reads);
+    }
+
+    private void assertRead(String filter, long expected, String reason)
+    {
+        assertTrace(filter, expected, "by reading rows because " + reason);
+    }
+
+    private void assertTrace(String filter, long expected, String message)
+    {
+        // several threads can read the rows
+        TracingTestImpl tracing = new TracingTestImpl(new CopyOnWriteArrayList<>());
+        tracing.newSession(ClientState.forInternalCalls(), Tracing.TraceType.QUERY);
+        try
+        {
+            assertThat(count(filter)).as(filter).isEqualTo(expected);
+            assertThat(tracing.getTraces()).as(filter).anyMatch(line -> line.contains(message));
+        }
+        finally
+        {
+            tracing.stopSession();
+        }
+    }
+
+    @Test
+    public void testSelectiveAndFullListsWithUpdates()
+    {
+        create("standard");
+        for (int file = 0; file < 2; file++)
+        {
+            for (int key = 0; key < 1000; key++)
+                write(file + "k" + key, 10, key == 0 ? "{\"n\": 1}" : "{\"n\": 2}");
+            flush();
+        }
+        write("0k0", 20, "{\"n\": 2}");
+        write("0k0", 30, "{\"n\": 3}");
+        write("1k1", 20, "{}");
+        assertCount("{\"n\": {\"$exists\": true}}", 1999, 0);
+        assertCount("{\"n\": 1}", 1, 0);
+        assertCount("{\"n\": 2}", 1997, 0);
+        assertCount("{}", 2000, 0);
+    }
+
+    @Test
+    public void testConditionWithManyKeysAfterEstimate()
+    {
+        create("standard");
+        for (int version = 1; version <= 2; version++)
+        {
+            for (int key = 0; key < 200; key++)
+                write("k" + key, version, version == 1 && key != 0 ? "{}" : "{\"a\":1,\"b\":2}");
+            flush();
+        }
+        // The estimate needs only the list of a in the first file.
+        assertCount("{\"a\":1,\"b\":{\"$in\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}}", 200, 0);
+    }
+
+    @Test
+    public void testOnlyMatchingTiesAreRead()
+    {
+        create("standard");
+        for (int i = 0; i < 2; i++)
+        {
+            for (int key = 0; key < 1000; key++)
+                write("k" + key, 10, key == 0 ? "{\"title\": \"red\"}" : "{}");
+            flush();
+        }
+        // Finish the comparison before looking for the one key that occurs in both lists.
+        assertCount("{}", 1000, 1000);
+        assertCount(RED, 1, 1);
+        assertCount("{\"n\": 1}", 0, 0);
+        write("k0", 20, "{}");
+        assertCount(RED, 0, 0);
+        write("partial", 10, PARTIAL);
+        flush();
+        write("partial", 20, "{}");
+        assertThat(count("{}")).isEqualTo(1001);
+        assertCount(RED, 0, 0);
+    }
+
+    @Test
+    public void testComparisonLeavesStepsForTheRead()
+    {
+        create("standard");
+        for (int version = 1; version <= 2; version++)
+        {
+            for (int key = 0; key < 4000; key++)
+                write("k" + key, version, key == 0 ? "{}" : "{\"title\": \"red\"}");
+            flush();
+        }
+        try (WithProperties few = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 500_000L))
+        {
+            assertRead(NOT_RED, 1, "the comparison reached");
+            for (int i = 0; i < 10 && metric("CountedFromLists") == 0; i++)
+                assertThat(count(NOT_RED)).isOne();
+            assertCount(NOT_RED, 1, 0);
+        }
+    }
+
+    @Test
+    public void testEmptyCountDoesNotWaitForComparison() throws Throwable
+    {
+        create("standard");
+        write("a", 10, "{}");
+        flush();
+        write("a", 20, "{}");
+        flush();
+        Injections.Hold hold = Injections.newHold("comparing_versions")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(VersionPairs.class).onMethod("compare"))
+                                         .build();
+        Injections.inject(hold);
+        CompletableFuture<Long> all = CompletableFuture.supplyAsync(() -> count("{}"));
+        try
+        {
+            hold.awaitHeld();
+            assertThat(CompletableFuture.supplyAsync(() -> count(RED)).get(10, TimeUnit.SECONDS)).isZero();
+        }
+        finally
+        {
+            hold.release();
+            assertThat(all.get(1, TimeUnit.MINUTES)).isOne();
+        }
+    }
+
+    @Test
+    public void testFailedListRead() throws Throwable
+    {
+        create("standard");
+        write("a", 10, "{}");
+        flush();
+        ClientRangeRequestMetrics range = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).rangeMetrics;
+        long failures = range.failures.getCount();
+        String file = "/data/index/rows.db";
+        Injection injection = Injections.newCustom("failed_list_read")
+                                        .add(InvokePointBuilder.newInvokePoint().onClass(org.apache.cassandra.index.sai.disk.json.RowSearch.class).onMethod("count"))
+                                        .add(ActionBuilder.newActionBuilder().actions().doThrow(java.io.IOException.class, Expression.quote(file)))
+                                        .build();
+        Injections.inject(injection);
+        try
+        {
+            assertThatThrownBy(() -> executeNet("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {}}')"))
+            .isInstanceOf(com.datastax.driver.core.exceptions.ReadFailureException.class).hasMessageNotContaining(file);
+            assertThat(range.failures.getCount()).isEqualTo(failures + 1);
+            assertThat(metric("TotalQueriesCompleted")).isOne();
+        }
+        finally
+        {
+            injection.disable();
+        }
+    }
+
+    @Test
+    public void testWordsAndPrefixes()
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"Red red shoes\"}");
+        write("b", 10, "{\"title\": [\"red\", \"blue\"]}");
+        write("c", 10, "{\"title\": \"reeds\"}");
+        write("d", 10, "{\"title\": \"" + "blue ".repeat(4000) + "shoes\"}");
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount(RED, 2, 0);
+            assertCount("{\"title\": {\"$match\": {\"query\": \"rad\", \"fuzzy\": {\"maxEdits\": 1}}}}", 2, 0);
+            assertCount(PREFIX, 3, 0);
+            assertCount("{\"title\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"all\"}}}", 1, 0);
+            assertCount("{\"title\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"any\"}}}", 3, 0);
+            assertCount("{\"title\": {\"$match\": {\"query\": \"red sh\", \"matchCriteria\": \"all\", \"prefix\": true}}}", 1, 0);
+            assertCount("{\"title\": {\"$match\": \"green\"}}", 0, 0);
+            flush();
+        }
+    }
+
+    @Test
+    public void testWordsBeyondTheLimits()
+    {
+        create("keyword");
+        String word = "red" + "x".repeat(1021);
+        write("fits", 10, "{\"title\": \"" + word + "\"}");
+        write("long", 10, "{\"title\": [\"" + word + "x\", \"blue\"]}");
+        write("over", 10, "{\"title\": \"" + word + "x\"}");
+        write("partial", 10, PARTIAL);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount("{\"title\": {\"$match\": \"" + word + "\"}}", 1, 1);
+            assertCount(PREFIX, 2, 1);
+            assertCount(NOT_PREFIX, 2, 1);
+            assertCount(ANY_WORD, 3, 1);
+            assertCount(NO_WORD, 1, 1);
+            assertCount("{\"title\": {\"$match\": \"blue\"}}", 1, 1);
+            assertCount(RED, 1, 1);
+            flush();
+        }
+    }
+
+    @Test
+    public void testTextOutsideTheParsedPart()
+    {
+        create("standard");
+        write("short", 10, "{\"title\": \"red\"}");
+        write("long", 10, "{\"values\": [" + "0,".repeat(100_000) + "0], \"title\": \"red\"}");
+        write("empty", 10, "{\"title\": \"!\"}");
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount(RED, 2, 1);
+            assertCount(NOT_RED, 1, 1);
+            assertCount(PREFIX, 2, 1);
+            assertCount(NOT_PREFIX, 1, 1);
+            assertCount(ANY_WORD, 2, 1);
+            assertCount(NO_WORD, 1, 1);
+            flush();
+        }
+    }
+
+    @Test
+    public void testOnlyKeysOfCutStringsAreRead()
+    {
+        create("standard");
+        String start = "é".repeat(64);
+        write("a", 10, "{\"s\": \"" + start + "a\"}");
+        write("b", 10, "{\"s\": \"" + start + "b\"}");
+        write("c", 10, "{\"s\": [\"" + start + "a\", \"" + start + "b\"]}");
+        write("d", 10, "{\"s\": \"z\"}");
+        write("e", 10, "{\"s\": \"" + "x".repeat(150) + "\"}");
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount("{\"s\": \"" + start + "a\"}", 2, 3);
+            assertCount("{\"s\": {\"$ne\": \"" + start + "a\"}}", 3, 3);
+            assertCount("{\"s\": {\"$in\": [\"z\", \"" + start + "a\"]}}", 3, 3);
+            assertCount("{\"s\": {\"$gt\": \"" + start + "a\"}}", 1, 2);
+            assertCount("{\"s\": {\"$lt\": \"" + start + "b\"}}", 3, 2);
+            assertCount("{\"s\": {\"$lte\": \"" + start + "b\"}}", 4, 2);
+            flush();
+        }
+    }
+
+    @Test
+    public void testDeletedAndInvalidDocuments() throws Exception
+    {
+        create("standard");
+        for (String id : List.of("row", "cell", "partition", "invalid", "tie", "missing"))
+            write(id, 10, "{\"title\": \"red\"}");
+        flush();
+        RowUpdateBuilder.deleteRow(currentTableMetadata(), 20, "row").applyUnsafe();
+        execute("DELETE doc FROM %s USING TIMESTAMP 20 WHERE id = 'cell'");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 'partition'");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 'absent'");
+        write("invalid", 20, "invalid");
+        write("tie", 10, "{\"title\": \"yellow\", \"n\": 2}");
+        for (int pass = 0; pass < 3; pass++)
+        {
+            assertCount("{}", 2, 1);
+            assertCount(NOT_TWO, 1, 1);
+            assertCount(MISSING, 1, 1);
+            assertCount(RED, 1, 1);
+            assertCount(NOT_RED, 1, 1);
+            assertCount(NEITHER, 1, 1);
+            if (pass == 0)
+                flush();
+            else if (pass == 1)
+                ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        }
+    }
+
+    @Test
+    public void testPreparedCountAfterAlterTable()
+    {
+        create("standard");
+        write("a", 10, "{\"title\":\"red\"}");
+        var count = sessionNet().prepare(formatQuery("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)"))
+                                .bind("{\"filter\":" + RED + '}');
+        assertThat(sessionNet().execute(count).one().getLong(0)).isOne();
+        assertThat(metric("CountedFromLists")).isOne();
+
+        alterTable("ALTER TABLE %s WITH comment = 'shoes'");
+        write("b", 20, "{\"title\":\"red shoes\"}");
+        assertThat(sessionNet().execute(count).one().getLong(0)).isEqualTo(2);
+        assertThat(metric("CountedFromLists")).isEqualTo(2);
+        assertThat(metric("TotalRowsFetched")).isZero();
+    }
+
+    @Test
+    public void testCoordinatorAndStepLimit()
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red\"}");
+        flush();
+        String query = "SELECT count(*) AS matches FROM %s WHERE expr(" + index + ", ?)";
+        String expression = "{\"filter\": " + RED + '}';
+        assertRows(executeWithCoordinator(query, expression), row(1L));
+        assertRows(QueryProcessor.execute(formatQuery(query), ConsistencyLevel.LOCAL_ONE, expression), row(1L));
+        assertThat(metric("CountedFromLists")).isEqualTo(2);
+        assertThat(metric("TotalRowsFetched")).isZero();
+
+        assertRows(QueryProcessor.execute(formatQuery(query), ConsistencyLevel.QUORUM, expression), row(1L));
+        assertThat(metric("CountedByReading")).isOne();
+        assertThat(metric("TotalRowsFetched")).isOne();
+        try (WithProperties few = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 1L))
+        {
+            assertThatThrownBy(() -> executeWithCoordinator(query, expression)).isInstanceOf(ExpensiveSearch.class);
+        }
+    }
+
+    @Test
+    public void testNegationWithOnlyOneMatch()
+    {
+        create("standard");
+        for (int version = 1; version <= 2; version++)
+        {
+            for (int key = 0; key < 4000; key++)
+                write("k" + key, version, key == version ? "{}" : "{\"title\": \"red blue\", \"n\": [1, 2]}");
+            flush();
+        }
+        // Both lists contain all but one document. Their lengths add up to more than the segment has.
+        String notEither = "{\"$not\": {\"n\": {\"$in\": [1, 2]}}}";
+        assertThat(count(notEither)).isOne();
+        assertCount(NEITHER, 1, 0);
+        assertCount(NOT_RED, 1, 0);
+        assertCount(notEither, 1, 0);
+    }
+
+    @Test
+    public void testSelectiveCountsFinishComparingTwoSSTables()
+    {
+        create("standard");
+        for (int version = 1; version <= 2; version++)
+        {
+            for (int key = 0; key < 4000; key++)
+                write("k" + key, version, key == version ? "{\"n\": 2}" : "{}");
+            flush();
+        }
+
+        String filter = "{\"n\": 2}";
+        assertThat(count(filter)).isOne();
+        assertThat(metric("CountedByReading")).isOne();
+        for (int i = 0; i < 200 && metric("CountedFromLists") == 0; i++)
+            assertThat(count(filter)).isOne();
+        assertThat(metric("CountedFromLists")).isOne();
+        assertCount(filter, 1, 0);
+    }
+
+    @Test
+    public void testCountSelectorsAndRestrictions() throws Throwable
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red\"}");
+        String from = " FROM %s WHERE expr(" + index + ", '{\"filter\": " + RED + "}')";
+        assertRows(executeInternal("SELECT count(1)" + from), row(1L));
+        assertThat(metric("CountedFromLists")).isOne();
+        settings.set(ENABLE_NODELOCAL_QUERIES, true);
+        requireNetwork();
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
+        {
+            ResultMessage<?> response = client.execute(formatQuery("SELECT count(*)" + from), ConsistencyLevel.NODE_LOCAL);
+            assertThat(((ResultMessage.Rows) response).result.rows.get(0).get(0)).isEqualTo(ByteBufferUtil.bytes(1L));
+        }
+        assertThat(metric("CountedFromLists")).isEqualTo(2);
+        for (String query : List.of("SELECT count(doc)" + from, "SELECT count(id)" + from,
+                                    "SELECT count(*)" + from + " GROUP BY id", "SELECT count(*)" + from + " LIMIT 1"))
+            assertRows(executeInternal(query), row(1L));
+        assertRows(executeInternal("SELECT JSON count(*) AS n" + from), row("{\"n\": 1}"));
+        assertInvalidMessage("SELECT DISTINCT", "SELECT DISTINCT count(*)" + from);
+        assertThat(metric("CountedFromLists")).isEqualTo(2);
+    }
+
+    @Test
+    public void testTableOptions()
+    {
+        create("standard");
+        alterTable("ALTER TABLE %s WITH default_time_to_live = 600");
+        assertRead("{}", 0, "the table has a default TTL");
+        alterTable("ALTER TABLE %s WITH default_time_to_live = 0");
+        boolean masking = DatabaseDescriptor.getDynamicDataMaskingEnabled();
+        try
+        {
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+            alterTable("ALTER TABLE %s ADD note text MASKED WITH DEFAULT");
+            assertRead("{}", 0, "the table has a mask");
+            alterTable("ALTER TABLE %s DROP note");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(masking);
+        }
+        dropIndex("DROP INDEX %s." + index);
+        alterTable("ALTER TABLE %s DROP doc");
+        alterTable("ALTER TABLE %s ADD doc text");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
+        assertRead("{}", 0, "the table has a mask or the indexed column was dropped");
+    }
+
+    @Test
+    public void testCountsWithClusteringColumns()
+    {
+        createTable("CREATE TABLE %s (id text, c int, doc text, PRIMARY KEY (id, c))");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        Random random = new Random(1834);
+        boolean[] red = new boolean[8];
+        int expected = 0;
+        for (int step = 0; step < 24; step++)
+        {
+            int row = random.nextInt(red.length);
+            if (red[row])
+                expected--;
+            red[row] = random.nextBoolean();
+            if (red[row])
+                expected++;
+            execute("INSERT INTO %s (id, c, doc) VALUES ('a', ?, ?)", row, red[row] ? "{\"title\": \"red\"}" : "{}");
+            if (step % 8 == 7)
+                flush();
+            assertRead(RED, expected, "the table has clustering columns");
+        }
+    }
+
+    @Test
+    public void testReadInstead()
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red\"}");
+        try (WithProperties disabled = new WithProperties().set(JSON_INDEX_COUNT_FROM_LISTS, false))
+        {
+            assertThat(count(RED)).isOne();
+            assertThat(metric("TotalRowsFetched")).isOne();
+        }
+        assertCount(RED, 1, 0);
+        assertThat(count("{\"title\": {\"$like\": \"r%\"}}")).isOne();
+        execute("UPDATE %s USING TTL 600 SET doc = '{\"title\": \"red\"}' WHERE id = 'b'");
+        assertThat(count(RED)).isEqualTo(2);
+        flush();
+        assertThat(count(RED)).isEqualTo(2);
+        assertThat(metric("CountedByReading")).isEqualTo(4);
+        assertThat(metric("CountedFromLists")).isOne();
+    }
+
+    @Test
+    public void testVersionsAgainstTableReads() throws Exception
+    {
+        createWithOptions("{'text_paths': 'title, body, attributes.*', 'index_analyzer.title': 'english', 'index_analyzer.body': 'standard', " +
+                          "'index_analyzer.attributes.*': 'standard', 'typing_paths': 'title'}");
+        write("body", 10, "{\"title\": \"red\", \"body\": \"running\"}");
+        write("stem", 10, "{\"title\": \"run\", \"body\": \"red\"}");
+        write("other", 10, "{\"body\": \"red run\"}");
+        write("missing", 10, "{}");
+        assertCount(MIXED, 2, 0);
+        assertCount(NEITHER, 3, 0);
+        assertCount("{\"title\": {\"$match\": \"the red\"}}", 1, 0);
+        write("array", 10, "{\"n\": [1, 1, 2, 2], \"title\": \"red shoes\"}");
+        assertCount(ELEMENT, 1, 0);
+        write("member", 10, "{\"n\":1,\"title\":\"the and\",\"attributes\":{\"color\":\"red\",\"size\":\"large\"}}");
+        write("otherMember", 10, "{\"n\":1,\"title\":\"red\",\"attributes\":{\"color\":\"blue\",\"size\":\"red\"}}");
+        List<String> text = new ArrayList<>();
+        for (String condition : List.of(WORD_PATTERN, ANY_WORD, "{\"attributes.color\":{\"$match\":\"red\"}}",
+                                        "{\"attributes.color\":{\"$match\":{\"like\":\"%\"}}}"))
+        {
+            for (String filter : List.of(condition, "{\"$not\":" + condition + '}'))
+            {
+                text.add(filter);
+                text.add("{\"$and\":[{\"n\":1}," + filter + "]}");
+            }
+        }
+        Random random = new Random(8123);
+        List<String> documents = List.of("invalid", PARTIAL, "{}", "{\"n\": null}", "{\"n\": 1, \"title\": \"red shoes\"}",
+                                         "{\"title\": \"blue\", \"body\": \"red\"}", "{\"title\": \"red\", \"body\": \"running\"}",
+                                         "{\"n\": 2, \"title\": \"reed\"}", "{\"n\": [1, 2, 2], \"title\": \"red\"}");
+        List<String> filters = List.of("{}", MISSING, NOT_TWO, RED, ELEMENT, "{\"$not\": " + ELEMENT + '}', "{\"n\": {\"$all\": [1, 2]}}", PREFIX, NOT_RED, NOT_PREFIX, NEITHER, MIXED, "{\"n\": null}", "{\"n\": {\"$size\": 3}}",
+                                       "{\"n\": {\"$in\": [1, 2]}}", "{\"n\": {\"$gt\": 0, \"$lte\": 2}}",
+                                       "{\"$or\": [" + RED + ", {\"n\": 1}]}", "{\"title\": {\"$like\": \"r%\"}}");
+        List<String> phrases = List.of(PHRASE, "{\"$not\": " + PHRASE + '}', "{\"$or\": [" + RED + ", " + PHRASE + "]}",
+                                       "{\"$nor\": [" + RED + ", " + PHRASE + "]}", "{\"$and\": [" + ELEMENT + ", " + PHRASE + "]}");
+        for (int step = 0; step < 80; step++)
+        {
+            String key = "k" + random.nextInt(9);
+            long time = 1 + random.nextInt(4) + step / 20;
+            switch (random.nextInt(16))
+            {
+                case 0:
+                    flush();
+                    break;
+                case 1:
+                    flush();
+                    compact();
+                    break;
+                case 2:
+                    flush();
+                    ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+                    break;
+                case 3:
+                    execute("DELETE FROM %s USING TIMESTAMP ? WHERE id = ?", time, key);
+                    break;
+                case 4:
+                    execute("DELETE doc FROM %s USING TIMESTAMP ? WHERE id = ?", time, key);
+                    break;
+                case 5:
+                    execute("UPDATE %s USING TIMESTAMP ? SET doc = null WHERE id = ?", time, key);
+                    break;
+                case 6:
+                    RowUpdateBuilder.deleteRow(currentTableMetadata(), time, key).applyUnsafe();
+                    break;
+                default:
+                    write(key, time, documents.get(random.nextInt(documents.size())));
+            }
+
+            long lists = metric("CountedFromLists");
+            long reads = metric("CountedByReading");
+            JsonIndex json = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+            UntypedResultSet rows = executeInternal("SELECT id, doc FROM %s");
+            for (String filter : com.google.common.collect.Iterables.concat(filters, phrases, text))
+            {
+                JsonExpression expression = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}'));
+                JsonMatcher matcher = new JsonMatcher(expression.conditions(), json.textPaths().forQuery(expression.query()));
+                long expected = 0;
+                for (UntypedResultSet.Row row : rows)
+                    if (matcher.matches(row.getBytes("id"), row.getBytes("doc")))
+                        expected++;
+                if (text.contains(filter))
+                    assertTrace(filter, expected, "JSON documents from lists");
+                else if (phrases.contains(filter))
+                    assertRead(filter, expected, "the lists cannot decide the filter");
+                else
+                    assertThat(count(filter)).as("step %d, filter %s", step, filter).isEqualTo(expected);
+            }
+            long used = metric("CountedFromLists") - lists;
+            assertThat(used).as("step %d", step).isGreaterThan(text.size() + filters.size() * 3 / 4);
+            assertThat(used + metric("CountedByReading") - reads).isEqualTo(filters.size() + phrases.size() + text.size());
+        }
+    }
+
+    @Test
+    public void testWriteBeforeIndexEntry() throws Throwable
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red\"}");
+        flush();
+        Injections.Hold hold = Injections.newHold("before_indexing_counted_document")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(MemorySegment.class)
+                                                                .onMethod("add", "org.apache.cassandra.index.sai.disk.json.PreparedDocument"))
+                                         .build();
+        Injections.inject(hold);
+        CompletableFuture<?> write = CompletableFuture.runAsync(() -> write("a", 20, "{\"title\": \"blue\"}"));
+        try
+        {
+            hold.awaitHeld();
+            assertCount("{}", 1, 0);
+            assertCount(RED, 1, 0);
+        }
+        finally
+        {
+            hold.release();
+            write.get(1, TimeUnit.MINUTES);
+        }
+        assertCount(RED, 0, 0);
+    }
+
+    @Test
+    public void testCountsWhileWriting() throws Exception
+    {
+        create("standard");
+        for (int i = 0; i < 20; i++)
+            write("fixed" + i, 10, "{\"title\": \"red\"}");
+        flush();
+        CountDownLatch start = new CountDownLatch(1);
+        CompletableFuture<?>[] jobs = new CompletableFuture<?>[5];
+        for (int i = 0; i < jobs.length; i++)
+        {
+            int worker = i;
+            jobs[i] = CompletableFuture.runAsync(() -> {
+                try
+                {
+                    start.await();
+                }
+                catch (InterruptedException e)
+                {
+                    throw new AssertionError(e);
+                }
+                if (worker < 2)
+                {
+                    for (int n = 0; n < 300; n++)
+                        write("changing" + worker, n + 1, n % 2 == 0 ? "{}" : "{\"title\": \"red\"}");
+                }
+                else if (worker == 2)
+                {
+                    flush();
+                    compact();
+                    flush();
+                }
+                else
+                {
+                    for (int n = 0; n < 50; n++)
+                        assertThat(count(RED)).isBetween(20L, 22L);
+                }
+            });
+        }
+        start.countDown();
+        CompletableFuture.allOf(jobs).get(1, TimeUnit.MINUTES);
+        assertCount(RED, 22, 0);
+        flush();
+        assertCount(RED, 22, 0);
+    }
+}

@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.BitMixer;
 import com.carrotsearch.hppc.IntArrayList;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 import org.apache.cassandra.db.memtable.Memtable;
@@ -50,13 +51,33 @@ final class VersionPairs
     {
         final SearchLimit work;
         private long left;
+        private final boolean wait;
+        boolean busy;
         int next;
         int end;
 
         Budget(SearchLimit work, long steps)
         {
+            this(work, steps, true);
+        }
+
+        Budget(SearchLimit work, long steps, boolean wait)
+        {
             this.work = work;
             this.left = steps;
+            this.wait = wait;
+        }
+
+        boolean enter(ReentrantLock lock)
+        {
+            if (wait)
+                VersionPairs.lock(lock, work);
+            else if (!lock.tryLock())
+            {
+                busy = true;
+                return false;
+            }
+            return true;
         }
 
         boolean take(int steps, int row, int end)
@@ -258,6 +279,26 @@ final class VersionPairs
             }
         }
 
+        /** Count the marks through this end of the shard, optionally adding them to the mask. */
+        int include(@Nullable FixedBitSet rows, int end, SearchLimit work)
+        {
+            int count = 0;
+            AtomicLongArray current = table;
+            for (int i = 0; i < current.length(); i++)
+            {
+                if ((i & 1023) == 0)
+                    work.spend(SearchSteps.ENTRY * Math.min(1024, current.length() - i));
+                long entry = current.get(i);
+                if (entry != 0 && (int) entry <= end)
+                {
+                    if (rows != null)
+                        rows.set((int) (entry >>> 32));
+                    count++;
+                }
+            }
+            return count;
+        }
+
         boolean contains(int row, int end)
         {
             AtomicLongArray current = table;
@@ -315,7 +356,8 @@ final class VersionPairs
             if (next >= shard.end)
                 return true;
             SearchLimit work = budget.work;
-            lock(advancing, work);
+            if (!budget.enter(advancing))
+                return false;
             try
             {
                 before = bytes;

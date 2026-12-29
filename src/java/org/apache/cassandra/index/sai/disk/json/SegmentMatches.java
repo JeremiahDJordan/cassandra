@@ -283,6 +283,12 @@ final class SegmentMatches implements Closeable
      */
     static List<SegmentMatches> of(SegmentReader segment, List<SegmentCondition> conditions, SegmentCursor cursor, @Nullable RowRuns runs, boolean isExact, SearchLimit work) throws IOException
     {
+        return of(segment, conditions, cursor, runs, isExact, false, work);
+    }
+
+    static List<SegmentMatches> of(SegmentReader segment, List<SegmentCondition> conditions, SegmentCursor cursor, @Nullable RowRuns runs,
+                                   boolean isExact, boolean isEstimate, SearchLimit work) throws IOException
+    {
         List<SegmentMatches> matches = new ArrayList<>(conditions.size() + 1);
         long rowsLeft = runs == null ? segment.documents() : Math.min(runs.rows, segment.documents());
         try
@@ -297,7 +303,9 @@ final class SegmentMatches implements Closeable
             {
                 if (!isExact && (runs != null || !matches.isEmpty()) && isLeftToRows(condition, rowsLeft))
                 {
-                    condition.wasSkipped = true;
+                    // A count uses the same conditions again after the estimate, this time looking up every key.
+                    if (!isEstimate)
+                        condition.wasSkipped = true;
                     break;
                 }
                 work.spend(SearchSteps.lookedUp(condition.lookups()));

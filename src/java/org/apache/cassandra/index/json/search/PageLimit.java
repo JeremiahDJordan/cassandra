@@ -446,6 +446,11 @@ public final class PageLimit implements SearchLimit
         return expiresAtNanos != Long.MAX_VALUE && approxTime.isAfter(expiresAtNanos);
     }
 
+    public long remainingSteps()
+    {
+        return Math.max(0, maxSteps - usedSteps.get());
+    }
+
     /**
      * @return with those that the page has used before
      */

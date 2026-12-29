@@ -224,19 +224,39 @@ public final class SegmentCondition
      */
     public static SegmentCondition anyOf(String path, List<JsonValue> values, @Nullable SearchLimit work)
     {
+        return anyOf(path, values, work, null);
+    }
+
+    /** When cut is given, the caller reads all the rows of those keys separately. */
+    public static SegmentCondition anyOf(String path, List<JsonValue> values, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path, work);
         List<byte[]> typedValues = new ArrayList<>(values.size());
         for (JsonValue value : values)
             typedValues.add(SegmentKeys.typedValue(value));
         typedValues.sort(Arrays::compareUnsigned);
+        SegmentCondition doubtful = null;
         // the keys of the values come before those of the elements
         for (byte keyKind : new byte[]{ SegmentKeys.VALUE, SegmentKeys.ELEMENT })
         {
             for (int i = 0; i < typedValues.size(); i++)
             {
-                if (i == 0 || !Arrays.equals(typedValues.get(i), typedValues.get(i - 1)))
-                    condition.addKey(path, keyKind, typedValues.get(i));
+                byte[] value = typedValues.get(i);
+                if (i > 0 && Arrays.equals(value, typedValues.get(i - 1)))
+                    continue;
+                byte[] key = condition.addKey(path, keyKind, value);
+                if (cut != null && SegmentKeys.isCut(value))
+                {
+                    if (doubtful == null)
+                        doubtful = new SegmentCondition(Kind.ANY_OF, path, work);
+                    doubtful.keys.add(key);
+                }
             }
+        }
+        if (doubtful != null)
+        {
+            cut.add(doubtful);
+            condition.isExact = true;
         }
         return condition;
     }
@@ -340,10 +360,12 @@ public final class SegmentCondition
         return condition;
     }
 
-    private void addKey(String path, byte keyKind, byte[] typedValue)
+    private byte[] addKey(String path, byte keyKind, byte[] typedValue)
     {
-        keys.add(SegmentKeys.key(path, keyKind, typedValue));
+        byte[] key = SegmentKeys.key(path, keyKind, typedValue);
+        keys.add(key);
         isExact &= keyKind == SegmentKeys.LENGTH || !SegmentKeys.isCut(typedValue);
+        return key;
     }
 
     /**
@@ -361,7 +383,13 @@ public final class SegmentCondition
      */
     public static SegmentCondition range(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
     {
-        return range(Kind.RANGE, path, from, includesFrom, to, includesTo, work);
+        return range(path, from, includesFrom, to, includesTo, work, null);
+    }
+
+    public static SegmentCondition range(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
+                                         @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
+        return range(Kind.RANGE, path, from, includesFrom, to, includesTo, work, cut);
     }
 
     /**
@@ -372,10 +400,17 @@ public final class SegmentCondition
      */
     public static SegmentCondition elementInRange(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
     {
-        return range(Kind.ELEMENT_IN_RANGE, path, from, includesFrom, to, includesTo, work);
+        return elementInRange(path, from, includesFrom, to, includesTo, work, null);
     }
 
-    private static SegmentCondition range(Kind kind, String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
+    public static SegmentCondition elementInRange(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
+                                                  @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
+        return range(Kind.ELEMENT_IN_RANGE, path, from, includesFrom, to, includesTo, work, cut);
+    }
+
+    private static SegmentCondition range(Kind kind, String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
+                                          @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         byte keyKind = kind == Kind.RANGE ? SegmentKeys.VALUE : SegmentKeys.ELEMENT;
         byte[] fromValue = from == null ? null : SegmentKeys.typedValue(from);
@@ -400,7 +435,18 @@ public final class SegmentCondition
         else
             end = ofType(path, keyKind, (byte) (fromValue[0] + 1));
         SegmentCondition condition = new SegmentCondition(kind, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, end, null, work, Collections.emptyList());
-        condition.isExact = !isFromCut && !isToCut;
+        if (cut == null)
+            condition.isExact = !isFromCut && !isToCut;
+        else if (isFromCut || isToCut)
+        {
+            SegmentCondition doubtful = new SegmentCondition(Kind.ANY_OF, path, work);
+            if (isFromCut)
+                doubtful.addKey(path, keyKind, fromValue);
+            if (isToCut && (!isFromCut || !Arrays.equals(fromValue, toValue)))
+                doubtful.addKey(path, keyKind, toValue);
+            doubtful.keys.sort(Arrays::compareUnsigned);
+            cut.add(doubtful);
+        }
         return condition;
     }
 

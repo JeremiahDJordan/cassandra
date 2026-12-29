@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
@@ -36,11 +37,19 @@ final class FilterConditions
     /** The one that stands for the partition key. */
     private static final String ID_PATH = "_id";
 
+    @Nullable
+    private final List<SegmentCondition> cut;
     private boolean isComplete = true;
     final List<SegmentCondition> conditions = new ArrayList<>();
 
     FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work)
     {
+        this(filter, patternPaths, work, null);
+    }
+
+    FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
+        this.cut = cut;
         add(filter, patternPaths, work, conditions);
         conditions.sort(SegmentCondition.CHEAPEST_FIRST);
     }
@@ -86,6 +95,7 @@ final class FilterConditions
                     add(condition, patternPaths, work, conditions);
                 break;
             case TEXT:
+                // Both the matcher and the lists use full analyzed words, even for prefixes. Both omit words over the byte limit.
                 Filter.TextMatch match = (Filter.TextMatch) filter;
                 SegmentCondition words = SegmentCondition.text(match.query(), work);
                 conditions.add(match.isNegated() ? SegmentCondition.not(words) : words);
@@ -112,7 +122,7 @@ final class FilterConditions
         List<SegmentCondition> members = new ArrayList<>(filters.size());
         for (Filter filter : filters)
         {
-            FilterConditions ofMember = new FilterConditions(filter, patternPaths, work);
+            FilterConditions ofMember = new FilterConditions(filter, patternPaths, work, cut);
             isComplete &= ofMember.isComplete;
             if (ofMember.conditions.isEmpty())
                 return;
@@ -140,7 +150,8 @@ final class FilterConditions
                 break;
             case ALL:
                 for (JsonValue literal : literals)
-                    conditions.add(SegmentCondition.contains(path, literal));
+                    conditions.add(cut == null || literal.isContainer() ? SegmentCondition.contains(path, literal)
+                                                                        : SegmentCondition.anyOf(path, List.of(literal), work, cut));
                 break;
             case EXISTS:
                 conditions.add(SegmentCondition.exists(path));
@@ -184,7 +195,7 @@ final class FilterConditions
             isComplete = false;
     }
 
-    private static SegmentCondition anyOf(String path, List<JsonValue> literals, SearchLimit work)
+    private SegmentCondition anyOf(String path, List<JsonValue> literals, SearchLimit work)
     {
         List<SegmentCondition> members = new ArrayList<>();
         List<JsonValue> values = new ArrayList<>(literals.size());
@@ -198,7 +209,7 @@ final class FilterConditions
         }
         // the keys of one condition are looked up in one go, and their rows are marked together
         if (!values.isEmpty())
-            members.add(SegmentCondition.anyOf(path, values, work));
+            members.add(SegmentCondition.anyOf(path, values, work, cut));
         return members.size() == 1 ? members.get(0) : SegmentCondition.union(members);
     }
 
@@ -208,7 +219,7 @@ final class FilterConditions
         return SegmentCondition.hasLength(condition.path(), (int) Math.min(condition.size(), Integer.MAX_VALUE));
     }
 
-    private static SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work)
+    private SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work)
     {
         JsonValue from = null;
         JsonValue to = null;
@@ -228,21 +239,21 @@ final class FilterConditions
                 includesTo = operator == Operator.LTE;
             }
         }
-        return SegmentCondition.elementInRange(condition.path(), from, includesFrom, to, includesTo, work);
+        return SegmentCondition.elementInRange(condition.path(), from, includesFrom, to, includesTo, work, cut);
     }
 
-    private static SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work)
+    private SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work)
     {
         switch (operator)
         {
             case GT:
-                return SegmentCondition.range(path, bound, false, null, false, work);
+                return SegmentCondition.range(path, bound, false, null, false, work, cut);
             case GTE:
-                return SegmentCondition.range(path, bound, true, null, false, work);
+                return SegmentCondition.range(path, bound, true, null, false, work, cut);
             case LT:
-                return SegmentCondition.range(path, null, false, bound, false, work);
+                return SegmentCondition.range(path, null, false, bound, false, work, cut);
             case LTE:
-                return SegmentCondition.range(path, null, false, bound, true, work);
+                return SegmentCondition.range(path, null, false, bound, true, work, cut);
             default:
                 throw new IllegalArgumentException("Not a range: " + operator);
         }

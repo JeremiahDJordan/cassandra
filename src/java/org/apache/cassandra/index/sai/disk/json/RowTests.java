@@ -22,6 +22,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.io.util.FileUtils;
 
 /**
@@ -41,17 +42,45 @@ public final class RowTests implements Closeable
      */
     public RowTests(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, @Nullable int[] runs, SearchLimit work) throws IOException
     {
+        this(segment, tableRows, conditions, runs, false, work);
+    }
+
+    private RowTests(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, @Nullable int[] runs, boolean isEstimate, SearchLimit work) throws IOException
+    {
         this.segment = segment;
         this.tableRows = tableRows;
         this.work = work;
         try (SegmentCursor cursor = segment.cursor())
         {
-            this.matches = SegmentMatches.of(segment, conditions, cursor, RowRuns.of(runs, segment.rowCount()), false, work);
+            this.matches = SegmentMatches.of(segment, conditions, cursor, RowRuns.of(runs, segment.rowCount()), false, isEstimate, work);
         }
         catch (Throwable t)
         {
             segment.release(work);
             throw t;
+        }
+    }
+
+    /** For a single equality, the list headers suffice. A row may occur in more than one list. */
+    public static double estimate(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, SearchLimit work) throws IOException
+    {
+        if (conditions.size() == 1 && conditions.get(0).kind == SegmentCondition.Kind.ANY_OF && runs.length == 2 &&
+            runs[0] == 0 && runs[1] == segment.rowCount())
+        {
+            List<byte[]> keys = conditions.get(0).keys;
+            work.spend(SearchSteps.lookedUp(keys.size()));
+            long count = 0;
+            try (SegmentCursor cursor = segment.cursor())
+            {
+                for (int i = 0; i < keys.size(); i++)
+                    if (cursor.findNext(keys.get(i), i == 0))
+                        count += cursor.count();
+            }
+            return Math.min(count, segment.documents());
+        }
+        try (RowTests tests = new RowTests(segment, tableRows, conditions, runs, true, work))
+        {
+            return tests.count();
         }
     }
 
