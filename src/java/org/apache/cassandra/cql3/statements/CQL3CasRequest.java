@@ -261,6 +261,16 @@ public class CQL3CasRequest implements CASRequest
             this.timeUuidNanos = timeUuidNanos;
         }
 
+        /**
+         * Of the partition. It comes before the rows of the same request, as with the timestamps of the ballot.
+         */
+        @Override
+        public DeletionTime deletionTime()
+        {
+            DeletionTime deletion = super.deletionTime();
+            return DeletionTime.build(deletion.markedForDeleteAt() - 1, deletion.localDeletionTime());
+        }
+
         public byte[] nextTimeUUIDAsBytes()
         {
             return TimeUUID.toBytes(timeUuidMsb, TimeUUIDType.signedBytesToNativeLong(timeUuidNanos++));
@@ -327,7 +337,7 @@ public class CQL3CasRequest implements CASRequest
                                      updateBuilder.columns(),
                                      state,
                                      options,
-                                     timestamp,
+                                     timestamp - 1, // before the rows of the same request, as with the timestamps of the ballot
                                      nowInSeconds,
                                      stmt.getTimeToLive(options),
                                      map);
