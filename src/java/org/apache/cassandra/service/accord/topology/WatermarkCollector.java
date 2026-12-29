@@ -142,10 +142,7 @@ public class WatermarkCollector implements TopologyListener
                                                                  Iterators.cycle(peers),
                                                                  MessageDelivery.RetryPredicate.ALWAYS_RETRY,
                                                                  MessageDelivery.RetryErrorMessage.EMPTY)
-               .addCallback((m, fail) -> {
-                   if (fail != null)
-                       return;
-
+               .map(m -> {
                    Snapshot snapshot = m.payload;
                    forEachEpoch(topologyManager::onEpochClosed, snapshot.closed);
                    forEachEpoch(topologyManager::onEpochRetired, snapshot.retired);
@@ -154,6 +151,7 @@ public class WatermarkCollector implements TopologyListener
                        Node.Id node = new Node.Id(Ints.saturatedCast(e.getKey()));
                        topologyManager.onReadyToCoordinate(node, e.getValue());
                    }
+                   return null;
                });
     }
 
