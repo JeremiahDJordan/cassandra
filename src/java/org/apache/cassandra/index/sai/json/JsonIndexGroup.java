@@ -97,7 +97,6 @@ import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.MemtableDiscardedNotification;
-import org.apache.cassandra.notifications.MemtableRenewedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.TableMetadata;
@@ -271,7 +270,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     MemtableDocuments documents(Memtable memtable)
     {
         MemtableDocuments documents = memtables.get(memtable);
-        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths()));
+        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths(), hasFlushed));
     }
 
     // Flushes and compactions
@@ -714,15 +713,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     documents.forget(descriptor);
             }
             openAll(change.added, buildsMissingSegments(IndexBuildDecider.instance.onSSTableListChanged(change), change.operationType));
-        }
-        else if (notification instanceof MemtableRenewedNotification)
-        {
-            Memtable renewed = ((MemtableRenewedNotification) notification).renewed;
-            for (Memtable memtable : memtables.keySet())
-            {
-                if (memtable != renewed)
-                    discard(memtable);
-            }
         }
         else if (notification instanceof MemtableDiscardedNotification)
         {

@@ -71,14 +71,18 @@ final class MemtableDocuments
     /** The words of the analyzed paths, none if there are none. */
     final MemtableTexts[] texts;
     private final AtomicBoolean isFlushRequested = new AtomicBoolean();
+    /** Whether the memtable has no document from before the index. */
+    private final boolean isFromStart;
 
     /**
      * @param clock numbers the marks in {@link DeadRows}
      * @param patternPaths those that have the keys for patterns
      * @param textPaths the analyzed paths, {@code null} if there are none
+     * @param isFromStart whether every document of the memtable comes here
      */
-    MemtableDocuments(ColumnFamilyStore cfs, AtomicLong clock, Set<String> patternPaths, @Nullable TextPaths textPaths)
+    MemtableDocuments(ColumnFamilyStore cfs, AtomicLong clock, Set<String> patternPaths, @Nullable TextPaths textPaths, boolean isFromStart)
     {
+        this.isFromStart = isFromStart;
         boolean hasClusterings = cfs.metadata().comparator.size() > 0;
         boundaries = cfs.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
         shards = new Shard[boundaries.shardCount()];
@@ -111,6 +115,23 @@ final class MemtableDocuments
     Shard shard(DecoratedKey key)
     {
         return shards[boundaries.getShardForKey(key)];
+    }
+
+    /**
+     * To be asked when no more writes come.
+     *
+     * @return whether the last document of each key is the one that the memtable has for its row
+     */
+    boolean hasDocumentOfEachRow()
+    {
+        if (!isFromStart)
+            return false;
+        for (Shard shard : shards)
+        {
+            if (shard.needsRows || !shard.isComplete())
+                return false;
+        }
+        return true;
     }
 
     long bytesOnHeap()
@@ -165,6 +186,8 @@ final class MemtableDocuments
         private int keyCount;
         /** Whether two documents of a key had the same write time, so that the read of the row has to decide between them. */
         private boolean hasEqualTimes;
+        /** Whether the last document of a key may not be that of its row, as after a deletion. */
+        private volatile boolean needsRows;
         private long rowBytes;
         private volatile long markedOnHeap;
         private volatile long markedOffHeap;
@@ -196,6 +219,14 @@ final class MemtableDocuments
         boolean isComplete()
         {
             return unfinished.get() == 0;
+        }
+
+        /**
+         * To be called when a document of the memtable isn't here.
+         */
+        void onMissingDocument()
+        {
+            needsRows = true;
         }
 
         /**
@@ -314,7 +345,10 @@ final class MemtableDocuments
             else if (timestamp(last) > timestamp(row))
                 mark(row, memtable);
             else
+            {
                 hasEqualTimes = true;
+                needsRows = true;
+            }
             if (timestamp(last) <= timestamp(row))
                 lastRows[place] = row + 1;
         }
@@ -340,6 +374,7 @@ final class MemtableDocuments
          */
         synchronized void delete(DecoratedKey key, @Nullable byte[] clustering, long timestamp, Memtable memtable)
         {
+            needsRows = true;
             int last = lastRows[placeOf(key, clustering)] - 1;
             if (last >= 0 && timestamp(last) <= timestamp)
                 mark(last, memtable);
@@ -350,6 +385,7 @@ final class MemtableDocuments
          */
         synchronized void deletePartition(DecoratedKey key, long timestamp, Memtable memtable)
         {
+            needsRows = true;
             if (partitions == null)
             {
                 delete(key, null, timestamp, memtable);

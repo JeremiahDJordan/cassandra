@@ -528,6 +528,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 {
                     // the table has the document, and a flush reads it there
                     needsFlush = true;
+                    shard.onMissingDocument();
                     throw t;
                 }
             }

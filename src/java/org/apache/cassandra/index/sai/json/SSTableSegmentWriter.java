@@ -96,6 +96,9 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     private volatile boolean hasAllRows;
     private boolean isOver;
     private boolean isGivenUp;
+    /** {@code null} until the flush asks. */
+    @Nullable
+    private Boolean takesKeys;
 
     /**
      * @param onEnd called once, when the segment is written or given up
@@ -127,6 +130,38 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     public boolean requiresDataFilePosition()
     {
         return false;
+    }
+
+    /**
+     * The index of a memtable has the write time and the hash of each document already.
+     */
+    @Override
+    public boolean acceptsPrimaryKeyOnlyNotifications()
+    {
+        if (takesKeys == null)
+            takesKeys = operation.memtable != null && comparator.size() == 0 && operation.memtable.hasDocumentOfEachRow();
+        return takesKeys;
+    }
+
+    @Override
+    public void addPrimaryKey(DecoratedKey key, Clustering<?> clustering)
+    {
+        int document = isGivenUp ? -1 : shard.lastRow(RowKey.of(key));
+        // a row can have other columns only
+        if (document < 0)
+            return;
+        try
+        {
+            int row = startRow(clustering);
+            if (row < 0)
+                return;
+            map(shard.position, document, row);
+            rowKeys.add(ByteBufferUtil.EMPTY_BYTE_BUFFER, shard.timestamp(document), shard.hash(document));
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, descriptor.baseFile());
+        }
     }
 
     @Override
@@ -213,24 +248,34 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     }
 
     /**
-     * @param json {@code null} for a deletion
+     * @return the number of the next row, or -1 if the segment can't have it
      */
-    private void add(Clustering<?> clustering, @Nullable ByteBuffer json, long timestamp) throws IOException
+    private int startRow(Clustering<?> clustering) throws IOException
     {
         if (TypeUtil.hasEmptyFieldEncodedAsNull(comparator, clustering))
         {
             // searches would read another row in place of this one
             refuse(String.format(StorageAttachedIndex.EMPTY_CLUSTERING_FIELD_ROW_ERROR, key + ", " + clustering.clusteringString(comparator.subtypes())));
-            return;
+            return -1;
         }
         if (rowKeys.rows() >= maxRows)
         {
             refuse("It has more than " + maxRows + " rows, which is the most that a segment can number");
-            return;
+            return -1;
         }
         if (!isPartitionStarted)
             startPartition();
-        int row = rowKeys.rows();
+        return rowKeys.rows();
+    }
+
+    /**
+     * @param json {@code null} for a deletion
+     */
+    private void add(Clustering<?> clustering, @Nullable ByteBuffer json, long timestamp) throws IOException
+    {
+        int row = startRow(clustering);
+        if (row < 0)
+            return;
         if (row == 0 && shard == null)
             start(key.getToken().getLongValue());
         ByteBuffer clusteringBytes = comparator.size() == 0 ? ByteBufferUtil.EMPTY_BYTE_BUFFER : ByteBuffer.wrap(RowKey.bytesOf(clustering, comparator));

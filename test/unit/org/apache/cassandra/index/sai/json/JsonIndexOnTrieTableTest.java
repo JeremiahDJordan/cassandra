@@ -22,6 +22,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
 import org.junit.Before;
@@ -29,6 +31,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -111,6 +115,65 @@ public class JsonIndexOnTrieTableTest extends JsonIndexTester
             for (String file : expected.keySet())
                 assertThat(actual.get(file)).as(names[state] + ", " + file).isEqualTo(expected.get(file));
         }
+    }
+
+    /**
+     * Without deletions a flush to a trie SSTable gives the index only the keys of the rows.
+     */
+    @Test
+    public void testFlushOfOverwrittenDocuments() throws Throwable
+    {
+        List<TreeMap<String, byte[]>> ofFormats = new ArrayList<>();
+        for (SSTableFormat<?, ?> format : List.of(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(format);
+            createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, note text) WITH memtable = 'trie'");
+            disableCompaction();
+            createJsonIndex();
+            write(false, 10);
+            for (int i = 0; i < KEYS; i += 4)
+            {
+                insert(false, i, "{\"title\":\"blue shoes\",\"price\":" + (1000 + i) + '}', 20);
+                insert(false, i + 1, "{\"title\":\"green shoes\",\"price\":" + (2000 + i) + '}', 5);
+                execute("UPDATE %s SET note = 'new' WHERE id = ?", "k" + (i + 2));
+                execute("INSERT INTO %s (id, note) VALUES (?, 'without a document')", "n" + i);
+            }
+            flush();
+            assertRowsOfTheIndex(false);
+            ofFormats.add(contents());
+        }
+        assertThat(ofFormats.get(0)).isNotEmpty();
+        assertThat(ofFormats.get(1).keySet()).isEqualTo(ofFormats.get(0).keySet());
+        ofFormats.get(0).forEach((file, bytes) -> assertThat(ofFormats.get(1).get(file)).as(file).isEqualTo(bytes));
+    }
+
+    /**
+     * The memtable has documents from before the index, and gets one that is written to the index as well.
+     */
+    @Test
+    public void testWriteDuringTheCreationOfTheIndex() throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, note text) WITH memtable = 'trie'");
+        disableCompaction();
+        write(false, 10);
+        Injections.Barrier barrier = Injections.newBarrier("hold_creation", 2, false)
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndex.class).onMethod("getInitializationTask"))
+                                               .build();
+        Injections.inject(barrier);
+        CompletableFuture<Void> creation = CompletableFuture.runAsync(this::createJsonIndex);
+        try
+        {
+            waitForAssert(() -> assertThat(barrier.getCount()).isEqualTo(1));
+            insert(false, 1, "{\"title\":\"blue shoes\"}", 20);
+        }
+        finally
+        {
+            barrier.countDown();
+            barrier.disable();
+        }
+        creation.get(1, TimeUnit.MINUTES);
+        assertRowsOfTheIndex(false);
     }
 
     @Test
