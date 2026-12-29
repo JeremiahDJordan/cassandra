@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Fix a new node running Accord with the id of a node that has left, whose address it has (CASSANDRA-21026)
  * Don't ignore the reports that an Accord replica waits for to get a missed transaction (CASSANDRA-XXXXX)
  * Don't use additional Accord sync points for the remainder of a shard (CASSANDRA-XXXXX)
  * Don't let nodes that start together wait for each other's Accord topologies (CASSANDRA-XXXXX)

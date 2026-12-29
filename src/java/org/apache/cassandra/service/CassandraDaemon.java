@@ -97,7 +97,6 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JMXServerUtils;
@@ -360,9 +359,7 @@ public class CassandraDaemon
         try
         {
             CommitLog.instance.recoverSegmentsOnDisk();
-            NodeId self = ClusterMetadata.current().myNodeId();
-            if (self != NodeId.UNREGISTERED)
-                AccordService.localStartup(self);
+            AccordService.localStartupBeforeRegistration();
         }
         catch (IOException e)
         {
