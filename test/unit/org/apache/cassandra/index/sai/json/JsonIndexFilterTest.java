@@ -301,6 +301,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                                "{\"title\": {\"$match\": {\"query\": \"rad blue\", \"matchCriteria\": \"any\", \"fuzzy\": {\"maxEdits\": 1, \"prefixLength\": 0}}}}",
                                "{\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%e%\"}}}",
+                               "{\"title\": {\"$match\": {\"like\": \"%\"}}}",
                                "{\"$not\": {\"title\": {\"$match\": {\"like\": \"_ED\"}}}}",
                                "{\"$not\": {\"title\": {\"$match\": \"red\"}}}",
                                "{\"$not\": {\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}}");

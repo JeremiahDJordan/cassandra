@@ -28,6 +28,7 @@ import java.util.TreeSet;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 
+import com.google.common.base.CharMatcher;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -593,13 +594,14 @@ public final class TextPaths implements AutoCloseable
     /**
      * The analyzer of each path normalizes the letters of the pattern, but doesn't cut it or take its ending off.
      *
-     * @param pattern of the client for one word, as of {@code LIKE}
+     * @param pattern of the client for one word, as of {@code LIKE}, only % for any
      * @param escape {@code null} for none
      * @param names of the paths, one of which has to have a word that matches
      */
     public TextQuery wordLike(String pattern, @Nullable String escape, Collection<String> names) throws InvalidTextQueryException
     {
         checkCount(names.size());
+        boolean isAnyWord = !pattern.isEmpty() && (escape == null || escape.codePointCount(0, escape.length()) == 1 && !escape.equals("%")) && CharMatcher.is('%').matchesAllOf(pattern);
         int[] places = new int[names.size()];
         float[] weights = new float[places.length];
         Arrays.fill(weights, 1);
@@ -612,7 +614,7 @@ public final class TextPaths implements AutoCloseable
             StringPattern normalized;
             try
             {
-                normalized = StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString());
+                normalized = isAnyWord ? TextQuery.ANY_WORD : StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString());
             }
             catch (IllegalArgumentException e)
             {

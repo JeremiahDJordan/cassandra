@@ -982,6 +982,26 @@ final class TextSearch implements RankedSegment
 
     private static RowIterator openRows(TextSegment segment, TextQuery query, SearchLimit work) throws IOException
     {
+        if (query.isAnyWord())
+        {
+            // one reader for the rows and one for the lengths
+            new HeldTerms(segment, query, work).add(2L * segment.bytesOfReader() * query.pathCount());
+            RowIterator rows = new RowsWithText(query, segment::rowsWithText, segment.rows(), work);
+            return new RowIterator()
+            {
+                @Override
+                public int next() throws IOException
+                {
+                    return segment.checked(rows::next);
+                }
+
+                @Override
+                public int advance(int row) throws IOException
+                {
+                    return segment.checked(() -> rows.advance(row));
+                }
+            };
+        }
         boolean isOneList = query.words().size() == 1 && query.words().get(0).pattern() == null && query.words().get(0).terms().size() == 1
                             && query.pathCount() == 1;
         HeldTerms held = new HeldTerms(segment, query, work);

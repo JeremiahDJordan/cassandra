@@ -152,6 +152,7 @@ public class ExpensiveSearchTest extends JsonCQLTester
                       "The words that begin with 'sho' at 'title, brand' may be too many. Give more letters" + CONDITION);
         assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%hoe%\"}}}}", "a pattern of a word",
                       "The words like '%hoe%' at 'title' may be too many. Give more letters, best at the beginning" + CONDITION);
+        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title' may be too many" + CONDITION);
         assertRefused("{\"filter\": {\"title\": {\"$match\": {\"query\": \"shoos\", \"fuzzy\": {}}}}}", "a fuzzy word",
                       "The words near to 'shoos' at 'title' may be too many. Allow fewer edits, or give a longer prefixLength" + CONDITION);
         assertRefused("{\"filter\": {\"title\": {\"$match\": \"shoes red\"}}}", "frequent words", "The search for 'red', 'shoes' at 'title' may find too many rows. Add a rarer word" + CONDITION);

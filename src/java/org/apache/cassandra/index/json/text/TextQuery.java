@@ -61,6 +61,8 @@ public final class TextQuery
     /** The start of a word matches many more words than one with typing errors. */
     private static final int DEFAULT_EXPANSIONS_OF_PREFIX = 200;
 
+    static final StringPattern ANY_WORD = StringPattern.startingWith("");
+
     public static final IVersionedSerializer<TextQuery> serializer = new Serializer();
 
     /**
@@ -107,7 +109,9 @@ public final class TextQuery
     {
         EXACT, FUZZY, PREFIX,
         /** Only in a filter. The term is the pattern as the client has written it. */
-        LIKE
+        LIKE,
+        /** Only in a filter. */
+        ANY
     }
 
     /**
@@ -222,7 +226,8 @@ public final class TextQuery
          */
         static Word like(String written, StringPattern pattern, long places)
         {
-            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), Kind.LIKE, 0, 0, places, false);
+            Kind kind = pattern.equals(ANY_WORD) ? Kind.ANY : Kind.LIKE;
+            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), kind, 0, 0, places, false);
             word.pattern = pattern;
             return word;
         }
@@ -265,7 +270,7 @@ public final class TextQuery
          */
         public boolean isLike()
         {
-            return kind == Kind.LIKE;
+            return kind == Kind.LIKE || kind == Kind.ANY;
         }
 
         /**
@@ -561,13 +566,21 @@ public final class TextQuery
     }
 
     /**
+     * @return whether each row with a word at one of the paths matches
+     */
+    public boolean isAnyWord()
+    {
+        return !words.isEmpty() && words.get(0).kind == Kind.ANY;
+    }
+
+    /**
      * @return whether a pattern has to be compared with all words
      */
     public boolean isLongWalk()
     {
         for (Word word : words)
         {
-            if (word.isLike() && word.pattern().prefix().length == 0)
+            if (word.kind == Kind.LIKE && word.pattern().prefix().length == 0)
                 return true;
         }
         return false;

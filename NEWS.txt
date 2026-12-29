@@ -898,7 +898,7 @@ New features
       which finds the texts with a word such as "database". % stands for any letters and _ for one, and "escape" names a
       character that takes this meaning from the next one. The analyzer changes the letters of the pattern as those of
       the words, such as to lower case, but doesn't take endings off. A pattern that begins with % is compared with all
-      words at the path.
+      words at the path. "%" alone finds the texts that have any word.
       In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
       or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
       LIMIT, a condition on a clustering column or the path _id.

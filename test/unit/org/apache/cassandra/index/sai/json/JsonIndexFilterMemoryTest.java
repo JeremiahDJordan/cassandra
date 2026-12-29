@@ -121,6 +121,9 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
                     for (int i = 0; i < 5; i++)
                         assertThat(rows(few)).as(order).isEqualTo(11);
                     assertThat(rows("{\"filter\": {" + match("shoe3", true) + '}' + order + '}')).isEqualTo(111);
+                    assertThat(rows("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%hoe39_\"}}}" + order + '}')).as(order).isEqualTo(10);
+                    // no word is held
+                    assertThat(rows("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%\"}}}" + order + '}')).as(order).isEqualTo(WORDS);
                 }
             }
         });

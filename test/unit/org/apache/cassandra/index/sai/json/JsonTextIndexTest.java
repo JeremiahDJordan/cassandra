@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -748,6 +749,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             assertThat(ids("{\"filter\": {\"title\": {\"$match\": {\"like\": \"_\"}}}}", 0)).containsExactly("wide");
             // it is too long for the index
             assertThat(ids("{\"filter\": {\"whole\": {\"$match\": {\"like\": \"x%\"}}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"whole\": {\"$match\": {\"like\": \"%\"}}}}", 0)).isEmpty();
             // the pattern has one letter where the word has two
             assertThat(ids("{\"filter\": {\"body\": {\"$match\": {\"like\": \"%STRA\u00DF_\"}}}}", 0)).containsExactly("street");
         });
@@ -769,6 +771,28 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         {
             assertThat(page(select("{\"filter\": {\"odd\": 1, \"title\": {\"$match\": {\"like\": \"%e%\"}}}, \"sort\": {\"n\": -1}}", 0), 20, null)).hasSize(20);
         }
+    }
+
+    @Test
+    public void testAnyWord() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, body', 'index_analyzer': 'english'}");
+        Map<String, String> rows = new HashMap<>(Map.of("title", "{\"title\": \"red\", \"n\": 1}", "body", "{\"title\": \"the\", \"body\": [7, \"-\", \"blue\"], \"n\": 2}", "both", "{\"title\": \"red\", \"body\": \"blue\", \"n\": 3}",
+                                                        "stop", "{\"title\": \"the and\", \"n\": 4}", "empty", "{\"title\": \"\", \"body\": 7, \"n\": 5}", "none", "{\"n\": 6}"));
+        // so that few of the rows have the path
+        for (int i = 0; i < 100; i++)
+            rows.put("other" + i, "{\"n\": 7, \"title\": \"red" + i + "\"}");
+        createRows(rows);
+        execute("INSERT INTO %s (id, doc) VALUES ('was', '{\"body\": \"blue\"}')");
+        execute("DELETE FROM %s WHERE id = 'was'");
+
+        String any = "{\"$match\": {\"like\": \"%\"}}";
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"filter\": {\"body\": " + any + "}}", 0)).containsExactlyInAnyOrder("body", "both");
+            assertThat(ids("{\"filter\": {\"title\": " + any + "}}", 0)).hasSize(102).contains("title", "both").doesNotContain("body", "stop", "empty", "none");
+            assertThat(ids("{\"filter\": {\"n\": {\"$lt\": 7}, \"title, body\": " + any + "}}", 0)).containsExactlyInAnyOrder("title", "body", "both");
+            assertThat(ids("{\"filter\": {\"n\": {\"$lt\": 7}, \"$not\": {\"title, body\": " + any + "}}, \"sort\": {\"n\": 1}}", 0)).containsExactly("stop", "empty", "none");
+        });
     }
 
     @Test

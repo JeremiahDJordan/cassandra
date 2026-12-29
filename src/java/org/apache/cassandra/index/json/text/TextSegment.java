@@ -330,6 +330,13 @@ public final class TextSegment implements TextSource, RowText, Closeable
 
     private long expectedRows(TextQuery query, WordCounts counts, SearchLimit work) throws IOException
     {
+        if (query.isAnyWord())
+        {
+            long withText = 0;
+            for (int i = 0; i < query.pathCount(); i++)
+                withText += documents(query.path(i));
+            return Math.min(rows, withText);
+        }
         long expected = query.isAll() && !query.words().isEmpty() ? rows : 0;
         for (int i = 0; i < query.words().size(); )
         {
@@ -339,6 +346,11 @@ public final class TextSegment implements TextSource, RowText, Closeable
             expected = query.isAll() ? Math.min(expected, ofWord) : Math.min(rows, expected + ofWord);
         }
         return expected;
+    }
+
+    RowIterator rowsWithText(int path)
+    {
+        return lengths.sourceLengths(path);
     }
 
     TextReader reader(int end, SearchLimit work, int stepsOfEntry)

@@ -248,6 +248,11 @@ public final class ExpensiveSearch extends InvalidRequestException
 
     private static void addSearch(TextQuery search, String paths, Causes causes)
     {
+        if (search.isAnyWord())
+        {
+            causes.add("any word", "The rows with a word at " + EscapedPaths.quote(paths) + " may be too many");
+            return;
+        }
         Set<String> others = new TreeSet<>();
         boolean hasPattern = false;
         for (TextQuery.Word word : search.words())
