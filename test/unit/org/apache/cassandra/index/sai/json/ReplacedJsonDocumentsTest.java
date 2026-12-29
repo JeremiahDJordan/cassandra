@@ -225,7 +225,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         createTableWithIndex("");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         String index = cfs.indexManager.listIndexes().iterator().next().getIndexMetadata().name;
-        File file = new File(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id.toHexString() + '-' + index + "-DeadRows2.db");
+        File file = new File(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id.toHexString() + '-' + index + "-DeadRows.db");
         for (int i = 0; i < 3; i++)
         {
             execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"price\": " + i + "}')");

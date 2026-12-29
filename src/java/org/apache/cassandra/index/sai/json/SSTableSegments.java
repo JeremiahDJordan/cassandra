@@ -130,7 +130,7 @@ final class SSTableSegments
     private File savedDeadRows()
     {
         File directory = DatabaseDescriptor.getSavedCachesLocation();
-        return directory == null ? null : new File(directory, cfs.metadata().id.toHexString() + '-' + name + "-DeadRows2.db");
+        return directory == null ? null : new File(directory, cfs.metadata().id.toHexString() + '-' + name + "-DeadRows.db");
     }
 
     /**

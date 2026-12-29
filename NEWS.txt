@@ -920,6 +920,9 @@ New features
       and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $fuzzy, $phrase,
       $geoWithin and higher consistency levels still need row reads. The first counts after writes or flushes can
       read rows while the index compares versions in the memtables and SSTables.
+      One value with a TTL, in any column, makes a replica read the rows of all its matches, not only that row, as long as
+      the memtable or SSTable with it is there, also after it has expired.
+      The operator $fuzzy reads rows, while $match with "fuzzy" is counted from the index.
       Set cassandra.index.json.count_from_lists to false to turn this off. It is on by default.
       CountedFromLists and CountedByReading record the two paths. Tracing shows why a count read rows.
     - $elemMatch in the filter of a query on a JSON index finds the documents with an array that has an element in a range,

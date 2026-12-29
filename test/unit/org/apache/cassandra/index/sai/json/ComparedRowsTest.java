@@ -215,7 +215,7 @@ public class ComparedRowsTest extends JsonSAITester
         Map<String, Long> expected = Map.of("tie", -1L, "newer", 2L);
         assertThat(documents()).isEqualTo(expected);
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        Path path = DatabaseDescriptor.getSavedCachesLocation().toPath().resolve(table.metadata().id.toHexString() + '-' + index + "-DeadRows2.db");
+        Path path = DatabaseDescriptor.getSavedCachesLocation().toPath().resolve(table.metadata().id.toHexString() + '-' + index + "-DeadRows.db");
         byte[] bytes = Files.readAllBytes(path);
         bytes[bytes.length - 1] ^= 1;
         Files.write(path, bytes);

@@ -349,5 +349,16 @@ public class FailedDocumentsTest extends JsonSAITester
         assertThat(flushes.get()).isEqualTo(1);
         waitForAssert(() -> assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1), 60, TimeUnit.SECONDS);
         assertThat(ids("{\"filter\": {\"price\": 1}}")).containsExactlyInAnyOrder("a", "b");
+
+        // a deletion takes a row of the index too
+        for (String deletion : new String[]{ "DELETE doc FROM %s WHERE id = 'a'", "DELETE FROM %s WHERE id = 'a'" })
+        {
+            flushes.reset();
+            isTrieNearlyFull = true;
+            execute(deletion);
+            isTrieNearlyFull = false;
+            assertThat(flushes.get()).as(deletion).isEqualTo(1);
+            assertThat(ids("{\"filter\": {\"price\": 1}}")).containsExactly("b");
+        }
     }
 }

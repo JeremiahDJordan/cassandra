@@ -523,14 +523,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                         shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable, write);
                     // a document that isn't the newest one does no harm, because searches read the row of each hit
                     Cell<?> document = row.getCell(column);
-                    if (document == null)
-                        return;
-                    if (document.isTombstone())
+                    if (document != null)
                     {
-                        shard.delete(key, clustering, document.timestamp(), memtable, write);
-                        return;
+                        if (document.isTombstone())
+                            shard.delete(key, clustering, document.timestamp(), memtable, write);
+                        else
+                            shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document.buffer()), memtable, write);
                     }
-                    shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document.buffer()), memtable, write);
                     needsFlush |= shard.isNearlyFull();
                 }
                 catch (Throwable t)
@@ -556,6 +555,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 try
                 {
                     shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable, write);
+                    needsFlush |= shard.isNearlyFull();
                 }
                 catch (Throwable t)
                 {
