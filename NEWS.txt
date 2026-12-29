@@ -88,6 +88,8 @@ Upgrading
       that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table
       that sets the option. Before downgrading, remove the option from those tables with ALTER TABLE ... WITH
       compaction = {...} listing the other options only. (CASSANDRA-21615)
+    - CompactionManagerMBean#forceUserDefinedCleanup skips the SSTables of a keyspace while the node has pending ranges
+      for it, and logs a warning. Wait for the other nodes to finish joining, leaving or moving and call it again.
 
 5.0.9
 =====
