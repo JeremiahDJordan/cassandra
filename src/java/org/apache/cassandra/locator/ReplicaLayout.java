@@ -210,19 +210,13 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
      */
     public static ReplicaLayout.ForTokenWrite forTokenWriteLiveAndDown(Keyspace ks, Token token)
     {
-        return forTokenWriteLiveAndDown(ks.getMetadata(), token);
-    }
-
-    public static ReplicaLayout.ForTokenWrite forTokenWriteLiveAndDown(KeyspaceMetadata ks, Token token)
-    {
-        ClusterMetadata metadata = ClusterMetadata.current();
-        return forTokenWriteLiveAndDown(metadata, ks, token);
+        return forTokenWriteLiveAndDown(ClusterMetadata.current(), ks, token);
     }
 
     // TODO: cleanup/remove Keyspace overloads
     public static ReplicaLayout.ForTokenWrite forTokenWriteLiveAndDown(ClusterMetadata metadata, Keyspace ks, Token token)
     {
-        return forTokenWriteLiveAndDown(metadata, ks.getMetadata(), token);
+        return forTokenWriteLiveAndDown(metadata, ks.getMetadata(metadata), token);
     }
 
     public static ReplicaLayout.ForTokenWrite forTokenWriteLiveAndDown(ClusterMetadata metadata, KeyspaceMetadata ks, Token token)
@@ -369,9 +363,10 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
      */
     static ReplicaLayout.ForTokenRead forTokenReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, TableId tableId, Token token, ReadCoordinator coordinator)
     {
-        EndpointsForToken replicas = keyspace.getMetadata().params.replication.isLocal()
+        KeyspaceMetadata keyspaceMetadata = keyspace.getMetadata(metadata);
+        EndpointsForToken replicas = keyspaceMetadata.params.replication.isLocal()
                                      ? forLocalStrategyToken(metadata, replicationStrategy, token)
-                                     : coordinator.forNonLocalStrategyTokenRead(metadata, keyspace.getMetadata(), tableId, token);
+                                     : coordinator.forNonLocalStrategyTokenRead(metadata, keyspaceMetadata, tableId, token);
 
         replicas = DatabaseDescriptor.getNodeProximity().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
 
@@ -384,9 +379,10 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
      */
     static ReplicaLayout.ForRangeRead forRangeReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
     {
-        EndpointsForRange replicas = keyspace.getMetadata().params.replication.isLocal()
+        KeyspaceMetadata keyspaceMetadata = keyspace.getMetadata(metadata);
+        EndpointsForRange replicas = keyspaceMetadata.params.replication.isLocal()
                                      ? forLocalStrategyRange(metadata, replicationStrategy, range)
-                                     : forNonLocalStategyRangeRead(metadata, keyspace.getMetadata(), range);
+                                     : forNonLocalStategyRangeRead(metadata, keyspaceMetadata, range);
 
         replicas = DatabaseDescriptor.getNodeProximity().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
