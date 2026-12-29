@@ -119,7 +119,7 @@ public interface SingleNodeSequences
             if (sequence.nextStep() == Transformation.Kind.START_LEAVE)
                 waitForAccord(sequence, () -> AccordDecommission.prepareToMoveRanges(sequence));
             else if (sequence.nextStep() == Transformation.Kind.FINISH_LEAVE)
-                waitForAccord(sequence, AccordDecommission::prepareToLeave);
+                waitForAccord(sequence, () -> AccordDecommission.prepareToLeave(sequence));
         });
         // before anything else, as a node that restarts without this would join again
         if (ClusterMetadata.current().directory.peerState(self) == NodeState.LEFT)
@@ -136,7 +136,7 @@ public interface SingleNodeSequences
     private static void waitForAccord(MultiStepOperation<?> sequence, Runnable wait)
     {
         // this one would otherwise take the same steps once both have waited
-        if (sequence.equals(AccordDecommission.waiting.getAndUpdate(waiting -> sequence.equals(waiting) ? waiting : sequence)))
+        if (!AccordDecommission.waiting.add(sequence))
             throw new IllegalStateException("This node already waits for Accord");
 
         try
@@ -151,6 +151,10 @@ public interface SingleNodeSequences
                 StorageService.instance.markMoveFailed();
                 logger.error("Move failed while waiting for Accord. Resume with nodetool move --resume or abort with nodetool abortmove", t);
             }
+            else if (sequence.kind() == MultiStepOperation.Kind.REMOVE)
+            {
+                logger.error("Removal failed while waiting for Accord. Abort with nodetool abortremovenode --node and the id of the node, then remove it again", t);
+            }
             else
             {
                 StorageService.instance.markDecommissionFailed();
@@ -160,16 +164,15 @@ public interface SingleNodeSequences
         }
         finally
         {
-            AccordDecommission.waiting.compareAndSet(sequence, null);
+            AccordDecommission.waiting.remove(sequence);
         }
         checkNotCancelled(sequence, null);
     }
 
     private static void checkNotCancelled(MultiStepOperation<?> sequence, Throwable failure)
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
         // another sequence can have started meanwhile
-        if (!sequence.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
+        if (sequence.isSuperseded())
             throw new IllegalStateException("The operation was cancelled while it waited for Accord", failure);
     }
 
@@ -187,6 +190,14 @@ public interface SingleNodeSequences
      */
     static void removeNode(NodeId toRemove, boolean force)
     {
+        removeNode(toRemove, force, false);
+    }
+
+    /**
+     * @param skipAccordWait if set to true, will remove the node without waiting until Accord no longer needs it
+     */
+    static void removeNode(NodeId toRemove, boolean force, boolean skipAccordWait)
+    {
         ClusterMetadata metadata = ClusterMetadata.current();
         if (toRemove.equals(metadata.myNodeId()))
             throw new UnsupportedOperationException("Cannot remove self");
@@ -197,6 +208,12 @@ public interface SingleNodeSequences
         if (metadata.directory.peerState(toRemove) == NodeState.LEAVING)
             logger.warn("Node {} is already leaving or being removed, continuing removal anyway", endpoint);
 
+        boolean marksStale = false;
+        if (skipAccordWait)
+            logger.warn("Removing node {} without waiting for Accord, whose transactions can fail until the remaining nodes no longer need it", toRemove.id());
+        else
+            marksStale = AccordDecommission.checkCanRemove(metadata, toRemove);
+
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, endpoint);
         checkCanRemove(metadata, toRemove, endpoint);
 
@@ -206,7 +223,12 @@ public interface SingleNodeSequences
                                                                   force,
                                                                   ClusterMetadataService.instance().placementProvider(),
                                                                   LeaveStreams.Kind.REMOVENODE));
-        InProgressSequences.finishInProgressSequences(toRemove);
+        InProgressSequences.finishInProgressSequences(toRemove, false, sequence -> {
+            if (!skipAccordWait && sequence.nextStep() == Transformation.Kind.START_LEAVE)
+                waitForAccord(sequence, () -> AccordDecommission.prepareToRemove(sequence, toRemove));
+        });
+        if (marksStale)
+            AccordDecommission.markStale(toRemove);
         Gossiper.instance.unsafeBroadcastLeftStatus(endpoint, tokens, ClusterMetadata.current().directory.allJoinedEndpoints());
     }
 

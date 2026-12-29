@@ -6,8 +6,8 @@ SYNOPSIS
         nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
-                [(-u <username> | --username <username>)] removenode [--force] [--]
-                <nodeId><command> [<args>]
+                [(-u <username> | --username <username>)] removenode [--force]
+                [--skip-accord-wait] [--] <nodeId><command> [<args>]
 
         nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
                 [(-pw <password> | --password <password>)]
@@ -30,6 +30,10 @@ OPTIONS
 
         -pwf <passwordFilePath>, --password-file <passwordFilePath>
             Path to the JMX password file
+
+        --skip-accord-wait
+            Remove the node without waiting until Accord no longer needs it.
+            Accord transactions can fail afterwards
 
         -u <username>, --username <username>
             Remote jmx agent username

@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.tools.nodetool;
 
+import java.util.Arrays;
+
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tools.NodeProbe;
 
 import picocli.CommandLine.Command;
@@ -37,12 +40,19 @@ public class RemoveNode extends AbstractCommand
     @Option(names = { "--force" }, description = "Force node removal")
     private boolean force = false;
 
+    @Option(names = { "--skip-accord-wait" },
+            description = "Remove the node without waiting until Accord no longer needs it. Accord transactions can fail afterwards")
+    private boolean skipAccordWait = false;
+
     @Override
     public void execute(NodeProbe probe)
     {
         // In order the picocli to parse the subcommand correctly, we need to check the nodeId here, or use @ArgGroup
         checkArgument(nodeId != null, "nodeId is required");
-        probe.removeNode(nodeId, force);
+        if (skipAccordWait)
+            probe.removeNode(nodeId, force, true);
+        else
+            probe.removeNode(nodeId, force);
     }
 
     @Command(name = "abortremovenode", description = "Abort a removenode command")
@@ -55,6 +65,10 @@ public class RemoveNode extends AbstractCommand
         {
             checkArgument(nodeId != null, "nodeId is required");
             probe.abortRemoveNode(nodeId);
+            // the removal marks it
+            String id = Integer.toString(NodeId.fromString(nodeId).id());
+            if (Arrays.asList(probe.getAccordOperationsProxy().describe().get("STALE_REPLICAS").split(",")).contains(id))
+                probe.output().out.printf("Node %s stays marked stale for Accord. To use it again, stop it if it is running, and run nodetool accord mark_rejoining %s before it starts.%n", id, id);
         }
     }
 
