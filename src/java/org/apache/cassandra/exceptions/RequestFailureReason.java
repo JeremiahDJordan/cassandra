@@ -80,12 +80,6 @@ public enum RequestFailureReason
     REPLICA_BEHIND_SCHEMA                   (505),
     ;
 
-    static
-    {
-        // Load RequestFailure class to check that all request failure reasons are handled
-        RequestFailure.init();
-    }
-
     public static final Serializer serializer = new Serializer();
 
     public final int code;

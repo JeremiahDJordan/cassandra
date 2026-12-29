@@ -18,7 +18,14 @@
 
 package org.apache.cassandra.exceptions;
 
+import java.io.File;
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -26,6 +33,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.TableId;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_CLASS_PATH;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
@@ -38,6 +46,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class RequestFailureReasonTest
@@ -161,5 +170,53 @@ public class RequestFailureReasonTest
         // Test unmapped exception returns UNKNOWN
         assertEquals(RequestFailureReason.UNKNOWN, 
                      RequestFailureReason.forException(new RuntimeException("test")));
+    }
+
+    @Test
+    public void testAllReasonsHaveRequestFailure()
+    {
+        for (RequestFailureReason reason : REASONS)
+            assertEquals(reason, RequestFailure.forReason(reason).reason);
+    }
+
+    /**
+     * The first use of the two classes can be at the same time, for example when a node starts and receives a failure
+     */
+    @Test
+    public void testInitializationByTwoThreads() throws Exception
+    {
+        List<URL> classpath = new ArrayList<>();
+        for (String path : JAVA_CLASS_PATH.getString().split(File.pathSeparator))
+            classpath.add(new File(path).toURI().toURL());
+
+        for (int i = 0; i < 5; i++)
+        {
+            ClassLoader loader = new URLClassLoader(classpath.toArray(new URL[0]), ClassLoader.getPlatformClassLoader());
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            Thread failure = initialize(RequestFailure.class.getName(), loader, barrier);
+            Thread reason = initialize(RequestFailureReason.class.getName(), loader, barrier);
+            failure.join(TimeUnit.SECONDS.toMillis(30));
+            reason.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse(failure.isAlive() || reason.isAlive());
+        }
+    }
+
+    private static Thread initialize(String className, ClassLoader loader, CyclicBarrier barrier)
+    {
+        Thread thread = new Thread(() -> {
+            try
+            {
+                Class.forName(className, false, loader);
+                barrier.await();
+                Class.forName(className, true, loader);
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 }
