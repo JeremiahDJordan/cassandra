@@ -49,6 +49,7 @@ import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.TOKENS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class NewGossiperTest
@@ -176,6 +177,37 @@ public class NewGossiperTest
         assertTrue(srh.awaitAnswer(round.version, TimeUnit.SECONDS.toNanos(10)));
         assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5));
         Uninterruptibles.joinUninterruptibly(answering);
+    }
+
+    /** A peer of an earlier release has only some of the states of a node, and a later heartbeat. */
+    @Test
+    public void testPartialStateInOneAnswer()
+    {
+        ServerTestUtils.prepareServerNoRegister();
+        InetAddressAndPort node = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
+        InetAddressAndPort first = InetAddressAndPort.getByNameUnchecked("127.0.0.3");
+        InetAddressAndPort second = InetAddressAndPort.getByNameUnchecked("127.0.0.4");
+        EndpointState complete = new EndpointState(new HeartBeatState(2, 20));
+        complete.addApplicationState(HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8));
+        complete.addApplicationState(DC, VersionedValue.unsafeMakeVersionedValue("dc1", 4));
+        complete.addApplicationState(RACK, VersionedValue.unsafeMakeVersionedValue("rack1", 5));
+        EndpointState partial = new EndpointState(new HeartBeatState(2, 25));
+        for (boolean isPartialFirst : new boolean[]{ true, false })
+        {
+            NewGossiper.ShadowRoundHandler srh = new NewGossiper.ShadowRoundHandler(Sets.newHashSet(first, second), new NoOpMessageDelivery());
+            srh.doShadowRound();
+            srh.onAck(first, Collections.singletonMap(node, isPartialFirst ? partial : complete));
+            srh.onAck(second, Collections.singletonMap(node, isPartialFirst ? complete : partial));
+            assertNotNull(srh.snapshot(true).states.get(node).getApplicationState(HOST_ID));
+        }
+
+        EndpointState left = new EndpointState(new HeartBeatState(2, 25));
+        left.addApplicationState(ApplicationState.STATUS_WITH_PORT, VersionedValue.unsafeMakeVersionedValue(VersionedValue.STATUS_LEFT + ",1,1", 24));
+        NewGossiper.ShadowRoundHandler srh = new NewGossiper.ShadowRoundHandler(Sets.newHashSet(first, second), new NoOpMessageDelivery());
+        srh.doShadowRound();
+        srh.onAck(first, Collections.singletonMap(node, left));
+        srh.onAck(second, Collections.singletonMap(node, complete));
+        assertEquals(VersionedValue.STATUS_LEFT, srh.snapshot(true).states.get(node).getStatus());
     }
 
     private static class RecordingMessageDelivery extends NoOpMessageDelivery

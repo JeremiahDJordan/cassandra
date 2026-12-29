@@ -139,6 +139,93 @@ public class GossiperTest
         Gossiper.instance.stop();
     }
 
+    /** A peer asks for the states above a version, and we learn that the node has restarted before we answer. */
+    @Test
+    public void testAckOfNodeThatRestartedSinceTheDigest() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.251");
+        InetAddressAndPort restarted = InetAddressAndPort.getByName("127.0.0.252");
+        try
+        {
+            EndpointState before = new EndpointState(new HeartBeatState(1, 0));
+            before.addApplicationState(ApplicationState.DC, VersionedValue.unsafeMakeVersionedValue("dc1", 15));
+            Gossiper.instance.endpointStateMap.put(restarted, before);
+            List<GossipDigest> requested = new ArrayList<>();
+            Gossiper.instance.examineGossiper(Collections.singletonList(new GossipDigest(restarted, 1, 22)), requested, Maps.newHashMap());
+            Assertions.assertThat(requested).hasSize(1);
+            Assertions.assertThat(requested.get(0).getMaxVersion()).isEqualTo(15);
+            Assertions.assertThat(GossipDigestAckVerbHandler.requestedStates(requested, peer)).doesNotContainKey(restarted);
+
+            EndpointState after = new EndpointState(new HeartBeatState(2, 0));
+            after.addApplicationState(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8));
+            after.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("12", 19));
+            Gossiper.instance.endpointStateMap.put(restarted, after);
+            EndpointState sent = GossipDigestAckVerbHandler.requestedStates(requested, peer).get(restarted);
+            Assertions.assertThat(sent.getHeartBeatState().getGeneration()).isEqualTo(2);
+            Assertions.assertThat(sent.getApplicationState(ApplicationState.HOST_ID)).isNotNull();
+            Assertions.assertThat(sent.getApplicationState(ApplicationState.NET_VERSION)).isNotNull();
+        }
+        finally
+        {
+            Gossiper.instance.unsafeAnnulEndpoint(restarted);
+        }
+    }
+
+    /** A peer of an earlier release sends only some of the states of a node that has restarted. */
+    @Test
+    public void testPartialStateOfNodeThatRestartedInGossipMode() throws UnknownHostException
+    {
+        StubClusterMetadataService service = StubClusterMetadataService.forTesting();
+        service.setMetadata(service.metadata().forceEpoch(Epoch.UPGRADE_GOSSIP));
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(service);
+        VersionedValue hibernate = VersionedValue.unsafeMakeVersionedValue(VersionedValue.HIBERNATE + ",true", 20);
+        VersionedValue left = VersionedValue.unsafeMakeVersionedValue(VersionedValue.STATUS_LEFT + ",1,1", 20);
+
+        VersionedValue normal = VersionedValue.unsafeMakeVersionedValue(VersionedValue.STATUS_NORMAL + ",1", 20);
+
+        assertEquals(1, generationAfterRestart(null));
+        assertEquals(1, generationAfterRestart(hibernate));
+        assertEquals(1, generationAfterRestart(normal, ApplicationState.HOST_ID));
+        assertEquals(2, generationAfterRestart(left));
+        assertEquals(2, generationAfterRestart(normal, ApplicationState.HOST_ID, ApplicationState.DC, ApplicationState.RACK));
+    }
+
+    /**
+     * Applies a state of generation 2, with the given status and states, of a node that has one of generation 1.
+     *
+     * @return the generation in the next digest
+     */
+    private static int generationAfterRestart(VersionedValue status, ApplicationState... states) throws UnknownHostException
+    {
+        InetAddressAndPort restarted = InetAddressAndPort.getByName("127.0.0.252");
+        Map<ApplicationState, VersionedValue> nodeStates = ImmutableMap.of(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8),
+                                                                           ApplicationState.DC, VersionedValue.unsafeMakeVersionedValue("dc1", 4),
+                                                                           ApplicationState.RACK, VersionedValue.unsafeMakeVersionedValue("rack1", 5));
+        try
+        {
+            EndpointState before = new EndpointState(new HeartBeatState(1, 0));
+            before.addApplicationStates(nodeStates);
+            Gossiper.instance.endpointStateMap.put(restarted, before);
+
+            EndpointState after = new EndpointState(new HeartBeatState(2, 0));
+            after.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("12", 19));
+            for (ApplicationState state : states)
+                after.addApplicationState(state, nodeStates.get(state));
+            if (status != null)
+                after.addApplicationState(ApplicationState.STATUS_WITH_PORT, status);
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(restarted, after));
+
+            List<GossipDigest> digests = new ArrayList<>();
+            Gossiper.instance.makeGossipDigest(digests);
+            return digests.stream().filter(d -> d.getEndpoint().equals(restarted)).findFirst().get().getGeneration();
+        }
+        finally
+        {
+            Gossiper.instance.unsafeAnnulEndpoint(restarted);
+        }
+    }
+
     /** DSE nodes gossip the status without port only, which can come after the first states of a generation. */
     @Test
     public void testLivePeerThatHibernatesIsMarkedDown() throws UnknownHostException

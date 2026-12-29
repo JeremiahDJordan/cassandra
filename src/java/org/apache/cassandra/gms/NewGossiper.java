@@ -38,11 +38,13 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
@@ -327,11 +329,21 @@ public class NewGossiper
                 {
                     InetAddressAndPort endpoint = entry.getKey();
                     EndpointState state = entry.getValue();
-                    if (!mergedStates.containsKey(entry.getKey()) || mergedStates.get(endpoint).isSupersededBy(state))
+                    if (!mergedStates.containsKey(entry.getKey()) || supersedes(state, mergedStates.get(endpoint)))
                         mergedStates.put(endpoint, state);
                 }
             }
             return mergedStates;
+        }
+
+        /** A peer of an earlier release can have only some of the states of a generation. */
+        private static boolean supersedes(EndpointState state, EndpointState other)
+        {
+            boolean isUsable = GossipHelper.hasNodeStates(state) || DsePeers.hasLeftTheRing(state);
+            boolean isOtherUsable = GossipHelper.hasNodeStates(other) || DsePeers.hasLeftTheRing(other);
+            if (isUsable != isOtherUsable && state.getHeartBeatState().getGeneration() == other.getHeartBeatState().getGeneration())
+                return isUsable;
+            return other.isSupersededBy(state);
         }
     }
 }

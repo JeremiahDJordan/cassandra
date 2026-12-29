@@ -1453,7 +1453,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             int remoteGeneration = remoteEndpointState.getHeartBeatState().getGeneration();
             if (remoteGeneration > localGeneration)
             {
-                if (DsePeers.ignoresGossipState(endpoint, null, remoteEndpointState))
+                if (DsePeers.ignoresGossipState(endpoint, null, remoteEndpointState) || lacksNodeStates(endpoint, localEndpointState, remoteEndpointState))
                     return;
                 localEndpointState.updateTimestamp();
                 // this node was dead and the generation changed, this indicates a reboot, or possibly a takeover
@@ -1811,7 +1811,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                     if (logger.isTraceEnabled())
                         logger.trace("Updating heartbeat state generation to {} from {} for {}", remoteGeneration, localGeneration, ep);
                     // major state change will handle the update by inserting the remote state directly
-                    if (!DsePeers.ignoresGossipState(ep, null, remoteState))
+                    if (!DsePeers.ignoresGossipState(ep, null, remoteState) && !lacksNodeStates(ep, localEpStatePtr, remoteState))
                         handleMajorStateChange(ep, remoteState);
                 }
                 else if (remoteGeneration == localGeneration) // generation has not changed, apply new states
@@ -1855,6 +1855,23 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 handleMajorStateChange(ep, remoteState);
             }
         }
+    }
+
+    /**
+     * Whether, in gossip mode, the state of a later generation lacks a host id, datacenter or rack that the current state
+     * has. An earlier release sends only some of the states if the node restarts before it answers our request for those of
+     * the current generation. With the current generation in our next digest we get all of them.
+     */
+    private static boolean lacksNodeStates(InetAddressAndPort endpoint, EndpointState localState, EndpointState remoteState)
+    {
+        if (!GossipHelper.hasNodeStates(localState)
+            || GossipHelper.hasNodeStates(remoteState)
+            || DsePeers.hasLeftTheRing(remoteState)
+            || !ClusterMetadata.current().epoch.is(Epoch.UPGRADE_GOSSIP))
+            return false;
+
+        logger.debug("Not using the state of a later generation of {} without a host id, datacenter or rack: {}", endpoint, remoteState);
+        return true;
     }
 
     private void applyNewStates(InetAddressAndPort addr, EndpointState localState, EndpointState remoteState)
