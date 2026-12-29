@@ -181,6 +181,8 @@ import org.apache.cassandra.utils.logging.LoggingSupportFactory;
 import org.apache.cassandra.utils.memory.BufferPools;
 import org.apache.cassandra.utils.progress.jmx.JMXBroadcastExecutor;
 
+import io.netty.util.concurrent.FastThreadLocal;
+import io.netty.util.concurrent.FastThreadLocalThread;
 import io.netty.util.concurrent.GlobalEventExecutor;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -977,6 +979,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
     public Future<Void> shutdown(boolean runOnExitThreads, boolean shutdownMessagingGracefully)
     {
+        // methods like flush() run this instance's code on the calling thread, whose thread locals would keep the class loader;
+        // the threads of an instance clear theirs when they end
+        if (!(Thread.currentThread() instanceof FastThreadLocalThread))
+            FastThreadLocal.removeAll();
         Future<?> future = async((ExecutorService executor) -> {
             Throwable error = null;
             inInstancelogger.warn("Shutting down in thread {}", Thread.currentThread().getName());
