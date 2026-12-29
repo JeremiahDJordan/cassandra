@@ -362,7 +362,8 @@ public class ScoreProjectionTest extends SAITester
         {
             createVectorTable("k int PRIMARY KEY, v vector<float, 2>, n int");
             long nowInSec = FBUtilities.nowInSeconds();
-            execute("INSERT INTO %s (k, v) VALUES (1, [1, 0]) USING TTL 1");
+            // with a TTL of 1 it could expire before it is indexed
+            execute("INSERT INTO %s (k, v) VALUES (1, [1, 0]) USING TTL 2");
             execute("INSERT INTO %s (k, v) VALUES (2, [1, 1])");
             waitForAssert(() -> assertThat(execute("SELECT k FROM %s").size()).isEqualTo(1));
 
