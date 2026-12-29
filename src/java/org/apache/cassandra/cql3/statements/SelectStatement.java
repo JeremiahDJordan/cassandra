@@ -724,7 +724,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
 
-        if (forClient && externalQuery == null && aggregationSpec == null)
+        // the native read doesn't apply the page weight
+        boolean isPageWeightLimited = query.isTopK() && getPageWeightLimit(state.getClientState()) != NO_LIMIT;
+        if (forClient && externalQuery == null && aggregationSpec == null && !isPageWeightLimited)
         {
             TrieReadPlan.NativePlan nativePlan = TrieReadPlan.planNativeRead(table,
                                                                              selection,
@@ -1012,6 +1014,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
 
+        // The replicas return the rows of a top-K query in the order of their keys, so a limit on their size could leave out
+        // the best ones. It is applied to the result, see limitPageWeight.
+        if (restrictions.hasIndexBasedOrdering())
+            dataLimits = dataLimits.withBytesLimit(NO_LIMIT);
+
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
         // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
         RowFilter queryFilter = rowFilter.hasOrdering()
@@ -1209,6 +1216,26 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         return false;
     }
 
+    /**
+     * Applies the page weight limit to the rows of a top-K query, in the order of the query.
+     */
+    private PartitionIterator limitPageWeight(ReadQuery query, PartitionIterator rows, ClientState state)
+    {
+        int bytesLimit = query.isTopK() ? getPageWeightLimit(state) : NO_LIMIT;
+        return bytesLimit == NO_LIMIT
+               ? rows
+               : query.limits().withBytesLimit(bytesLimit).filter(rows, query.nowInSec(), query.selectsFullPartition(), table.enforceStrictLiveness());
+    }
+
+    private static int getPageWeightLimit(ClientState state)
+    {
+        if (!Guardrails.pageWeight.enabled(state))
+            return NO_LIMIT;
+
+        DataStorageSpec.IntBytesBound threshold = GuardrailsConfigProvider.instance.getOrCreate(state).getPageWeightFailThreshold();
+        return threshold == null ? NO_LIMIT : threshold.toBytes();
+    }
+
     private ResultMessage.Rows execute(ReadQuery query,
                                        QueryOptions options,
                                        ClientState state,
@@ -1221,7 +1248,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        boolean unmask)
     {
         ResultMessage.Rows msg;
-        try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
+        try (PartitionIterator data = limitPageWeight(query, query.execute(options.getConsistency(), state, requestTime), state))
         {
             msg = processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
@@ -1576,7 +1603,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
             {
-                try (PartitionIterator data = query.executeInternal(executionController))
+                try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state.getClientState()))
                 {
                     return processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
                 }
@@ -1627,7 +1654,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         Map<DecoratedKey, List<Row>> result = Collections.emptyMap();
         try (ReadExecutionController executionController = query.executionController())
         {
-            try (PartitionIterator data = query.executeInternal(executionController))
+            try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state))
             {
                 while (data.hasNext())
                 {
@@ -2009,8 +2036,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // want to limit the number of rows returned to the user
             if (Guardrails.pageWeight.enabled(clientState))
             {
-                DataStorageSpec.IntBytesBound pageWeightFailThreshold = GuardrailsConfigProvider.instance.getOrCreate(clientState).getPageWeightFailThreshold();
-                int bytesLimit = pageWeightFailThreshold == null ? NO_LIMIT : pageWeightFailThreshold.toBytes();
+                int bytesLimit = getPageWeightLimit(clientState);
                 String limitStr = USAGE_WARNING_PAGE_WEIGHT + FBUtilities.prettyPrintMemory(bytesLimit);
                 ClientWarn.instance.warn(limitStr);
                 logger.trace(limitStr);
