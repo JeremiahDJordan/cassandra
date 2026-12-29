@@ -56,6 +56,7 @@ import static org.junit.Assert.assertEquals;
 public abstract class AccordDecommissionTestBase extends TestBaseImpl
 {
     static final int KEYS = 20;
+
     static final long WAIT_SECONDS = 120;
 
     static

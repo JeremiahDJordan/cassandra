@@ -132,7 +132,10 @@ public interface SingleNodeSequences
         // before anything else, as a node that restarts without this would join again
         SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
         if (!skipAccordWait)
+        {
             AccordDecommission.markStale(self);
+            AccordDecommission.notifyReady();
+        }
         broadcastLeft(metadata, self, getBroadcastAddressAndPort(), tokens);
         if (shutdownNetworking)
             StorageService.instance.shutdownNetworking();
