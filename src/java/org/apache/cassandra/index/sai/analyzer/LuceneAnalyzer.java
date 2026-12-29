@@ -172,6 +172,18 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     }
 
     @Override
+    public int startOffset()
+    {
+        return offsetAttr == null ? -1 : offsetAttr.startOffset();
+    }
+
+    @Override
+    public int endOffset()
+    {
+        return offsetAttr == null ? -1 : offsetAttr.endOffset();
+    }
+
+    @Override
     public String normalize(String literal)
     {
         return analyzer.normalize("field", literal).utf8ToString();

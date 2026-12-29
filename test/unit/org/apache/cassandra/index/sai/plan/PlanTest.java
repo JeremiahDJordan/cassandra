@@ -1329,6 +1329,7 @@ public class PlanTest
         Mockito.when(orderer.isBM25()).thenReturn(true);
         Mockito.when(orderer.getIndexName()).thenReturn(indexName);
         Mockito.when(orderer.getQueryTerms()).thenReturn(terms);
+        Mockito.when(orderer.queryTermCount()).thenReturn(termCount);
         Mockito.when(orderer.minimumShouldMatch()).thenReturn(minimumShouldMatch);
         Mockito.when(orderer.toString(Redaction.REDACT)).thenReturn("ORDER BY body BM25 OF ?");
         Mockito.when(orderer.toString(Redaction.NONE)).thenReturn("ORDER BY body BM25 OF 'terms'");

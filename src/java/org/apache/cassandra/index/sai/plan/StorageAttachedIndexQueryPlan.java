@@ -81,6 +81,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
@@ -229,7 +230,10 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
             boolean hasIndex = false;
             for (RowFilter.Expression expression : element.expressions())
             {
-                hasIndex |= selectedIndexes(Operation.Node.comparingWholeKeys(expression, isUnderOr), allIndexes, selectedIndexes, hints);
+                boolean matched = selectedIndexes(Operation.Node.comparingWholeKeys(expression, isUnderOr), allIndexes, selectedIndexes, hints);
+                if (!matched && expression instanceof RowFilter.MultiColumnBm25Expression)
+                    return false;
+                hasIndex |= matched;
             }
             for (RowFilter.FilterElement child : element.children())
             {
@@ -257,6 +261,28 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
         // method, they will be included in the filter returned by QueryPlan#postIndexQueryFilter()
         if (expression.isUserDefined())
             return false;
+
+        if (expression instanceof RowFilter.MultiColumnBm25Expression)
+        {
+            RowFilter.MultiColumnBm25Expression multi = (RowFilter.MultiColumnBm25Expression) expression;
+            List<StorageAttachedIndex> found = new ArrayList<>(multi.columns().size());
+            for (int i = 0; i < multi.columns().size(); i++)
+            {
+                ColumnMetadata col = multi.columns().get(i);
+                Set<StorageAttachedIndex> colCandidates = new HashSet<>();
+                for (StorageAttachedIndex index : allIndexes)
+                {
+                    if (index.supportsExpression(col, Operator.BM25))
+                        colCandidates.add(index);
+                }
+                Optional<StorageAttachedIndex> best = hints.getBestIndexFor(colCandidates, p -> true, false);
+                if (best.isEmpty())
+                    return false;
+                found.add(best.get());
+            }
+            selectedIndexes.addAll(found);
+            return true;
+        }
 
         // collect the indexes that support the specified expression
         Set<StorageAttachedIndex> candidates = new HashSet<>();

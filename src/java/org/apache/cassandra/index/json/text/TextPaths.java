@@ -1093,6 +1093,140 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
+     * Input token position from a single field's analyzer for {@link #alignTerms(List)}.
+     */
+    public static final class FieldTerms
+    {
+        private final int start;
+        private final int end;
+        private final long fieldBit;
+        private final List<byte[]> terms;
+
+        public FieldTerms(int start, int end, int fieldIndex, List<byte[]> terms)
+        {
+            this.start = start;
+            this.end = end;
+            this.fieldBit = 1L << fieldIndex;
+            this.terms = terms;
+        }
+    }
+
+    /**
+     * One distinct term form within an {@link AlignedWord} together with the bitmask of fields that produced it.
+     */
+    public static final class AlignedForm
+    {
+        private final List<byte[]> terms;
+        private final long fields;
+
+        private AlignedForm(List<byte[]> terms, long fields)
+        {
+            this.terms = terms;
+            this.fields = fields;
+        }
+
+        public List<byte[]> terms()
+        {
+            return terms;
+        }
+
+        public long fields()
+        {
+            return fields;
+        }
+    }
+
+    /**
+     * One logical query word after aligning analyzer spans across fields.
+     */
+    public static final class AlignedWord
+    {
+        private final List<AlignedForm> forms;
+        private final boolean isInAll;
+
+        private AlignedWord(List<AlignedForm> forms, boolean isInAll)
+        {
+            this.forms = forms;
+            this.isInAll = isInAll;
+        }
+
+        public List<AlignedForm> forms()
+        {
+            return forms;
+        }
+
+        public boolean isInAll()
+        {
+            return isInAll;
+        }
+    }
+
+    /**
+     * Aligns analyzed query terms across fields using the same overlap and form-joining rules as JSON text search.
+     */
+    public static List<AlignedWord> alignTerms(List<List<FieldTerms>> perField)
+    {
+        List<List<PlacedTerms>> all = new ArrayList<>(perField.size());
+        for (int f = 0; f < perField.size(); f++)
+        {
+            List<FieldTerms> src = perField.get(f);
+            List<PlacedTerms> dst = new ArrayList<>(src.size());
+            for (int i = 0; i < src.size(); i++)
+            {
+                FieldTerms ft = src.get(i);
+                PlacedTerms pt = new PlacedTerms(ft.start, ft.end, ft.fieldBit);
+                for (int t = 0; t < ft.terms.size(); t++)
+                    pt.terms.add(ft.terms.get(t));
+                if (!pt.terms.isEmpty())
+                    dst.add(pt);
+            }
+            all.add(dst);
+        }
+
+        List<WordInForms> raw = new ArrayList<>();
+        align(all, Collections.emptyList(), true, raw);
+
+        List<AlignedWord> aligned = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++)
+        {
+            WordInForms wif = raw.get(i);
+            List<AlignedForm> joinedForms = new ArrayList<>(wif.forms.size());
+            for (int j = 0; j < wif.forms.size(); j++)
+            {
+                PlacedTerms pt = wif.forms.get(j);
+                List<byte[]> ptTerms = new ArrayList<>(pt.terms);
+                boolean merged = false;
+                for (int k = 0; k < joinedForms.size(); k++)
+                {
+                    AlignedForm existing = joinedForms.get(k);
+                    if (sameTerms(existing.terms, ptTerms))
+                    {
+                        joinedForms.set(k, new AlignedForm(existing.terms, existing.fields | pt.places));
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged)
+                    joinedForms.add(new AlignedForm(Collections.unmodifiableList(ptTerms), pt.places));
+            }
+            aligned.add(new AlignedWord(Collections.unmodifiableList(joinedForms), wif.isInAll));
+        }
+        return aligned;
+    }
+
+    private static boolean sameTerms(List<byte[]> left, List<byte[]> right)
+    {
+        if (left.size() != right.size())
+            return false;
+        for (int i = 0; i < left.size(); i++)
+        {
+            if (!Arrays.equals(left.get(i), right.get(i)))
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * Words that overlap in the text are forms of each other. One that covers several words of another analyzer is a form of each of them.
      *
      * @param all by analyzer, in the order of the text

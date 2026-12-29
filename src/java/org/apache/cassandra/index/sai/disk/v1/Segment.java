@@ -133,6 +133,11 @@ public class Segment implements Closeable
         return index == null ? 0 : index.indexFileCacheSize();
     }
 
+    public IndexSearcher indexSearcher()
+    {
+        return index;
+    }
+
     /**
      * Search on-disk index synchronously
      *

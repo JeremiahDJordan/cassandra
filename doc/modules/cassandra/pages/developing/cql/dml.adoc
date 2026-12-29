@@ -352,6 +352,11 @@ The options are:
 the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
 number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
 combined with `AND`.
+* `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects `best_fields` (the
+default, per-column IDF with the best-scoring column per word) or `cross_fields` (shared IDF across participating
+columns for the same term form). Column weights must be in `[0.01, 100.0]` (default `1.0`). `type` is refused on
+single-column BM25 queries, and `FACET BY` is refused on multi-column BM25 queries. Multi-column BM25 requires
+messaging version `DS_24` across contacted nodes.
 
 [[index-hints]]
 === Index hints

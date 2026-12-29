@@ -48,7 +48,7 @@ public final class Texts
     {
     }
 
-    static TextPaths paths(String analyzer, String... paths)
+    public static TextPaths paths(String analyzer, String... paths)
     {
         return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null)).collect(Collectors.toList()));
     }
@@ -61,7 +61,7 @@ public final class Texts
         return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null, typing.contains(path), List.of())).collect(Collectors.toList()));
     }
 
-    static TextDocument document(TextPaths paths, String json)
+    public static TextDocument document(TextPaths paths, String json)
     {
         try
         {
@@ -176,7 +176,7 @@ public final class Texts
         }
     }
 
-    static TextStatistics statistics(TextQuery query, List<TextDocument> documents)
+    public static TextStatistics statistics(TextQuery query, List<TextDocument> documents)
     {
         // as if they were in two segments
         int half = documents.size() / 2;

@@ -27,6 +27,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.awaitility.core.ThrowingRunnable;
 
 import static java.lang.String.format;
@@ -487,6 +489,36 @@ public class SelectMaskedPermissionTest extends CQLTester
     {
         testScoreOfMaskedColumn("vector<float, 2>", "{'similarity_function': 'euclidean'}", "[1, 1]", "ANN OF [1, 0]");
         testScoreOfMaskedColumn("text", "{'index_analyzer': 'standard'}", "'red'", "BM25 OF 'red'");
+    }
+
+    @Test
+    public void testScoreOfMaskedSecondaryColumnInMultiColumnBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.ED);
+        try
+        {
+            createTable("CREATE TABLE %s (k int, c int, s int static, v text, body text, PRIMARY KEY (k, c))");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            executeNet("INSERT INTO %s(k, c, v, body) VALUES (7, 7, 'plain', 'red')");
+            alterTable("ALTER TABLE %s ALTER body MASKED WITH DEFAULT");
+            String select = " FROM %s ORDER BY (v ^ 2.0, body) BM25 OF 'red' LIMIT 1";
+
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> {
+                assertAuthorizedQuery("SELECT k" + select, row(7));
+                assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot select the score of masked column body",
+                                               USER, KEYSPACE, currentTable()), "SELECT k, score()" + select);
+            });
+
+            executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertRowCountNet(executeNet("SELECT k, score()" + select), 1));
+            executeNet(format("REVOKE UNMASK, SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     private void testScoreOfMaskedColumn(String type, String indexOptions, String value, String order) throws Throwable

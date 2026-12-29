@@ -226,6 +226,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String FACET_BY_DISJUNCTIVE_BM25_ERROR = "FACET BY is not supported with the operator OR or a minimum_should_match in " +
                                                                  "bm25_options, as its facets only count the rows with all the terms.";
 
+    public static final String FACET_BY_MULTI_COLUMN_BM25_ERROR = "FACET BY is not supported with multi-column BM25 ordering";
+
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
     private final String rawCQLStatement;
@@ -441,7 +443,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         ColumnMetadata scoreColumn = selection.scoreColumn();
         if (scoreColumn != null && scoreColumn.sythenticSourceColumn != null)
-            authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
+        {
+            List<ColumnMetadata> multiColumns = restrictions.multiColumnBm25Columns();
+            if (multiColumns != null)
+            {
+                for (int i = 0; i < multiColumns.size(); i++)
+                    authorizeScore(state, multiColumns.get(i));
+            }
+            else
+            {
+                authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
+            }
+        }
     }
 
     /**
@@ -2635,6 +2648,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             WhereClause where = whereClause;
             for (Ordering.Raw ordering : parameters.orderings)
             {
+                checkFalse(ordering.isMultiColumnBm25(), FACET_BY_MULTI_COLUMN_BM25_ERROR);
                 Relation relation = ordering.selectingRelation();
                 if (relation != null)
                     where = where.and(relation);

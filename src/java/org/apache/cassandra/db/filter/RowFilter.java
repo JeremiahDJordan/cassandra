@@ -20,6 +20,7 @@ package org.apache.cassandra.db.filter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -100,6 +101,7 @@ import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
@@ -351,6 +353,15 @@ public class RowFilter
             if (!unsupported.isEmpty())
                 throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
         }
+
+        feature = dataStax24Feature();
+        if (feature != null)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsDataStax24Features);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
+        }
     }
 
     /**
@@ -377,6 +388,26 @@ public class RowFilter
     }
 
     /**
+     * Returns a description of a part of this filter that only nodes whose messaging version {@link
+     * MessagingService#supportsDataStax24Features} can deserialize and evaluate, or {@code null} if it has none.
+     */
+    @Nullable
+    private String dataStax24Feature()
+    {
+        String feature = optionsFeature24();
+        if (feature != null)
+            return feature;
+
+        for (Expression expression : expressions())
+        {
+            feature = Expression.dataStax24Feature(expression);
+            if (feature != null)
+                return feature;
+        }
+        return null;
+    }
+
+    /**
      * Same as {@link #dataStax23Feature()}, but only for what isn't part of the expressions. Other nodes couldn't read
      * the rest of the message, so it's never sent to them.
      */
@@ -385,7 +416,17 @@ public class RowFilter
     {
         if (orderingCursor != null)
             return "Paging a query ordered by SAI";
-        return bm25Options.isDisjunctive() ? "A BM25 search with the operator OR or a minimum_should_match" : null;
+        if (bm25Options.isDisjunctive())
+            return "A BM25 search with the operator OR or a minimum_should_match";
+        return null;
+    }
+
+    @Nullable
+    private String optionsFeature24()
+    {
+        if (bm25Options.isCrossFields())
+            return "A BM25 search with type cross_fields";
+        return null;
     }
 
     /**
@@ -1548,6 +1589,11 @@ public class RowFilter
             add(new SimpleExpression(def, op, value, analyzer(def, op, value), null, tieBreakers));
         }
 
+        public void addMultiColumnBm25(List<ColumnMetadata> columns, float[] weights, ByteBuffer queryValue, int analyzedTermCount)
+        {
+            add(new MultiColumnBm25Expression(columns, weights, queryValue, analyzedTermCount));
+        }
+
         /**
          * Adds the disjunction of the simple filter expressions of the given values to this builder.
          *
@@ -2250,6 +2296,9 @@ public class RowFilter
                     return expressions;
 
                 Expression first = orderings.get(0);
+                if (!(first instanceof SimpleExpression) || first.operator == Operator.ANN || first.operator == Operator.BM25
+                    || first.operator == Operator.GEO_ORDER)
+                    return expressions;
                 List<Expression> tieBreakers = orderings.subList(1, orderings.size());
                 List<Expression> grouped = new ArrayList<>(expressions.size());
                 for (Expression expression : expressions)
@@ -2521,7 +2570,7 @@ public class RowFilter
         // VECTOR
         protected enum Kind
         {
-            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), GEO(101);
+            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), GEO(101), MULTI_BM25(102);
             private final int val;
             Kind(int v) { val = v; }
             public int getVal() { return val; }
@@ -2536,6 +2585,7 @@ public class RowFilter
                     case 4: return USER;
                     case 100: return VECTOR_RADIUS;
                     case 101: return GEO;
+                    case 102: return MULTI_BM25;
                     default: throw new IllegalArgumentException("Unknown index expression kind: " + val);
                 }
             }
@@ -2572,6 +2622,10 @@ public class RowFilter
                 return "A != or NOT IN on an analyzed index";
 
             String feature = dataStax23Feature(expression);
+            if (feature != null)
+                return feature;
+
+            feature = dataStax24Feature(expression);
             if (feature != null)
                 return feature;
 
@@ -2647,6 +2701,14 @@ public class RowFilter
                 default:
                     return null;
             }
+        }
+
+        @Nullable
+        private static String dataStax24Feature(Expression expression)
+        {
+            if (expression.kind() == Kind.MULTI_BM25)
+                return "ORDER BY BM25 on several columns";
+            return null;
         }
 
         /**
@@ -2966,6 +3028,10 @@ public class RowFilter
                     // the read may reach another datacenter
                     throw serializationRefused(version, "the LIKE operator needs DS 22");
                 }
+                else if (expression.kind() == Kind.MULTI_BM25 && !MessagingService.supportsDataStax24Features(version))
+                {
+                    throw serializationRefused(version, "ORDER BY BM25 on several columns needs DS 24");
+                }
             }
 
             /**
@@ -3027,6 +3093,17 @@ public class RowFilter
                     case GEO:
                         ByteBufferUtil.writeWithVIntLength(expression.value, out);
                         break;
+                    case MULTI_BM25:
+                        MultiColumnBm25Expression mbm25 = (MultiColumnBm25Expression) expression;
+                        ByteBufferUtil.writeWithShortLength(mbm25.value, out);
+                        out.writeUnsignedVInt32(mbm25.columns.size());
+                        out.writeFloat(mbm25.weights[0]);
+                        for (int i = 1; i < mbm25.columns.size(); i++)
+                        {
+                            ByteBufferUtil.writeWithShortLength(mbm25.columns.get(i).name.bytes, out);
+                            out.writeFloat(mbm25.weights[i]);
+                        }
+                        break;
                 }
             }
 
@@ -3086,8 +3163,41 @@ public class RowFilter
                         if (operator != expression.operator())
                             throw new IOException("Unexpected operator of a geo function: " + operator);
                         return expression;
+                    case MULTI_BM25:
+                        if (operator != Operator.BM25)
+                            throw new IOException("Unexpected operator of a multi-column BM25 expression: " + operator);
+                        ByteBuffer queryBytes = ByteBufferUtil.readWithShortLength(in);
+                        int count = in.readUnsignedVInt32();
+                        if (count < 2 || count > org.apache.cassandra.cql3.Ordering.MultiColumnBm25.MAX_COLUMNS)
+                            throw new IOException("Invalid multi-column BM25 column count: " + count);
+                        List<ColumnMetadata> columns = new ArrayList<>(count);
+                        Set<ColumnMetadata> seen = new HashSet<>(count * 2);
+                        float[] weights = new float[count];
+                        columns.add(column);
+                        seen.add(column);
+                        weights[0] = readValidWeight(in);
+                        for (int i = 1; i < count; i++)
+                        {
+                            ByteBuffer colName = ByteBufferUtil.readWithShortLength(in);
+                            ColumnMetadata col = metadata.getColumn(colName);
+                            if (col == null)
+                                throw new RuntimeException("Unknown (or dropped) column " + UTF8Type.instance.getString(colName) + " during deserialization");
+                            if (!seen.add(col))
+                                throw new IOException("Duplicate column " + col.name + " in multi-column BM25 expression");
+                            columns.add(col);
+                            weights[i] = readValidWeight(in);
+                        }
+                        return new MultiColumnBm25Expression(columns, weights, queryBytes);
                 }
                 throw new AssertionError();
+            }
+
+            private static float readValidWeight(DataInputPlus in) throws IOException
+            {
+                float weight = in.readFloat();
+                if (!(weight >= TextQuery.MIN_WEIGHT && weight <= TextQuery.MAX_WEIGHT))
+                    throw new IOException("Invalid BM25 column weight: " + weight);
+                return weight;
             }
 
             public long serializedSize(Expression expression, int version)
@@ -3127,6 +3237,14 @@ public class RowFilter
                         break;
                     case GEO:
                         size += ByteBufferUtil.serializedSizeWithVIntLength(expression.value);
+                        break;
+                    case MULTI_BM25:
+                        MultiColumnBm25Expression mbm25 = (MultiColumnBm25Expression) expression;
+                        size += ByteBufferUtil.serializedSizeWithShortLength(mbm25.value)
+                                + TypeSizes.sizeofUnsignedVInt(mbm25.columns.size())
+                                + (long) mbm25.columns.size() * Float.BYTES;
+                        for (int i = 1; i < mbm25.columns.size(); i++)
+                            size += ByteBufferUtil.serializedSizeWithShortLength(mbm25.columns.get(i).name.bytes);
                         break;
                 }
                 return size;
@@ -3934,6 +4052,117 @@ public class RowFilter
     }
 
     /**
+     * Multi-column weighted BM25 ordering expression for {@code ORDER BY (col1 ^ w1, col2 ^ w2, ...) BM25 OF query}.
+     */
+    public static final class MultiColumnBm25Expression extends Expression
+    {
+        private final List<ColumnMetadata> columns;
+        private final float[] weights;
+        private final int analyzedTermCount;
+
+        public MultiColumnBm25Expression(List<ColumnMetadata> columns, float[] weights, ByteBuffer queryValue)
+        {
+            this(columns, weights, queryValue, 1);
+        }
+
+        public MultiColumnBm25Expression(List<ColumnMetadata> columns, float[] weights, ByteBuffer queryValue, int analyzedTermCount)
+        {
+            super(columns.get(0), Operator.BM25, queryValue);
+            assert columns.size() >= 2 && columns.size() == weights.length;
+            this.columns = Collections.unmodifiableList(new ArrayList<>(columns));
+            this.weights = weights.clone();
+            this.analyzedTermCount = Math.max(1, analyzedTermCount);
+        }
+
+        public List<ColumnMetadata> columns()
+        {
+            return columns;
+        }
+
+        public float[] weights()
+        {
+            return weights.clone();
+        }
+
+        @Override
+        public int numFilteredValues()
+        {
+            return analyzedTermCount;
+        }
+
+        @Override
+        public void validate()
+        {
+            super.validate();
+            if (value.remaining() > FBUtilities.MAX_UNSIGNED_SHORT)
+                throw new InvalidRequestException(String.format(StorageAttachedIndex.QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE,
+                                                                "Query value",
+                                                                column.name,
+                                                                value.remaining(),
+                                                                FBUtilities.MAX_UNSIGNED_SHORT));
+            for (int i = 0; i < columns.size(); i++)
+            {
+                if (!(weights[i] >= TextQuery.MIN_WEIGHT && weights[i] <= TextQuery.MAX_WEIGHT))
+                    throw new InvalidRequestException(String.format("BM25 column weight for %s must be between %s and %s, got %s",
+                                                                    columns.get(i).name, TextQuery.MIN_WEIGHT, TextQuery.MAX_WEIGHT, weights[i]));
+            }
+        }
+
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            for (int i = 0; i < columns.size(); i++)
+            {
+                if (SimpleExpression.hasLiveValue(row, columns.get(i), nowInSec))
+                    return true;
+            }
+            return false;
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            StringBuilder sb = new StringBuilder("ORDER BY (");
+            for (int i = 0; i < columns.size(); i++)
+            {
+                if (i > 0)
+                    sb.append(", ");
+                sb.append(columns.get(i).name.toCQLString());
+                if (weights[i] != 1.0f)
+                    sb.append(" ^ ").append(weights[i]);
+            }
+            sb.append(") BM25 OF ").append(SimpleExpression.truncateValue(UTF8Type.instance.toCQLString(value, redaction)));
+            return sb.toString();
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (this == o)
+                return true;
+            if (!(o instanceof MultiColumnBm25Expression))
+                return false;
+            MultiColumnBm25Expression that = (MultiColumnBm25Expression) o;
+            return super.equals(o) && columns.equals(that.columns) && Arrays.equals(weights, that.weights);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            int result = super.hashCode();
+            result = 31 * result + columns.hashCode();
+            result = 31 * result + Arrays.hashCode(weights);
+            return result;
+        }
+
+        @Override
+        protected Kind kind()
+        {
+            return Kind.MULTI_BM25;
+        }
+    }
+
+    /**
      * A custom index expression for use with 2i implementations which support custom syntax and which are not
      * necessarily linked to a single column in the base table.
      */
@@ -4202,6 +4431,7 @@ public class RowFilter
     {
         private static final int ORDERING_CURSOR_FLAG = 0x01;
         private static final int BM25_OPTIONS_FLAG = 0x02;
+        private static final int BM25_CROSS_FIELDS_FLAG = 0x04;
 
         public void serialize(RowFilter filter, DataOutputPlus out, int version) throws IOException
         {
@@ -4233,8 +4463,11 @@ public class RowFilter
 
             boolean hasCursor = filter.orderingCursor != null;
             boolean hasBM25Options = filter.bm25Options.isDisjunctive();
+            boolean hasBM25CrossFields = filter.bm25Options.isCrossFields();
             // It was the "is for thrift" boolean, which is always false on versions without these flags.
-            out.writeByte((hasCursor ? ORDERING_CURSOR_FLAG : 0) | (hasBM25Options ? BM25_OPTIONS_FLAG : 0));
+            out.writeByte((hasCursor ? ORDERING_CURSOR_FLAG : 0)
+                          | (hasBM25Options ? BM25_OPTIONS_FLAG : 0)
+                          | (hasBM25CrossFields ? BM25_CROSS_FIELDS_FLAG : 0));
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
@@ -4250,14 +4483,21 @@ public class RowFilter
          */
         private static void checkSerializable(RowFilter filter, int version)
         {
-            if (MessagingService.supportsDataStax23Features(version))
-                return;
+            if (!MessagingService.supportsDataStax23Features(version))
+            {
+                boolean isUnchecked = version < MessagingService.VERSION_DS_10
+                                      || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none;
+                String feature = isUnchecked ? filter.optionsFeature() : filter.dataStax23Feature();
+                if (feature != null)
+                    throw serializationRefused(version, feature + " needs DS 23");
+            }
 
-            boolean isUnchecked = version < MessagingService.VERSION_DS_10
-                                  || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none;
-            String feature = isUnchecked ? filter.optionsFeature() : filter.dataStax23Feature();
-            if (feature != null)
-                throw serializationRefused(version, feature + " needs DS 23");
+            if (!MessagingService.supportsDataStax24Features(version))
+            {
+                String feature = filter.dataStax24Feature();
+                if (feature != null)
+                    throw serializationRefused(version, feature + " needs DS 24");
+            }
         }
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
@@ -4269,7 +4509,10 @@ public class RowFilter
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
             ByteBuffer cursor = (flags & ORDERING_CURSOR_FLAG) != 0 ? ByteBufferUtil.readWithVIntLength(in) : null;
-            BM25Options bm25Options = (flags & BM25_OPTIONS_FLAG) != 0 ? BM25Options.deserialize(in) : BM25Options.NONE;
+            boolean crossFields = MessagingService.supportsDataStax24Features(version) && (flags & BM25_CROSS_FIELDS_FLAG) != 0;
+            BM25Options bm25Options = (flags & BM25_OPTIONS_FLAG) != 0
+                                      ? BM25Options.deserialize(in, crossFields)
+                                      : (crossFields ? BM25Options.NONE.withCrossFields(true) : BM25Options.NONE);
             return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options, cursor);
         }
 

@@ -20,16 +20,21 @@ package org.apache.cassandra.cql3;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.GeoRestriction;
+import org.apache.cassandra.cql3.restrictions.MultiColumnBm25Restriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
@@ -261,6 +266,57 @@ public class Ordering
         }
     }
 
+    /**
+     * An expression used in multi-column weighted BM25 ordering.
+     * <code>ORDER BY (col1 ^ w1, col2 ^ w2, ...) BM25 OF value</code>
+     */
+    public static class MultiColumnBm25 implements Expression
+    {
+        public static final int MAX_COLUMNS = 16;
+
+        final List<ColumnMetadata> columns;
+        final List<Term> weights;
+        final Term queryValue;
+        final Direction direction;
+
+        public MultiColumnBm25(List<ColumnMetadata> columns, List<Term> weights, Term queryValue, Direction direction)
+        {
+            this.columns = columns;
+            this.weights = weights;
+            this.queryValue = queryValue;
+            this.direction = direction;
+        }
+
+        public List<ColumnMetadata> getColumns()
+        {
+            return columns;
+        }
+
+        @Override
+        public boolean hasNonClusteredOrdering()
+        {
+            return true;
+        }
+
+        @Override
+        public SingleRestriction toRestriction()
+        {
+            return new MultiColumnBm25Restriction(columns, weights, queryValue);
+        }
+
+        @Override
+        public ColumnMetadata getColumn()
+        {
+            return columns.get(0);
+        }
+
+        @Override
+        public boolean isScored()
+        {
+            return true;
+        }
+    }
+
     public enum NullPlacement
     {
         DEFAULT, FIRST, LAST;
@@ -354,6 +410,11 @@ public class Ordering
         public Relation selectingRelation()
         {
             return expression.selectingRelation();
+        }
+
+        public boolean isMultiColumnBm25()
+        {
+            return expression instanceof MultiColumnBm25;
         }
 
         public interface Expression
@@ -466,6 +527,71 @@ public class Ordering
             public Relation selectingRelation()
             {
                 return new SingleColumnRelation(columnId, Operator.ANALYZER_MATCHES, queryValue);
+            }
+        }
+
+        public static class WeightedColumn
+        {
+            final ColumnIdentifier columnId;
+            @Nullable
+            final Term.Raw weight;
+
+            WeightedColumn(ColumnIdentifier columnId, @Nullable Term.Raw weight)
+            {
+                this.columnId = columnId;
+                this.weight = weight;
+            }
+        }
+
+        public static class MultiColumnBm25 implements Expression
+        {
+            final List<WeightedColumn> columns;
+            final Term.Raw queryValue;
+
+            MultiColumnBm25(List<WeightedColumn> columns, Term.Raw queryValue)
+            {
+                this.columns = columns;
+                this.queryValue = queryValue;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
+            {
+                if (columns.size() < 2)
+                    throw invalidRequest("Multi-column BM25 ordering requires at least two columns");
+                if (columns.size() > Ordering.MultiColumnBm25.MAX_COLUMNS)
+                    throw invalidRequest("Multi-column BM25 ordering supports at most %d columns", Ordering.MultiColumnBm25.MAX_COLUMNS);
+
+                List<ColumnMetadata> resolved = new ArrayList<>(columns.size());
+                List<Term> boundWeights = new ArrayList<>(columns.size());
+                Set<ColumnMetadata> seen = new HashSet<>(columns.size() * 2);
+                for (WeightedColumn wc : columns)
+                {
+                    ColumnMetadata column = table.getExistingColumn(wc.columnId);
+                    if (!seen.add(column))
+                        throw invalidRequest("Duplicate column %s in BM25 ordering", column.name);
+                    resolved.add(column);
+                    if (wc.weight == null)
+                    {
+                        boundWeights.add(null);
+                    }
+                    else
+                    {
+                        ColumnSpecification weightSpec = new ColumnSpecification(table.keyspace, table.name, column.name, FloatType.instance);
+                        Term weight = wc.weight.prepare(table.keyspace, weightSpec);
+                        weight.collectMarkerSpecification(boundNames);
+                        boundWeights.add(weight);
+                    }
+                }
+
+                ColumnMetadata first = resolved.get(0);
+                ColumnSpecification querySpec = new ColumnSpecification(table.keyspace, table.name, first.name, UTF8Type.instance);
+                Term value = queryValue.prepare(table.keyspace, querySpec);
+                value.collectMarkerSpecification(boundNames);
+                return new Ordering.MultiColumnBm25(Collections.unmodifiableList(resolved),
+                                                    Collections.unmodifiableList(boundWeights),
+                                                    value,
+                                                    direction);
             }
         }
     }

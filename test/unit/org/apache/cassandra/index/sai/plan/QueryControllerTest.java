@@ -27,6 +27,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -36,21 +38,25 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -336,6 +342,117 @@ public class QueryControllerTest extends SAITester
             {
                 gaController.finish();
             }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        }
+    }
+
+    @Test
+    public void testMultiColumnBm25SelectivityCachedAfterFinishAndKeysSortSelectivity()
+    {
+        StorageCompatibilityMode savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag int, code text, body text) " +
+                        "WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+            createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(code) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'keyword'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            // 100 rows share tag = 1, while only 10 rows match the BM25 words across code/body.
+            for (int pk = 0; pk < 100; pk++)
+            {
+                String code = pk < 5 ? "alpha beta" : "other";
+                String body = pk < 10 ? "alpha beta" : "unrelated words";
+                execute("INSERT INTO %s (pk, tag, code, body) VALUES (?, 1, ?, ?)", pk, code, body);
+            }
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+            IndexFeatureSet featureSet = Version.JA.onDiskFormat().indexFeatureSet();
+
+            IndexContext tagCtx = cfs.indexManager.getBestIndexFor(cfs.metadata().getColumn(ColumnIdentifier.getInterned("tag", false)),
+                                                                   Operator.EQ,
+                                                                   IndexHints.NONE)
+                                                  .map(idx -> ((StorageAttachedIndex) idx).getIndexContext())
+                                                  .get();
+            Expression tagExpr = new Expression(tagCtx).add(Operator.EQ, Int32Type.instance.decompose(1));
+
+            // Conjunctive multi-column BM25 skips WHERE-term intersection, so KeysSort must apply bm25Selectivity,
+            // and estimateBM25Selectivity must return its cached value after finish() without reopening views.
+            String andCql = "SELECT pk FROM %s WHERE tag = 1 ORDER BY (code ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5";
+            PartitionRangeReadCommand andCmd = (PartitionRangeReadCommand) parseReadCommand(andCql);
+            Orderer andOrderer = Orderer.from(cfs.indexManager, andCmd.rowFilter());
+            QueryController andController = new QueryController(cfs, andCmd, andOrderer, featureSet, new QueryContext(), null);
+            double expectedAndSelectivity;
+            try
+            {
+                assertEquals(2, andOrderer.queryTermCount());
+                assertEquals(2, andOrderer.minimumShouldMatch());
+                andController.buildPlan();
+                expectedAndSelectivity = andController.estimateBM25Selectivity(andOrderer);
+                assertTrue("Expected selective multi-column BM25 estimate, got " + expectedAndSelectivity,
+                           expectedAndSelectivity > 0.0 && expectedAndSelectivity < 0.25);
+
+                Plan.KeysIteration source = andController.planFactory.indexScan(tagExpr, 100L);
+                Plan.KeysIteration keysSort = andController.planFactory.sort(source, andOrderer);
+                assertTrue(keysSort instanceof Plan.KeysSort);
+                assertEquals(expectedAndSelectivity, keysSort.selectivity(), 1e-6);
+            }
+            finally
+            {
+                andController.finish();
+            }
+
+            int refsAfterFinish = sstable.selfRef().globalCount();
+            assertEquals(expectedAndSelectivity, andController.estimateBM25Selectivity(andOrderer), 0.0);
+            assertEquals(refsAfterFinish, sstable.selfRef().globalCount());
+
+            // Mixed-analyzer OR multi-column BM25 where column 0 (keyword) produces 1 term while aligned query has 2 words.
+            String orCql = "SELECT pk FROM %s WHERE tag = 1 ORDER BY (code ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5 WITH bm25_options = {'operator': 'OR'}";
+            PartitionRangeReadCommand orCmd = (PartitionRangeReadCommand) parseReadCommand(orCql);
+            Orderer orOrderer = Orderer.from(cfs.indexManager, orCmd.rowFilter());
+            QueryController orController = new QueryController(cfs, orCmd, orOrderer, featureSet, new QueryContext(), null);
+            double expectedOrSelectivity;
+            try
+            {
+                assertEquals(2, orOrderer.queryTermCount());
+                assertEquals(1, orOrderer.minimumShouldMatch());
+                orController.buildPlan();
+                expectedOrSelectivity = orController.estimateBM25Selectivity(orOrderer);
+                assertTrue("Expected selective OR multi-column BM25 estimate, got " + expectedOrSelectivity,
+                           expectedOrSelectivity > 0.0 && expectedOrSelectivity < 0.5);
+
+                Plan.KeysIteration source = orController.planFactory.indexScan(tagExpr, 100L);
+                Plan.KeysIteration keysSort = orController.planFactory.sort(source, orOrderer);
+                assertTrue(keysSort instanceof Plan.KeysSort);
+                assertEquals(expectedOrSelectivity, keysSort.selectivity(), 1e-6);
+
+                // A selective predicate on a secondary participating column (body) must not be multiplied twice.
+                IndexContext bodyCtx = cfs.indexManager.getBestIndexFor(cfs.metadata().getColumn(ColumnIdentifier.getInterned("body", false)),
+                                                                        Operator.ANALYZER_MATCHES,
+                                                                        IndexHints.NONE)
+                                                       .map(idx -> ((StorageAttachedIndex) idx).getIndexContext())
+                                                       .get();
+                Expression bodyBetaExpr = new Expression(bodyCtx).add(Operator.ANALYZER_MATCHES, ByteBufferUtil.bytes("beta"));
+                Plan.KeysIteration bodyBetaSource = orController.planFactory.indexScan(bodyBetaExpr, 10L);
+                Plan.KeysIteration bodyBetaSort = orController.planFactory.sort(bodyBetaSource, orOrderer);
+                assertEquals(Math.min(bodyBetaSource.selectivity(), expectedOrSelectivity), bodyBetaSort.selectivity(), 1e-6);
+                assertTrue(bodyBetaSort.selectivity() > bodyBetaSource.selectivity() * expectedOrSelectivity);
+            }
+            finally
+            {
+                orController.finish();
+            }
+
+            int orRefsAfterFinish = sstable.selfRef().globalCount();
+            assertEquals(expectedOrSelectivity, orController.estimateBM25Selectivity(orOrderer), 0.0);
+            assertEquals(orRefsAfterFinish, sstable.selfRef().globalCount());
         }
         finally
         {

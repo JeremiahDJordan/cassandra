@@ -30,6 +30,8 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
+import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.FullDrainCollector;
+import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.TopKHeap;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
@@ -41,6 +43,10 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.lucene.util.SparseFixedBitSet;
+
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.MAX_WAND_REFILL_PASSES;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.isAlreadyEmitted;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.nextRefillBatchK;
 
 /**
  * MaxScore / Block-Max AND top-K BM25 scorer for SAI format JA segments.
@@ -55,9 +61,6 @@ import org.apache.lucene.util.SparseFixedBitSet;
 @NotThreadSafe
 public final class V10Bm25Scorer
 {
-    private static final int MAX_WAND_REFILL_PASSES = 3;
-    private static final int MIN_REFILL_BATCH = 64;
-    private static final int MAX_WAND_BATCH = 4096;
     private static final int BYPASS_MIN_TERMS = 4;
     private static final int BYPASS_SMALL_LEAD_MIN = 256;
     private static final int ADAPTIVE_BAILOUT_WINDOWS = 16;
@@ -167,16 +170,6 @@ public final class V10Bm25Scorer
                 best = score;
         }
         return best;
-    }
-
-    private static boolean isAlreadyEmitted(float score, int rowId, float ceilingScore, int ceilingRowId)
-    {
-        return score > ceilingScore || (score == ceilingScore && rowId <= ceilingRowId);
-    }
-
-    private static boolean isWorse(float scoreA, int rowA, float scoreB, int rowB)
-    {
-        return scoreA < scoreB || (scoreA == scoreB && rowA > rowB);
     }
 
     private static final class V10Bm25Iterator extends AbstractIterator<PrimaryKeyWithSortKey>
@@ -355,8 +348,7 @@ public final class V10Bm25Scorer
             resetPostings();
             if (passCount < MAX_WAND_REFILL_PASSES)
             {
-                long grown = Math.max((long) currentBatchK * 4L, MIN_REFILL_BATCH);
-                currentBatchK = (int) Math.min(grown, MAX_WAND_BATCH);
+                currentBatchK = nextRefillBatchK(currentBatchK);
                 runBatch(currentBatchK, false);
             }
             else
@@ -1857,168 +1849,6 @@ public final class V10Bm25Scorer
             if (inMemory != null)
                 return inMemory.freqAt(posInBlock);
             return external.currentBlockFreqAt(posInBlock);
-        }
-    }
-
-    /** Primitive min-heap keeping the K best (score DESC, rowId ASC) documents. */
-    private static final class TopKHeap
-    {
-        private final float[] scores;
-        private final int[] rowIds;
-        private int size;
-
-        TopKHeap(int capacity)
-        {
-            this.scores = new float[capacity];
-            this.rowIds = new int[capacity];
-        }
-
-        int size()
-        {
-            return size;
-        }
-
-        boolean isFull()
-        {
-            return size == scores.length;
-        }
-
-        float threshold()
-        {
-            return scores[0];
-        }
-
-        void offer(float score, int rowId)
-        {
-            if (size < scores.length)
-            {
-                int idx = size++;
-                scores[idx] = score;
-                rowIds[idx] = rowId;
-                siftUp(idx);
-            }
-            else if (score > scores[0] || (score == scores[0] && rowId < rowIds[0]))
-            {
-                scores[0] = score;
-                rowIds[0] = rowId;
-                siftDown(0);
-            }
-        }
-
-        void drainDescending(int[] outRowIds, float[] outScores)
-        {
-            int n = size;
-            for (int i = n - 1; i >= 0; i--)
-            {
-                outScores[i] = scores[0];
-                outRowIds[i] = rowIds[0];
-                size--;
-                if (size > 0)
-                {
-                    scores[0] = scores[size];
-                    rowIds[0] = rowIds[size];
-                    siftDown(0);
-                }
-            }
-        }
-
-        private void siftUp(int idx)
-        {
-            float s = scores[idx];
-            int r = rowIds[idx];
-            while (idx > 0)
-            {
-                int parent = (idx - 1) >>> 1;
-                if (!isWorse(s, r, scores[parent], rowIds[parent]))
-                    break;
-                scores[idx] = scores[parent];
-                rowIds[idx] = rowIds[parent];
-                idx = parent;
-            }
-            scores[idx] = s;
-            rowIds[idx] = r;
-        }
-
-        private void siftDown(int idx)
-        {
-            float s = scores[idx];
-            int r = rowIds[idx];
-            int half = size >>> 1;
-            while (idx < half)
-            {
-                int child = (idx << 1) + 1;
-                int right = child + 1;
-                if (right < size && isWorse(scores[right], rowIds[right], scores[child], rowIds[child]))
-                    child = right;
-                if (!isWorse(scores[child], rowIds[child], s, r))
-                    break;
-                scores[idx] = scores[child];
-                rowIds[idx] = rowIds[child];
-                idx = child;
-            }
-            scores[idx] = s;
-            rowIds[idx] = r;
-        }
-    }
-
-    /** Growable primitive collector with in-place heapsort for unbounded final fallback drains. */
-    private static final class FullDrainCollector
-    {
-        float[] scores = new float[256];
-        int[] rowIds = new int[256];
-        int size = 0;
-
-        void add(float score, int rowId)
-        {
-            if (size == scores.length)
-            {
-                int next = scores.length * 2;
-                scores = Arrays.copyOf(scores, next);
-                rowIds = Arrays.copyOf(rowIds, next);
-            }
-            scores[size] = score;
-            rowIds[size] = rowId;
-            size++;
-        }
-
-        void sortDescending()
-        {
-            int n = size;
-            if (n <= 1)
-                return;
-            for (int i = (n >>> 1) - 1; i >= 0; i--)
-                siftDownMin(i, n);
-            for (int end = n - 1; end > 0; end--)
-            {
-                float tmpS = scores[0];
-                int tmpR = rowIds[0];
-                scores[0] = scores[end];
-                rowIds[0] = rowIds[end];
-                scores[end] = tmpS;
-                rowIds[end] = tmpR;
-                siftDownMin(0, end);
-            }
-        }
-
-        private void siftDownMin(int idx, int n)
-        {
-            float s = scores[idx];
-            int r = rowIds[idx];
-            int half = n >>> 1;
-            while (idx < half)
-            {
-                int child = (idx << 1) + 1;
-                int right = child + 1;
-                if (right < n && isWorse(scores[right], rowIds[right], scores[child], rowIds[child]))
-                    child = right;
-                if (!isWorse(scores[child], rowIds[child], s, r))
-                    break;
-                scores[idx] = scores[child];
-                rowIds[idx] = rowIds[child];
-                idx = child;
-            }
-            scores[idx] = s;
-            rowIds[idx] = r;
         }
     }
 }

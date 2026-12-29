@@ -1486,7 +1486,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
          * Whether the restriction is a pattern that a single term of an analyzed value can match, so that several of them,
          * and matches of the column, can hold for different terms.
          */
-        private static boolean isTermPattern(SingleRestriction restriction)
+        static boolean isTermPattern(SingleRestriction restriction)
         {
             return restriction instanceof LikeRestriction && ((LikeRestriction) restriction).isTermPattern();
         }

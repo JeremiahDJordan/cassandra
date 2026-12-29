@@ -1,0 +1,1393 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.cql;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.cache.ChunksInUse;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.filter.BM25Options;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.TextDocument;
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.json.text.TextScorer;
+import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.json.text.Texts;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.plan.TopKProcessor;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Tests multi-column weighted BM25 ordering across memtables, single and multi-SSTable format GA/JA
+ * segments, {@code best_fields} vs {@code cross_fields} parity with {@link RankedText}, mixed
+ * analyzers, tombstones, live-table hybrid reads, {@code score()}, {@code WHERE} filters,
+ * pagination, dropped indexes, and validation.
+ */
+public class MultiColumnBM25Test extends SAITester
+{
+    private StorageCompatibilityMode savedMode;
+
+    @Before
+    public void setUp()
+    {
+        savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+    }
+
+    @After
+    public void tearDown()
+    {
+        SegmentBuilder.updateLastValidSegmentRowId(-1L);
+        SAIUtil.resetCurrentVersion();
+        DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        ChunksInUse.assertNone();
+    }
+
+    private void compactWithSavedMode()
+    {
+        StorageCompatibilityMode current = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        try
+        {
+            compact();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(current);
+        }
+    }
+
+    private void createProductTable()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, brand text, description text, category int, tag text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(brand) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(description) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+    }
+
+    /**
+     * Verifies bit-for-bit float score and ordering parity against {@link RankedText} and {@link TextScorer}
+     * for both default ({@code best_fields}) and {@code cross_fields} modes, across GA and JA, memtable and SSTable.
+     */
+    @Test
+    public void testExactScoreParityWithRankedText() throws Throwable
+    {
+        String[][] rows = new String[][]
+        {
+            { "Velo Air running shoes", "Velo", "Light red shoe for the road" },
+            { "Red leather shoes", "Acme", "Classic comfortable wear" },
+            { "Shoe polish, red", "Lustre", "Care for leather shoes" },
+            { "Running socks", "Velo", "Two red pairs for marathon" },
+            { null, "Acme", "Red running shoes without title" },
+            { "Red red velo", null, null }
+        };
+
+        TextPaths paths = Texts.paths("english", "title", "brand", "description");
+        List<TextDocument> jsonDocs = buildJsonDocs(paths, new String[]{ "title", "brand", "description" }, rows);
+
+        Map<String, Float> weighted = new LinkedHashMap<>();
+        weighted.put("title", 3.0f);
+        weighted.put("brand", 2.0f);
+        weighted.put("description", 1.0f);
+
+        Map<String, Float> equalWeights = new LinkedHashMap<>();
+        equalWeights.put("title", 1.0f);
+        equalWeights.put("brand", 1.0f);
+        equalWeights.put("description", 1.0f);
+
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createProductTable();
+            for (int k = 0; k < rows.length; k++)
+            {
+                execute("INSERT INTO %s (k, title, brand, description, category) VALUES (?, ?, ?, ?, ?)",
+                        k, rows[k][0], rows[k][1], rows[k][2], k % 2);
+            }
+
+            beforeAndAfterFlush(() -> {
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, true,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'type': 'cross_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, true,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "velo running", true, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3, brand ^ 2, description) BM25 OF 'velo running' LIMIT 10");
+                assertParityWithRankedText(paths, jsonDocs, equalWeights, "red shoes", false, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title, brand, description) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'best_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, equalWeights, "red shoes", false, true,
+                                           "SELECT k, score() FROM %s ORDER BY (title, brand, description) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+            });
+        }
+    }
+
+    /**
+     * Verifies bit-for-bit parity with {@link RankedText} across heterogeneous column analyzers
+     * ({@code keyword} + {@code standard}, {@code whitespace} + {@code standard}, {@code ngram} + {@code standard},
+     * stemmed {@code english} + unstemmed {@code standard}), repeated query words, and non-offset analyzers.
+     */
+    @Test
+    public void testMixedAnalyzerParityAndRepeatedWords() throws Throwable
+    {
+        Map<String, Float> weights = new LinkedHashMap<>();
+        weights.put("title", 2.5f);
+        weights.put("body", 1.0f);
+
+        // 1. keyword + standard on a multi-word query ("red apple")
+        verifyTwoColumnParity("keyword", "standard",
+                              new String[][]
+                              {
+                                  { "red apple", "green pear" },
+                                  { "other", "red apple pie" },
+                                  { "red", "apple" },
+                                  { null, "red apple" },
+                                  { "red apple", null }
+                              },
+                              weights,
+                              new String[]{ "red apple", "red red" });
+
+        // 2. whitespace + standard on hyphenated text ("foo-bar")
+        verifyTwoColumnParity("whitespace", "standard",
+                              new String[][]
+                              {
+                                  { "foo-bar baz", "unrelated" },
+                                  { "other", "foo bar baz" },
+                                  { "foo-bar", "foo bar" },
+                                  { "foo", "bar" },
+                                  { null, "foo-bar" }
+                              },
+                              weights,
+                              new String[]{ "foo-bar", "foo-bar baz" });
+
+        // 3. ngram + standard
+        String ngram = "{\"tokenizer\": {\"name\": \"ngram\", \"args\": {\"minGramSize\": \"2\", \"maxGramSize\": \"3\"}}}";
+        verifyTwoColumnParity(ngram, "standard",
+                              new String[][]
+                              {
+                                  { "cat", "catalog dog" },
+                                  { "bat", "cat" },
+                                  { "catalog", "other" },
+                                  { null, "cat" }
+                              },
+                              weights,
+                              new String[]{ "cat" });
+
+        // 4. english (stemmed) + standard (unstemmed) verifying distinct-term-rarity and repeated query words
+        verifyTwoColumnParity("english", "standard",
+                              new String[][]
+                              {
+                                  { "run fast", "sprint" },
+                                  { "other", "running fast" },
+                                  { "running shoes", "running track" },
+                                  { "run", "run" },
+                                  { "filler", "running" },
+                                  { "filler", "running" },
+                                  { "filler", "running" }
+                              },
+                              weights,
+                              new String[]{ "running", "running running", "the running fast" });
+
+        // 5. NonTokenizingAnalyzer (no offsets) + standard
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'Red Apple', 'green')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'other', 'red apple pie')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'red', 'apple')");
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'red apple' LIMIT 10"),
+                                    row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'red apple' LIMIT 10 WITH bm25_options = {'operator': 'OR'}"),
+                                    row(1), row(2), row(3));
+        });
+    }
+
+    private void verifyTwoColumnParity(String titleAnalyzer,
+                                       String bodyAnalyzer,
+                                       String[][] rows,
+                                       Map<String, Float> weights,
+                                       String[] queries) throws Throwable
+    {
+        TextPaths paths = new TextPaths(List.of(new TextPaths.Definition("title", titleAnalyzer, null),
+                                                new TextPaths.Definition("body", bodyAnalyzer, null)));
+        List<TextDocument> jsonDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '" + titleAnalyzer + "'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '" + bodyAnalyzer + "'}");
+
+        for (int k = 0; k < rows.length; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, rows[k][0], rows[k][1]);
+
+        beforeAndAfterFlush(() -> {
+            for (String q : queries)
+            {
+                String escaped = q.replace("'", "''");
+                String base = "SELECT k, score() FROM %s ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF '" + escaped + "' LIMIT 20";
+                assertParityWithRankedText(paths, jsonDocs, weights, q, true, false, base);
+                assertParityWithRankedText(paths, jsonDocs, weights, q, true, true, base + " WITH bm25_options = {'type': 'cross_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, weights, q, false, false, base + " WITH bm25_options = {'operator': 'OR'}");
+                assertParityWithRankedText(paths, jsonDocs, weights, q, false, true, base + " WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+            }
+        });
+    }
+
+    private static List<TextDocument> buildJsonDocs(TextPaths paths, String[] names, String[][] rows)
+    {
+        List<TextDocument> jsonDocs = new ArrayList<>(rows.length);
+        for (String[] r : rows)
+        {
+            StringBuilder json = new StringBuilder("{");
+            boolean first = true;
+            for (int f = 0; f < names.length; f++)
+            {
+                if (r[f] == null)
+                    continue;
+                if (!first)
+                    json.append(", ");
+                first = false;
+                json.append('"').append(names[f]).append("\": \"").append(r[f]).append('"');
+            }
+            json.append('}');
+            jsonDocs.add(Texts.document(paths, json.toString()));
+        }
+        return jsonDocs;
+    }
+
+    private void assertParityWithRankedText(TextPaths paths,
+                                            List<TextDocument> jsonDocs,
+                                            Map<String, Float> weights,
+                                            String queryText,
+                                            boolean isAll,
+                                            boolean crossFields,
+                                            String cql) throws Exception
+    {
+        TextQuery.Options opts = new TextQuery.Options(isAll, 0, 1, false, false, null, crossFields, 0, false);
+        TextQuery query = paths.query(queryText, weights, opts);
+        TextScorer scorer = new TextScorer(RankedText.of(query, Texts.statistics(query, jsonDocs), false));
+
+        List<ScoredDoc> expected = new ArrayList<>();
+        for (int k = 0; k < jsonDocs.size(); k++)
+        {
+            float score = scorer.score(jsonDocs.get(k));
+            if (!Float.isNaN(score))
+                expected.add(new ScoredDoc(k, score));
+        }
+        expected.sort(ScoredDoc.COMPARATOR);
+
+        UntypedResultSet actual = execute(cql);
+        assertThat(actual.size()).as(cql).isEqualTo(expected.size());
+        int idx = 0;
+        for (UntypedResultSet.Row row : actual)
+        {
+            ScoredDoc exp = expected.get(idx++);
+            assertThat(row.getInt("k")).as(cql + " rank " + idx).isEqualTo(exp.k);
+            assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                .as(cql + " key " + exp.k + " expected=" + exp.score + " actual=" + row.getFloat("score()"))
+                .isEqualTo(Float.floatToIntBits(exp.score));
+        }
+    }
+
+    /**
+     * A word rare in {@code title} and common in {@code body} receives a high title IDF under default
+     * {@code best_fields}, whereas {@code cross_fields} shares the body's high count and lowers its score.
+     */
+    @Test
+    public void testBestFieldsVsCrossFieldsRankingDivergence() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            // 'common' is in 1 title and 20 bodies; 'rare' is in 1 body and 0 titles.
+            execute("INSERT INTO %s (k, title, body) VALUES (1, 'common', 'filler')");
+            execute("INSERT INTO %s (k, title, body) VALUES (2, 'filler', 'rare')");
+            for (int k = 3; k <= 22; k++)
+                execute("INSERT INTO %s (k, title, body) VALUES (?, 'other', 'common')", k);
+
+            beforeAndAfterFlush(() -> {
+                String base = "SELECT k, score() FROM %s ORDER BY (title ^ 1.5, body ^ 1.0) BM25 OF 'common rare' LIMIT 2";
+                UntypedResultSet bestFields = execute(base + " WITH bm25_options = {'operator': 'OR'}");
+                UntypedResultSet crossFields = execute(base + " WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+
+                List<UntypedResultSet.Row> bfRows = new ArrayList<>();
+                bestFields.forEach(bfRows::add);
+                List<UntypedResultSet.Row> cfRows = new ArrayList<>();
+                crossFields.forEach(cfRows::add);
+
+                // Under best_fields, k=1 has high title IDF (df=1/22) * 1.5 and beats k=2 (df=1/22) * 1.0.
+                assertThat(bfRows.get(0).getInt("k")).isEqualTo(1);
+                assertThat(bfRows.get(1).getInt("k")).isEqualTo(2);
+
+                // Under cross_fields, 'common' shares df=20 across fields so its IDF collapses and k=2 wins.
+                assertThat(cfRows.get(0).getInt("k")).isEqualTo(2);
+                assertThat(cfRows.get(1).getInt("k")).isEqualTo(1);
+                assertThat(bfRows.get(0).getFloat("score()")).isGreaterThan(cfRows.get(1).getFloat("score()"));
+            });
+        }
+    }
+
+    @Test
+    public void testPerWordBestFieldWinsAndCrossColumnAnd() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // k=1 has 'alpha' in title and 'beta' in body (cross-column AND match).
+        // k=2 has 'alpha' in both title and body, and 'beta' in body (best field wins for 'alpha', not sum).
+        // k=3 has null title and both terms in body.
+        // k=4 has only 'alpha' (fails AND, passes OR).
+        // k=5 has null body and both terms in title.
+        // Background rows keep 'alpha' rare in both title and body so title^3.0 wins for 'alpha'.
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha', 'beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'alpha beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, null, 'alpha beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, 'alpha', 'gamma')");
+        execute("INSERT INTO %s (k, title, body) VALUES (5, 'alpha beta', null)");
+        for (int k = 6; k <= 10; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'filler', 'filler')", k);
+
+        beforeAndAfterFlush(() -> {
+            UntypedResultSet andRes = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+            List<UntypedResultSet.Row> rows = new ArrayList<>();
+            andRes.forEach(rows::add);
+            assertThat(rows).hasSize(4);
+            // k=5 has both terms in weighted title; k=1 has shorter body than k=2; k=3 has null title.
+            assertThat(rows.get(0).getInt("k")).isEqualTo(5);
+            assertThat(rows.get(1).getInt("k")).isEqualTo(1);
+            assertThat(rows.get(2).getInt("k")).isEqualTo(2);
+            assertThat(rows.get(3).getInt("k")).isEqualTo(3);
+
+            UntypedResultSet orRes = execute("SELECT k FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'operator': 'OR'}");
+            assertRowsIgnoringOrder(orRes, row(1), row(2), row(3), row(4), row(5));
+        });
+    }
+
+    @Test
+    public void testMinimumShouldMatchIntegerAndPercentage() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha', 'other')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'alpha beta', 'gamma')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, null, 'beta gamma')");
+        execute("INSERT INTO %s (k, title, body) VALUES (5, 'other', 'other')");
+
+        beforeAndAfterFlush(() -> {
+            String base = "SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 10";
+            assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': 2}"), row(2), row(3), row(4));
+            assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': 3}"), row(3));
+            assertEmpty(execute(base + " WITH bm25_options = {'minimum_should_match': 4}"));
+
+            // Percentages of 3 distinct words resolve to 34% -> 1, 67% -> 2, and 100% -> 3.
+            assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': '34%%'}"), row(1), row(2), row(3), row(4));
+            assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': '67%%'}"), row(2), row(3), row(4));
+            assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': '100%%'}"), row(3));
+
+            // Repeated query word does not count twice toward minimum_should_match.
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha alpha beta' LIMIT 10 WITH bm25_options = {'minimum_should_match': 2}"),
+                                    row(2), row(3));
+        });
+    }
+
+    @Test
+    public void testStaticFilterWithNullLeadingColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, title text, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        execute("INSERT INTO %s (pk, ck, s, title, body) VALUES (1, 1, 1, null, 'apple')");
+        execute("INSERT INTO %s (pk, ck, s, title, body) VALUES (1, 2, 1, 'apple', null)");
+        execute("INSERT INTO %s (pk, ck, s, title, body) VALUES (2, 1, 2, null, 'apple')");
+
+        beforeAndAfterFlush(() -> {
+            String query = "SELECT pk, ck FROM %s WHERE s = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'apple' LIMIT 10";
+            assertRows(execute(query + FILTER_THEN_SORT), row(1, 2), row(1, 1));
+            assertRows(execute(query + SORT_THEN_FILTER), row(1, 2), row(1, 1));
+        });
+    }
+
+    @Test
+    public void testFlushedTombstoneDoesNotShadowLiveRowInFastPath() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Write term 'ghost' at ts=10, delete cell at ts=20, write 'live' at ts=30 in one memtable, then flush to one JA SSTable.
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'ghost', 'keep') USING TIMESTAMP 10");
+        execute("DELETE title FROM %s USING TIMESTAMP 20 WHERE k = 1");
+        execute("UPDATE %s USING TIMESTAMP 30 SET title = 'live' WHERE k = 1");
+
+        // Write and delete an entire row in the same memtable before flushing.
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'ghost', 'ghost') USING TIMESTAMP 10");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE k = 2");
+
+        // Live control row.
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'live', 'keep') USING TIMESTAMP 30");
+
+        flush();
+
+        assertEmpty(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'ghost' LIMIT 10"));
+        assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'live keep' LIMIT 10"),
+                                row(1), row(3));
+    }
+
+    @Test
+    public void testDisjointMultiSstableAndHybridLiveMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+
+        int total = 60;
+        String[][] rows = new String[total][2];
+        List<Integer> lowTokenKeys = new ArrayList<>();
+        List<Integer> highTokenKeys = new ArrayList<>();
+        for (int k = 0; k < total; k++)
+        {
+            long token = (Long) Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(k)).getTokenValue();
+            if (token < 0L)
+                lowTokenKeys.add(k);
+            else
+                highTokenKeys.add(k);
+        }
+        assertThat(lowTokenKeys).isNotEmpty();
+        assertThat(highTokenKeys).isNotEmpty();
+
+        // Flush keys with token < 0 into SSTable 1 and keys with token >= 0 into SSTable 2 (pairwise disjoint).
+        // Omit null columns instead of binding null so zero cell tombstones are written and V10 fast path runs.
+        for (int k : lowTokenKeys)
+        {
+            rows[k][0] = k % 3 == 0 ? "alpha beta" : (k % 3 == 1 ? "alpha" : null);
+            rows[k][1] = k % 2 == 0 ? "beta gamma" : "alpha beta";
+            if (rows[k][0] == null)
+                execute("INSERT INTO %s (k, body, cat) VALUES (?, ?, ?)", k, rows[k][1], k % 2);
+            else
+                execute("INSERT INTO %s (k, title, body, cat) VALUES (?, ?, ?, ?)", k, rows[k][0], rows[k][1], k % 2);
+        }
+        flush();
+
+        for (int k : highTokenKeys)
+        {
+            rows[k][0] = k % 4 == 0 ? "alpha alpha" : "other";
+            rows[k][1] = k % 3 == 0 ? "alpha beta gamma" : "beta";
+            execute("INSERT INTO %s (k, title, body, cat) VALUES (?, ?, ?, ?)", k, rows[k][0], rows[k][1], k % 2);
+        }
+        flush();
+        assertLiveSstablesHaveNoTombstones();
+
+        TextPaths paths = Texts.paths("standard", "title", "body");
+        Map<String, Float> weights = new LinkedHashMap<>();
+        weights.put("title", 3.0f);
+        weights.put("body", 1.0f);
+
+        List<TextDocument> disjointDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
+        assertTopKParity(paths, disjointDocs, weights, "alpha beta", true, false, 15,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15");
+        assertTopKParity(paths, disjointDocs, weights, "alpha beta", false, true, 15,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+
+        // Now mutate a few rows in the live memtable (partial-column update, overwrite, delete, and brand new insert)
+        // on top of the two clean disjoint JA SSTables to exercise the hybrid V10 + dirty-memtable path.
+        int updateKey = lowTokenKeys.get(0);
+        int deleteKey = highTokenKeys.get(0);
+        int overwriteKey = lowTokenKeys.get(1);
+        int newKey = total;
+
+        execute("UPDATE %s SET title = 'alpha alpha beta' WHERE k = ?", updateKey);
+        execute("DELETE FROM %s WHERE k = ?", deleteKey);
+        execute("UPDATE %s SET title = 'unrelated', body = 'unrelated' WHERE k = ?", overwriteKey);
+        execute("INSERT INTO %s (k, title, body, cat) VALUES (?, 'alpha alpha beta beta', 'beta', 0)", newKey);
+
+        // Verify live correctness across memtable + 2 disjoint JA SSTables.
+        UntypedResultSet topRes = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 20");
+        List<Integer> keys = new ArrayList<>();
+        topRes.forEach(r -> keys.add(r.getInt("k")));
+        assertThat(keys).contains(updateKey, newKey);
+        assertThat(keys).doesNotContain(deleteKey, overwriteKey);
+        // The brand-new memtable row with 2x 'alpha' and 2x 'beta' in weighted title must rank first.
+        assertThat(keys.get(0)).isEqualTo(newKey);
+    }
+
+    @Test
+    public void testMemtableMultiSstablePartialUpdatesDeletesAndTtl() throws Throwable
+    {
+        createProductTable();
+        execute("INSERT INTO %s (k, title, brand, description, category) VALUES (1, 'old title', 'Acme', 'consensus protocol', 1)");
+        execute("INSERT INTO %s (k, title, brand, description, category) VALUES (2, 'distributed consensus', 'Acme', 'paper', 1)");
+        execute("INSERT INTO %s (k, title, brand, description, category) VALUES (3, 'distributed systems', 'Acme', 'consensus', 1)");
+        execute("INSERT INTO %s (k, title, brand, description, category) VALUES (4, 'distributed', 'Acme', 'consensus', 1)");
+        execute("INSERT INTO %s (k, title, brand, description, category) VALUES (5, 'other', 'Acme', 'consensus', 1)");
+        flush();
+
+        // Update only title on k=1 while body stays in SSTable 1 so k=1 matches AND across sources.
+        execute("UPDATE %s SET title = 'distributed' WHERE k = 1");
+        // Overwrite title on k=2 so it no longer contains 'distributed' or 'consensus'.
+        execute("UPDATE %s SET title = 'unrelated' WHERE k = 2");
+        // Delete entire row k=3.
+        execute("DELETE FROM %s WHERE k = 3");
+        // Delete only title on k=4 while body still has 'consensus'.
+        execute("DELETE title FROM %s WHERE k = 4");
+        // Write an already-expired title on k=5 so only its live description remains.
+        long expired = FBUtilities.nowInSeconds() - 10;
+        new RowUpdateBuilder(currentTableMetadata(), expired, FBUtilities.timestampMicros(), 1, 5)
+            .noRowMarker()
+            .add("title", "distributed")
+            .build()
+            .applyUnsafe();
+
+        String andQuery = "SELECT k FROM %s ORDER BY (title ^ 3.0, description ^ 1.0) BM25 OF 'distributed consensus' LIMIT 10";
+        String orQuery = andQuery + " WITH bm25_options = {'operator': 'OR'}";
+
+        // Verify with SSTable 1 + Memtable, then after flushing to SSTable 2 (overlapping SSTables without compaction).
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(andQuery), row(1));
+            assertRowsIgnoringOrder(execute(orQuery), row(1), row(4), row(5));
+        });
+
+        // After compaction into a single SSTable, results stay identical.
+        compactWithSavedMode();
+        assertRows(execute(andQuery), row(1));
+        assertRowsIgnoringOrder(execute(orQuery), row(1), row(4), row(5));
+    }
+
+    @Test
+    public void testWhereFiltersPaginationSelectStarPerPartitionLimitAndOr() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, title text, body text, category int, unindexed int, PRIMARY KEY (k, c))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+
+        // Insert 12 rows with identical text so scores tie exactly, forcing deterministic PrimaryKey tie-breaking.
+        List<int[]> expectedCat1 = new ArrayList<>();
+        for (int k = 1; k <= 4; k++)
+        {
+            for (int c = 1; c <= 3; c++)
+            {
+                execute("INSERT INTO %s (k, c, title, body, category, unindexed) VALUES (?, ?, 'alpha', 'beta', ?, ?)", k, c, c % 2, k);
+                if (c % 2 == 1)
+                    expectedCat1.add(new int[]{ k, c });
+            }
+        }
+        expectedCat1.sort((a, b) -> {
+            int cmpToken = Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(a[0]))
+                                                      .compareTo(Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(b[0])));
+            return cmpToken != 0 ? cmpToken : Integer.compare(a[1], b[1]);
+        });
+        Object[][] expectedCat1Rows = new Object[expectedCat1.size()][];
+        for (int i = 0; i < expectedCat1.size(); i++)
+            expectedCat1Rows[i] = row(expectedCat1.get(i)[0], expectedCat1.get(i)[1]);
+
+        beforeAndAfterFlush(() -> {
+            String query = "SELECT k, c, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 12";
+            Object[][] allRows = getRows(execute(query));
+            assertThat(allRows).hasNumberOfRows(12);
+
+            // Tied scores must be ordered by (token(k), k, c) ascending.
+            for (int i = 1; i < allRows.length; i++)
+            {
+                assertThat(allRows[i][2]).isEqualTo(allRows[0][2]);
+                int prevK = (Integer) allRows[i - 1][0];
+                int curK = (Integer) allRows[i][0];
+                int cmpToken = Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(prevK))
+                                                          .compareTo(Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(curK)));
+                if (cmpToken == 0)
+                    assertThat((Integer) allRows[i - 1][1]).isLessThan((Integer) allRows[i][1]);
+                else
+                    assertThat(cmpToken).isLessThan(0);
+            }
+
+            // SELECT * works cleanly.
+            Object[][] starRows = getRows(execute("SELECT * FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"));
+            assertThat(starRows).hasNumberOfRows(5);
+            for (int i = 0; i < 5; i++)
+            {
+                assertThat(starRows[i][0]).isEqualTo(allRows[i][0]);
+                assertThat(starRows[i][1]).isEqualTo(allRows[i][1]);
+            }
+
+            // Pagination through native driver returns the exact same rows.
+            ResultSet paged = executeNetWithPaging("SELECT k, c, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10", 3);
+            List<Row> pagedRows = paged.all();
+            assertThat(pagedRows).hasSize(10);
+            for (int i = 0; i < 10; i++)
+            {
+                assertThat(pagedRows.get(i).getInt("k")).isEqualTo(allRows[i][0]);
+                assertThat(pagedRows.get(i).getInt("c")).isEqualTo(allRows[i][1]);
+                assertThat(pagedRows.get(i).getFloat("score()")).isEqualTo(allRows[i][2]);
+            }
+
+            // Indexed WHERE filter under both hybrid plans matches expectedCat1Rows computed from data.
+            String filtered = "SELECT k, c FROM %s WHERE category = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10";
+            assertRows(execute(filtered + FILTER_THEN_SORT), expectedCat1Rows);
+            assertRows(execute(filtered + SORT_THEN_FILTER), expectedCat1Rows);
+
+            // WHERE ... OR ... combined with multi-column BM25.
+            assertRows(execute("SELECT k, c FROM %s WHERE category = 1 OR category = 0 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 12"),
+                       getRows(execute("SELECT k, c FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 12")));
+
+            // PER PARTITION LIMIT keeps at most 1 row per partition across all 4 partitions.
+            UntypedResultSet pplRes = execute("SELECT k, c FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' PER PARTITION LIMIT 1 LIMIT 4");
+            assertThat(pplRes.size()).isEqualTo(4);
+            Set<Integer> seenPartitions = new HashSet<>();
+            for (UntypedResultSet.Row r : pplRes)
+                assertThat(seenPartitions.add(r.getInt("k"))).isTrue();
+
+            assertRows(execute("SELECT c FROM %s WHERE k = 2 AND c >= 2 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"),
+                       row(2), row(3));
+            assertRows(execute("SELECT k, c FROM %s WHERE title : 'alpha' AND category = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"),
+                       expectedCat1Rows);
+            assertInvalidMessage("Ordering on non-clustering column requires each restricted column to be indexed",
+                                 "SELECT k, c FROM %s WHERE unindexed = 3 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5 ALLOW FILTERING");
+        });
+    }
+
+    /**
+     * Verifies Format JA {@code V10MultiColumnBm25Scorer} exact parity with {@link RankedText} on
+     * late winners (top docs at the tail of the token ring), staggered segment boundaries across
+     * columns, and lazy refill after selective post-filtering.
+     */
+    @Test
+    public void testLateWinnersStaggeredSegmentsAndLazyRefill() throws Throwable
+    {
+        int numRows = 3_200;
+        Random rng = new Random(20261229L);
+        String[] fillerPool = new String[]{ "pad0", "pad1", "pad2", "pad3", "pad4", "pad5", "pad6", "pad7" };
+
+        TextPaths paths = Texts.paths("standard", "title", "body");
+        List<TextDocument> jsonDocs = new ArrayList<>(numRows);
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+
+        // Place early high scorers at the start of the token ring (cat=1) and even higher late winners
+        // at the tail of the token ring (cat=0), with sparse title (null on ~70% of rows) to force
+        // staggered segment boundaries between title and body.
+        for (int k = 0; k < numRows; k++)
+        {
+            long token = (Long) Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(k)).getTokenValue();
+            boolean earlyWinner = token < Long.MIN_VALUE + (Long.MAX_VALUE / 60L);
+            boolean lateWinner = token > Long.MAX_VALUE - (Long.MAX_VALUE / 80L);
+            String title;
+            String body;
+            int cat;
+            if (lateWinner)
+            {
+                title = "alpha alpha alpha beta";
+                body = "alpha beta gamma";
+                cat = 0;
+            }
+            else if (earlyWinner)
+            {
+                title = "alpha alpha beta";
+                body = "alpha beta gamma";
+                cat = 1;
+            }
+            else
+            {
+                cat = (k % 50 == 0) ? 0 : 2;
+                if (k % 3 == 0)
+                {
+                    StringBuilder tb = new StringBuilder();
+                    int tFill = 10 + rng.nextInt(14);
+                    if (k % 5 != 0)
+                        tb.append("alpha ");
+                    if (k % 4 != 0)
+                        tb.append("beta ");
+                    for (int i = 0; i < tFill; i++)
+                        tb.append(fillerPool[rng.nextInt(fillerPool.length)]).append(' ');
+                    title = tb.toString().trim();
+                }
+                else
+                {
+                    title = null;
+                }
+
+                StringBuilder bb = new StringBuilder();
+                int bFill = 14 + rng.nextInt(16);
+                if (k % 5 != 1)
+                    bb.append("alpha ");
+                if (k % 4 != 1)
+                    bb.append("beta ");
+                if (k % 5 == 0)
+                    bb.append("gamma ");
+                for (int i = 0; i < bFill; i++)
+                    bb.append(fillerPool[rng.nextInt(fillerPool.length)]).append(' ');
+                body = bb.toString().trim();
+            }
+
+            // Omit null title instead of binding explicit null so SSTable remains tombstone-free for the V10 fast path.
+            if (title == null)
+                execute("INSERT INTO %s (k, body, cat) VALUES (?, ?, ?)", k, body, cat);
+            else
+                execute("INSERT INTO %s (k, title, body, cat) VALUES (?, ?, ?, ?)", k, title, body, cat);
+            StringBuilder json = new StringBuilder("{");
+            if (title != null)
+                json.append("\"title\": \"").append(title).append("\", ");
+            json.append("\"body\": \"").append(body).append("\"}");
+            jsonDocs.add(Texts.document(paths, json.toString()));
+        }
+        flush();
+        assertLiveSstablesHaveNoTombstones();
+
+        Map<String, Float> weights = new LinkedHashMap<>();
+        weights.put("title", 3.0f);
+        weights.put("body", 1.0f);
+
+        // In single-segment JA, late winners must beat early winners in exact RankedText order.
+        assertTopKParity(paths, jsonDocs, weights, "alpha beta", true, false, 15,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15");
+        assertTopKParity(paths, jsonDocs, weights, "alpha beta", false, false, 15,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15 WITH bm25_options = {'operator': 'OR'}");
+        assertTopKParity(paths, jsonDocs, weights, "alpha beta gamma", false, true, 15,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 15 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+
+        // Lazy refill after selective post-filtering (SORT_THEN_FILTER drains past cat=0 and cat=1 rows to reach cat=2).
+        UntypedResultSet refilled = execute("SELECT k, cat FROM %s WHERE cat = 2 ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 20" + SORT_THEN_FILTER);
+        assertThat(refilled.size()).isEqualTo(20);
+        for (UntypedResultSet.Row r : refilled)
+            assertThat(r.getInt("cat")).isEqualTo(2);
+
+        // In a staggered multi-segment Format JA SSTable, title is sparse while body splits across multiple segments.
+        SegmentBuilder.updateLastValidSegmentRowId(400L);
+        compactWithSavedMode();
+        assertTopKParity(paths, jsonDocs, weights, "alpha beta", true, false, 20,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 20");
+        assertTopKParity(paths, jsonDocs, weights, "alpha beta gamma", false, true, 20,
+                         "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 20 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+    }
+
+    @Test
+    public void testDroppedSecondaryIndexAfterPrepare() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, title, body, cat) VALUES (1, 'alpha', 'beta', 1)");
+
+        SelectStatement plain = (SelectStatement) QueryProcessor.parseStatement(formatQuery("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"))
+                                                                .prepare(ClientState.forInternalCalls());
+        SelectStatement filtered = (SelectStatement) QueryProcessor.parseStatement(formatQuery("SELECT k FROM %s WHERE cat = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"))
+                                                                   .prepare(ClientState.forInternalCalls());
+        assertThat(plain.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT).result.rows).hasSize(1);
+        assertThat(filtered.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT).result.rows).hasSize(1);
+
+        dropIndex("DROP INDEX %s." + bodyIdx);
+
+        assertThatThrownBy(() -> plain.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+        assertThatThrownBy(() -> filtered.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+    }
+
+    @Test
+    public void testOversizedAnalyzedCellSkippedConsistently() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (k, title, body, cat) VALUES (1, 'alpha', 'beta', 1)");
+
+        // Build a body cell whose analyzed token bytes cleanly exceed IndexContext.MAX_ANALYZED_SIZE
+        // (even after excluding whitespace separators) so indexing skips its analyzed tokens.
+        StringBuilder oversizedBody = new StringBuilder(IndexContext.MAX_ANALYZED_SIZE * 2 + 1024);
+        oversizedBody.append("beta ");
+        while (oversizedBody.length() <= IndexContext.MAX_ANALYZED_SIZE * 2)
+            oversizedBody.append("fillerword ");
+        new RowUpdateBuilder(currentTableMetadata(), FBUtilities.timestampMicros(), 2)
+            .add("title", "alpha")
+            .add("body", oversizedBody.toString())
+            .add("cat", 1)
+            .build()
+            .applyUnsafe();
+
+        beforeAndAfterFlush(() -> {
+            String query = "SELECT k FROM %s WHERE cat = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10";
+            assertRows(execute(query + FILTER_THEN_SORT), row(1));
+            assertRows(execute(query + SORT_THEN_FILTER), row(1));
+        });
+    }
+
+    @Test
+    public void testPreEdVersionRejected() throws Throwable
+    {
+        // Both columns at Version.EC must fail coordinator validation with a rebuild message naming ed.
+        SAIUtil.setCurrentVersion(Version.EC);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha', 'beta')");
+
+        beforeAndAfterFlush(() -> assertThatThrownBy(() -> execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"))
+                                      .isInstanceOf(InvalidRequestException.class)
+                                      .hasMessageContaining("older than ed")
+                                      .hasMessageContaining("Select version ed"));
+
+        // After raising the keyspace version to JA and flushing a new JA SSTable, the legacy EC SSTable
+        // still on disk must cause replica execution to fail with FeatureNeedsIndexRebuildException naming ed.
+        SAIUtil.setCurrentVersion(Version.JA);
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'beta')");
+        flush();
+
+        SelectStatement titleFirst = (SelectStatement) QueryProcessor.parseStatement(formatQuery("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"))
+                                                                     .prepare(ClientState.forInternalCalls());
+        assertThatThrownBy(() -> titleFirst.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+            .isInstanceOf(FeatureNeedsIndexRebuildException.class)
+            .hasMessageContaining(titleIdx)
+            .hasMessageContaining("older than ed")
+            .hasMessageContaining("Select version ed");
+
+        SelectStatement bodyFirst = (SelectStatement) QueryProcessor.parseStatement(formatQuery("SELECT k FROM %s ORDER BY (body ^ 2.0, title ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"))
+                                                                    .prepare(ClientState.forInternalCalls());
+        assertThatThrownBy(() -> bodyFirst.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+            .isInstanceOf(FeatureNeedsIndexRebuildException.class)
+            .hasMessageContaining(bodyIdx)
+            .hasMessageContaining("older than ed")
+            .hasMessageContaining("Select version ed");
+    }
+
+    @Test
+    public void testAllParticipatingIndexQueryMetricsIncremented() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, title, body, cat) VALUES (1, 'alpha', 'beta', 1)");
+        flush();
+
+        StorageAttachedIndex titleSai = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(titleIdx);
+        StorageAttachedIndex bodySai = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(bodyIdx);
+
+        long titleBefore = titleSai.getIndexContext().getIndexMetrics().get().queriesCount.getCount();
+        long bodyBefore = bodySai.getIndexContext().getIndexMetrics().get().queriesCount.getCount();
+        assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5"), row(1));
+        assertThat(titleSai.getIndexContext().getIndexMetrics().get().queriesCount.getCount()).isEqualTo(titleBefore + 1);
+        assertThat(bodySai.getIndexContext().getIndexMetrics().get().queriesCount.getCount()).isEqualTo(bodyBefore + 1);
+
+        assertRows(execute("SELECT k FROM %s WHERE cat = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5" + FILTER_THEN_SORT), row(1));
+        assertThat(titleSai.getIndexContext().getIndexMetrics().get().queriesCount.getCount()).isEqualTo(titleBefore + 2);
+        assertThat(bodySai.getIndexContext().getIndexMetrics().get().queriesCount.getCount()).isEqualTo(bodyBefore + 2);
+    }
+
+    /**
+     * Verifies bit-identical scores across memtable, flushed format JA (1-byte SmallFloat DOC_LENGTHS),
+     * compacted format JA, and JSON {@link RankedText} for long documents (50 to 220 tokens) where
+     * 1-byte SmallFloat document-length quantization is active.
+     */
+    @Test
+    public void testLongDocumentsSmallFloatDocLengthParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, tag text, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        int numDocs = 40;
+        String[][] rows = new String[numDocs][2];
+        long[] exactTotalLengths = new long[2];
+        Random rng = new Random(20261230L);
+        String[] fillers = new String[]{ "pad0", "pad1", "pad2", "pad3", "pad4", "pad5", "pad6", "pad7" };
+
+        for (int k = 0; k < numDocs; k++)
+        {
+            int titleLen = 50 + (k * 4);
+            int bodyLen = 65 + (k * 5);
+            StringBuilder tb = new StringBuilder();
+            StringBuilder bb = new StringBuilder();
+            if (k % 2 == 0)
+                tb.append("alpha ");
+            if (k % 3 == 0)
+                tb.append("alpha beta ");
+            for (int i = 0; i < titleLen; i++)
+                tb.append(fillers[rng.nextInt(fillers.length)]).append(' ');
+            if (k % 2 == 1)
+                bb.append("beta ");
+            if (k % 4 == 0)
+                bb.append("alpha beta ");
+            else if (k % 5 == 0)
+                bb.append("alpha ");
+            for (int i = 0; i < bodyLen; i++)
+                bb.append(fillers[rng.nextInt(fillers.length)]).append(' ');
+
+            rows[k][0] = tb.toString().trim();
+            rows[k][1] = bb.toString().trim();
+            exactTotalLengths[0] += rows[k][0].split(" ").length;
+            exactTotalLengths[1] += rows[k][1].split(" ").length;
+            execute("INSERT INTO %s (k, tag, title, body) VALUES (?, 'all', ?, ?)", k, rows[k][0], rows[k][1]);
+        }
+
+        TextPaths paths = Texts.paths("standard", "title", "body");
+        List<TextDocument> jsonDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
+        long quantizedTitleTotal = 0L;
+        for (TextDocument doc : jsonDocs)
+            quantizedTitleTotal += doc.text(0).length();
+        // Verify lengths > 40 actually quantize under SmallFloat so exact avgdl differs from quantized sum.
+        assertThat(quantizedTitleTotal).isLessThan(exactTotalLengths[0]);
+
+        Map<String, Float> weights = new LinkedHashMap<>();
+        weights.put("title", 2.5f);
+        weights.put("body", 1.0f);
+
+        Runnable verify = () -> {
+            try
+            {
+                assertTopKParityWithExactTotalLengths(paths, jsonDocs, exactTotalLengths, weights, "alpha beta", true, false, 15,
+                                                      "SELECT k, score() FROM %s ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15");
+                assertTopKParityWithExactTotalLengths(paths, jsonDocs, exactTotalLengths, weights, "alpha beta", true, true, 15,
+                                                      "SELECT k, score() FROM %s ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15 WITH bm25_options = {'type': 'cross_fields'}");
+                assertTopKParityWithExactTotalLengths(paths, jsonDocs, exactTotalLengths, weights, "alpha beta", false, false, 15,
+                                                      "SELECT k, score() FROM %s ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15 WITH bm25_options = {'operator': 'OR'}");
+                assertTopKParityWithExactTotalLengths(paths, jsonDocs, exactTotalLengths, weights, "alpha beta", false, true, 15,
+                                                      "SELECT k, score() FROM %s ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+                // Filtered query exercises live-cell scoring alongside the V10 fast path.
+                assertTopKParityWithExactTotalLengths(paths, jsonDocs, exactTotalLengths, weights, "alpha beta", true, false, 15,
+                                                      "SELECT k, score() FROM %s WHERE tag = 'all' ORDER BY (title ^ 2.5, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15");
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        };
+
+        // Memtable vs flushed format JA (tombstone-free 1-byte SmallFloat DOC_LENGTHS) vs compacted format JA.
+        verify.run();
+        flush();
+        assertLiveSstablesHaveNoTombstones();
+        verify.run();
+        compactWithSavedMode();
+        assertLiveSstablesHaveNoTombstones();
+        verify.run();
+    }
+
+    /**
+     * Regression test for a dirty memtable partition owning hundreds of high-scoring SSTable rows on
+     * {@code LIMIT 1}. Dirty rows must be excluded inside {@code V10MultiColumnBm25Scorer} before
+     * entering its heap so clean rows win directly without unbounded draining.
+     */
+    @Test
+    public void testDirtyWidePartitionWithLimitOne() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Flush 600 high-scoring rows in pk=1 plus 150 clean rows in pk=2..151 into one clean JA SSTable.
+        for (int ck = 0; ck < 600; ck++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, ?, 'alpha beta beta', 'beta')", ck);
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, 0, 'alpha beta', 'beta')");
+        for (int pk = 3; pk <= 151; pk++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (?, 0, 'alpha filler one two', 'beta filler one two')", pk);
+        flush();
+        assertLiveSstablesHaveNoTombstones();
+
+        // Confirm pk=1 outscores the clean winner before pk=1 is deleted in the memtable.
+        UntypedResultSet beforeDelete = execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1");
+        assertThat(beforeDelete.one().getInt("pk")).isEqualTo(1);
+
+        // Delete the entire wide partition pk=1 in the live memtable so all 600 SSTable rows of pk=1 are dirty.
+        execute("DELETE FROM %s WHERE pk = 1");
+
+        assertRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1"),
+                   row(2, 0));
+
+        // Insert a brand-new row in pk=1 that outscores pk=2 while the other 599 rows stay deleted.
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 999, 'alpha alpha alpha beta beta', 'beta')");
+        assertRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 2"),
+                   row(1, 999),
+                   row(2, 0));
+    }
+
+    @Test
+    public void testWithOnCloseIdempotentAndConcurrentScoreDecreaseRejected() throws Throwable
+    {
+        AtomicInteger closeCount = new AtomicInteger();
+        CloseableIterator<Integer> wrapped = CloseableIterator.withOnClose(CloseableIterator.emptyIterator(), closeCount::incrementAndGet);
+        wrapped.close();
+        wrapped.close();
+        assertThat(closeCount.get()).isEqualTo(1);
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        IndexContext titleCtx = ((StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(titleIdx)).getIndexContext();
+        IndexContext bodyCtx = ((StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(bodyIdx)).getIndexContext();
+
+        List<IndexContext> contexts = List.of(titleCtx, bodyCtx);
+        MultiColumnBM25Query query = MultiColumnBM25Query.analyze(contexts, new float[]{ 2.0f, 1.0f }, ByteBufferUtil.bytes("alpha"), BM25Options.NONE);
+        @SuppressWarnings("unchecked")
+        Map<ByteBuffer, Long>[] dfs = new Map[]{ Collections.singletonMap(ByteBufferUtil.bytes("alpha"), Long.valueOf(2L)),
+                                                 Collections.singletonMap(ByteBufferUtil.bytes("alpha"), Long.valueOf(2L)) };
+        MultiColumnBM25Query.Prepared prepared = query.prepare(new long[]{ 10L, 10L }, new long[]{ 20L, 20L }, dfs);
+
+        DecoratedKey dk = Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(1));
+        PrimaryKey pk = titleCtx.keyFactory().createPartitionKeyOnly(dk);
+        long nowInSec = FBUtilities.nowInSeconds();
+        ColumnMetadata titleCol = titleCtx.getDefinition();
+        ColumnMetadata bodyCol = bodyCtx.getDefinition();
+
+        org.apache.cassandra.db.rows.Row originalRow = buildTwoColumnRow(titleCol, "alpha alpha", bodyCol, "filler", nowInSec);
+        float originalScore = prepared.scoreRow(dk, originalRow, nowInSec, prepared.createDocAnalyzers());
+        assertThat(originalScore).isGreaterThan(0.0f);
+
+        // Unchanged row validates with exact original score.
+        PrimaryKeyWithMultiColumnScore unchanged = new PrimaryKeyWithMultiColumnScore(titleCtx, contexts, pk, originalScore, prepared);
+        assertThat(unchanged.isIndexDataValid(originalRow, nowInSec)).isTrue();
+        assertThat(unchanged.getExactScore(null, originalRow)).isEqualTo(originalScore);
+
+        // Concurrent update that lowers the row's live score must be rejected so it cannot hold a stale rank.
+        org.apache.cassandra.db.rows.Row lowerRow = buildTwoColumnRow(titleCol, "alpha filler filler filler", bodyCol, "filler", nowInSec);
+        PrimaryKeyWithMultiColumnScore decreased = new PrimaryKeyWithMultiColumnScore(titleCtx, contexts, pk, originalScore, prepared);
+        assertThat(decreased.isIndexDataValid(lowerRow, nowInSec)).isFalse();
+
+        // Concurrent update that removes the matched term must also be rejected.
+        org.apache.cassandra.db.rows.Row nonMatchingRow = buildTwoColumnRow(titleCol, "unrelated", bodyCol, "filler", nowInSec);
+        PrimaryKeyWithMultiColumnScore nonMatching = new PrimaryKeyWithMultiColumnScore(titleCtx, contexts, pk, originalScore, prepared);
+        assertThat(nonMatching.isIndexDataValid(nonMatchingRow, nowInSec)).isFalse();
+
+        // Concurrent update that increases the row's live score remains valid with its updated live score.
+        org.apache.cassandra.db.rows.Row higherRow = buildTwoColumnRow(titleCol, "alpha alpha alpha", bodyCol, "filler", nowInSec);
+        PrimaryKeyWithMultiColumnScore increased = new PrimaryKeyWithMultiColumnScore(titleCtx, contexts, pk, originalScore, prepared);
+        assertThat(increased.isIndexDataValid(higherRow, nowInSec)).isTrue();
+        assertThat(increased.getExactScore(null, higherRow)).isGreaterThan(originalScore);
+    }
+
+    private static org.apache.cassandra.db.rows.Row buildTwoColumnRow(ColumnMetadata c1, String v1, ColumnMetadata c2, String v2, long nowInSec)
+    {
+        org.apache.cassandra.db.rows.Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(org.apache.cassandra.db.Clustering.EMPTY);
+        long ts = nowInSec * 1_000_000L;
+        builder.addCell(BufferCell.live(c1, ts, ByteBufferUtil.bytes(v1)));
+        builder.addCell(BufferCell.live(c2, ts, ByteBufferUtil.bytes(v2)));
+        return builder.build();
+    }
+
+    private void assertLiveSstablesHaveNoTombstones()
+    {
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).isNotEmpty();
+        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+            assertThat(sstable.mayHaveTombstones()).as("Expected tombstone-free SSTable " + sstable).isFalse();
+    }
+
+    @Test
+    public void testDifferentColumnAnalyzersAndBoundParameters() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // 'english' stems 'running' -> 'run' and drops stopword 'the'; 'standard' keeps 'running' and 'the'.
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'run fast', 'sprint')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'other', 'running fast')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'other', 'walking slow')");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'the running' LIMIT 10"),
+                       row(1), row(2));
+
+            // Bound weights and query string flip ranking between title-heavy and body-heavy weights.
+            assertRows(execute("SELECT k FROM %s ORDER BY (title ^ ?, body ^ ?) BM25 OF ? LIMIT 10", 5.0f, 1.0f, "the running"),
+                       row(1), row(2));
+            assertRows(execute("SELECT k FROM %s ORDER BY (title ^ ?, body ^ ?) BM25 OF ? LIMIT 10", 1.0f, 5.0f, "the running"),
+                       row(2), row(1));
+
+            // Null and unset bound parameters for query and weight must be rejected cleanly.
+            assertInvalidMessage("cannot be null",
+                                 "SELECT k FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'running' LIMIT 10", (Object) null);
+            assertInvalidMessage("cannot be unset",
+                                 "SELECT k FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'running' LIMIT 10", ByteBufferUtil.UNSET_BYTE_BUFFER);
+            assertInvalidMessage("Unsupported null value for BM25 ordering",
+                                 "SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF ? LIMIT 10", (Object) null);
+            assertInvalidMessage("Unsupported unset value for BM25 ordering",
+                                 "SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF ? LIMIT 10", ByteBufferUtil.UNSET_BYTE_BUFFER);
+        });
+    }
+
+    private void assertTopKParity(TextPaths paths,
+                                  List<TextDocument> jsonDocs,
+                                  Map<String, Float> weights,
+                                  String queryText,
+                                  boolean isAll,
+                                  boolean crossFields,
+                                  int limit,
+                                  String cql) throws Exception
+    {
+        assertTopKParityWithExactTotalLengths(paths, jsonDocs, null, weights, queryText, isAll, crossFields, limit, cql);
+    }
+
+    private void assertTopKParityWithExactTotalLengths(TextPaths paths,
+                                                       List<TextDocument> jsonDocs,
+                                                       long[] exactTotalLengths,
+                                                       Map<String, Float> weights,
+                                                       String queryText,
+                                                       boolean isAll,
+                                                       boolean crossFields,
+                                                       int limit,
+                                                       String cql) throws Exception
+    {
+        TextQuery.Options opts = new TextQuery.Options(isAll, 0, 1, false, false, null, crossFields, 0, false);
+        TextQuery query = paths.query(queryText, weights, opts);
+        TextStatistics stats;
+        if (exactTotalLengths == null)
+        {
+            stats = Texts.statistics(query, jsonDocs);
+        }
+        else
+        {
+            Texts.CountedWords counted = new Texts.CountedWords(jsonDocs)
+            {
+                @Override
+                public void addPath(TextStatistics statistics, int i, int path)
+                {
+                    long docs = 0L;
+                    for (TextDocument doc : jsonDocs)
+                    {
+                        if (doc.text(path) != null)
+                            docs++;
+                    }
+                    statistics.addPath(i, docs, exactTotalLengths[path]);
+                }
+            };
+            stats = TextStatistics.of(query, Collections.singletonList(counted), steps -> {});
+        }
+        TextScorer scorer = new TextScorer(RankedText.of(query, stats, false));
+
+        List<ScoredDoc> expected = new ArrayList<>();
+        for (int k = 0; k < jsonDocs.size(); k++)
+        {
+            float score = scorer.score(jsonDocs.get(k));
+            if (!Float.isNaN(score))
+                expected.add(new ScoredDoc(k, score));
+        }
+        expected.sort(ScoredDoc.COMPARATOR);
+        List<ScoredDoc> topK = expected.subList(0, Math.min(limit, expected.size()));
+
+        UntypedResultSet actual = execute(cql);
+        assertThat(actual.size()).as(cql).isEqualTo(topK.size());
+        int i = 0;
+        for (UntypedResultSet.Row row : actual)
+        {
+            ScoredDoc exp = topK.get(i++);
+            assertThat(row.getInt("k")).as(cql + " rank " + i).isEqualTo(exp.k);
+            assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                .as(cql + " key " + exp.k)
+                .isEqualTo(Float.floatToIntBits(exp.score));
+        }
+    }
+
+    @Test
+    public void testValidationErrors() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk text, ck text, st text static, title text, body text, plain text, unindexed text, tags list<text>, cat int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(plain) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+
+        // Single column in parens and duplicate columns.
+        assertInvalidMessage("Multi-column BM25 ordering requires at least two columns",
+                             "SELECT pk FROM %s ORDER BY (title ^ 2.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("Duplicate column title in BM25 ordering",
+                             "SELECT pk FROM %s ORDER BY (title ^ 2.0, title ^ 1.0) BM25 OF 'hello' LIMIT 5");
+
+        // Missing or unanalyzed indexes and unsupported column kinds.
+        assertInvalidMessage("BM25 ordering on column unindexed requires an analyzed index",
+                             "SELECT pk FROM %s ORDER BY (title, unindexed) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("BM25 ordering on column plain requires an analyzed index",
+                             "SELECT pk FROM %s ORDER BY (title, plain) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("BM25 ordering on column tags requires an analyzed index",
+                             "SELECT pk FROM %s ORDER BY (title, tags) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("BM25 ordering on partition key column pk is not supported",
+                             "SELECT pk FROM %s ORDER BY (pk, title) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("BM25 ordering on clustering column ck is not supported",
+                             "SELECT pk FROM %s ORDER BY (title, ck) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("BM25 ordering on static column st is not supported",
+                             "SELECT pk FROM %s ORDER BY (title, st) BM25 OF 'hello' LIMIT 5");
+
+        // Weight bounds [0.01, 100.0] on both sides, literal and bound.
+        assertEmpty(execute("SELECT pk FROM %s ORDER BY (title ^ 0.01, body ^ 100.0) BM25 OF 'hello' LIMIT 5"));
+        assertEmpty(execute("SELECT pk FROM %s ORDER BY (title ^ ?, body ^ ?) BM25 OF 'hello' LIMIT 5", 0.01f, 100.0f));
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ 0.0099, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ 100.01, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ 0, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ -1.5, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ NaN, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ Infinity, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ -Infinity, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("cannot be null",
+                             "SELECT pk FROM %s ORDER BY (title ^ null, body ^ 1.0) BM25 OF 'hello' LIMIT 5");
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'hello' LIMIT 5", 0.0099f);
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'hello' LIMIT 5", 100.01f);
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'hello' LIMIT 5", Float.NaN);
+        assertInvalidMessage("between",
+                             "SELECT pk FROM %s ORDER BY (title ^ ?, body ^ 1.0) BM25 OF 'hello' LIMIT 5", Float.POSITIVE_INFINITY);
+
+        // Query length boundary (65535 bytes accepted, 65536 bytes rejected).
+        StringBuilder maxQuery = new StringBuilder(65535);
+        maxQuery.append("hello");
+        while (maxQuery.length() < 65535)
+            maxQuery.append(' ');
+        assertEmpty(execute("SELECT pk FROM %s ORDER BY (title, body) BM25 OF ? LIMIT 5", maxQuery.toString()));
+        maxQuery.append(' ');
+        assertInvalidMessage("is too large to be sent to the replicas",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF ? LIMIT 5", maxQuery.toString());
+
+        // Direction, options, single-column type refusal, empty/stopword query, combining orderings, and FACET BY.
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' DESC LIMIT 5");
+        assertInvalidMessage("bm25_options type must be best_fields or cross_fields",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'most_fields'}");
+        assertInvalidMessage("bm25_options type must be best_fields or cross_fields",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'best_fields_per_word'}");
+        assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'cross_fields'}");
+        assertInvalidMessage("Unknown bm25_options key 'mode'",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'mode': 'cross_fields'}");
+        assertInvalidMessage("BM25 query must contain at least one term",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'the and' LIMIT 5");
+        assertInvalidMessage("doesn't support other ordering columns",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello', ck LIMIT 5");
+        assertInvalidMessage("FACET BY is not supported with multi-column BM25 ordering",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 FACET BY cat");
+
+        // Exceeding MAX_COLUMNS (17 columns) must be rejected.
+        StringBuilder create17 = new StringBuilder("CREATE TABLE %s (k int PRIMARY KEY");
+        StringBuilder order17 = new StringBuilder();
+        for (int i = 0; i < 17; i++)
+        {
+            create17.append(", c").append(i).append(" text");
+            if (i > 0)
+                order17.append(", ");
+            order17.append('c').append(i);
+        }
+        create17.append(')');
+        createTable(create17.toString());
+        for (int i = 0; i < 17; i++)
+            createIndex("CREATE CUSTOM INDEX ON %s(c" + i + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertInvalidMessage("at most 16 columns",
+                             "SELECT k FROM %s ORDER BY (" + order17 + ") BM25 OF 'hello' LIMIT 5");
+    }
+
+    private static final class ScoredDoc
+    {
+        static final Comparator<ScoredDoc> COMPARATOR = (a, b) -> {
+            int cmp = Float.compare(b.score, a.score);
+            if (cmp != 0)
+                return cmp;
+            return Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(a.k))
+                                              .compareTo(Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(b.k)));
+        };
+
+        final int k;
+        final float score;
+
+        ScoredDoc(int k, float score)
+        {
+            this.k = k;
+            this.score = score;
+        }
+    }
+}

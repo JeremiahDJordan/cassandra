@@ -281,12 +281,26 @@ public final class RankedText
             last = Math.max(last, path);
         lengthFactors = new float[last + 1][];
         for (int i = 0; i < paths.length; i++)
-        {
-            float[] factors = new float[LENGTHS];
-            for (int length = 0; length < LENGTHS; length++)
-                factors[length] = 1f / (K1 * ((1 - B) + B * TextDocument.decodedLength((byte) length) / averageLengths[i]));
-            lengthFactors[paths[i]] = factors;
-        }
+            lengthFactors[paths[i]] = lengthFactors(averageLengths[i]);
+    }
+
+    /**
+     * Computes the average document length for a field, clamped to at least 1.
+     */
+    public static float averageLength(long documents, long totalLength)
+    {
+        return documents > 0 && totalLength > 0 ? (float) Math.max(1, totalLength / (double) documents) : 1f;
+    }
+
+    /**
+     * Precomputes the per-encoded-length normalization factor table for a field.
+     */
+    public static float[] lengthFactors(float averageLength)
+    {
+        float[] factors = new float[LENGTHS];
+        for (int length = 0; length < LENGTHS; length++)
+            factors[length] = 1f / (K1 * ((1 - B) + B * TextDocument.decodedLength((byte) length) / averageLength));
+        return factors;
     }
 
     /**
@@ -312,8 +326,7 @@ public final class RankedText
         {
             paths[i] = query.path(i);
             documents[i] = statistics.documents(i);
-            boolean hasTexts = statistics.documents(i) > 0 && statistics.length(i) > 0;
-            averageLengths[i] = hasTexts ? (float) Math.max(1, statistics.length(i) / (double) statistics.documents(i)) : 1;
+            averageLengths[i] = averageLength(statistics.documents(i), statistics.length(i));
             largest = Math.max(largest, documents[i]);
         }
         if (query.isCrossFields())
@@ -445,7 +458,7 @@ public final class RankedText
             pathsOf[i] = paths[places[i]];
             fields[i] = query.field(places[i]);
             long count = query.isCrossFields() ? found.count : found.counts[places[i]];
-            weights[i] = (float) (idf(count, documents[places[i]]) * query.weight(places[i]));
+            weights[i] = wordWeight(count, documents[places[i]], query.weight(places[i]));
         }
         if (word.pattern() == null)
             return new Word(word, pathsOf, fields, weights, new float[0], null, null);
@@ -467,10 +480,15 @@ public final class RankedText
         return new Word(word, pathsOf, fields, weights, otherWeights, found.isChosen ? others : null, null);
     }
 
-    private static double idf(long count, long documents)
+    public static double idf(long count, long documents)
     {
         double capped = Math.min(count, documents);
         return Math.max(MIN_IDF, Math.log(1 + (documents - capped + 0.5) / (capped + 0.5)));
+    }
+
+    public static float wordWeight(long count, long documents, float fieldWeight)
+    {
+        return (float) (idf(count, documents) * fieldWeight);
     }
 
     private static long largest(long[] counts)
@@ -870,9 +888,17 @@ public final class RankedText
      */
     public float part(int path, float weight, float frequency, byte encodedLength)
     {
-        float part = weight - weight / (1f + frequency * lengthFactors[path][encodedLength & 0xFF]);
         if (shareOfOtherPaths > 0)
+        {
+            float part = weight - weight / (1f + frequency * lengthFactors[path][encodedLength & 0xFF]);
             return (float) (Math.max(1, Math.rint(part * 0x1p27)) * 0x1p-27);
+        }
+        return part(weight, frequency, lengthFactors[path][encodedLength & 0xFF]);
+    }
+
+    public static float part(float weight, float frequency, float lengthFactor)
+    {
+        float part = weight - weight / (1f + frequency * lengthFactor);
         return (float) (Math.max(1, Math.rint(part * 0x1p31)) * 0x1p-31);
     }
 

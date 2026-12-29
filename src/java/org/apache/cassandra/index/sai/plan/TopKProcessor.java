@@ -498,14 +498,13 @@ public class TopKProcessor
 
         // Replicas send no ANN score if the query doesn't use synthetic scores (see Ordering.Ann), or if they are on a
         // messaging version below DS 10 (see ReadCommand#columnFilter(int)).
+        if (expression.operator() == Operator.BM25)
+            throw new IllegalStateException(indexContext.logMessage("Got row " + row.clustering().toString(command.metadata()) +
+                                                                    " without its BM25 score from the replica"));
+
         ByteBuffer value = indexContext.getValueOf(key, row, command.nowInSec());
         if (value != null)
         {
-            // The replica sends the BM25 score of a row with the row: there is nothing to compute it from here.
-            if (expression.operator() == Operator.BM25)
-                throw new IllegalStateException(indexContext.logMessage("Got row " + row.clustering().toString(command.metadata()) +
-                                                                        " without its BM25 score from the replica"));
-
             if (queryVector == null)
                 queryVector = vts.createFloatVector(TypeUtil.decomposeVector(indexContext, expression.getIndexValue().duplicate()));
             var vector = vts.createFloatVector(TypeUtil.decomposeVector(indexContext, value));
@@ -537,6 +536,23 @@ public class TopKProcessor
         }
 
         IndexHints hints = command.rowFilter().indexHints;
+        if (e instanceof RowFilter.MultiColumnBm25Expression)
+        {
+            List<ColumnMetadata> columns = ((RowFilter.MultiColumnBm25Expression) e).columns();
+            StorageAttachedIndex primary = null;
+            for (int i = 0; i < columns.size(); i++)
+            {
+                StorageAttachedIndex idx = sim.getBestIndexFor(columns.get(i), Operator.BM25, hints)
+                                              .filter(StorageAttachedIndex.class::isInstance)
+                                              .map(StorageAttachedIndex.class::cast)
+                                              .orElse(null);
+                if (idx == null)
+                    return null;
+                if (i == 0)
+                    primary = idx;
+            }
+            return primary;
+        }
         return sim.getBestIndexFor(e, hints, StorageAttachedIndex.class).orElse(null);
     }
 }

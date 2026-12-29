@@ -1,0 +1,1815 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.v10;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import javax.annotation.Nullable;
+import javax.annotation.concurrent.NotThreadSafe;
+
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
+import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.TopKHeap;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.io.sstable.SSTableId;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.AbstractIterator;
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.lucene.util.SparseFixedBitSet;
+
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.MAX_WAND_BATCH;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.isAlreadyEmitted;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.nextRefillBatchK;
+
+/**
+ * Multi-column MaxScore and block-max top-K BM25 scorer for SAI format JA segments.
+ * <p>
+ * Computes exact {@link RankedText}-aligned best-field-per-word scores across participating columns
+ * while skipping coarse skip nodes, 128-row posting blocks, non-essential words, and
+ * {@link DocLengthsReader} lookups whose Pareto-skyline upper bounds cannot beat the current K-th
+ * threshold. Lazy refill emits additional batches in strict {@code (score DESC, rowId ASC)} order
+ * if callers drain past the initial top-K batch.
+ */
+@NotThreadSafe
+public final class V10MultiColumnBm25Scorer
+{
+    /** A posting list opened for one (field, term) pair inside a format JA segment sub-range. */
+    public static final class FieldPosting
+    {
+        public final int fieldIndex;
+        public final PostingList postings;
+
+        public FieldPosting(int fieldIndex, PostingList postings)
+        {
+            this.fieldIndex = fieldIndex;
+            this.postings = postings;
+        }
+    }
+
+    private V10MultiColumnBm25Scorer()
+    {
+    }
+
+    /**
+     * Scores a format JA SSTable row-ID sub-range with word-level MaxScore and block-max pruning.
+     * Takes ownership of all opened {@code wordPostings}, {@code docLengthsReaders}, and {@code pkm}
+     * once returned.
+     */
+    public static CloseableIterator<PrimaryKeyWithSortKey> score(SSTableId<?> sstableId,
+                                                                 PrimaryKeyMap pkm,
+                                                                 List<IndexContext> contexts,
+                                                                 long rangeBase,
+                                                                 int rangeMaxRelRow,
+                                                                 DocLengthsReader[] docLengthsReaders,
+                                                                 int[] fieldRowShifts,
+                                                                 FieldPosting[][] wordPostings,
+                                                                 MultiColumnBM25Query.Prepared prepared,
+                                                                 QueryContext queryContext,
+                                                                 int limit,
+                                                                 @Nullable SparseFixedBitSet filter,
+                                                                 @Nullable Set<DecoratedKey> excludedPartitions,
+                                                                 @Nullable V10Bm25Scorer.Stats stats) throws IOException
+    {
+        int boundedLimit = Math.min(Math.max(1, limit), MAX_WAND_BATCH);
+        MultiColumnIterator iterator = new MultiColumnIterator(sstableId,
+                                                               pkm,
+                                                               contexts,
+                                                               rangeBase,
+                                                               rangeMaxRelRow,
+                                                               docLengthsReaders,
+                                                               fieldRowShifts,
+                                                               wordPostings,
+                                                               prepared,
+                                                               queryContext,
+                                                               boundedLimit,
+                                                               filter,
+                                                               excludedPartitions,
+                                                               stats);
+        iterator.fillInitialBatch();
+        if (!iterator.hasBufferedRows())
+        {
+            iterator.close();
+            return CloseableIterator.emptyIterator();
+        }
+        return iterator;
+    }
+
+    private static final class MultiColumnIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private final SSTableId<?> sstableId;
+        private final PrimaryKeyMap pkm;
+        private final IndexContext primaryContext;
+        private final List<IndexContext> contexts;
+        private final MultiColumnBM25Query.Prepared prepared;
+        private final long rangeBase;
+        private final int rangeMaxRelRow;
+        private final DocLengthsReader[] docLengthsReaders;
+        private final int[] fieldRowShifts;
+        private final WordGroup[] allWords;
+        private final int minimumShouldMatch;
+        private final QueryContext queryContext;
+        private final int initialLimit;
+        @Nullable
+        private final SparseFixedBitSet filter;
+        @Nullable
+        private final Set<DecoratedKey> excludedPartitions;
+        @Nullable
+        private final V10Bm25Scorer.Stats stats;
+        private final boolean anyCoarseLevels;
+
+        // Per-field doc-length cache for the current candidate row
+        private final int[] cachedNormRow;
+        private final byte[] cachedNorm;
+
+        // Reusable scratch arrays
+        private final double[] prefixGlobalUpper;
+        private final double[] prefixLocalUpper;
+        private final WordGroup[] matchedWords;
+        private double scratchCoarseUpper;
+        private int rangeSteps;
+
+        // Current batch ready to emit in (score DESC, relRowId ASC) order
+        private int[] batchRowIds;
+        private float[] batchScores;
+        private int batchPos;
+        private int batchLen;
+
+        // Refill state
+        private int currentBatchK;
+        private boolean hasCeiling = false;
+        private float ceilingScore;
+        private int ceilingRowId;
+        private boolean exhausted = false;
+        private boolean sourcesClosed = false;
+        private boolean closed = false;
+
+        MultiColumnIterator(SSTableId<?> sstableId,
+                            PrimaryKeyMap pkm,
+                            List<IndexContext> contexts,
+                            long rangeBase,
+                            int rangeMaxRelRow,
+                            DocLengthsReader[] docLengthsReaders,
+                            int[] fieldRowShifts,
+                            FieldPosting[][] wordPostings,
+                            MultiColumnBM25Query.Prepared prepared,
+                            QueryContext queryContext,
+                            int initialLimit,
+                            @Nullable SparseFixedBitSet filter,
+                            @Nullable Set<DecoratedKey> excludedPartitions,
+                            @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            this.sstableId = sstableId;
+            this.pkm = pkm;
+            this.primaryContext = contexts.get(0);
+            this.contexts = contexts;
+            this.prepared = prepared;
+            this.rangeBase = rangeBase;
+            this.rangeMaxRelRow = rangeMaxRelRow;
+            this.docLengthsReaders = docLengthsReaders;
+            this.fieldRowShifts = fieldRowShifts;
+            this.minimumShouldMatch = prepared.minimumShouldMatch();
+            this.queryContext = queryContext;
+            this.initialLimit = initialLimit;
+            this.currentBatchK = initialLimit;
+            this.filter = filter;
+            this.excludedPartitions = (excludedPartitions == null || excludedPartitions.isEmpty()) ? null : excludedPartitions;
+            this.stats = stats;
+
+            int fieldCount = contexts.size();
+            this.cachedNormRow = new int[fieldCount];
+            Arrays.fill(this.cachedNormRow, -1);
+            this.cachedNorm = new byte[fieldCount];
+
+            int activeWordCount = 0;
+            for (int w = 0; w < wordPostings.length; w++)
+            {
+                if (wordPostings[w] != null && wordPostings[w].length > 0)
+                    activeWordCount++;
+            }
+
+            this.allWords = new WordGroup[activeWordCount];
+            boolean hasCoarse = false;
+            int wi = 0;
+            for (int w = 0; w < wordPostings.length; w++)
+            {
+                FieldPosting[] fps = wordPostings[w];
+                if (fps == null || fps.length == 0)
+                    continue;
+                FieldTermCursor[] cursors = new FieldTermCursor[fps.length];
+                for (int c = 0; c < fps.length; c++)
+                {
+                    int f = fps[c].fieldIndex;
+                    FieldTermCursor cursor = new FieldTermCursor(f,
+                                                                 fps[c].postings,
+                                                                 fieldRowShifts[f],
+                                                                 rangeMaxRelRow,
+                                                                 prepared.wordWeight(w, f),
+                                                                 prepared.lengthFactors(f));
+                    cursors[c] = cursor;
+                    if (cursor.coarseLevelCount > 0)
+                        hasCoarse = true;
+                }
+                this.allWords[wi++] = new WordGroup(w, prepared.wordMultiplicity(w), cursors);
+            }
+            this.anyCoarseLevels = hasCoarse;
+            this.prefixGlobalUpper = new double[activeWordCount];
+            this.prefixLocalUpper = new double[activeWordCount];
+            this.matchedWords = new WordGroup[activeWordCount];
+        }
+
+        void fillInitialBatch() throws IOException
+        {
+            runBatch(initialLimit);
+        }
+
+        boolean hasBufferedRows()
+        {
+            return batchPos < batchLen;
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            if (batchPos >= batchLen)
+            {
+                if (exhausted)
+                    return endOfData();
+                try
+                {
+                    refillNextBatch();
+                }
+                catch (IOException e)
+                {
+                    close();
+                    throw new UncheckedIOException(e);
+                }
+                catch (RuntimeException | Error e)
+                {
+                    close();
+                    throw e;
+                }
+                if (batchPos >= batchLen)
+                    return endOfData();
+            }
+
+            int relRowId = batchRowIds[batchPos];
+            float score = batchScores[batchPos];
+            batchPos++;
+            ceilingScore = score;
+            ceilingRowId = relRowId;
+            hasCeiling = true;
+            return new PrimaryKeyWithMultiColumnScore(primaryContext,
+                                                      contexts,
+                                                      sstableId,
+                                                      pkm.primaryKeyFromRowId(rangeBase + relRowId),
+                                                      score,
+                                                      prepared);
+        }
+
+        private void refillNextBatch() throws IOException
+        {
+            resetPostings();
+            currentBatchK = nextRefillBatchK(currentBatchK);
+            runBatch(currentBatchK);
+        }
+
+        private void runBatch(int batchK) throws IOException
+        {
+            if (stats != null)
+                stats.passes++;
+
+            if (allWords.length < minimumShouldMatch)
+            {
+                batchLen = 0;
+                batchPos = 0;
+                exhausted = true;
+                closeSources();
+                return;
+            }
+
+            long maxHits = 0L;
+            for (int w = 0; w < allWords.length; w++)
+                maxHits += allWords[w].initialPostingCount();
+            maxHits = Math.max(1L, maxHits / minimumShouldMatch);
+
+            TopKHeap heap = new TopKHeap(Math.max(1, (int) Math.min(batchK, maxHits)));
+            scoreWords(heap);
+
+            if (stats != null)
+                stats.impactsDecoded = impactsDecoded();
+
+            int found = heap.size();
+            if (found > 0)
+            {
+                if (batchRowIds == null || batchRowIds.length < found)
+                {
+                    batchRowIds = new int[found];
+                    batchScores = new float[found];
+                }
+                heap.drainDescending(batchRowIds, batchScores);
+            }
+            batchLen = found;
+            batchPos = 0;
+            if (found < batchK)
+            {
+                exhausted = true;
+                closeSources();
+            }
+            else
+            {
+                releasePostingBuffers();
+            }
+        }
+
+        private long impactsDecoded()
+        {
+            long decoded = 0L;
+            for (int w = 0; w < allWords.length; w++)
+            {
+                FieldTermCursor[] cursors = allWords[w].cursors;
+                for (int c = 0; c < cursors.length; c++)
+                {
+                    if (cursors[c].external != null)
+                        decoded += cursors[c].external.impactsDecoded();
+                }
+            }
+            return decoded;
+        }
+
+        private void scoreWords(TopKHeap heap) throws IOException
+        {
+            WordGroup[] active = new WordGroup[allWords.length];
+            int count = 0;
+            for (int w = 0; w < allWords.length; w++)
+            {
+                WordGroup wg = allWords[w];
+                if (wg.init(stats))
+                    active[count++] = wg;
+            }
+            if (count < minimumShouldMatch)
+                return;
+
+            boolean prune = heap.isFull();
+            float lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+            int firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+            if (firstGlobalEss >= count)
+                return;
+
+            int target = 0;
+            int lastFailedSbEnd = -1;
+            rangeSteps = 0;
+
+            while (count >= minimumShouldMatch && target <= rangeMaxRelRow)
+            {
+                queryContext.checkpoint();
+                if (filter != null)
+                {
+                    if (target >= filter.length())
+                        return;
+                    target = filter.nextSetBit(target);
+                    if (target == PostingList.END_OF_STREAM || target > rangeMaxRelRow)
+                        return;
+                }
+
+                boolean removedAny = false;
+                int newCount = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (active[i].exhausted)
+                        removedAny = true;
+                    else
+                        active[newCount++] = active[i];
+                }
+                prune = heap.isFull();
+                if (removedAny)
+                {
+                    count = newCount;
+                    if (count < minimumShouldMatch)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                }
+                else if (prune && heap.threshold() > lastPartitionThresh)
+                {
+                    lastPartitionThresh = heap.threshold();
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, true);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                }
+
+                int minEssBlockEnd = rangeMaxRelRow;
+                boolean essRemoved = false;
+                for (int i = firstGlobalEss; i < count; )
+                {
+                    WordGroup wg = active[i];
+                    if (!wg.advanceBlockTo(target))
+                    {
+                        wg.exhausted = true;
+                        active[i] = active[--count];
+                        essRemoved = true;
+                        continue;
+                    }
+                    int end = wg.minActiveBlockEnd(rangeMaxRelRow);
+                    if (end < minEssBlockEnd)
+                        minEssBlockEnd = end;
+                    i++;
+                }
+                if (essRemoved)
+                {
+                    if (count < minimumShouldMatch)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
+                    if (firstGlobalEss >= count)
+                        return;
+                    lastFailedSbEnd = -1;
+                    continue;
+                }
+
+                float thresh = prune ? heap.threshold() : -1.0f;
+
+                if (prune && anyCoarseLevels && target > lastFailedSbEnd)
+                {
+                    int maxCoarse = 0;
+                    for (int i = firstGlobalEss; i < count; i++)
+                    {
+                        if (active[i].maxCoarseLevels > maxCoarse)
+                            maxCoarse = active[i].maxCoarseLevels;
+                    }
+                    if (maxCoarse > 0)
+                    {
+                        int sbEnd = coarseLevelEnd(active, firstGlobalEss, count, 0);
+                        if (canSkipRange(active, firstGlobalEss, scratchCoarseUpper, target, sbEnd, thresh))
+                        {
+                            int bestEnd = sbEnd;
+                            for (int c = 1; c < maxCoarse; c++)
+                            {
+                                int widerEnd = coarseLevelEnd(active, firstGlobalEss, count, c);
+                                if (widerEnd > bestEnd && canSkipRange(active, firstGlobalEss, scratchCoarseUpper, target, widerEnd, thresh))
+                                    bestEnd = widerEnd;
+                                else
+                                    break;
+                            }
+                            if (stats != null)
+                                stats.superblocksSkipped++;
+                            if (bestEnd >= rangeMaxRelRow)
+                                return;
+                            target = bestEnd + 1;
+                            continue;
+                        }
+                        lastFailedSbEnd = sbEnd;
+                    }
+                }
+
+                // For pure conjunction (minimumShouldMatch == count), skip the window early if any
+                // non-essential word has zero postings overlapping [target..minEssBlockEnd].
+                int localFirstEss;
+                if (!prune)
+                {
+                    if (minimumShouldMatch == count && firstGlobalEss > 0)
+                    {
+                        boolean missingWord = false;
+                        for (int i = firstGlobalEss - 1; i >= 0; i--)
+                        {
+                            double lu = active[i].rangeUpperBound(target, minEssBlockEnd);
+                            active[i].localUpper = lu;
+                            if (lu == 0.0)
+                            {
+                                missingWord = true;
+                                break;
+                            }
+                        }
+                        if (missingWord)
+                        {
+                            if (minEssBlockEnd >= rangeMaxRelRow)
+                                return;
+                            target = minEssBlockEnd + 1;
+                            continue;
+                        }
+                    }
+                    localFirstEss = firstGlobalEss;
+                    double pref = 0.0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        active[i].localUpper = active[i].globalUpper;
+                        pref += active[i].localUpper;
+                        prefixLocalUpper[i] = pref;
+                    }
+                }
+                else
+                {
+                    double essBlockSum = 0.0;
+                    for (int i = firstGlobalEss; i < count; i++)
+                    {
+                        double u = active[i].blockUpperBound(target, minEssBlockEnd);
+                        active[i].localUpper = u;
+                        essBlockSum += u;
+                    }
+
+                    double nonEssGlobal = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+                    if (Math.nextUp((float) (essBlockSum + nonEssGlobal)) <= thresh)
+                    {
+                        if (minEssBlockEnd >= rangeMaxRelRow)
+                            return;
+                        target = minEssBlockEnd + 1;
+                        continue;
+                    }
+
+                    int tightenedFrom = firstGlobalEss;
+                    if (firstGlobalEss > 0 && (minimumShouldMatch == count || Math.nextUp((float) essBlockSum) <= thresh))
+                    {
+                        double tightened = essBlockSum;
+                        boolean skipped = false;
+                        for (int i = firstGlobalEss - 1; i >= 0; i--)
+                        {
+                            if (minimumShouldMatch < count && Math.nextUp((float) tightened) > thresh)
+                                break;
+                            double lu = active[i].rangeUpperBound(target, minEssBlockEnd);
+                            active[i].localUpper = lu;
+                            tightenedFrom = i;
+                            if (minimumShouldMatch == count && lu == 0.0)
+                            {
+                                skipped = true;
+                                break;
+                            }
+                            tightened += lu;
+                            double remGlobal = i > 0 ? prefixGlobalUpper[i - 1] : 0.0;
+                            if (Math.nextUp((float) (tightened + remGlobal)) <= thresh)
+                            {
+                                skipped = true;
+                                break;
+                            }
+                        }
+                        if (skipped)
+                        {
+                            if (minEssBlockEnd >= rangeMaxRelRow)
+                                return;
+                            target = minEssBlockEnd + 1;
+                            continue;
+                        }
+                    }
+                    for (int i = 0; i < tightenedFrom; i++)
+                        active[i].localUpper = active[i].exhausted ? 0.0 : active[i].globalUpper;
+
+                    sortByUpperDensity(active, firstGlobalEss, count, thresh, true);
+
+                    double prefG = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+                    for (int i = firstGlobalEss; i < count; i++)
+                    {
+                        prefG += active[i].globalUpper;
+                        prefixGlobalUpper[i] = prefG;
+                    }
+                    double prefL = 0.0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        prefL += active[i].localUpper;
+                        prefixLocalUpper[i] = prefL;
+                    }
+
+                    localFirstEss = firstGlobalEss;
+                    while (localFirstEss < count && Math.nextUp((float) prefixLocalUpper[localFirstEss]) <= thresh)
+                        localFirstEss++;
+                    if (localFirstEss >= count)
+                    {
+                        if (minEssBlockEnd >= rangeMaxRelRow)
+                            return;
+                        target = minEssBlockEnd + 1;
+                        continue;
+                    }
+                }
+
+                int nextTarget = scoreRange(active, count, firstGlobalEss, localFirstEss, target, minEssBlockEnd, heap);
+                if (nextTarget == PostingList.END_OF_STREAM || nextTarget > rangeMaxRelRow)
+                    return;
+                target = nextTarget;
+            }
+        }
+
+        private int coarseLevelEnd(WordGroup[] active, int firstGlobalEss, int count, int level) throws IOException
+        {
+            int end = rangeMaxRelRow;
+            double essUpper = 0.0;
+            for (int i = firstGlobalEss; i < count; i++)
+            {
+                WordGroup wg = active[i];
+                int wgEnd = wg.coarseEndAndUpper(level, rangeMaxRelRow);
+                essUpper += wg.scratchCoarseUpper;
+                if (wgEnd < end)
+                    end = wgEnd;
+            }
+            scratchCoarseUpper = essUpper;
+            return end;
+        }
+
+        private boolean canSkipRange(WordGroup[] active,
+                                     int firstGlobalEss,
+                                     double essUpper,
+                                     int from,
+                                     int to,
+                                     float thresh) throws IOException
+        {
+            double nonEssGlobal = firstGlobalEss > 0 ? prefixGlobalUpper[firstGlobalEss - 1] : 0.0;
+            if (Math.nextUp((float) (essUpper + nonEssGlobal)) <= thresh)
+                return true;
+            if (firstGlobalEss == 0)
+                return false;
+
+            double tightened = essUpper;
+            for (int i = firstGlobalEss - 1; i >= 0; i--)
+            {
+                if (Math.nextUp((float) tightened) > thresh)
+                    return false;
+                tightened += active[i].rangeUpperBound(from, to);
+                double remGlobal = i > 0 ? prefixGlobalUpper[i - 1] : 0.0;
+                if (Math.nextUp((float) (tightened + remGlobal)) <= thresh)
+                    return true;
+            }
+            return false;
+        }
+
+        private int partitionGlobal(WordGroup[] active, int count, float thresh, boolean prune)
+        {
+            if (!prune)
+            {
+                // Place largest words first so minimumShouldMatch - 1 non-essential slots skip the most postings.
+                for (int i = 1; i < count; i++)
+                {
+                    WordGroup cur = active[i];
+                    int pos = i;
+                    while (pos > 0 && (active[pos - 1].totalPostings < cur.totalPostings
+                                       || (active[pos - 1].totalPostings == cur.totalPostings
+                                           && active[pos - 1].wordIndex > cur.wordIndex)))
+                    {
+                        active[pos] = active[pos - 1];
+                        pos--;
+                    }
+                    active[pos] = cur;
+                }
+                double pref = 0.0;
+                for (int i = 0; i < count; i++)
+                {
+                    pref += active[i].globalUpper;
+                    prefixGlobalUpper[i] = pref;
+                }
+                return minimumShouldMatch - 1;
+            }
+
+            sortByUpperDensity(active, 0, count, thresh, false);
+            double pref = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                pref += active[i].globalUpper;
+                prefixGlobalUpper[i] = pref;
+            }
+            int first = 0;
+            while (first < count && Math.nextUp((float) prefixGlobalUpper[first]) <= thresh)
+                first++;
+            if (first >= count)
+                return count;
+            return Math.max(first, minimumShouldMatch - 1);
+        }
+
+        private static void sortByUpperDensity(WordGroup[] active, int from, int to, float thresh, boolean useLocal)
+        {
+            for (int i = from + 1; i < to; i++)
+            {
+                WordGroup cur = active[i];
+                double curU = useLocal ? cur.localUpper : cur.globalUpper;
+                boolean curFits = Math.nextUp((float) curU) <= thresh;
+                double curDensity = curU / Math.max(1L, cur.totalPostings);
+                int pos = i;
+                while (pos > from)
+                {
+                    WordGroup prev = active[pos - 1];
+                    double prevU = useLocal ? prev.localUpper : prev.globalUpper;
+                    boolean prevFits = Math.nextUp((float) prevU) <= thresh;
+                    boolean curBefore;
+                    if (curFits != prevFits)
+                    {
+                        curBefore = curFits;
+                    }
+                    else
+                    {
+                        double prevDensity = prevU / Math.max(1L, prev.totalPostings);
+                        int cmp = Double.compare(curDensity, prevDensity);
+                        if (cmp != 0)
+                            curBefore = cmp < 0;
+                        else if (curU != prevU)
+                            curBefore = curU < prevU;
+                        else if (cur.totalPostings != prev.totalPostings)
+                            curBefore = cur.totalPostings > prev.totalPostings;
+                        else
+                            curBefore = cur.wordIndex < prev.wordIndex;
+                    }
+                    if (!curBefore)
+                        break;
+                    active[pos] = prev;
+                    pos--;
+                }
+                active[pos] = cur;
+            }
+        }
+
+        private int scoreRange(WordGroup[] active,
+                               int count,
+                               int firstGlobalEss,
+                               int localFirstEss,
+                               int target,
+                               int rangeEnd,
+                               TopKHeap heap) throws IOException
+        {
+            boolean prune = heap.isFull();
+            float thresh = prune ? heap.threshold() : -1.0f;
+
+            for (int i = localFirstEss; i < count; i++)
+                active[i].advanceRowInBlock(target, rangeEnd, stats);
+
+            while (true)
+            {
+                queryContext.checkpointPeriodically(++rangeSteps);
+
+                int minRow = PostingList.END_OF_STREAM;
+                for (int i = localFirstEss; i < count; i++)
+                {
+                    int r = active[i].minRow;
+                    if (r < minRow)
+                        minRow = r;
+                }
+                if (minRow > rangeEnd)
+                    return rangeEnd + 1;
+
+                if (filter != null)
+                {
+                    if (minRow >= filter.length())
+                        return PostingList.END_OF_STREAM;
+                    if (!filter.get(minRow))
+                    {
+                        int nextValid = filter.nextSetBit(minRow);
+                        if (nextValid == PostingList.END_OF_STREAM || nextValid > rangeEnd)
+                            return nextValid;
+                        for (int i = localFirstEss; i < count; i++)
+                            active[i].advanceRowInBlock(nextValid, rangeEnd, stats);
+                        continue;
+                    }
+                }
+
+                // Collect essential words matching minRow and compute their per-doc upper bounds without docLen reads.
+                int matchedCount = 0;
+                double essUpperSum = 0.0;
+                for (int i = localFirstEss; i < count; i++)
+                {
+                    WordGroup wg = active[i];
+                    if (wg.minRow == minRow)
+                    {
+                        double upper = wg.collectMatchesAt(minRow);
+                        matchedWords[matchedCount] = wg;
+                        essUpperSum += upper;
+                        matchedCount++;
+                    }
+                }
+
+                if (matchedCount + localFirstEss < minimumShouldMatch)
+                    continue;
+
+                double nonEssRem = localFirstEss > 0 ? prefixLocalUpper[localFirstEss - 1] : 0.0;
+                if (prune && Math.nextUp((float) (essUpperSum + nonEssRem)) <= thresh)
+                {
+                    if (matchedCount >= minimumShouldMatch && stats != null)
+                        stats.docLenReadsAvoided++;
+                    continue;
+                }
+
+                // Lazily resolve exact scores of essential words if we already have enough words or after probing.
+                boolean resolvedExact = false;
+                double exactSum = 0.0;
+                if (matchedCount >= minimumShouldMatch)
+                {
+                    exactSum = computeExactSum(matchedWords, matchedCount, minRow);
+                    resolvedExact = true;
+                    if (prune && Math.nextUp((float) (exactSum + nonEssRem)) <= thresh)
+                        continue;
+                }
+
+                boolean dead = false;
+                for (int i = localFirstEss - 1; i >= 0; i--)
+                {
+                    if (matchedCount + (i + 1) < minimumShouldMatch)
+                    {
+                        dead = true;
+                        break;
+                    }
+                    double boundSoFar = resolvedExact ? exactSum : essUpperSum;
+                    if (prune && Math.nextUp((float) (boundSoFar + prefixLocalUpper[i])) <= thresh)
+                    {
+                        dead = true;
+                        break;
+                    }
+
+                    WordGroup wg = active[i];
+                    if (wg.exhausted)
+                        continue;
+
+                    double remAfterI = i > 0 ? prefixLocalUpper[i - 1] : 0.0;
+                    if (prune && Math.nextUp((float) (boundSoFar + remAfterI)) <= thresh
+                        && Math.nextUp((float) (boundSoFar + wg.blockUpperAt(minRow) + remAfterI)) <= thresh)
+                    {
+                        dead = true;
+                        break;
+                    }
+
+                    double matchUpper = wg.probeAndCollectAt(minRow, rangeMaxRelRow, stats);
+                    if (!Double.isNaN(matchUpper))
+                    {
+                        matchedWords[matchedCount] = wg;
+                        matchedCount++;
+                        if (resolvedExact)
+                        {
+                            exactSum += computeExactWordScore(wg, minRow);
+                        }
+                        else
+                        {
+                            essUpperSum += matchUpper;
+                            if (matchedCount >= minimumShouldMatch)
+                            {
+                                if (prune && Math.nextUp((float) (essUpperSum + remAfterI)) <= thresh)
+                                {
+                                    if (stats != null)
+                                        stats.docLenReadsAvoided++;
+                                    dead = true;
+                                    break;
+                                }
+                                exactSum = computeExactSum(matchedWords, matchedCount, minRow);
+                                resolvedExact = true;
+                            }
+                        }
+                    }
+                }
+
+                if (dead || matchedCount < minimumShouldMatch)
+                    continue;
+
+                if (!resolvedExact)
+                    exactSum = computeExactSum(matchedWords, matchedCount, minRow);
+
+                // Every RankedText.part is a multiple of 2^-31, so double addition is exact in any order.
+                float exact = (float) exactSum;
+                if (prune && exact < thresh)
+                    continue;
+
+                if (hasCeiling && isAlreadyEmitted(exact, minRow, ceilingScore, ceilingRowId))
+                    continue;
+
+                // Skip rows belonging to dirty memtable partitions before entering the top-K heap
+                // so a dirty partition with many matching SSTable rows never pollutes the heap or forces extra passes.
+                if (excludedPartitions != null && excludedPartitions.contains(pkm.primaryKeyFromRowId(rangeBase + minRow).partitionKey()))
+                    continue;
+
+                boolean wasFull = heap.isFull();
+                float oldThresh = wasFull ? heap.threshold() : -1.0f;
+                heap.offer(exact, minRow);
+                if (heap.isFull() && (!wasFull || heap.threshold() > oldThresh))
+                {
+                    if (!wasFull)
+                        return minRow + 1;
+                    thresh = heap.threshold();
+                    while (localFirstEss < count && Math.nextUp((float) prefixLocalUpper[localFirstEss]) <= thresh)
+                        localFirstEss++;
+                    if (localFirstEss >= count)
+                        return rangeEnd + 1;
+                    if (firstGlobalEss < count && Math.nextUp((float) prefixGlobalUpper[firstGlobalEss]) <= thresh)
+                        return minRow + 1;
+                }
+            }
+        }
+
+        private double computeExactSum(WordGroup[] words, int count, int relRow) throws IOException
+        {
+            double sum = 0.0;
+            for (int i = 0; i < count; i++)
+                sum += computeExactWordScore(words[i], relRow);
+            return sum;
+        }
+
+        private double computeExactWordScore(WordGroup wg, int relRow) throws IOException
+        {
+            float best = 0.0f;
+            for (int m = 0; m < wg.matchedCursorCount; m++)
+            {
+                FieldTermCursor cur = wg.matchedCursors[m];
+                int tf = wg.matchedTfs[m];
+                byte norm = getEncodedNorm(cur.fieldIndex, relRow);
+                float part = RankedText.part(cur.weight, tf, cur.lengthFactors[norm & 0xFF]);
+                if (part > best)
+                    best = part;
+            }
+            return (double) best * wg.multiplicity;
+        }
+
+        private byte getEncodedNorm(int fieldIndex, int relRow) throws IOException
+        {
+            if (cachedNormRow[fieldIndex] == relRow)
+                return cachedNorm[fieldIndex];
+            if (stats != null)
+                stats.docLenReads++;
+            int localRow = relRow - fieldRowShifts[fieldIndex];
+            int docLen = docLengthsReaders[fieldIndex].get(localRow);
+            byte norm = V10Bm25Impacts.encodeNorm(docLen);
+            cachedNormRow[fieldIndex] = relRow;
+            cachedNorm[fieldIndex] = norm;
+            return norm;
+        }
+
+        private void resetPostings()
+        {
+            Arrays.fill(cachedNormRow, -1);
+            for (int w = 0; w < allWords.length; w++)
+                allWords[w].reset();
+        }
+
+        private void releasePostingBuffers()
+        {
+            for (int w = 0; w < allWords.length; w++)
+                allWords[w].releaseBuffers();
+        }
+
+        private void closeSources()
+        {
+            if (sourcesClosed)
+                return;
+            sourcesClosed = true;
+            for (int w = 0; w < allWords.length; w++)
+                allWords[w].closePostings();
+            for (int f = 0; f < docLengthsReaders.length; f++)
+                FileUtils.closeQuietly(docLengthsReaders[f]);
+        }
+
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+            closed = true;
+            try
+            {
+                closeSources();
+            }
+            finally
+            {
+                FileUtils.closeQuietly(pkm);
+            }
+        }
+    }
+
+    /**
+     * All {@link FieldTermCursor}s belonging to one logical query word. A word's score for a document
+     * is the maximum score across its participating fields.
+     */
+    private static final class WordGroup
+    {
+        final int wordIndex;
+        final int multiplicity;
+        final FieldTermCursor[] cursors;
+        final int maxCoarseLevels;
+        final FieldTermCursor[] matchedCursors;
+        final int[] matchedTfs;
+
+        long totalPostings;
+        double globalUpper;
+        double localUpper;
+        double scratchCoarseUpper;
+        boolean exhausted;
+        int minRow;
+        int matchedCursorCount;
+
+        WordGroup(int wordIndex, int multiplicity, FieldTermCursor[] cursors)
+        {
+            this.wordIndex = wordIndex;
+            this.multiplicity = multiplicity;
+            this.cursors = cursors;
+            this.matchedCursors = new FieldTermCursor[cursors.length];
+            this.matchedTfs = new int[cursors.length];
+            int maxCoarse = 0;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                if (cursors[i].coarseLevelCount > maxCoarse)
+                    maxCoarse = cursors[i].coarseLevelCount;
+            }
+            this.maxCoarseLevels = maxCoarse;
+        }
+
+        long initialPostingCount()
+        {
+            long sum = 0L;
+            for (int i = 0; i < cursors.length; i++)
+                sum += cursors[i].postingCount;
+            return sum;
+        }
+
+        boolean init(@Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            exhausted = false;
+            minRow = PostingList.END_OF_STREAM;
+            long postings = 0L;
+            float maxUpper = 0.0f;
+            boolean anyActive = false;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (stats != null && c.external != null)
+                    stats.totalBlocks += c.blockCount;
+                if (c.init())
+                {
+                    anyActive = true;
+                    postings += c.postingCount;
+                    float u = c.ensureGlobalUpper();
+                    if (u > maxUpper)
+                        maxUpper = u;
+                }
+            }
+            if (!anyActive)
+            {
+                exhausted = true;
+                return false;
+            }
+            totalPostings = Math.max(1L, postings);
+            globalUpper = (double) maxUpper * multiplicity;
+            return true;
+        }
+
+        boolean advanceBlockTo(int targetRel) throws IOException
+        {
+            boolean anyActive = false;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.curBlockMaxRelRow < targetRel && !c.advanceBlockTo(targetRel))
+                    continue;
+                anyActive = true;
+            }
+            if (!anyActive)
+                exhausted = true;
+            return anyActive;
+        }
+
+        int minActiveBlockEnd(int rangeMaxRelRow)
+        {
+            int end = rangeMaxRelRow;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (!c.exhausted && c.curBlockMaxRelRow < end)
+                    end = c.curBlockMaxRelRow;
+            }
+            return end;
+        }
+
+        int coarseEndAndUpper(int level, int rangeMaxRelRow) throws IOException
+        {
+            int end = rangeMaxRelRow;
+            float maxUpper = 0.0f;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.coarseLevelCount > 0)
+                {
+                    int lvl = Math.min(level, c.coarseLevelCount - 1);
+                    int shift = (lvl + 1) * V10Bm25Impacts.SKIP_FANOUT_SHIFT;
+                    int nodeIdx = c.curBlockIdx >>> shift;
+                    float u = c.coarseUpperBound(lvl, nodeIdx);
+                    if (u > maxUpper)
+                        maxUpper = u;
+                    int cEnd = c.coarseMaxRelRow[lvl];
+                    if (cEnd < end)
+                        end = cEnd;
+                }
+                else
+                {
+                    float u = c.blockUpperBound();
+                    if (u > maxUpper)
+                        maxUpper = u;
+                    if (c.curBlockMaxRelRow < end)
+                        end = c.curBlockMaxRelRow;
+                }
+            }
+            scratchCoarseUpper = (double) maxUpper * multiplicity;
+            return end;
+        }
+
+        double blockUpperBound(int targetRel, int rangeEndRel) throws IOException
+        {
+            float maxUpper = 0.0f;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.curBlockMinRelRow() > rangeEndRel)
+                    continue;
+                float u = c.blockUpperBound();
+                if (u > maxUpper)
+                    maxUpper = u;
+            }
+            return (double) maxUpper * multiplicity;
+        }
+
+        double blockUpperAt(int relRow) throws IOException
+        {
+            float maxUpper = 0.0f;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.curBlockMaxRelRow < relRow && !c.advanceBlockTo(relRow))
+                    continue;
+                if (c.curBlockMinRelRow() > relRow)
+                    continue;
+                float u = c.blockUpperBound();
+                if (u > maxUpper)
+                    maxUpper = u;
+            }
+            return (double) maxUpper * multiplicity;
+        }
+
+        double rangeUpperBound(int fromRel, int toRel) throws IOException
+        {
+            if (exhausted)
+                return 0.0;
+            float maxUpper = 0.0f;
+            boolean anyLeft = false;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                float u = c.rangeUpperBound(fromRel, toRel);
+                if (!c.exhausted)
+                    anyLeft = true;
+                if (u > maxUpper)
+                    maxUpper = u;
+            }
+            if (!anyLeft)
+                exhausted = true;
+            return (double) maxUpper * multiplicity;
+        }
+
+        void advanceRowInBlock(int targetRel, int rangeEndRel, @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            int best = PostingList.END_OF_STREAM;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.row < targetRel)
+                {
+                    if (c.curBlockMaxRelRow < targetRel && !c.advanceBlockTo(targetRel))
+                        continue;
+                    if (c.curBlockMinRelRow() > rangeEndRel)
+                        continue;
+                    c.row = c.advanceRowInBlock(targetRel, stats);
+                }
+                if (c.row >= 0 && c.row < best)
+                    best = c.row;
+            }
+            minRow = best;
+        }
+
+        /**
+         * Collects every field cursor positioned at {@code relRow}, advances those cursors to their
+         * next row in block, recomputes {@link #minRow}, and returns the Pareto doc-level upper bound
+         * for this word at {@code relRow}.
+         */
+        double collectMatchesAt(int relRow)
+        {
+            matchedCursorCount = 0;
+            float bestUpper = 0.0f;
+            int nextMin = PostingList.END_OF_STREAM;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.row == relRow)
+                {
+                    int tf = c.currentFreq();
+                    matchedCursors[matchedCursorCount] = c;
+                    matchedTfs[matchedCursorCount] = tf;
+                    matchedCursorCount++;
+                    float docUpper = c.docUpperBound(tf);
+                    if (docUpper > bestUpper)
+                        bestUpper = docUpper;
+                    c.row = c.nextRowInBlock();
+                }
+                if (c.row >= 0 && c.row < nextMin)
+                    nextMin = c.row;
+            }
+            minRow = nextMin;
+            return (double) bestUpper * multiplicity;
+        }
+
+        /**
+         * Lazily probes a non-essential word at {@code relRow}, returning its per-doc upper bound or
+         * {@link Double#NaN} if none of its field cursors contain {@code relRow}.
+         */
+        double probeAndCollectAt(int relRow, int rangeMaxRelRow, @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            matchedCursorCount = 0;
+            float bestUpper = Float.NaN;
+            boolean anyActive = false;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                FieldTermCursor c = cursors[i];
+                if (c.exhausted)
+                    continue;
+                if (c.curBlockMaxRelRow < relRow && !c.advanceBlockTo(relRow))
+                    continue;
+                anyActive = true;
+                if (c.curBlockMinRelRow() > relRow)
+                    continue;
+                if (c.row < relRow)
+                    c.row = c.advanceRowInBlock(relRow, stats);
+                if (c.row == relRow)
+                {
+                    int tf = c.currentFreq();
+                    matchedCursors[matchedCursorCount] = c;
+                    matchedTfs[matchedCursorCount] = tf;
+                    matchedCursorCount++;
+                    float docUpper = c.docUpperBound(tf);
+                    if (Float.isNaN(bestUpper) || docUpper > bestUpper)
+                        bestUpper = docUpper;
+                    c.row = c.nextRowInBlock();
+                }
+            }
+            if (!anyActive)
+                exhausted = true;
+            return Float.isNaN(bestUpper) ? Double.NaN : (double) bestUpper * multiplicity;
+        }
+
+        void reset()
+        {
+            exhausted = false;
+            minRow = PostingList.END_OF_STREAM;
+            for (int i = 0; i < cursors.length; i++)
+                cursors[i].reset();
+        }
+
+        void releaseBuffers()
+        {
+            for (int i = 0; i < cursors.length; i++)
+                cursors[i].releaseBuffers();
+        }
+
+        void closePostings()
+        {
+            for (int i = 0; i < cursors.length; i++)
+                FileUtils.closeQuietly(cursors[i].postings);
+        }
+    }
+
+    /**
+     * Posting-list cursor for a single (field, term) pair, operating in sub-range relative row IDs
+     * {@code relRow = localRow + rowShift} bounded by {@code [0..rangeMaxRelRow]}.
+     */
+    private static final class FieldTermCursor
+    {
+        final int fieldIndex;
+        final PostingList postings;
+        @Nullable
+        final V10PostingList external;
+        final boolean hasImpacts;
+        final int blockCount;
+        final int coarseLevelCount;
+        final int postingCount;
+        final int rowShift;
+        final int rangeMaxRelRow;
+        final float weight;
+        final float[] lengthFactors;
+
+        // Current block state
+        int curBlockIdx;
+        int curBlockMinRelRow;
+        int curBlockMaxRelRow;
+        int decodedBlockIdx;
+        int[] blockRows;
+        int[] blockFreqs;
+        int blockLen;
+        int blockPos;
+        boolean constFreq;
+        int cFreq;
+        int row;
+        boolean exhausted;
+
+        // Materialized inline postings (filtered to [0..rangeMaxRelRow]) for non-impact lists
+        int[] inlineRows;
+        int[] inlineFreqs;
+        int inlineLen;
+
+        // Pareto impact caches
+        final int[] curBlockFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        final byte[] curBlockNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        int curBlockCount;
+        int curBlockImpactIdx;
+        float curBlockUpper;
+
+        final int[] rangeImpFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        final byte[] rangeImpNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        final int[] coarseNodeIdx;
+        final float[] coarseNodeUpper;
+        final int[] coarseMaxRelRow;
+        float globalUpper;
+        boolean globalUpperComputed;
+
+        FieldTermCursor(int fieldIndex,
+                        PostingList postings,
+                        int rowShift,
+                        int rangeMaxRelRow,
+                        float weight,
+                        float[] lengthFactors) throws IOException
+        {
+            this.fieldIndex = fieldIndex;
+            this.postings = postings;
+            this.rowShift = rowShift;
+            this.rangeMaxRelRow = rangeMaxRelRow;
+            this.weight = weight;
+            this.lengthFactors = lengthFactors;
+            this.postingCount = Math.max(1, postings.size());
+
+            if (postings instanceof V10PostingList && ((V10PostingList) postings).hasBlockImpacts())
+            {
+                this.external = (V10PostingList) postings;
+                this.hasImpacts = true;
+                this.blockCount = external.blockCount();
+                this.coarseLevelCount = external.coarseLevelCount();
+                this.coarseNodeIdx = new int[coarseLevelCount];
+                this.coarseNodeUpper = new float[coarseLevelCount];
+                this.coarseMaxRelRow = new int[coarseLevelCount];
+            }
+            else
+            {
+                this.external = null;
+                this.hasImpacts = false;
+                this.blockCount = 0;
+                this.coarseLevelCount = 0;
+                this.coarseNodeIdx = null;
+                this.coarseNodeUpper = null;
+                this.coarseMaxRelRow = null;
+            }
+            resetState();
+        }
+
+        private void resetState()
+        {
+            curBlockIdx = -1;
+            curBlockMinRelRow = 0;
+            curBlockMaxRelRow = -1;
+            decodedBlockIdx = -1;
+            blockRows = null;
+            blockFreqs = null;
+            blockLen = 0;
+            blockPos = 0;
+            row = -1;
+            exhausted = false;
+            curBlockImpactIdx = -1;
+            if (coarseNodeIdx != null)
+                Arrays.fill(coarseNodeIdx, -1);
+        }
+
+        void reset()
+        {
+            resetState();
+            if (external != null)
+                external.reset();
+            else if (postings instanceof V10PostingList.InMemoryView)
+                ((V10PostingList.InMemoryView) postings).reset();
+        }
+
+        void releaseBuffers()
+        {
+            if (external != null)
+                external.releaseBuffers();
+        }
+
+        boolean init() throws IOException
+        {
+            if (hasImpacts)
+            {
+                if (blockCount == 0)
+                {
+                    exhausted = true;
+                    return false;
+                }
+                return advanceBlockTo(0);
+            }
+
+            if (inlineRows == null)
+            {
+                int cap = Math.max(1, postings.size());
+                int[] rows = new int[cap];
+                int[] freqs = new int[cap];
+                int n = 0;
+                int localRow;
+                while ((localRow = postings.nextPosting()) != PostingList.END_OF_STREAM)
+                {
+                    long rel = (long) localRow + rowShift;
+                    if (rel < 0L)
+                        continue;
+                    if (rel > rangeMaxRelRow)
+                        break;
+                    if (n == rows.length)
+                    {
+                        rows = Arrays.copyOf(rows, n * 2);
+                        freqs = Arrays.copyOf(freqs, n * 2);
+                    }
+                    rows[n] = (int) rel;
+                    freqs[n] = postings.frequency();
+                    n++;
+                }
+                inlineRows = rows;
+                inlineFreqs = freqs;
+                inlineLen = n;
+            }
+
+            if (inlineLen == 0)
+            {
+                exhausted = true;
+                return false;
+            }
+            curBlockIdx = 0;
+            decodedBlockIdx = 0;
+            blockRows = inlineRows;
+            blockFreqs = inlineFreqs;
+            blockLen = inlineLen;
+            blockPos = 0;
+            constFreq = false;
+            curBlockMinRelRow = inlineRows[0];
+            curBlockMaxRelRow = inlineRows[inlineLen - 1];
+            row = -1;
+            return true;
+        }
+
+        int curBlockMinRelRow()
+        {
+            return exhausted ? PostingList.END_OF_STREAM : curBlockMinRelRow;
+        }
+
+        boolean advanceBlockTo(int targetRel) throws IOException
+        {
+            if (exhausted)
+                return false;
+            if (!hasImpacts)
+            {
+                if (targetRel > curBlockMaxRelRow)
+                {
+                    exhausted = true;
+                    row = PostingList.END_OF_STREAM;
+                    return false;
+                }
+                return true;
+            }
+
+            if (curBlockIdx >= 0 && curBlockMaxRelRow >= targetRel)
+                return true;
+
+            long targetLocalLong = (long) targetRel - rowShift;
+            int targetLocal = targetLocalLong <= 0L ? 0 : (targetLocalLong > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) targetLocalLong);
+            int startBlock = curBlockIdx < 0 ? 0 : curBlockIdx + 1;
+            int b = external.findBlock(startBlock, targetLocal);
+            if (b >= blockCount)
+            {
+                exhausted = true;
+                row = PostingList.END_OF_STREAM;
+                return false;
+            }
+            long minRel = b == 0 ? 0L : (long) external.blockMaxRowId(b - 1) + 1L + rowShift;
+            if (minRel > rangeMaxRelRow)
+            {
+                exhausted = true;
+                row = PostingList.END_OF_STREAM;
+                return false;
+            }
+            curBlockIdx = b;
+            curBlockMinRelRow = minRel <= 0L ? 0 : (int) minRel;
+            long maxRel = (long) external.blockMaxRowId(b) + rowShift;
+            curBlockMaxRelRow = maxRel > rangeMaxRelRow ? rangeMaxRelRow : (int) maxRel;
+            if (decodedBlockIdx != b)
+                row = -1;
+            return true;
+        }
+
+        float ensureGlobalUpper() throws IOException
+        {
+            if (globalUpperComputed)
+                return globalUpper;
+            globalUpperComputed = true;
+            if (!hasImpacts)
+            {
+                int maxTf = 1;
+                for (int i = 0; i < inlineLen; i++)
+                {
+                    if (inlineFreqs[i] > maxTf)
+                        maxTf = inlineFreqs[i];
+                }
+                globalUpper = RankedText.part(weight, maxTf, lengthFactors[0]);
+                return globalUpper;
+            }
+
+            float max = 0.0f;
+            if (coarseLevelCount > 0)
+            {
+                int topLevel = coarseLevelCount - 1;
+                int shift = (topLevel + 1) * V10Bm25Impacts.SKIP_FANOUT_SHIFT;
+                int nodeCount = (blockCount + (1 << shift) - 1) >>> shift;
+                for (int n = 0; n < nodeCount; n++)
+                {
+                    int cnt = external.loadCoarseImpacts(topLevel, n, rangeImpFreqs, rangeImpNorms);
+                    float u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                    if (u > max)
+                        max = u;
+                }
+            }
+            else
+            {
+                for (int b = 0; b < blockCount; b++)
+                {
+                    int cnt = external.loadBlockImpacts(b, rangeImpFreqs, rangeImpNorms);
+                    float u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                    if (u > max)
+                        max = u;
+                }
+            }
+            globalUpper = max;
+            return globalUpper;
+        }
+
+        float blockUpperBound() throws IOException
+        {
+            if (!hasImpacts)
+                return ensureGlobalUpper();
+            if (curBlockImpactIdx != curBlockIdx)
+            {
+                curBlockCount = external.loadBlockImpacts(curBlockIdx, curBlockFreqs, curBlockNorms);
+                curBlockUpper = paretoUpperBound(curBlockFreqs, curBlockNorms, curBlockCount);
+                curBlockImpactIdx = curBlockIdx;
+            }
+            return curBlockUpper;
+        }
+
+        float coarseUpperBound(int level, int nodeIdx) throws IOException
+        {
+            if (coarseNodeIdx[level] != nodeIdx)
+            {
+                int cnt = external.loadCoarseImpacts(level, nodeIdx, rangeImpFreqs, rangeImpNorms);
+                coarseNodeUpper[level] = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                long maxRel = (long) external.coarseMaxRowId(level, nodeIdx) + rowShift;
+                coarseMaxRelRow[level] = maxRel > rangeMaxRelRow ? rangeMaxRelRow : (int) maxRel;
+                coarseNodeIdx[level] = nodeIdx;
+            }
+            return coarseNodeUpper[level];
+        }
+
+        float rangeUpperBound(int fromRel, int toRel) throws IOException
+        {
+            if (exhausted)
+                return 0.0f;
+            if (!hasImpacts)
+            {
+                if (fromRel > curBlockMaxRelRow)
+                {
+                    exhausted = true;
+                    return 0.0f;
+                }
+                if (toRel < inlineRows[0])
+                    return 0.0f;
+                return ensureGlobalUpper();
+            }
+
+            if (curBlockMaxRelRow < fromRel && !advanceBlockTo(fromRel))
+                return 0.0f;
+
+            long toLocalLong = (long) toRel - rowShift;
+            if (toLocalLong < 0L)
+                return 0.0f;
+            int toLocal = toLocalLong > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) toLocalLong;
+
+            int b = curBlockIdx;
+            if (b > 0 && external.blockMaxRowId(b - 1) >= toLocal)
+                return 0.0f;
+
+            float max = 0.0f;
+            while (b < blockCount)
+            {
+                if (b > 0 && external.blockMaxRowId(b - 1) >= toLocal)
+                    break;
+                if (coarseLevelCount > 0 && (b & V10Bm25Impacts.SKIP_FANOUT_MASK) == 0)
+                {
+                    int usedSpan = 0;
+                    for (int lvl = coarseLevelCount - 1; lvl >= 0; lvl--)
+                    {
+                        int shift = (lvl + 1) * V10Bm25Impacts.SKIP_FANOUT_SHIFT;
+                        int span = 1 << shift;
+                        if ((b & (span - 1)) != 0)
+                            continue;
+                        int nodeIdx = b >>> shift;
+                        int nodeMax = external.coarseMaxRowId(lvl, nodeIdx);
+                        if (nodeMax <= toLocal || b + span >= blockCount)
+                        {
+                            float u = coarseUpperBound(lvl, nodeIdx);
+                            if (u > max)
+                                max = u;
+                            usedSpan = span;
+                            break;
+                        }
+                    }
+                    if (usedSpan > 0)
+                    {
+                        b += Math.min(usedSpan, blockCount - b);
+                        continue;
+                    }
+                }
+
+                float u;
+                if (b == curBlockIdx)
+                {
+                    u = blockUpperBound();
+                }
+                else
+                {
+                    int cnt = external.loadBlockImpacts(b, rangeImpFreqs, rangeImpNorms);
+                    u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                }
+                if (u > max)
+                    max = u;
+                if (external.blockMaxRowId(b) >= toLocal)
+                    break;
+                b++;
+            }
+            return max;
+        }
+
+        float docUpperBound(int tf)
+        {
+            if (hasImpacts && curBlockImpactIdx == curBlockIdx)
+            {
+                int effNorm = V10Bm25Impacts.minUnsignedNormForFreq(curBlockFreqs, curBlockNorms, curBlockCount, tf);
+                return RankedText.part(weight, tf, lengthFactors[effNorm]);
+            }
+            return RankedText.part(weight, tf, lengthFactors[0]);
+        }
+
+        private float paretoUpperBound(int[] freqs, byte[] norms, int count)
+        {
+            float best = 0.0f;
+            for (int i = 0; i < count; i++)
+            {
+                float p = RankedText.part(weight, freqs[i], lengthFactors[norms[i] & 0xFF]);
+                if (p > best)
+                    best = p;
+            }
+            return best;
+        }
+
+        int advanceRowInBlock(int targetRel, @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            if (exhausted)
+                return PostingList.END_OF_STREAM;
+
+            if (hasImpacts)
+            {
+                if (decodedBlockIdx != curBlockIdx)
+                {
+                    blockLen = external.loadBlock(curBlockIdx);
+                    if (stats != null)
+                        stats.blocksDecoded++;
+                    blockRows = external.currentBlockRows();
+                    constFreq = external.isCurrentBlockFreqConstant();
+                    cFreq = external.currentBlockConstantFreq();
+                    blockFreqs = constFreq ? null : external.currentBlockFreqs();
+                    blockPos = 0;
+                    decodedBlockIdx = curBlockIdx;
+                }
+                long targetLocalLong = (long) targetRel - rowShift;
+                int targetLocal = targetLocalLong <= 0L ? 0 : (targetLocalLong > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) targetLocalLong);
+                int lo = blockPos;
+                int hi = blockLen - 1;
+                if (lo > hi || blockRows[hi] < targetLocal)
+                {
+                    blockPos = blockLen;
+                    return PostingList.END_OF_STREAM;
+                }
+                if (blockRows[lo] < targetLocal)
+                {
+                    int step = 1;
+                    while (lo + step <= hi && blockRows[lo + step] < targetLocal)
+                    {
+                        lo += step;
+                        step <<= 1;
+                    }
+                    int right = Math.min(hi, lo + step);
+                    while (lo < right)
+                    {
+                        int mid = (lo + right) >>> 1;
+                        if (blockRows[mid] < targetLocal)
+                            lo = mid + 1;
+                        else
+                            right = mid;
+                    }
+                }
+                blockPos = lo;
+                long rel = (long) blockRows[lo] + rowShift;
+                if (rel > rangeMaxRelRow)
+                {
+                    blockPos = blockLen;
+                    return PostingList.END_OF_STREAM;
+                }
+                return (int) rel;
+            }
+
+            // Non-impact inline rows are already stored in relRow coordinates within [0..rangeMaxRelRow].
+            int lo = blockPos;
+            int hi = blockLen - 1;
+            if (lo > hi || blockRows[hi] < targetRel)
+            {
+                blockPos = blockLen;
+                return PostingList.END_OF_STREAM;
+            }
+            if (blockRows[lo] < targetRel)
+            {
+                int step = 1;
+                while (lo + step <= hi && blockRows[lo + step] < targetRel)
+                {
+                    lo += step;
+                    step <<= 1;
+                }
+                int right = Math.min(hi, lo + step);
+                while (lo < right)
+                {
+                    int mid = (lo + right) >>> 1;
+                    if (blockRows[mid] < targetRel)
+                        lo = mid + 1;
+                    else
+                        right = mid;
+                }
+            }
+            blockPos = lo;
+            return blockRows[lo];
+        }
+
+        int currentFreq()
+        {
+            return constFreq ? cFreq : blockFreqs[blockPos];
+        }
+
+        int nextRowInBlock()
+        {
+            blockPos++;
+            if (blockPos >= blockLen)
+                return PostingList.END_OF_STREAM;
+            if (hasImpacts)
+            {
+                long rel = (long) blockRows[blockPos] + rowShift;
+                if (rel > rangeMaxRelRow)
+                {
+                    blockPos = blockLen;
+                    return PostingList.END_OF_STREAM;
+                }
+                return (int) rel;
+            }
+            return blockRows[blockPos];
+        }
+    }
+}

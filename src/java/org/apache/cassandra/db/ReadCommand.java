@@ -45,6 +45,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DataStorageSpec;
@@ -1913,6 +1914,26 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         private static boolean hasIndexInGroup(Index.Group indexGroup, RowFilter.Expression expression, IndexHints hints)
         {
+            if (expression instanceof RowFilter.MultiColumnBm25Expression)
+            {
+                RowFilter.MultiColumnBm25Expression multi = (RowFilter.MultiColumnBm25Expression) expression;
+                for (int i = 0; i < multi.columns().size(); i++)
+                {
+                    ColumnMetadata col = multi.columns().get(i);
+                    boolean found = false;
+                    for (Index index : indexGroup.getIndexes())
+                    {
+                        if (!hints.excludes(index) && index.supportsExpression(col, Operator.BM25))
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                        return false;
+                }
+                return true;
+            }
             for (Index index : indexGroup.getIndexes())
             {
                 if (!hints.excludes(index) && index.supportsExpression(expression))

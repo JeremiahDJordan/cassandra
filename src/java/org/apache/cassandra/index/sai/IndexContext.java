@@ -128,7 +128,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDA
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_METRICS_ENABLED;
-import static org.apache.cassandra.index.sai.plan.QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25;
+import org.apache.cassandra.index.sai.plan.QueryController;
 
 /**
  * Manage metadata for each column index.
@@ -1727,7 +1727,9 @@ public class IndexContext implements ComponentsContext
         // Only iterate over the top level expressions because that is where the ANN and BM25 expressions are located.
         for (RowFilter.Expression expression : rowFilter.root.expressions())
         {
-            if (expression.column().compareTo(column) != 0)
+            boolean isMultiBm25 = expression instanceof RowFilter.MultiColumnBm25Expression;
+            if (expression.column().compareTo(column) != 0
+                && (!isMultiBm25 || !((RowFilter.MultiColumnBm25Expression) expression).columns().contains(column)))
                 continue;
 
             Operator operator = expression.operator();
@@ -1753,9 +1755,10 @@ public class IndexContext implements ComponentsContext
                     VectorValidation.validateIndexable(value, vectorSimilarityFunction);
                     return;
                 case BM25:
-                    if (version().onOrAfter(Version.BM25_EARLIEST))
+                    Version required = isMultiBm25 ? Version.ED : Version.BM25_EARLIEST;
+                    if (version().onOrAfter(required))
                         return;
-                    throw new InvalidRequestException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25, getIndexName()));
+                    throw new InvalidRequestException(QueryController.bm25VersionMessage(getIndexName(), required));
                 default:
                     return;
             }

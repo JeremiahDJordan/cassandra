@@ -1,0 +1,188 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test.sai;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.index.sai.disk.format.Version;
+
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Multi-node distributed tests for multi-column weighted BM25 ordering, verifying wire serialization,
+ * {@code score()} projection, replica merging when leading columns are null, {@code best_fields} vs
+ * {@code cross_fields}, {@code OR} / {@code minimum_should_match}, and {@code WHERE} filters.
+ */
+public class MultiColumnBM25DistributedTest extends TestBaseImpl
+{
+    private static final String KS_RF3 = "multi_bm25_rf3";
+    private static final String KS_RF1 = "multi_bm25_rf1";
+    private static final int NUM_NODES = 3;
+
+    private static Cluster cluster;
+    private static final AtomicInteger seq = new AtomicInteger();
+
+    @BeforeClass
+    public static void setupCluster() throws Exception
+    {
+        cluster = Cluster.build(NUM_NODES)
+                         .withTokenCount(1)
+                         .withDataDirCount(1)
+                         .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                         .start();
+
+        cluster.schemaChange("CREATE KEYSPACE " + KS_RF3 + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}");
+        cluster.schemaChange("CREATE KEYSPACE " + KS_RF1 + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.forEach(i -> i.runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.JA)));
+    }
+
+    @AfterClass
+    public static void closeCluster()
+    {
+        if (cluster != null)
+            cluster.close();
+    }
+
+    private String createTable(String keyspace)
+    {
+        String tbl = keyspace + ".t_" + seq.getAndIncrement();
+        cluster.schemaChange("CREATE TABLE " + tbl + " (k int PRIMARY KEY, title text, body text, cat int)");
+        cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(cat) USING 'StorageAttachedIndex'");
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, keyspace);
+        return tbl;
+    }
+
+    @Test
+    public void testRemoteReadScoreProjectionAndNullLeadingColumnRF1()
+    {
+        String tbl = createTable(KS_RF1);
+
+        // Spread rows across all 3 nodes at RF=1 so coordinator 1 must perform remote reads on nodes 2 and 3.
+        for (int k = 1; k <= 30; k++)
+        {
+            if (k % 3 == 0)
+            {
+                // Leading column (title) is null; only secondary column (body) matches.
+                cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (?, null, 'apple banana', ?)",
+                                               ConsistencyLevel.ALL, k, k % 2);
+            }
+            else if (k % 3 == 1)
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (?, 'apple banana', 'filler text', ?)",
+                                               ConsistencyLevel.ALL, k, k % 2);
+            }
+            else
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (?, 'apple', 'banana', ?)",
+                                               ConsistencyLevel.ALL, k, k % 2);
+            }
+        }
+
+        Runnable verify = () -> {
+            // Query from every node so remote deserialization and TopKProcessor merging run across all replicas.
+            for (int node = 1; node <= NUM_NODES; node++)
+            {
+                Object[][] rows = cluster.coordinator(node).execute(
+                    "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'apple banana' LIMIT 30",
+                    ConsistencyLevel.ALL);
+                assertThat(rows).hasNumberOfRows(30);
+
+                // Every row must carry a positive finite score and rows must be sorted by score descending.
+                boolean sawNullTitleRow = false;
+                float prevScore = Float.POSITIVE_INFINITY;
+                for (Object[] r : rows)
+                {
+                    int k = (Integer) r[0];
+                    float score = (Float) r[1];
+                    assertThat(score).isGreaterThan(0.0f).isLessThanOrEqualTo(prevScore);
+                    prevScore = score;
+                    if (k % 3 == 0)
+                        sawNullTitleRow = true;
+                }
+                assertThat(sawNullTitleRow).isTrue();
+
+                // WHERE filter combined with multi-column BM25 and score().
+                Object[][] filtered = cluster.coordinator(node).execute(
+                    "SELECT k, score() FROM " + tbl + " WHERE cat = 0 ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'apple banana' LIMIT 20",
+                    ConsistencyLevel.ALL);
+                assertThat(filtered).hasNumberOfRows(15);
+                for (Object[] r : filtered)
+                    assertThat((Integer) r[0] % 2).isEqualTo(0);
+            }
+        };
+
+        verify.run();
+        cluster.forEach(n -> n.flush(KS_RF1));
+        verify.run();
+    }
+
+    @Test
+    public void testBestFieldsVsCrossFieldsAndMinimumShouldMatchRF3()
+    {
+        String tbl = createTable(KS_RF3);
+
+        // 'common' appears in 1 title and 20 bodies; 'rare' appears in 1 body and 0 titles.
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (1, 'common', 'filler', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (2, 'filler', 'rare', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (3, 'alpha', 'beta gamma', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (4, null, 'alpha beta', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (5, 'alpha', 'other', 1)", ConsistencyLevel.QUORUM);
+        for (int k = 10; k < 30; k++)
+        {
+            cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (?, 'other', 'common', 2)",
+                                           ConsistencyLevel.QUORUM, k);
+        }
+
+        Runnable verify = () -> {
+            Object[][] bestFields = cluster.coordinator(2).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 1.5, body ^ 1.0) BM25 OF 'common rare' LIMIT 2 WITH bm25_options = {'operator': 'OR'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(bestFields).hasNumberOfRows(2);
+            assertThat((Integer) bestFields[0][0]).isEqualTo(1);
+            assertThat((Integer) bestFields[1][0]).isEqualTo(2);
+
+            Object[][] crossFields = cluster.coordinator(2).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 1.5, body ^ 1.0) BM25 OF 'common rare' LIMIT 2 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(crossFields).hasNumberOfRows(2);
+            assertThat((Integer) crossFields[0][0]).isEqualTo(2);
+            assertThat((Integer) crossFields[1][0]).isEqualTo(1);
+
+            Object[][] msm = cluster.coordinator(3).execute(
+                "SELECT k FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 10 WITH bm25_options = {'minimum_should_match': 2}",
+                ConsistencyLevel.QUORUM);
+            assertThat(msm).hasNumberOfRows(2);
+            assertThat((Integer) msm[0][0]).isEqualTo(3);
+            assertThat((Integer) msm[1][0]).isEqualTo(4);
+        };
+
+        verify.run();
+        cluster.forEach(n -> n.flush(KS_RF3));
+        verify.run();
+    }
+}

@@ -2014,7 +2014,7 @@ public class StorageAttachedIndex implements AttachedIndex
     {
         for (RowFilter.Expression expression : element.expressions())
         {
-            if (expression instanceof RowFilter.SimpleExpression)
+            if (expression instanceof RowFilter.SimpleExpression || expression instanceof RowFilter.MultiColumnBm25Expression)
             {
                 validateValueSize(QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE,
                                   expression.operator() == Operator.IN ? "IN list" : "Query value",

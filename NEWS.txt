@@ -752,6 +752,15 @@ New features
       terms count once for matching and scoring. Disjunctive queries require messaging version DS 23 in the
       5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
       minimum_should_match, as facets only count the rows with all the terms.
+    - SAI queries support multi-column weighted BM25 ranking with
+      `ORDER BY (col1 ^ 2.0, col2) BM25 OF 'query' LIMIT k`. Up to 16 distinct regular analyzed text columns
+      with SAI indexes can participate in one ordering clause, with optional per-column weights in `[0.01, 100.0]`
+      (default `1.0`). Each aligned query word takes the highest-scoring participating column weighted by its
+      column weight, matching JSON text ranking. In `WITH bm25_options = {...}`, `'type'` selects `'best_fields'`
+      (the default, computing IDF per column) or `'cross_fields'` (computing shared IDF across participating
+      columns for the same term form). `'type'` is rejected on single-column BM25 queries, and `FACET BY` is
+      refused on multi-column BM25 queries. Multi-column BM25 queries require messaging version DS 24 in the
+      5.0 family on every node the read can contact and SAI index version ED or later.
     - `score()` in a `SELECT` returns the score by which a query with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`
       orders each row, as in `SELECT id, score() AS relevance FROM docs ORDER BY body BM25 OF 'red shoe' LIMIT 10`.
       It is a `float`, and higher is better. It can be used in other functions, in casts and in arithmetic, and together

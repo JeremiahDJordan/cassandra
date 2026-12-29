@@ -788,6 +788,23 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     }
 
     @Nullable
+    public PostingList openBM25TermPostings(ByteBuffer term, QueryContext queryContext) throws IOException
+    {
+        QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+        return lookupBM25Term(term, listener);
+    }
+
+    public DocLengthsReader openDocLengthsReader() throws IOException
+    {
+        if (docLengthsMeta == null || docLengths == null)
+        {
+            throw new FeatureNeedsIndexRebuildException(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
+                                                                      indexContext.getIndexName()));
+        }
+        return new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
+    }
+
+    @Nullable
     private PostingList lookupBM25Term(ByteBuffer term, QueryEventListener.TrieIndexEventListener listener) throws IOException
     {
         listener.onSegmentHit();

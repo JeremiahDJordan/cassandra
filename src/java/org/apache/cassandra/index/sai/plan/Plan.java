@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.io.util.FileUtils;
@@ -1234,7 +1235,12 @@ abstract public class Plan
         final protected void visitIndexes(Consumer<IndexContext> consumer)
         {
             assert predicate != null || ordering != null;
-            consumer.accept(predicate != null ? predicate.context : ordering.context);
+            if (predicate != null)
+                consumer.accept(predicate.context);
+            else if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
     }
     /**
@@ -1641,7 +1647,7 @@ abstract public class Plan
         @Override
         protected double estimateSelectivity()
         {
-            if (ordering.isBM25() && ordering.minimumShouldMatch() < ordering.getQueryTerms().size())
+            if (ordering.isBM25() && (ordering.isMultiColumnBM25() || ordering.minimumShouldMatch() < ordering.queryTermCount()))
             {
                 double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
                 if (sourceMatchesQueryTerm())
@@ -1653,6 +1659,42 @@ abstract public class Plan
 
         private boolean sourceMatchesQueryTerm()
         {
+            if (ordering.isMultiColumnBM25())
+            {
+                MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
+                int fieldCount = query.fieldCount();
+                int wordCount = query.wordCount();
+                if (wordCount == 0)
+                    return false;
+                return source.contains(node -> {
+                    if (!(node instanceof IndexScan))
+                        return false;
+                    IndexScan scan = (IndexScan) node;
+                    String scanIndex = scan.getIndexName();
+                    if (scanIndex == null
+                        || scan.predicate == null
+                        || scan.predicate.lower == null
+                        || scan.predicate.lower.value == null)
+                        return false;
+                    Expression.Op op = scan.predicate.getOp();
+                    if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                        return false;
+                    ByteBuffer raw = scan.predicate.lower.value.raw;
+                    ByteBuffer encoded = scan.predicate.lower.value.encoded;
+                    for (int f = 0; f < fieldCount; f++)
+                    {
+                        if (!scanIndex.equals(query.context(f).getIndexName()))
+                            continue;
+                        for (int w = 0; w < wordCount; w++)
+                        {
+                            List<ByteBuffer> terms = query.word(w).terms(f);
+                            if (terms.contains(raw) || terms.contains(encoded))
+                                return true;
+                        }
+                    }
+                    return false;
+                });
+            }
             String indexName = ordering.getIndexName();
             if (indexName == null)
                 return false;
@@ -1707,7 +1749,7 @@ abstract public class Plan
         {
             double keys = source.expectedKeys();
             double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
-            int termCount = ordering.getQueryTerms().size();
+            int termCount = ordering.queryTermCount();
 
             CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
             int totalTables = tables.total;
@@ -1724,7 +1766,6 @@ abstract public class Plan
                 double initCost = source.fullCost() + jaScoreCost + nonJaScoreCost;
                 return new KeysIterationCost(expectedKeys, initCost, expectedKeys * SAI_KEY_COST);
             }
-
             // all of the cost for BM25 is up front since the index doesn't give us the information we need
             // to return results in order, in isolation.  The big cost is reading the indexed cells out of
             // the sstables.
@@ -1898,6 +1939,13 @@ abstract public class Plan
         }
 
         @Override
+        protected void visitIndexes(Consumer<IndexContext> consumer)
+        {
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+        }
+
+        @Override
         protected String description(Redaction redaction)
         {
             return ordering.toString(redaction);
@@ -1985,7 +2033,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override
@@ -2019,7 +2070,7 @@ abstract public class Plan
         {
             double bm25Rows = factory.tableMetrics.rows * selectivity();
             double expectedKeys = access.expectedAccessCount(bm25Rows);
-            int termCount = ordering.getQueryTerms().size();
+            int termCount = ordering.queryTermCount();
 
             CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
             int totalTables = tables.total;
@@ -2060,7 +2111,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override

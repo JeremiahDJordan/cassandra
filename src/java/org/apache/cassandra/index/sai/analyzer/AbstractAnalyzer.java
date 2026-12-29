@@ -66,6 +66,16 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
         return 1;
     }
 
+    public int startOffset()
+    {
+        return -1;
+    }
+
+    public int endOffset()
+    {
+        return -1;
+    }
+
     /** Normalize a pattern literal without tokenizing it. */
     public String normalize(String literal)
     {

@@ -117,6 +117,7 @@ import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -252,6 +253,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     @Nullable
     private KeyFilter keyFilter;
+    @Nullable
+    private ReadExecutionController executionController;
+
+    void setExecutionController(ReadExecutionController executionController)
+    {
+        this.executionController = executionController;
+    }
 
     static
     {
@@ -287,7 +295,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // A scored ordering reads the scored rows, which partition-aware keys can't identify within a partition.
         if (orderer != null && (orderer.isANN() || orderer.isBM25()) && !indexFeatureSet.isRowAware() && cfs.metadata().hasClustering())
         {
-            Version required = orderer.isBM25() ? Version.BM25_EARLIEST : Version.JVECTOR_EARLIEST;
+            Version required = orderer.isMultiColumnBM25()
+                               ? Version.ED
+                               : (orderer.isBM25() ? Version.BM25_EARLIEST : Version.JVECTOR_EARLIEST);
             throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
         }
         this.ranges = dataRanges(command);
@@ -600,7 +610,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         closeKeyFilter();
 
         if (orderer != null && orderer.isBM25())
-            validateBM25Support(getOrderingQueryView());
+        {
+            if (orderer.isMultiColumnBM25())
+            {
+                List<IndexContext> contexts = orderer.bm25Contexts();
+                for (int i = 0; i < contexts.size(); i++)
+                    validateBM25Support(contexts.get(i), getOrderingQueryView(contexts.get(i)), Version.ED);
+            }
+            else
+            {
+                validateBM25Support(orderer.context, getOrderingQueryView(), Version.BM25_EARLIEST);
+            }
+        }
 
         Plan.KeysIteration keysIterationPlan = buildKeysIterationPlan();
         Plan.RowsIteration rowsIteration = planFactory.fetch(keysIterationPlan);
@@ -727,7 +748,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
         if (orderer != null)
         {
-            if (orderer.isBM25() && orderer.minimumShouldMatch() >= orderer.getQueryTerms().size())
+            if (orderer.isBM25() && !orderer.isMultiColumnBM25() && orderer.minimumShouldMatch() >= orderer.getQueryTerms().size())
                 whereKeysPlan = intersectWhereClauseWithBM25Terms(whereKeysPlan);
             keysIterationPlan = planFactory.sort(whereKeysPlan, orderer);
         }
@@ -1140,7 +1161,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * indexed data.
      * Does not cache the iterator!
      */
-    private KeyRangeIterator buildIterator(Expression predicate, Plan.DataScope scope)
+    KeyRangeIterator buildIterator(Expression predicate, Plan.DataScope scope)
     {
         return buildIterator(predicate, scope, true);
     }
@@ -1186,7 +1207,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     public FilterTree buildFilter()
     {
-        return Operation.Node.buildTree(this, filterOperation()).analyzeTree(this).filterTree(this, usesStrictFiltering());
+        RowFilter.FilterElement filterElement = orderer != null && orderer.isMultiColumnBM25()
+                                                ? filterOperation().filter(e -> !(e instanceof RowFilter.MultiColumnBm25Expression))
+                                                : filterOperation();
+        return Operation.Node.buildTree(this, filterElement).analyzeTree(this).filterTree(this, usesStrictFiltering());
     }
 
     private Plan.KeysIteration buildHalfRangeFromInequality(Expression originPredicate, Operator op, Plan.DataScope scope)
@@ -1321,12 +1345,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         ColumnFilter selected = command.columnFilter();
         RowFilter.CustomExpression expression = command.rowFilter().customExpression;
         Index index = expression == null ? null : cfs.indexManager.getIndex(expression.getTargetIndex());
-        if (index == null)
+        boolean multiBm25 = orderer != null && orderer.isMultiColumnBM25();
+        if (index == null && !multiBm25)
             return selected;
         ColumnFilter.Builder builder = null;
         for (ColumnMetadata column : command.metadata().regularAndStaticColumns())
         {
-            boolean isRead = index.dependsOn(column) || orderer != null && orderer.context.getDefinition().equals(column);
+            boolean isRead = (index != null && index.dependsOn(column)) || isOrderedColumn(orderer, column);
             if (!isRead || selected.fetchedColumnIsQueried(column))
                 continue;
             if (builder == null)
@@ -1338,6 +1363,23 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             builder.add(column);
         }
         return builder == null ? selected : builder.build();
+    }
+
+    private static boolean isOrderedColumn(@Nullable Orderer orderer, ColumnMetadata column)
+    {
+        if (orderer == null)
+            return false;
+        if (orderer.isMultiColumnBM25())
+        {
+            List<IndexContext> contexts = orderer.bm25Contexts();
+            for (int i = 0; i < contexts.size(); i++)
+            {
+                if (contexts.get(i).getDefinition().equals(column))
+                    return true;
+            }
+            return false;
+        }
+        return orderer.context.getDefinition().equals(column);
     }
 
     Plan.KeysIteration buildKeyFilterPlan(RowFilter.CustomExpression expression)
@@ -1581,6 +1623,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(Expression predicate, int softLimit)
     {
+        if (orderer.isMultiColumnBM25())
+            return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, null);
         // these select no range of the terms, so only the filter of the rows checks them
         boolean isSlice = predicate != null && !predicate.getOp().isNullPredicate() && predicate.getOp() != Expression.Op.NOT_MATCH;
         Expression slice = isSlice ? toSlice(predicate) : null;
@@ -1825,13 +1869,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys, int maxKeys)
     {
         TableMetadata table = cfs.metadata();
-        ColumnMetadata orderedColumn = orderer.context.getDefinition();
+        List<ColumnMetadata> orderedColumns = orderedColumns();
         // Only row-aware keys of the static rows of a table with clustering columns lack a clustering, and only an
         // index on a static column or a partition key component gives them. (An index on a static column orders static
         // rows, so their keys are the ones it needs.)
         if (table.clusteringColumns().isEmpty()
             || !(table.hasStaticColumns() || table.hasDroppedStaticColumns())
-            || orderedColumn.isStatic()
+            || orderedColumns.get(0).isStatic()
             || !command.rowFilter().hasPartitionLevelExpression())
             return keys;
 
@@ -1851,20 +1895,30 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
             // the row-aware indexes of a table whose version isn't row-aware any more: its keys can't tell the rows apart
             if (wholePartition && !indexFeatureSet.isRowAware())
-                throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), Version.ROW_AWARE_EARLIEST));
+                throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES,
+                                                                          orderer.getIndexName(),
+                                                                          orderer.isMultiColumnBM25() ? Version.ED : Version.ROW_AWARE_EARLIEST));
 
             if (wholePartition && expanded == null)
             {
                 expanded = new ArrayList<>(keys.subList(0, start));
                 // every row has a value for a primary key column, which no cell holds
-                columnFilter = selectsRowsWithoutCell(orderedColumn)
-                               ? ColumnFilter.all(table)
-                               : ColumnFilter.selection(RegularAndStaticColumns.of(orderedColumn));
+                if (selectsRowsWithoutCell(orderedColumns))
+                {
+                    columnFilter = ColumnFilter.all(table);
+                }
+                else
+                {
+                    RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
+                    for (int i = 0; i < orderedColumns.size(); i++)
+                        builder.add(orderedColumns.get(i));
+                    columnFilter = ColumnFilter.selection(builder.build());
+                }
             }
 
             if (wholePartition)
             {
-                if (!addRowKeys(partitionKey, orderedColumn, columnFilter, expanded, maxKeys))
+                if (!addRowKeys(partitionKey, orderedColumns, columnFilter, expanded, maxKeys))
                     return null;
             }
             else if (expanded != null)
@@ -1876,9 +1930,27 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return expanded == null ? keys : expanded;
     }
 
-    private boolean selectsRowsWithoutCell(ColumnMetadata orderedColumn)
+    private List<ColumnMetadata> orderedColumns()
     {
-        return orderedColumn.isPrimaryKeyColumn() || orderer.includesNulls();
+        if (!orderer.isMultiColumnBM25())
+            return List.of(orderer.context.getDefinition());
+        List<IndexContext> contexts = orderer.bm25Contexts();
+        List<ColumnMetadata> cols = new ArrayList<>(contexts.size());
+        for (int i = 0; i < contexts.size(); i++)
+            cols.add(contexts.get(i).getDefinition());
+        return cols;
+    }
+
+    private boolean selectsRowsWithoutCell(List<ColumnMetadata> orderedColumns)
+    {
+        if (orderer.includesNulls())
+            return true;
+        for (int i = 0; i < orderedColumns.size(); i++)
+        {
+            if (orderedColumns.get(i).isPrimaryKeyColumn())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1887,18 +1959,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      *
      * @return whether the keys were added
      */
-    private boolean addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
+    private boolean addRowKeys(DecoratedKey partitionKey, List<ColumnMetadata> orderedColumns, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
     {
         QueryView view = getQueryView(orderer.context);
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
         int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
-        ColumnMetadata requiredColumn = selectsRowsWithoutCell(orderedColumn) ? null : orderedColumn;
+        List<ColumnMetadata> requiredColumns = selectsRowsWithoutCell(orderedColumns) ? null : orderedColumns;
         Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
         for (Memtable memtable : view.viewFragment.memtables)
-            if (!addClusterings(memtable, partitionKey, slices, requiredColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(memtable, partitionKey, slices, requiredColumns, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
         for (SSTableReader sstable : view.viewFragment.sstables)
-            if (!addClusterings(sstable, partitionKey, slices, requiredColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(sstable, partitionKey, slices, requiredColumns, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
 
         for (Clustering<?> clustering : clusterings)
@@ -1907,13 +1979,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * @param requiredColumn the column that the rows must have a cell for, or null for all the rows
+     * @param requiredColumns columns of which a row must have at least one cell, or null for all the rows
      * @return false if this made more than {@code maxClusterings} clusterings
      */
     private static boolean addClusterings(UnfilteredSource source,
                                           DecoratedKey partitionKey,
                                           Slices slices,
-                                          @Nullable ColumnMetadata requiredColumn,
+                                          @Nullable List<ColumnMetadata> requiredColumns,
                                           ColumnFilter columnFilter,
                                           NavigableSet<Clustering<?>> clusterings,
                                           int maxClusterings,
@@ -1930,14 +2002,24 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 Unfiltered unfiltered = rows.next();
                 if (!unfiltered.isRow())
                     continue;
-                // Rows without a value for the ordered column in this source can't be ordered by it from this source.
+                // Rows without a value for any ordered column in this source can't be ordered by it from this source.
                 Row row = (Row) unfiltered;
-                if ((requiredColumn == null || row.getCell(requiredColumn) != null)
+                if ((requiredColumns == null || hasAnyCell(row, requiredColumns))
                     && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
                     return false;
             }
         }
         return true;
+    }
+
+    private static boolean hasAnyCell(Row row, List<ColumnMetadata> columns)
+    {
+        for (int i = 0; i < columns.size(); i++)
+        {
+            if (row.getCell(columns.get(i)) != null)
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1946,6 +2028,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
+
+        if (orderer.isMultiColumnBM25())
+            return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, sourceKeys);
 
         List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
@@ -1968,37 +2053,52 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private QueryView getOrderingQueryView(Orderer ordering)
     {
+        return getOrderingQueryView(ordering.context);
+    }
+
+    QueryView getOrderingQueryView(IndexContext context)
+    {
         try
         {
-            return getQueryView(ordering.context);
+            return getQueryView(context);
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (ordering.context.isDropped())
+            if (context.isDropped())
                 throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
             else
                 throw new IllegalStateException("Index not found but hasn't been dropped", e);
         }
     }
 
-    private void validateBM25Support(QueryView view)
+    private void validateBM25Support(IndexContext context, QueryView view, Version minVersion)
     {
         for (MemtableIndex index : view.memtableIndexes)
         {
-            if (!index.version().onOrAfter(Version.BM25_EARLIEST))
-                throw bm25NeedsIndexRebuild();
+            if (!index.version().onOrAfter(minVersion))
+                throw bm25NeedsIndexRebuild(context, minVersion);
         }
         for (SSTableIndex index : view.sstableIndexes)
         {
-            if (!index.getVersion().onOrAfter(Version.BM25_EARLIEST))
-                throw bm25NeedsIndexRebuild();
+            if (!index.getVersion().onOrAfter(minVersion))
+                throw bm25NeedsIndexRebuild(context, minVersion);
         }
     }
 
-    private FeatureNeedsIndexRebuildException bm25NeedsIndexRebuild()
+    public static String bm25VersionMessage(String indexName, Version minVersion)
     {
-        return new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
-                                                                   orderer.context.getIndexName()));
+        if (minVersion.equals(Version.BM25_EARLIEST))
+            return String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25, indexName);
+        return String.format("%s does not support BM25 scoring in SAI on-disk " +
+                             "format versions older than %s. Select version %s or " +
+                             "later, flush the table and run nodetool " +
+                             "upgradesstables -a.",
+                             indexName, minVersion, minVersion);
+    }
+
+    private FeatureNeedsIndexRebuildException bm25NeedsIndexRebuild(IndexContext context, Version minVersion)
+    {
+        return new FeatureNeedsIndexRebuildException(bm25VersionMessage(context.getIndexName(), minVersion));
     }
 
     /**
@@ -2805,27 +2905,39 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return cachedBm25Selectivity;
 
         long totalRows = planFactory.tableMetrics.rows;
-        if (totalRows == 0)
+        if (totalRows == 0 || queryViewsClosed)
             return 0.0;
 
-        // For OR, estimate the union by the probability of missing every term. The sum of term
-        // counts divided by the required number of matches also bounds the number of matching rows.
-        int minimum = ordering.minimumShouldMatch();
-        if (minimum > ordering.getQueryTerms().size())
-            return 0.0;
-
-        boolean union = minimum < ordering.getQueryTerms().size();
-        double selectivity = 1.0;
-        double sum = 0.0;
-        for (ByteBuffer term : ordering.getQueryTerms())
+        double result;
+        if (ordering.isMultiColumnBM25())
         {
-            Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
-            long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
-            double fraction = Math.min(1.0, (double) termMatchingRows / totalRows);
-            selectivity *= union ? 1.0 - fraction : fraction;
-            sum += fraction;
+            result = estimateMultiColumnBM25Selectivity(ordering, totalRows);
         }
-        double result = union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+        else
+        {
+            // For OR, estimate the union by the probability of missing every term. The sum of term
+            // counts divided by the required number of matches also bounds the number of matching rows.
+            int minimum = ordering.minimumShouldMatch();
+            if (minimum > ordering.getQueryTerms().size())
+            {
+                result = 0.0;
+            }
+            else
+            {
+                boolean union = minimum < ordering.getQueryTerms().size();
+                double selectivity = 1.0;
+                double sum = 0.0;
+                for (ByteBuffer term : ordering.getQueryTerms())
+                {
+                    Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
+                    long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
+                    double fraction = Math.min(1.0, (double) termMatchingRows / totalRows);
+                    selectivity *= union ? 1.0 - fraction : fraction;
+                    sum += fraction;
+                }
+                result = union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+            }
+        }
         if (ordering == orderer)
             cachedBm25Selectivity = result;
         return result;
@@ -2840,6 +2952,40 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer.isBM25())
             return !QueryView.Builder.isSingleKey(mergeRange);
         return ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange);
+    }
+
+    private double estimateMultiColumnBM25Selectivity(Orderer orderer, long totalRows)
+    {
+        MultiColumnBM25Query query = orderer.getMultiColumnBM25Query();
+        int wordCount = query.wordCount();
+        int minimum = query.minimumShouldMatch();
+        if (wordCount == 0 || minimum > wordCount)
+            return 0.0;
+
+        boolean union = minimum < wordCount;
+        double selectivity = 1.0;
+        double sum = 0.0;
+        for (int w = 0; w < wordCount; w++)
+        {
+            MultiColumnBM25Query.Word word = query.word(w);
+            double missWord = 1.0;
+            double wordSum = 0.0;
+            for (int f = 0; f < query.fieldCount(); f++)
+            {
+                List<ByteBuffer> terms = word.terms(f);
+                for (int t = 0; t < terms.size(); t++)
+                {
+                    Expression expr = new Expression(query.context(f)).add(Operator.ANALYZER_MATCHES, terms.get(t));
+                    double fraction = (double) estimateMatchingRowCount(expr, Plan.DataScope.ALL) / totalRows;
+                    missWord *= 1.0 - Math.min(1.0, fraction);
+                    wordSum += fraction;
+                }
+            }
+            double wordSelectivity = Math.min(1.0 - missWord, Math.min(1.0, wordSum));
+            selectivity *= union ? 1.0 - wordSelectivity : wordSelectivity;
+            sum += wordSelectivity;
+        }
+        return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
     }
 
     @Override
