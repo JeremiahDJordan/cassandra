@@ -25,9 +25,11 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -55,8 +57,11 @@ import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -89,10 +94,14 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.mockito.Mockito;
 
 import static java.util.Collections.singletonList;
+
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -990,6 +999,82 @@ public class NativeIndexDDLTest extends SAITester
             logger.detachAppender(appender);
         }
 
+    }
+
+    @Test
+    public void testFailedTruncateWithoutFlushDuringFlush() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, n int, v vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        disableCompaction(KEYSPACE);
+
+        execute("INSERT INTO %s (pk, n, v) VALUES (0, 10, [1.0, 2.0])");
+        execute("INSERT INTO %s (pk, n, v) VALUES (1, 20, [3.0, 4.0])");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // Hold the flush before it creates its SAI writers while a truncate without flush runs.
+        Injections.Barrier holdFlush = Injections.newBarrier("holdFlushBeforeIndexWriters", 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(StorageAttachedIndexGroup.class)
+                                                                        .onMethod("getFlushObserver")
+                                                                        .atEntry())
+                                                 .build();
+        Injections.Counter memtableRenewals = Injections.newCounter("memtableRenewalsDuringFlush")
+                                                        .add(InvokePointBuilder.newInvokePoint()
+                                                                               .onClass(Tracker.class)
+                                                                               .onMethod("notifyRenewed")
+                                                                               .atExit())
+                                                        .build();
+        Injections.inject(holdFlush, memtableRenewals);
+
+        // Register a P0-priority operation so truncate skips discarding SSTables in runWithCompactionsDisabled.
+        AbstractTableOperation holder = new AbstractTableOperation()
+        {
+            @Override
+            public OperationProgress getProgress()
+            {
+                return new OperationProgress(cfs.metadata(),
+                                             OperationType.P0,
+                                             0,
+                                             100,
+                                             nextTimeUUID(),
+                                             Collections.emptySet());
+            }
+
+            @Override
+            public boolean isGlobal()
+            {
+                return false;
+            }
+        };
+
+        try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(holder))
+        {
+            Future<CommitLogPosition> flush = cfs.forceFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
+            CompletableFuture<Void> truncate = CompletableFuture.completedFuture(null);
+            try
+            {
+                waitForAssert(() -> assertEquals(1, holdFlush.getCount()), 10, TimeUnit.SECONDS);
+                truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+                waitForAssert(() -> assertEquals(1, memtableRenewals.get()), 10, TimeUnit.SECONDS);
+            }
+            finally
+            {
+                holdFlush.countDown();
+                holdFlush.disable();
+            }
+
+            flush.get(30, TimeUnit.SECONDS);
+            truncate.get(30, TimeUnit.SECONDS);
+        }
+
+        assertFalse(cfs.getLiveSSTables().isEmpty());
+
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s"), row(0), row(1));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE n >= 0"), row(0), row(1));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s ORDER BY v ANN OF [1.0, 2.0] LIMIT 10"), row(0), row(1));
     }
 
     /**
