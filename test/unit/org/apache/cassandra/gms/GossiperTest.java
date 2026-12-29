@@ -25,6 +25,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableMap;
@@ -45,6 +46,9 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
 
@@ -90,6 +94,54 @@ public class GossiperTest
     public static void afterClass()
     {
         Gossiper.instance.stop();
+    }
+
+    /**
+     * A peer asks for the states of a node above a version, and we learn that the node has restarted before we answer.
+     */
+    @Test
+    public void testAckOfNodeThatRestartedSinceTheDigest() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.251");
+        InetAddressAndPort restarted = InetAddressAndPort.getByName("127.0.0.252");
+        EndpointState state = new EndpointState(new HeartBeatState(2, 20));
+        state.addApplicationState(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8));
+        state.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("12", 19));
+
+        List<GossipDigestAck2> answers = new ArrayList<>();
+        BiPredicate<Message<?>, InetAddressAndPort> sink = (message, to) -> {
+            if (message.verb() == Verb.GOSSIP_DIGEST_ACK2 && to.equals(peer))
+                answers.add((GossipDigestAck2) message.payload);
+            return false;
+        };
+        boolean isStarted = Gossiper.instance.isEnabled();
+        MessagingService.instance().outboundSink.add(sink);
+        try
+        {
+            if (!isStarted)
+                Gossiper.instance.start(1);
+            Gossiper.instance.endpointStateMap.put(restarted, state);
+            for (int generation : new int[]{ 1, 2 })
+            {
+                GossipDigestAck ack = new GossipDigestAck(Collections.singletonList(new GossipDigest(restarted, generation, 15)), Collections.emptyMap());
+                GossipDigestAckVerbHandler.instance.doVerb(Message.builder(Verb.GOSSIP_DIGEST_ACK, ack).from(peer).build());
+            }
+
+            assertEquals(2, answers.size());
+            EndpointState ofLaterGeneration = answers.get(0).epStateMap.get(restarted);
+            assertEquals(state.getApplicationState(ApplicationState.HOST_ID), ofLaterGeneration.getApplicationState(ApplicationState.HOST_ID));
+            assertEquals(state.getApplicationState(ApplicationState.NET_VERSION), ofLaterGeneration.getApplicationState(ApplicationState.NET_VERSION));
+            EndpointState ofSameGeneration = answers.get(1).epStateMap.get(restarted);
+            assertNull(ofSameGeneration.getApplicationState(ApplicationState.HOST_ID));
+            assertEquals(state.getApplicationState(ApplicationState.NET_VERSION), ofSameGeneration.getApplicationState(ApplicationState.NET_VERSION));
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.remove(sink);
+            if (!isStarted)
+                Gossiper.instance.stop();
+            Gossiper.instance.endpointStateMap.clear();
+        }
     }
 
     @Test
