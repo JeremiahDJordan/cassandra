@@ -2275,6 +2275,10 @@ Upgrading
     - CREATE TABLE ... LIKE refuses a transactional_mode other than off on a node with accord.enabled set to false, and
       refuses to copy a table that is migrating to another transactional_mode, as CREATE TABLE does. Such a copy couldn't
       be read. Add WITH transactional_mode = 'off' or WITH transactional_migration_from = 'none' to copy these tables.
+    - A replica that gets a read or write with a new column which it doesn't know yet refuses it with the reason
+      UNKNOWN_COLUMN instead of UNKNOWN. Once the cluster metadata service is initialized, it also fetches the missing
+      schema change at once. The request fails if too few other replicas are left, so wait for schema agreement after an
+      ALTER TABLE before you use a new column.
 
 Deprecation
 -----------

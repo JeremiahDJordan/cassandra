@@ -19,6 +19,7 @@ package org.apache.cassandra.hints;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
 
@@ -32,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
+import org.apache.cassandra.exceptions.UnknownColumnException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
@@ -128,8 +130,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
     /** How {@link org.apache.cassandra.db.Columns.Serializer} reports a column neither known nor dropped. */
     private static boolean isUnknownColumn(RuntimeException e)
     {
-        return e.getClass() == RuntimeException.class && e.getMessage() != null
-               && e.getMessage().startsWith("Unknown column ");
+        return e instanceof UncheckedIOException && e.getCause() instanceof UnknownColumnException;
     }
 
     /** The hints of a DSE 6 file read so far that name a table unknown here. */
