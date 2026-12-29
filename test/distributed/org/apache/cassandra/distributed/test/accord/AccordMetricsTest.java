@@ -149,11 +149,12 @@ public class AccordMetricsTest extends AccordTestBase
     public void testPreemptionMetrics()
     {
         ScheduledExecutorService exec = Executors.newScheduledThreadPool(1);
+        // a preempted transaction is coordinated again, and the client only gets the error if this happens to all three attempts
         IMessageFilters.Matcher delay = (from, to, m) -> {
             exec.schedule(() -> {
                 System.err.println("Receiving...");
                 SHARED_CLUSTER.get(to).receiveMessageWithInvokingThread(m);
-            }, 10L, TimeUnit.SECONDS);
+            }, 2L, TimeUnit.SECONDS);
             return true;
         };
         IMessageFilters.Filter preacceptDelay = SHARED_CLUSTER.filters().outbound().verbs(Verb.ACCORD_PRE_ACCEPT_REQ.id).from(1).to(1)
@@ -183,8 +184,8 @@ public class AccordMetricsTest extends AccordTestBase
 
             assertClientMetrics(0, "AccordWrite", 1, 0);
             assertClientMetrics(1, "AccordWrite", 0, 0);
-            assertCoordinatorMetrics(0, "rw", 0, 0, 1, 0, 0);
-            assertCoordinatorMetrics(1, "rw", 0, 0, 0, 0, 1);
+            assertCoordinatorMetrics(0, "rw", 0, 0, 3, 0, 0);
+            assertCoordinatorMetrics(1, "rw", 0, 0, 0, 0, 3);
             assertReplicaMetrics(0, "rw", 0, 0, 0);
             assertReplicaMetrics(1, "rw", 0, 0, 0);
 
@@ -203,8 +204,8 @@ public class AccordMetricsTest extends AccordTestBase
 
             assertClientMetrics(0, "AccordRead", 1, 0);
             assertClientMetrics(1, "AccordRead", 0, 0);
-            assertCoordinatorMetrics(0, "ro", 0, 0, 1, 0, 0);
-            assertCoordinatorMetrics(1, "ro"    , 0, 0, 0, 0, 1);
+            assertCoordinatorMetrics(0, "ro", 0, 0, 3, 0, 0);
+            assertCoordinatorMetrics(1, "ro"    , 0, 0, 0, 0, 3);
             assertReplicaMetrics(0, "ro", 0, 0, 0);
             assertReplicaMetrics(1, "ro", 0, 0, 0);
 
