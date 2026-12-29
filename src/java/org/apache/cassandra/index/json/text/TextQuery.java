@@ -44,9 +44,9 @@ import org.apache.cassandra.utils.ByteArrayUtil;
 public final class TextQuery
 {
     public static final int MAX_WORDS = 512;
-    /** With a second form of each. */
-    static final int MAX_FORMS = 2 * MAX_WORDS;
     public static final int MAX_PATHS = 16;
+    /** With the other forms of each, at most one for each path. */
+    static final int MAX_FORMS = MAX_PATHS * MAX_WORDS;
     /** With a second one for each path. */
     static final int MAX_FIELDS = 2 * MAX_PATHS;
     public static final float MIN_WEIGHT = 0.01f;
@@ -112,8 +112,8 @@ public final class TextQuery
      * One word, with the others that the analyzer gives at its place. Each of them stands for the word, and so do the words
      * of the index that match its pattern.
      * <p>
-     * The last word of a query with a prefix is there in two forms when only some of the paths have a second field for typing,
-     * as this field has other words. The second form {@link #isAlternative} then.
+     * A word is there in several forms if the paths have different query analyzers, or if only some of them have a second field
+     * for typing, as this field has other words. Each form after the first one {@link #isAlternative} then.
      */
     public static final class Word
     {
@@ -156,11 +156,25 @@ public final class TextQuery
             return isAlternative;
         }
 
-        boolean isSame(Word other)
+        Word asAlternative()
         {
-            if (places != other.places || isAlternative != other.isAlternative)
-                return false;
-            if (kind != other.kind || maxEdits != other.maxEdits || prefixLength != other.prefixLength || terms.size() != other.terms.size())
+            return new Word(terms, kind, maxEdits, prefixLength, places, true);
+        }
+
+        /**
+         * @return this word at the paths of the other one too, or {@code null} if that is another word. Starts of words stay apart, as fields for typing have others
+         */
+        @Nullable
+        Word join(Word other)
+        {
+            if (kind == Kind.PREFIX || kind != other.kind || !haveSameTerms(other))
+                return null;
+            return new Word(terms, kind, maxEdits, prefixLength, places | other.places, isAlternative);
+        }
+
+        private boolean haveSameTerms(Word other)
+        {
+            if (terms.size() != other.terms.size())
                 return false;
             for (int i = 0; i < terms.size(); i++)
             {
@@ -170,31 +184,44 @@ public final class TextQuery
             return true;
         }
 
+        boolean isSame(Word other)
+        {
+            if (places != other.places || isAlternative != other.isAlternative)
+                return false;
+            return kind == other.kind && maxEdits == other.maxEdits && prefixLength == other.prefixLength && haveSameTerms(other);
+        }
+
         /**
          * A word with a digit, as a part number, is another one after an edit.
          *
-         * @param before the terms of the word before it in the query, if there is one
-         * @return {@code null} for a start of a word that says too little beside another word, and would match a large part of all words
+         * @param isLast whether somebody may still be typing it
          */
-        @Nullable
-        static Word of(List<byte[]> terms, Options options, boolean isLast, @Nullable List<byte[]> before, long places, boolean isAlternative)
+        static Word of(List<byte[]> terms, Options options, boolean isLast, long places)
         {
             Kind kind = Kind.EXACT;
             if (terms.size() == 1)
             {
                 String word = new String(terms.get(0), StandardCharsets.UTF_8);
-                int characters = word.codePointCount(0, word.length());
                 boolean hasDigit = false;
                 for (int i = 0; i < word.length(); i += Character.charCount(word.codePointAt(i)))
                     hasDigit |= Character.isDigit(word.codePointAt(i));
-                if (options.hasPrefix && isLast && before != null && characters == 1 && !isWordOfItsOwn(word.codePointAt(0), before))
-                    return null;
                 if (options.hasPrefix && isLast)
                     kind = Kind.PREFIX;
-                else if (options.maxEdits > 0 && !hasDigit && characters <= StringPattern.MAX_WORD_CHARACTERS)
+                else if (options.maxEdits > 0 && !hasDigit && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS)
                     kind = Kind.FUZZY;
             }
-            return new Word(terms, kind, options.maxEdits, options.prefixLength, places, isAlternative);
+            return new Word(terms, kind, options.maxEdits, options.prefixLength, places, false);
+        }
+
+        /**
+         * @param before the terms of the word before it, in all forms
+         */
+        static boolean isLetterAfter(List<byte[]> terms, List<byte[]> before)
+        {
+            if (terms.size() != 1)
+                return false;
+            String word = new String(terms.get(0), StandardCharsets.UTF_8);
+            return word.codePointCount(0, word.length()) == 1 && !isWordOfItsOwn(word.codePointAt(0), before);
         }
 
         /**
@@ -331,7 +358,7 @@ public final class TextQuery
         }
     }
 
-    private static final int MAX_TERMS_OF_WORD = 1024;
+    static final int MAX_TERMS_OF_WORD = 1024;
     /** A filter can keep one of a thousand, and they still fill a page. */
     static final int MANY_ROWS_OF_SHORT_WORDS = 1 << 17;
 

@@ -100,6 +100,175 @@ public class TextQueryTest
         assertMatches("velo", words(true), "{}", false);
     }
 
+    private static TextPaths differentAnalyzers()
+    {
+        return new TextPaths(List.of(new Definition("title", "english", null),
+                                     new Definition("body", "standard", null),
+                                     new Definition("tags", "whitespace", null)));
+    }
+
+    @Test
+    public void testWordsWithDifferentAnalyzers() throws Exception
+    {
+        TextPaths mixed = differentAnalyzers();
+        Map<String, Float> paths = weights("title", "body", "tags");
+        TextQuery query = mixed.query("the Running foo-bar shoes", paths, words(true));
+        assertThat(terms(query)).containsExactly(List.of("run"), List.of("running"), List.of("Running"),
+                                                List.of("foo-bar"), List.of("foo"), List.of("foo-bar"), List.of("bar"),
+                                                List.of("shoe"), List.of("shoes"));
+        for (TextQuery each : List.of(query, Texts.copy(query, TextQuery.serializer)))
+        {
+            assertThat(each.matches(document(mixed, "{\"title\": \"run\", \"body\": \"shoes\", \"tags\": \"foo-bar\"}"))).isTrue();
+            assertThat(each.matches(document(mixed, "{\"title\": \"foo shoe\", \"body\": \"bar\", \"tags\": \"Running\"}"))).isTrue();
+            assertThat(each.matches(document(mixed, "{\"title\": \"foo shoe\", \"body\": \"bar\", \"tags\": \"running\"}"))).isFalse();
+            assertThat(each.matches(document(mixed, "{\"title\": \"foo shoe\", \"body\": \"running\", \"tags\": \"bar\"}"))).isFalse();
+        }
+
+        assertThat(terms(mixed.query("the red shoes", paths, words(true)))).containsExactly(List.of("red"), List.of("shoe"), List.of("shoes"));
+        assertThat(terms(mixed.query("the red shoes", paths, words(false)))).containsExactly(List.of("the"), List.of("red"), List.of("shoe"), List.of("shoes"));
+        assertThat(terms(mixed.query("the who", paths, words(true)))).containsExactly(List.of("who"));
+        assertThat(terms(mixed.query("the and", paths, words(true)))).containsExactly(List.of("the"), List.of("and"));
+    }
+
+    @Test
+    public void testMostWordsWithDifferentAnalyzers() throws Exception
+    {
+        TextPaths mixed = differentAnalyzers();
+        Map<String, Float> paths = weights("title", "body", "tags");
+        String text = "Running ".repeat(512);
+        assertInvalid(mixed, text + "shoes", paths, "more than 512 words");
+        TextQuery query = mixed.query(text, paths, words(true));
+        assertThat(Texts.copy(query, TextQuery.serializer).matches(document(mixed, "{\"title\": \"run\"}"))).isTrue();
+    }
+
+    /**
+     * The whole text is one word of the last path, and the others cut it at different places.
+     */
+    @Test
+    public void testWordsBesideOneOfTheWholeText() throws Exception
+    {
+        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null), new Definition("body", "standard", null),
+                                                new Definition("tags", "whitespace", null), new Definition("sku", "keyword", null)));
+        Map<String, Float> paths = weights("title", "body", "tags", "sku");
+        TextQuery colours = mixed.query("red-blue green", paths, words(true));
+        for (String found : List.of("{\"body\": \"red blue\", \"tags\": \"green\"}", "{\"tags\": \"red-blue\", \"body\": \"green\"}", "{\"sku\": \"red-blue green\"}"))
+            assertThat(colours.matches(document(mixed, found))).as(found).isTrue();
+        for (String other : List.of("{\"body\": \"red\", \"tags\": \"green\"}", "{\"tags\": \"red-blue\"}", "{\"sku\": \"red-blue\"}"))
+            assertThat(colours.matches(document(mixed, other))).as(other).isFalse();
+
+        TextQuery shoes = mixed.query("the red shoes", paths, words(true));
+        assertThat(shoes.matches(document(mixed, "{\"title\": \"shoe\", \"body\": \"red\"}"))).isTrue();
+        assertThat(shoes.matches(document(mixed, "{\"title\": \"shoe\", \"body\": \"the\"}"))).isFalse();
+        assertThat(mixed.query("the red", paths, words(true)).matches(document(mixed, "{\"body\": \"red\"}"))).isTrue();
+    }
+
+    /**
+     * Two paths have one word each, at different places of the text, which is one word of the last path.
+     */
+    @Test
+    public void testDifferentWordsBesideOneOfTheWholeText() throws Exception
+    {
+        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null), new Definition("body", "simple", null), new Definition("sku", "keyword", null)));
+        TextQuery query = mixed.query("the 123", weights("title", "body", "sku"), words(true));
+        assertThat(query.matches(document(mixed, "{\"title\": \"123\", \"body\": \"the\"}"))).isTrue();
+        assertThat(query.matches(document(mixed, "{\"sku\": \"the 123\"}"))).isTrue();
+        for (String one : List.of("{\"title\": \"123\"}", "{\"body\": \"the\"}"))
+            assertThat(query.matches(document(mixed, one))).as(one).isFalse();
+    }
+
+    @Test
+    public void testLetterAfterWordsOfOnePath() throws Exception
+    {
+        TextPaths mixed = differentAnalyzers();
+        // the title has no word of the text
+        assertThat(terms(mixed.query("the and a", weights("title", "body"), options(true, 0, true)))).containsExactly(List.of("the"), List.of("and"));
+        assertThat(terms(mixed.query("red the-s", weights("title", "body", "tags"), options(false, 0, true)))).containsExactlyInAnyOrder(List.of("red"), List.of("the-s"), List.of("the"));
+    }
+
+    /**
+     * Each path cuts the text alone, but what is typed last is the same for all of them.
+     */
+    @Test
+    public void testTypedWordWithDifferentAnalyzers() throws Exception
+    {
+        for (boolean hasTyping : new boolean[]{ false, true })
+        {
+            TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, hasTyping), new Definition("body", "standard", null),
+                                                    new Definition("sku", "keyword", null)));
+            // "red" is no start of a word when another one follows, though one path leaves that out
+            TextQuery query = mixed.query("red the", weights("title", "body"), options(true, 0, true));
+            for (String path : List.of("title", "body"))
+                assertThat(query.matches(document(mixed, "{\"" + path + "\": \"redirect\"}"))).as(path).isFalse();
+            // the stop word isn't needed, so the letter is all there is
+            query = mixed.query("the s", weights("title", "body"), options(true, 0, true));
+            for (String path : List.of("title", "body"))
+                assertThat(query.matches(document(mixed, "{\"" + path + "\": \"the shoes\"}"))).as(path).isTrue();
+            query = mixed.query("the s", weights("title", "body"), options(false, 0, true));
+            assertThat(query.matches(document(mixed, "{\"title\": \"shoes\"}"))).isTrue();
+            // the words of the title are stemmed, though the whole text is one word of another path
+            query = mixed.query("running shoes", weights("title", "sku"), options(true, 0, true));
+            assertThat(query.matches(document(mixed, "{\"title\": \"runs shoes\"}"))).isTrue();
+            assertThat(query.matches(document(mixed, "{\"sku\": \"running shoes 42\"}"))).isTrue();
+            assertThat(query.matches(document(mixed, "{\"title\": \"runs\"}"))).isFalse();
+        }
+    }
+
+    @Test
+    public void testTypedWordAmongOverlappingOnes() throws Exception
+    {
+        TextPaths pairs = new TextPaths(List.of(new Definition("title", "whitespace", "{\"tokenizer\": {\"name\": \"ngram\", \"args\": {\"minGramSize\": \"2\", \"maxGramSize\": \"2\"}}}")));
+        TextQuery query = pairs.query("abcd", weights("title"), options(true, 0, true));
+        assertThat(query.matches(document(pairs, "{\"title\": \"ab bc cdx\"}"))).isTrue();
+        assertThat(query.matches(document(pairs, "{\"title\": \"ab bcx cd\"}"))).isFalse();
+
+        // without the letter, the word of the path that has both is there once
+        TextPaths typing = typingPaths("whitespace", List.of("title"), "title", "brand");
+        assertThat(terms(typing.query("foo-a", weights("title", "brand"), options(false, 0, true)))).containsExactlyInAnyOrder(List.of("foo"), List.of("foo-a"));
+
+        // the letter is beside another one, though both are one word of the other path
+        TextPaths keyword = typingPaths("{\"tokenizer\": {\"name\": \"keyword\"}}", List.of("title"), "title", "brand");
+        query = keyword.query("a b", weights("title", "brand"), options(true, 0, true));
+        assertThat(query.matches(document(keyword, "{\"title\": \"a\"}"))).isFalse();
+        assertThat(query.matches(document(keyword, "{\"title\": \"a boat\"}"))).isTrue();
+    }
+
+    @Test
+    public void testMostFormsOfAWord() throws Exception
+    {
+        String pieces = "{\"tokenizer\": {\"name\": \"whitespace\"}, \"filters\": [{\"name\": \"ngram\", \"args\": {\"minGramSize\": \"1\", \"maxGramSize\": \"50\"}}]}";
+        String different = IntStream.range(0, 60).mapToObj(i -> String.valueOf((char) ('A' + i))).collect(Collectors.joining());
+        assertInvalid(paths(pieces, "title"), different, weights("title"), "more than 1024 forms");
+        TextPaths same = paths(pieces, "title");
+        assertThat(same.query("w".repeat(60), weights("title"), words(true)).matches(document(same, "{\"title\": \"w\"}"))).isTrue();
+    }
+
+    @Test
+    public void testTypingAfterManyStopWords() throws Exception
+    {
+        TextPaths typed = new TextPaths(List.of(new Definition("title", "english", null, true)));
+        TextQuery query = typed.query("the ".repeat(TextQuery.MAX_WORDS) + "sho", weights("title"), options(true, 0, true));
+        assertThat(query.matches(document(typed, "{\"title\": \"red shoes\"}"))).isTrue();
+        assertThat(query.matches(document(typed, "{\"title\": \"red\"}"))).isFalse();
+    }
+
+    /**
+     * One path has each letter as a word, so only the other one tells that "ab" is longer than a letter.
+     */
+    @Test
+    public void testLetterAfterAWordInAnyOrderOfPaths() throws Exception
+    {
+        String letters = "{\"tokenizer\": {\"name\": \"simplePattern\", \"args\": {\"pattern\": \"[a-z]\"}}}";
+        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, true), new Definition("body", letters, null)));
+        for (List<String> order : List.of(List.of("title", "body"), List.of("body", "title")))
+        {
+            Map<String, Float> paths = new LinkedHashMap<>();
+            for (String path : order)
+                paths.put(path, 1f);
+            TextQuery query = mixed.query("ab c", paths, options(true, 0, true));
+            assertThat(query.matches(document(mixed, "{\"title\": \"ab\"}"))).as(order.toString()).isTrue();
+        }
+    }
+
     @Test
     public void testQueryWithoutAWordMatchesNothing() throws Exception
     {
@@ -647,8 +816,6 @@ public class TextQueryTest
         assertInvalid(paths, "w", Map.of(), "1 to 16 paths");
         for (float weight : new float[]{ 0, -1, 0.009f, 100.1f, Float.NaN, Float.POSITIVE_INFINITY })
             assertInvalid(paths, "w", Map.of("title", weight), "The weight of the path 'title'");
-        TextPaths different = new TextPaths(List.of(new Definition("a", "standard", null), new Definition("b", "standard", "english")));
-        assertInvalid(different, "w", weights("a", "b"), "different query analyzers");
 
         assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> new TextQuery.Options(true, 3, 1, false, 50));
         assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> new TextQuery.Options(true, 1, 21, false, 50));

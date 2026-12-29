@@ -18,8 +18,11 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 import com.google.common.hash.Hasher;
@@ -302,7 +305,7 @@ public final class TextPaths implements AutoCloseable
         return texts == null ? null : new TextDocument(texts);
     }
 
-    private static final class Words implements WordVisitor<RuntimeException>
+    private static final class Words
     {
         private byte[][] words = new byte[32][];
         private int[] hashes = new int[32];
@@ -324,8 +327,11 @@ public final class TextPaths implements AutoCloseable
             this.count = count;
         }
 
-        @Override
-        public void visit(BytesRef word, boolean isNewPlace)
+        /**
+         * @param word not empty, and valid during the call
+         * @param isNewPlace false for one at the place of the word before it, as a synonym is
+         */
+        private void add(BytesRef word, boolean isNewPlace)
         {
             if (word.length > MAX_WORD_BYTES)
             {
@@ -400,16 +406,7 @@ public final class TextPaths implements AutoCloseable
         }
     }
 
-    private interface WordVisitor<E extends Exception>
-    {
-        /**
-         * @param word not empty, and valid during the call
-         * @param isNewPlace false for one at the place of the word before it, as a synonym is
-         */
-        void visit(BytesRef word, boolean isNewPlace) throws E;
-    }
-
-    private static <E extends Exception> void analyze(Analyzer analyzer, String text, WordVisitor<E> visitor) throws E
+    private static void analyze(Analyzer analyzer, String text, Words words)
     {
         // all fields of an analyzer share its token stream
         try (TokenStream tokens = analyzer.tokenStream("text", text))
@@ -423,7 +420,7 @@ public final class TextPaths implements AutoCloseable
                 BytesRef bytes = word.getBytesRef();
                 if (bytes.length == 0)
                     continue;
-                visitor.visit(bytes, isFirst || place.getPositionIncrement() > 0);
+                words.add(bytes, isFirst || place.getPositionIncrement() > 0);
                 isFirst = false;
             }
             tokens.end();
@@ -458,71 +455,290 @@ public final class TextPaths implements AutoCloseable
             if (!(weight >= TextQuery.MIN_WEIGHT && weight <= TextQuery.MAX_WEIGHT))
                 throw new InvalidTextQueryException("The weight of the path " + quoted + " must be from " + TextQuery.MIN_WEIGHT +
                                                     " to " + TextQuery.MAX_WEIGHT);
-            if (size > 0 && !queryAnalyzer(place).equals(queryAnalyzer(places[0])))
-                throw new InvalidTextQueryException("The paths " + EscapedPaths.quote(path(places[0])) + " and " + quoted +
-                                                    " have different query analyzers");
             places[size] = place;
             weightOf[size++] = weight;
         }
 
-        long paths = places(0, size);
-        long untyped = 0;
-        for (int i = 0, all = size; options.hasPrefix && i < all; i++)
+        Map<String, Form> forms = new LinkedHashMap<>();
+        Map<String, Form> formsWithTyping = new LinkedHashMap<>();
+        for (int i = 0, pathCount = size; i < pathCount; i++)
         {
-            if (typing[places[i]] < 0)
-            {
-                untyped |= places(i, i + 1);
+            Field field = fields.get(places[i]);
+            int ofTyping = options.hasPrefix ? typing[places[i]] : -1;
+            Form form = (ofTyping < 0 ? forms : formsWithTyping).computeIfAbsent(field.definition.queryAnalyzer, name -> new Form(field.queryAnalyzer));
+            form.places |= 1L << i;
+            if (ofTyping < 0)
                 continue;
-            }
-            places[size] = typing[places[i]];
+            // all fields for typing have the same analyzer
+            form.ofTyping = fields.get(ofTyping).indexAnalyzer;
+            form.placesOfTyping |= 1L << size;
+            places[size] = ofTyping;
             weightOf[size++] = weightOf[i];
         }
-        long typed = places(0, size) & ~paths;
 
-        Analyzer analyzer = fields.get(places[0]).queryAnalyzer;
-        List<TextQuery.Word> words = new ArrayList<>();
-        Analyzer ofTyping = fields.get(places[size - 1]).indexAnalyzer;
-        int start = typed == 0 ? text.length() : startOfTyped(ofTyping, analyzer, text);
-        if (start == text.length())
-        {
-            addWords(words(analyzer, text), options, true, null, paths, false, words);
-        }
-        else
-        {
-            // the end of the text is cut into words as the fields for typing have them, and at other paths as their analyzer does
-            String end = text.substring(start);
-            addWords(words(analyzer, text.substring(0, start)), options, false, null, paths, false, words);
-            List<byte[]> before = words.isEmpty() ? null : words.get(words.size() - 1).terms();
-            List<TextQuery.Word> typedWords = new ArrayList<>();
-            addWords(words(ofTyping, end), options, true, before, typed, false, typedWords);
-            List<TextQuery.Word> others = new ArrayList<>();
-            if (untyped != 0)
-                addWords(words(analyzer, end), options, true, before, untyped, !typedWords.isEmpty(), others);
-
-            int count = Math.max(typedWords.size(), others.size());
-            // a stop word or a single letter can be in a document where nobody knows of it, so it isn't one of all words
-            boolean isUnknown = typedWords.isEmpty() || untyped != 0 && others.isEmpty();
-            if (isUnknown && options.isAll && !words.isEmpty())
-                count = 0;
-            if (words.size() + count > TextQuery.MAX_WORDS)
-                throw tooManyWords();
-            for (int i = 0; i < count; i++)
-            {
-                if (!typedWords.isEmpty())
-                    words.add(typedWords.get(Math.min(i, typedWords.size() - 1)));
-                if (!others.isEmpty())
-                    words.add(others.get(Math.min(i, others.size() - 1)));
-            }
-        }
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), words, options.isAll, options.maxExpansions);
+        List<List<PlacedTerms>> terms = new ArrayList<>();
+        for (Form form : formsWithTyping.values())
+            terms.add(form.terms(text));
+        for (Form form : forms.values())
+            terms.add(form.terms(text));
+        markTyped(terms);
+        List<WordInForms> words = new ArrayList<>();
+        align(terms, Collections.emptyList(), true, words);
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), wordsOfQuery(words, options), options.isAll, options.maxExpansions);
     }
 
     /**
-     * @return a bit for each path of a query from the first one to before the end
+     * How the text of a query is cut into words for some of its paths.
      */
-    private static long places(int first, int end)
+    private static final class Form
     {
-        return (1L << end) - (1L << first);
+        private final Analyzer analyzer;
+        /** A bit for each path of the query. */
+        private long places;
+        /** {@code null} if the paths have no field for typing, or nothing is typed. */
+        @Nullable
+        private Analyzer ofTyping;
+        private long placesOfTyping;
+
+        private Form(Analyzer analyzer)
+        {
+            this.analyzer = analyzer;
+        }
+
+        /**
+         * The end of the text is cut into words as the fields for typing have them.
+         */
+        private List<PlacedTerms> terms(String text) throws InvalidTextQueryException
+        {
+            List<PlacedTerms> terms = new ArrayList<>();
+            int start = ofTyping == null ? text.length() : startOfTyped(ofTyping, analyzer, text);
+            addTerms(analyzer, text.substring(0, start), 0, places, terms);
+            if (start < text.length())
+                addTerms(ofTyping, text.substring(start), start, placesOfTyping, terms);
+            return terms;
+        }
+    }
+
+    /** What an analyzer has at one place of the text of a query. */
+    private static final class PlacedTerms
+    {
+        private final TreeSet<byte[]> terms = new TreeSet<>(Arrays::compareUnsigned);
+        /** A bit for each path of the query that is searched for them. */
+        private final long places;
+        private int start;
+        private int end;
+        /** Whether the text can end within the word. */
+        private boolean isTyped;
+
+        private PlacedTerms(int start, int end, long places)
+        {
+            this.start = start;
+            this.end = end;
+            this.places = places;
+        }
+    }
+
+    /** One word of a query in its forms, of which a document needs one. */
+    private static final class WordInForms
+    {
+        private final List<PlacedTerms> forms;
+        /** Whether each analyzer has a form of it. */
+        private final boolean isInAll;
+
+        private WordInForms(List<PlacedTerms> forms, boolean isInAll)
+        {
+            this.forms = forms;
+            this.isInAll = isInAll;
+        }
+    }
+
+    /**
+     * The last word of an analyzer isn't the last one of the text if another analyzer has one after it.
+     *
+     * @param terms by analyzer, all that it has of the text
+     */
+    private static void markTyped(List<List<PlacedTerms>> terms)
+    {
+        List<PlacedTerms> last = new ArrayList<>();
+        for (List<PlacedTerms> ofAnalyzer : terms)
+        {
+            if (!ofAnalyzer.isEmpty())
+                last.add(ofAnalyzer.get(ofAnalyzer.size() - 1));
+        }
+        int lastStart = -1;
+        for (PlacedTerms word : last)
+            lastStart = Math.max(lastStart, word.start);
+        for (PlacedTerms word : last)
+            word.isTyped = word.end > lastStart;
+    }
+
+    /**
+     * Words that overlap in the text are forms of each other. One that covers several words of another analyzer is a form of each of them.
+     *
+     * @param all by analyzer, in the order of the text
+     * @param wider the forms of analyzers that have one word for all of the text here
+     * @param isInAll whether no other analyzer leaves the text out
+     */
+    private static void align(List<List<PlacedTerms>> all, List<PlacedTerms> wider, boolean isInAll, List<WordInForms> words)
+    {
+        int[] next = new int[all.size()];
+        while (true)
+        {
+            int[] ends = endsOfPart(all, next);
+            if (Arrays.equals(ends, next))
+                return;
+            int start = Integer.MAX_VALUE;
+            int end = -1;
+            boolean isPartInAll = isInAll;
+            for (int i = 0; i < next.length; i++)
+            {
+                for (PlacedTerms word : all.get(i).subList(next[i], ends[i]))
+                {
+                    start = Math.min(start, word.start);
+                    end = Math.max(end, word.end);
+                }
+                isPartInAll &= ends[i] > next[i];
+            }
+            List<PlacedTerms> whole = new ArrayList<>(wider);
+            List<List<PlacedTerms>> others = new ArrayList<>();
+            for (int i = 0; i < next.length; i++)
+            {
+                List<PlacedTerms> ofPart = all.get(i).subList(next[i], ends[i]);
+                if (ofPart.size() == 1 && ofPart.get(0).start <= start && ofPart.get(0).end >= end)
+                    whole.add(ofPart.get(0));
+                else if (!ofPart.isEmpty())
+                    others.add(ofPart);
+            }
+            if (others.isEmpty())
+                words.add(new WordInForms(whole, isPartInAll));
+            else if (others.size() > 1 && whole.size() > wider.size())
+                align(others, whole, isPartInAll, words);
+            else
+                addInOrder(others, whole, isPartInAll, words);
+            next = ends;
+        }
+    }
+
+    /**
+     * Analyzers that cut the same text at different places, with no word of one inside a word of another, have forms of a word by their order.
+     */
+    private static void addInOrder(List<List<PlacedTerms>> others, List<PlacedTerms> whole, boolean isInAll, List<WordInForms> words)
+    {
+        int count = 0;
+        for (List<PlacedTerms> ofAnalyzer : others)
+            count = Math.max(count, ofAnalyzer.size());
+        for (int i = 0; i < count; i++)
+        {
+            List<PlacedTerms> forms = new ArrayList<>(whole);
+            for (List<PlacedTerms> ofAnalyzer : others)
+                forms.add(ofAnalyzer.get(Math.min(i, ofAnalyzer.size() - 1)));
+            words.add(new WordInForms(forms, isInAll));
+        }
+    }
+
+    /**
+     * @param next by analyzer, the first of its words that isn't aligned yet
+     * @return by analyzer, the first of its words after the next part of the text, which has all words that overlap
+     */
+    private static int[] endsOfPart(List<List<PlacedTerms>> all, int[] next)
+    {
+        int[] ends = next.clone();
+        int end = Integer.MAX_VALUE;
+        for (int i = 0; i < next.length; i++)
+        {
+            if (next[i] < all.get(i).size())
+                end = Math.min(end, all.get(i).get(next[i]).start + 1);
+        }
+        boolean hasGrown = true;
+        while (hasGrown)
+        {
+            hasGrown = false;
+            for (int i = 0; i < ends.length; i++)
+            {
+                for (; ends[i] < all.get(i).size() && all.get(i).get(ends[i]).start < end; ends[i]++)
+                {
+                    end = Math.max(end, all.get(i).get(ends[i]).end);
+                    hasGrown = true;
+                }
+            }
+        }
+        return ends;
+    }
+
+    private static List<TextQuery.Word> wordsOfQuery(List<WordInForms> words, TextQuery.Options options) throws InvalidTextQueryException
+    {
+        boolean isAnyInAll = false;
+        for (WordInForms word : words)
+            isAnyInAll |= word.isInAll;
+        List<TextQuery.Word> all = new ArrayList<>();
+        List<PlacedTerms> before = Collections.emptyList();
+        List<PlacedTerms> previous = Collections.emptyList();
+        int count = 0;
+        for (WordInForms word : words)
+        {
+            // a stop word can be in a document where nobody knows of it, so it isn't one of all words
+            if (options.isAll && isAnyInAll && !word.isInAll)
+                continue;
+            List<PlacedTerms> forms = word.forms;
+            if (options.hasPrefix && !before.isEmpty())
+                forms = withoutLetter(forms, before, previous, options.isAll);
+            if (forms.isEmpty())
+                continue;
+            if (++count > TextQuery.MAX_WORDS)
+                throw tooManyWords();
+            int first = all.size();
+            for (PlacedTerms form : forms)
+                addForm(all, first, TextQuery.Word.of(new ArrayList<>(form.terms), options, form.isTyped, form.places));
+            // the others may be stop words of a path where the next one is the first
+            if (word.isInAll || !isAnyInAll)
+                before = forms;
+            previous = forms;
+        }
+        return all;
+    }
+
+    /**
+     * The start of a word that is a single letter says too little beside another word, and would match a large part of all words.
+     *
+     * @param before the forms of the word before it, of which some can be forms of this one too
+     * @param previous those of the last word that the query has, which can be another one
+     */
+    private static List<PlacedTerms> withoutLetter(List<PlacedTerms> forms, List<PlacedTerms> before, List<PlacedTerms> previous, boolean isAll)
+    {
+        List<PlacedTerms> others = new ArrayList<>();
+        for (PlacedTerms form : forms)
+        {
+            List<byte[]> termsBefore = new ArrayList<>();
+            for (PlacedTerms other : before)
+            {
+                if (other.end <= form.start)
+                    termsBefore.addAll(other.terms);
+            }
+            if (!form.isTyped || termsBefore.isEmpty() || !TextQuery.Word.isLetterAfter(new ArrayList<>(form.terms), termsBefore))
+                others.add(form);
+        }
+        if (others.size() == forms.size())
+            return others;
+        // a form that is wider than the letter is there as one of the word before
+        others.removeAll(previous);
+        return isAll ? Collections.emptyList() : others;
+    }
+
+    /**
+     * @param first the place of the first form of the word
+     */
+    private static void addForm(List<TextQuery.Word> words, int first, TextQuery.Word form)
+    {
+        for (int i = first; i < words.size(); i++)
+        {
+            TextQuery.Word joined = words.get(i).join(form);
+            if (joined != null)
+            {
+                words.set(i, joined);
+                return;
+            }
+        }
+        words.add(words.size() == first ? form : form.asAlternative());
     }
 
     private static InvalidTextQueryException tooManyWords()
@@ -530,35 +746,52 @@ public final class TextPaths implements AutoCloseable
         return new InvalidTextQueryException("A text search has more than " + TextQuery.MAX_WORDS + " words");
     }
 
-    private static List<List<byte[]>> words(Analyzer analyzer, String text) throws InvalidTextQueryException
+    private static byte[] bytesOf(BytesRef word)
     {
-        List<List<byte[]>> words = new ArrayList<>();
-        analyze(analyzer, text, (word, isNewPlace) -> {
-            if (word.length > MAX_WORD_BYTES)
-                throw new InvalidTextQueryException("A word of a text search has more than " + MAX_WORD_BYTES + " bytes");
-            if (isNewPlace)
-            {
-                if (words.size() == TextQuery.MAX_WORDS)
-                    throw tooManyWords();
-                words.add(new ArrayList<>(1));
-            }
-            words.get(words.size() - 1).add(BytesRef.deepCopyOf(word).bytes);
-        });
-        return words;
+        return Arrays.copyOfRange(word.bytes, word.offset, word.offset + word.length);
     }
 
     /**
-     * @param hasLast whether the last one of them is the last word of the query
-     * @param before the terms of the word before them, or {@code null}
+     * @param offset of the text in that of the query
+     * @param places a bit for each path of the query that is searched for them
      */
-    private static void addWords(List<List<byte[]>> words, TextQuery.Options options, boolean hasLast, @Nullable List<byte[]> before, long places, boolean isAlternative,
-                                 List<TextQuery.Word> all)
+    private static void addTerms(Analyzer analyzer, String text, int offset, long places, List<PlacedTerms> terms) throws InvalidTextQueryException
     {
-        for (int i = 0; i < words.size(); i++)
+        int first = terms.size();
+        try (TokenStream tokens = analyzer.tokenStream("text", text))
         {
-            TextQuery.Word word = TextQuery.Word.of(words.get(i), options, hasLast && i == words.size() - 1, i == 0 ? before : words.get(i - 1), places, isAlternative);
-            if (word != null)
-                all.add(word);
+            TermToBytesRefAttribute word = tokens.getAttribute(TermToBytesRefAttribute.class);
+            PositionIncrementAttribute place = tokens.addAttribute(PositionIncrementAttribute.class);
+            OffsetAttribute offsets = tokens.addAttribute(OffsetAttribute.class);
+            tokens.reset();
+            while (tokens.incrementToken())
+            {
+                BytesRef bytes = word.getBytesRef();
+                if (bytes.length == 0)
+                    continue;
+                if (bytes.length > MAX_WORD_BYTES)
+                    throw new InvalidTextQueryException("A word of a text search has more than " + MAX_WORD_BYTES + " bytes");
+                int start = offset + offsets.startOffset();
+                int end = offset + offsets.endOffset();
+                if (terms.size() == first || place.getPositionIncrement() > 0)
+                {
+                    if (terms.size() - first == TextQuery.MAX_WORDS)
+                        throw tooManyWords();
+                    terms.add(new PlacedTerms(start, end, places));
+                }
+                PlacedTerms last = terms.get(terms.size() - 1);
+                if (last.terms.size() == TextQuery.MAX_TERMS_OF_WORD && !last.terms.contains(bytesOf(bytes)))
+                    throw new InvalidTextQueryException("The analyzer has more than " + TextQuery.MAX_TERMS_OF_WORD + " forms of a word of a text search");
+                last.terms.add(bytesOf(bytes));
+                last.start = Math.min(last.start, start);
+                last.end = Math.max(last.end, end);
+            }
+            tokens.end();
+        }
+        catch (IOException e)
+        {
+            // the text is in memory
+            throw new AssertionError(e);
         }
     }
 
@@ -601,11 +834,6 @@ public final class TextPaths implements AutoCloseable
             throw new AssertionError(e);
         }
         return places;
-    }
-
-    private String queryAnalyzer(int path)
-    {
-        return fields.get(path).definition.queryAnalyzer;
     }
 
     /**

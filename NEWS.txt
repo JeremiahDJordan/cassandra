@@ -879,7 +879,9 @@ New features
       The options index_analyzer and query_analyzer are for all text_paths. A path has its own ones with a dot and
       the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
       index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as
-      whole values, too.
+      whole values, too. A search of several paths cuts its text with the analyzer of each path. For a search of all
+      words a document needs each word of the text at one of the paths, as the analyzer of that path has it. A word
+      that the analyzer of one of the paths leaves out, as a stop word, isn't needed then.
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
       documents that it doesn't, also those without a text at the path.
       A range under them needs a value of its type at the path, as under "$not" before.

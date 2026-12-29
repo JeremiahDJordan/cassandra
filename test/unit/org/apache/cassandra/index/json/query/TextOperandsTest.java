@@ -106,7 +106,6 @@ public class TextOperandsTest
         assertInvalid("{\"filter\": {\"title, title\": {\"$match\": \"a\"}}}", "Repeated path");
         assertInvalid("{\"filter\": {\"title,\": {\"$match\": \"a\"}}}", "Empty path");
         assertInvalid("{\"filter\": {\"a&\": {\"$match\": \"a\"}}}", "ampersand");
-        assertInvalid("{\"filter\": {\"title, body\": {\"$match\": \"a\"}}}", "different query analyzers");
         for (String path : List.of("a", "a.b.c", "_id", "$lexical"))
             assertInvalid("{\"filter\": {\"" + path + "\": {\"$match\": \"a\"}}}", '\'' + path + '\'');
     }

@@ -114,7 +114,7 @@ public final class TextStatistics
         int largest = 0;
         for (int word = 0; word < limits.length; word++)
         {
-            limits[word] = Math.min(Math.max(MIN_EXPANSIONS, 2 * query.maxExpansions(query.words().get(word))), MAX_EXPANSIONS / Math.max(1, patterns));
+            limits[word] = Math.min(Math.max(MIN_EXPANSIONS, 2 * query.maxExpansions(query.words().get(word))), Math.max(1, MAX_EXPANSIONS / Math.max(1, patterns)));
             largest = Math.max(largest, limits[word]);
         }
         for (TextIndex index : all)

@@ -557,6 +557,61 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertThat(ids("{\"filter\": " + notRed + ", \"sort\": {\"$search\": {\"query\": \"blue\", \"path\": \"title\"}}}", 10)).containsExactly(blueId, "other");
     }
 
+    private static final String MIXED_ANALYZERS = "{'text_paths': 'title, body, tags', 'index_analyzer.title': 'english', " +
+                                                  "'index_analyzer.body': 'standard', 'index_analyzer.tags': 'whitespace', 'typing_paths': 'title'}";
+
+    @Test
+    public void testMatchWithDifferentAnalyzers() throws Throwable
+    {
+        createTableWithIndex(MIXED_ANALYZERS);
+        createRows(Map.of("split", "{\"title\": \"shoe\", \"body\": \"red\", \"tags\": \"running\"}",
+                          "whole", "{\"title\": \"running\", \"body\": \"shoes\", \"tags\": \"red foo-bar\"}",
+                          "wrong", "{\"title\": \"red run\", \"body\": \"shoe\"}",
+                          "parts", "{\"title\": \"foo\", \"body\": \"bar the\"}",
+                          "half", "{\"title\": \"foo\", \"body\": \"who\", \"tags\": \"bar\"}",
+                          "both", "{\"tags\": \"the and\"}"));
+
+        String match = "{\"filter\": {\"title, body, tags\": {\"$match\": ";
+        runThenFlushThenCompact(() -> {
+            assertThat(ids(match + "{\"query\": \"red running shoes\", \"matchCriteria\": \"all\"}}}}", 0)).containsExactlyInAnyOrder("split", "whole");
+            assertThat(ids(match + "\"the red shoes\"}}}", 0)).containsExactlyInAnyOrder("split", "whole");
+            assertThat(ids(match + "\"the\"}}}", 0)).containsExactlyInAnyOrder("parts", "both");
+            assertThat(ids(match + "\"the who\"}}}", 0)).containsExactly("half");
+            assertThat(ids(match + "\"the and\"}}}", 0)).containsExactly("both");
+            assertThat(ids(match + "\"foo-bar\"}}}", 0)).containsExactlyInAnyOrder("whole", "parts");
+            assertThat(ids(match + "{\"query\": \"the shoes\", \"matchCriteria\": \"any\"}}}}", 0)).containsExactlyInAnyOrder("split", "whole", "parts", "both");
+            assertThat(ids(match + "{\"query\": \"red runn\", \"prefix\": true}}}}", 0)).containsExactlyInAnyOrder("split", "whole");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"the red running shoes foo-bar\", \"matchCriteria\": \"all\", " +
+                           "\"path\": {\"title\": 3, \"body\": 2, \"tags\": 1}}}}", 10)).containsExactly("whole");
+        });
+    }
+
+    @Test
+    public void testMostWordsWithDifferentAnalyzers()
+    {
+        createTableWithIndex(MIXED_ANALYZERS);
+        createRows(Map.of("a", "{\"title\": \"run\"}", "b", "{\"body\": \"run\"}"));
+        String match = "{\"filter\": {\"title, body, tags\": {\"$match\": \"" + "running ".repeat(512);
+        assertThat(ids(match + "\"}}}", 0)).containsExactly("a");
+        assertRefused(match + "shoes\"}}}", 0, "more than 512 words");
+    }
+
+    @Test
+    public void testSearchWithDifferentAnalyzers() throws Throwable
+    {
+        createTableWithIndex(MIXED_ANALYZERS);
+        createRows(Map.of("all", "{\"title\": \"run\", \"body\": \"running\", \"tags\": \"running\"}",
+                          "body", "{\"title\": \"walk\", \"body\": \"running\", \"tags\": \"walking\"}",
+                          "tags", "{\"title\": \"walk\", \"body\": \"walking\", \"tags\": \"running\"}",
+                          "none", "{\"title\": \"walk\", \"body\": \"run\", \"tags\": \"run\"}"));
+
+        String search = "{\"sort\": {\"$search\": {\"query\": \"running\", \"path\": {\"title\": 10, ";
+        runThenFlushThenCompact(() -> {
+            assertThat(ids(search + "\"body\": 2, \"tags\": 1}}}}", 10)).containsExactly("all", "body", "tags");
+            assertThat(ids(search + "\"body\": 1, \"tags\": 2}}}}", 10)).containsExactly("all", "tags", "body");
+        });
+    }
+
     @Test
     public void testSearchesThatAreRefused()
     {
