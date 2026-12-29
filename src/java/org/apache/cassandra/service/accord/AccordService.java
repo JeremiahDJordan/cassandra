@@ -54,7 +54,9 @@ import accord.api.RoutingKey;
 import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
+import accord.coordinate.CoordinationFailed;
 import accord.coordinate.KeyBarriers;
+import accord.coordinate.Rejected;
 import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
 import accord.impl.RequestCallbacks;
@@ -185,6 +187,7 @@ import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -338,6 +341,10 @@ public class AccordService implements IAccordService, Shutdownable
     }
 
     private static final Logger logger = LoggerFactory.getLogger(AccordService.class);
+
+    // how often a transaction is coordinated that is rejected because its id is too old
+    private static final int MAX_REJECTED_ATTEMPTS = 3;
+
     private static final Future<Void> EPOCH_READY = ImmediateFuture.success(null);
     static
     {
@@ -1580,8 +1587,50 @@ public class AccordService implements IAccordService, Shutdownable
         long deadlineNanos = requestTime.computeDeadline(timeout);
         Tracing tracing = agent().tracing().trace(txnId, txn.keys(), Client);
         AccordResult<TxnResult> result = new AccordResult<>(txnId, txn.keys(), bookkeeping, requestTime.startedAtNanos(), deadlineNanos, true, tracing);
-        node.coordinate(txnId, txn, minEpoch, deadlineNanos).begin((BiConsumer) result);
+        coordinate(txnId, txn, minEpoch, minHlc, deadlineNanos, result, canRetryRejected() ? MAX_REJECTED_ATTEMPTS : 1);
         return result;
+    }
+
+    private void coordinate(TxnId txnId, Txn txn, long minEpoch, long minHlc, long deadlineNanos, AccordResult<TxnResult> result, int remainingAttempts)
+    {
+        node.coordinate(txnId, txn, minEpoch, deadlineNanos).begin((success, fail) -> {
+            if (fail == null || remainingAttempts == 1 || !isOnlyTooOld(fail) || result.isDone() || nanoTime() - deadlineNanos >= 0)
+            {
+                result.accept((TxnResult) success, fail);
+                return;
+            }
+
+            try
+            {
+                TxnId retryId = node.nextTxnId(minEpoch, minHlc, txn);
+                result.retryAs(retryId);
+                coordinate(retryId, txn, minEpoch, minHlc, deadlineNanos, result, remainingAttempts - 1);
+            }
+            catch (Throwable t)
+            {
+                t.addSuppressed(fail);
+                result.accept(null, t);
+            }
+        });
+    }
+
+    /**
+     * Replicas of an earlier release can agree to invalidate a transaction that has been applied
+     */
+    private static boolean canRetryRejected()
+    {
+        return ClusterMetadata.current().directory.clusterMinVersion.compareTo(NodeVersion.CURRENT) >= 0;
+    }
+
+    /**
+     * A transaction that runs while a new epoch begins is rejected, as the first sync points of the epoch come after all
+     * ids of earlier ones. Nothing in it depends on its id, as its times and the ids of list cells come from its execution or
+     * have been set before.
+     */
+    private static boolean isOnlyTooOld(Throwable fail)
+    {
+        CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
+        return failed instanceof Rejected && ((Rejected) failed).isInvalidated() && !((Rejected) failed).isOverloaded();
     }
 
     @Override

@@ -2204,6 +2204,10 @@ Upgrading
     - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
       CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
       and none. Views that have a mode in the schema work as with off.
+    - A transaction that is running while a node joins, leaves or moves only rarely fails because the cluster metadata
+      has changed. The coordinator runs it again instead, up to three times in total and within its timeout. It only
+      does so once no node runs an earlier release, as replicas could otherwise agree that a transaction is cancelled
+      although it was applied. Nodes with different builds of the same version are not told apart.
     - A node that starts waits until Accord has the transactions that it missed while it was down. Each start takes some
       seconds longer therefore (accord.durability_txnid_lag), and a start under load took more than a minute in tests.
       accord.catchup_on_start_fail_latency limits the wait. A wait that succeeded, but took longer than
