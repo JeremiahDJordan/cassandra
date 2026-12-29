@@ -1721,6 +1721,16 @@ abstract public class Plan
                                          keys * SAI_KEY_COST);
         }
 
+        double sourceExpectedKeys()
+        {
+            return source.expectedKeys();
+        }
+
+        void visitSourceIndexes(Consumer<IndexContext> consumer)
+        {
+            source.visitIndexesRecursive(consumer);
+        }
+
         @Nullable
         @Override
         protected Orderer ordering()
@@ -2024,6 +2034,19 @@ abstract public class Plan
         public final RowsIteration replaceOverCapKeysSort()
         {
             return (RowsIteration) super.replaceOverCapKeysSort();
+        }
+
+        /**
+         * Returns this plan with its {@link KeysSort} replaced by the ordered scan, or null if it has none or if that
+         * would skip an index that a hint includes.
+         */
+        @Nullable
+        final RowsIteration withSortThenFilter()
+        {
+            KeysSort sort = firstNodeOfType(KeysSort.class);
+            if (sort == null || sort.usesIncludedIndex())
+                return null;
+            return (RowsIteration) replaceNode(sort.id, sort.getSortThenFilterScan(sort.getOrderingRestriction()));
         }
     }
 

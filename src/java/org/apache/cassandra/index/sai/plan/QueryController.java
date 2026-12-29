@@ -109,7 +109,9 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
+import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -160,6 +162,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /** The share of the heap, as a divisor, that the keys of concurrent filter-then-sort reads may take by default. */
     private static final int FILTER_THEN_SORT_HEAP_SHARE = 8;
 
+    /**
+     * The least keys, and the multiple of its expected keys, a planned sort-then-filter reads before it falls back.
+     * 1024 amortizes the fixed cost of opening the fallback plan on small scans, and 8x absorbs normal selectivity
+     * estimate noise before switching.
+     */
+    private static final long MIN_SORT_THEN_FILTER_KEYS = 1024;
+    private static final double SORT_THEN_FILTER_KEYS_FACTOR = 8;
+
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
@@ -196,10 +206,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if a
-     * filter-then-sort switches to sort-then-filter as it is executed.
+     * filter-then-sort switches to sort-then-filter, or a sort-then-filter falls back to filter-then-sort, as it is
+     * executed.
      */
     private Plan.RowsIteration originalPlan;
     private Plan.RowsIteration optimizedPlan;
+
+    /** The filter-then-sort that {@link #fallBackToFilterThenSort()} replaces the optimized plan with. */
+    private Plan.RowsIteration fallbackPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -505,10 +519,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                  makeFilter(key));
     }
 
-    private void updateIndexMetricsQueriesCount(Plan plan)
+    private void updateIndexMetricsQueriesCount(Plan plan, @Nullable Plan countedPlan)
     {
         HashSet<IndexContext> queriedIndexesContexts = new HashSet<>();
         plan.visitIndexesRecursive(queriedIndexesContexts::add);
+        if (countedPlan != null)
+            countedPlan.visitIndexesRecursive(queriedIndexesContexts::remove);
         queriedIndexesContexts.forEach(indexContext ->
                                        indexContext.getIndexMetrics()
                                                    .ifPresent(m -> m.queriesCount.inc()));
@@ -541,7 +557,24 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.RowsIteration plan = origPlan;
 
         if (optimizerOptions.queryOptimizationLevel() > 0)
+        {
             plan = origPlan.optimize();
+
+            // Removing the leaves one by one can stop at a filter-then-sort plan whose leaves each cost more on their own
+            // than together, so compare it with sort-then-filter as well. Not for a single partition, because the ordered
+            // scan reads the whole index, and the plan is costed as if the partition had all the rows of its sstables,
+            // and not when an incomplete literal ordering index could omit oversized values that cell reads would find.
+            if (canFallBackToFilterThenSort()
+                && optimizerOptions.hybridSortOrder() == OptimizerOptions.HybridSortOrder.AUTO
+                && !hasPartitionKeys(origPlan)
+                && hasCompleteLiteralIndex(orderer.context)
+                && !(command instanceof SinglePartitionReadCommand))
+            {
+                Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
+                if (sortThenFilter != null && sortThenFilter.fullCost() < plan.fullCost())
+                    plan = sortThenFilter;
+            }
+        }
 
         plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
         if (optimizerOptions.queryOptimizationLevel() > 0)
@@ -555,7 +588,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         queryContext.recordQueryPlan(origPlan, plan);
         originalPlan = origPlan;
         optimizedPlan = plan;
-        updateIndexMetricsQueriesCount(plan);
+        updateIndexMetricsQueriesCount(plan, null);
 
         if (logger.isTraceEnabled())
             logger.trace("Query execution plan:\n" + plan.toStringRecursive(Redaction.REDACT));
@@ -596,7 +629,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Returns the plan being executed: the plan built by {@link #buildPlan()} or, after the execution switched to
-     * sort-then-filter, that plan with its {@link Plan.KeysSort} node replaced by the ordered scan.
+     * sort-then-filter, that plan with its {@link Plan.KeysSort} node replaced by the ordered scan, or the other way
+     * round after it fell back to filter-then-sort.
      */
     Plan optimizedPlan()
     {
@@ -809,21 +843,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
             case FILTER_THEN_SORT:
             {
-                // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan.
-                Plan.Leaf orderedScan = null;
-                for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
-                {
-                    if (isOrderedScan(leaf))
-                    {
-                        orderedScan = leaf;
-                        break;
-                    }
-                }
-                if (orderedScan == null)
+                Plan.RowsIteration overridden = withFilterThenSort(plan, whereKeysPlan);
+                if (overridden == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeysPlan, orderer);
-                Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
             }
@@ -832,6 +854,194 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
     }
 
+    /**
+     * Replaces the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic ORDER BY) with a
+     * KeysSort wrapping the given WHERE-clause keys plan.
+     *
+     * @return the new plan, or null if the given plan has no ordered scan
+     */
+    @Nullable
+    private Plan.RowsIteration withFilterThenSort(Plan.RowsIteration plan, Plan.KeysIteration whereKeys)
+    {
+        for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
+        {
+            if (isOrderedScan(leaf))
+                return (Plan.RowsIteration) plan.replaceNode(leaf.id, planFactory.sortForced(whereKeys, orderer));
+        }
+        return null;
+    }
+
+    private boolean canFallBackToFilterThenSort()
+    {
+        return CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.getBoolean()
+               && orderer != null
+               && !orderer.isANN()
+               && !orderer.isBM25();
+    }
+
+    /**
+     * Whether a literal index contains every non-null value of its column, so index postings will not miss rows whose
+     * values were omitted (for example oversized literal terms or unindexed empty values).
+     */
+    private boolean hasCompleteLiteralIndex(IndexContext context)
+    {
+        if (!context.isLiteral())
+            return true;
+        if (TypeUtil.skipsEmptyValue(context.getValidator()))
+            return false;
+
+        QueryView view = orderer != null && context.equals(orderer.context)
+                         ? getOrderingQueryView()
+                         : getQueryView(context);
+        for (MemtableIndex index : view.memtableIndexes)
+        {
+            if (index instanceof TrieMemtableIndex)
+            {
+                TrieMemtableIndex trie = (TrieMemtableIndex) index;
+                if (trie.hasSkippedTerms() || trie.hasUnindexedValues())
+                    return false;
+            }
+            else if (index instanceof CompactTextMemtableIndex)
+            {
+                CompactTextMemtableIndex compact = (CompactTextMemtableIndex) index;
+                if (compact.hasSkippedTerms() || compact.hasFailedWrite())
+                    return false;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (index.isEmpty())
+                return false;
+            if (!index.getVersion().onOrAfter(Version.ED))
+                return false;
+            List<Segment> segments = index.getSegments();
+            if (segments.isEmpty())
+                return false;
+            for (Segment segment : segments)
+            {
+                if (!V10LiteralIndexSearcher.hasCompletePostings(context, segment.metadata))
+                    return false;
+                IndexSearcher searcher = segment.getIndexSearcher();
+                if (searcher instanceof V10LiteralIndexSearcher && !((V10LiteralIndexSearcher) searcher).hasCompletePostings())
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasCompleteWhereIndexes(Plan.KeysSort keysSort)
+    {
+        List<IndexContext> contexts = new ArrayList<>();
+        keysSort.visitSourceIndexes(contexts::add);
+        for (int i = 0; i < contexts.size(); i++)
+        {
+            if (!hasCompleteLiteralIndex(contexts.get(i)))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns how many keys in the queried ranges the planned sort-then-filter may read the rows of before the query
+     * falls back to filter-then-sort: the keys that cost as much as the filter-then-sort, but at least
+     * {@link #MIN_SORT_THEN_FILTER_KEYS} and {@link #SORT_THEN_FILTER_KEYS_FACTOR} times the keys the plan expects to
+     * read.
+     * <p>
+     * There is no limit without {@link CassandraRelevantProperties#SAI_SORT_THEN_FILTER_FALLBACK}, for ANN and BM25
+     * ordering, for an ordered scan that the query options or an index hint ask for, for indexes whose keys can stand
+     * for whole partitions, which filter-then-sort can't sort, when a literal WHERE index is incomplete and could omit
+     * oversized or unindexed values that live cell evaluation matched, or if the filter-then-sort is expected to have
+     * too many keys, because it would switch back to the ordered scan.
+     */
+    long sortThenFilterKeyBudget()
+    {
+        if (!canFallBackToFilterThenSort()
+            || optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.AUTO
+            || planFactory.hints.includes(orderer.getIndexName())
+            || !originalPlan.isSearchThenOrderHybrid())
+            return Long.MAX_VALUE;
+
+        Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+        fallbackPlan = withFilterThenSort(optimizedPlan, whereKeys);
+        if (fallbackPlan == null || hasPartitionKeys(fallbackPlan))
+            return Long.MAX_VALUE;
+
+        Plan.KeysSort keysSort = fallbackPlan.firstNodeOfType(Plan.KeysSort.class);
+        if (!hasCompleteWhereIndexes(keysSort))
+            return Long.MAX_VALUE;
+
+        int maxKeys = maxFilterThenSortKeysInRange();
+        if (maxKeys > 0 && keysSort.sourceExpectedKeys() > maxKeys)
+            return Long.MAX_VALUE;
+
+        Plan.Fetch fetch = optimizedPlan.firstNodeOfType(Plan.Fetch.class);
+        // a plan that expects no rows has no cost per row
+        double keys = fetch.costPerRow() > 0
+                      ? max(SORT_THEN_FILTER_KEYS_FACTOR * fetch.expectedRows(), fallbackPlan.fullCost() / fetch.costPerRow())
+                      : 0;
+        return max(MIN_SORT_THEN_FILTER_KEYS, (long) Math.ceil(keys));
+    }
+
+    /**
+     * Whether an index of the plan can have keys without a clustering in a table with clustering columns: any
+     * partition-aware index, indexes that cover static rows, and regular-column full primary-key-map scans when
+     * the table has dropped static columns.
+     */
+    private boolean hasPartitionKeys(Plan plan)
+    {
+        if (!metadata().hasClustering())
+            return false;
+        if (!indexFeatureSet.isRowAware())
+            return true;
+        boolean hasDroppedStatic = metadata().hasDroppedStaticColumns();
+        if (!metadata().hasStaticColumns() && !hasDroppedStatic)
+            return false;
+
+        Orderer ordering = plan.ordering();
+        if (ordering != null && (ordering.context.getDefinition().isStatic() || ordering.context.getDefinition().isPartitionKey()))
+            return true;
+
+        if (hasDroppedStatic && hasFullPrimaryKeyMapScan(plan))
+            return true;
+
+        List<IndexContext> contexts = new ArrayList<>();
+        plan.visitIndexesRecursive(contexts::add);
+        for (IndexContext context : contexts)
+        {
+            if (context.getDefinition().isStatic() || context.getDefinition().isPartitionKey())
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasFullPrimaryKeyMapScan(Plan plan)
+    {
+        for (Plan.IndexScan scan : plan.nodesOfType(Plan.IndexScan.class))
+        {
+            if (scan.predicate == null)
+                continue;
+            Expression.Op op = scan.predicate.getOp();
+            if (op.isNullPredicate() || op == Expression.Op.NOT_MATCH || op.isNonEquality())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Replaces the plan being executed with the filter-then-sort that {@link #sortThenFilterKeyBudget()} compared it
+     * with, and returns the iterator of the new plan.
+     */
+    Iterator<? extends PrimaryKey> fallBackToFilterThenSort()
+    {
+        updateIndexMetricsQueriesCount(fallbackPlan, optimizedPlan);
+        optimizedPlan = fallbackPlan;
+        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
+        return buildIterator(optimizedPlan);
+    }
     private static boolean isOrderedScan(Plan.Leaf leaf)
     {
         return leaf instanceof Plan.ScoredIndexScan
@@ -1344,9 +1554,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         boolean sourceReturned = false;
         try
         {
-            maxKeys = orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
-                      ? configuredMaxFilterThenSortKeys()
-                      : 0;
+            maxKeys = maxFilterThenSortKeysInRange();
             primaryKeys = materializeKeys(source, maxKeys);
             if (primaryKeys != null)
                 primaryKeys = expandPartitionKeys(primaryKeys, maxKeys);
@@ -1371,6 +1579,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return primaryKeys == null
                ? switchToSortThenFilter(maxKeys, softLimit)
                : CloseableIterator.emptyIterator();
+    }
+
+    /**
+     * Returns the cap on the keys that a filter-then-sort of this query collects, or zero if it has none.
+     */
+    private int maxFilterThenSortKeysInRange()
+    {
+        return orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+               ? configuredMaxFilterThenSortKeys()
+               : 0;
     }
 
     /**

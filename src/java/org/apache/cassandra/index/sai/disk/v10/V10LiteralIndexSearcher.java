@@ -145,6 +145,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                                    && openedReader.meta().postingCount >= segmentMetadata.numRows;
     }
 
+    public boolean hasCompletePostings()
+    {
+        return hasCompletePostings;
+    }
+
     /**
      * Returns whether every non-null value in the segment is present in the dictionary postings.
      * Single-valued non-tokenizing literal columns count every non-null cell in {@code numRows}

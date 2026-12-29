@@ -1,4 +1,7 @@
 5.0.10
+ * Add cassandra.sai.sort_then_filter_fallback, on by default, to fall back to filter-then-sort when the ordered scan of
+   an SAI ORDER BY query reads many more rows than planned, and compare multi-condition filter-then-sort plans with
+   sort-then-filter (CNDB-XXX)
  * Merge the posting lists of SAI range, prefix and pattern searches in one walk of their terms, and record their
    merge metrics only for merges (CNDB-20781)
  * Fix SAI searches: leaked postings inputs of range, prefix and pattern searches, queries with empty bounds on

@@ -19,6 +19,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Plan;
 
@@ -429,6 +430,60 @@ public class PerQueryHybridVectorOptimizerOptionsTest extends VectorTester
                 "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}",
                 Plan.NumericIndexScan.class,
                 row(0), row(1), row(2), row(3), row(4));
+    }
+
+    /**
+     * Explicit {@code filter_then_sort} keeps the same selected WHERE indexes regardless of
+     * {@code cassandra.sai.sort_then_filter_fallback}, both when overriding a sort-then-filter plan and when
+     * optimizing a multi-partition multi-predicate query with {@code intersection_clause_limit = 1}.
+     */
+    @Test
+    public void testForcedFilterThenSortKeepsAllWhereClauses()
+    {
+        createTable("CREATE TABLE %s (k int, c int, s text, n int, m int, PRIMARY KEY(k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(m) USING 'StorageAttachedIndex'");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (k, c, s, n, m) VALUES (0, ?, ?, ?, ?)",
+                    i, String.valueOf((char) ('a' + i)), i < 2 ? 0 : 1, i < 5 ? 0 : 1);
+
+        String query = "SELECT c FROM %s WHERE n >= 0 AND m >= 0 ORDER BY s ASC LIMIT 5 " +
+                       "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort', ";
+        boolean savedFallback = CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.getBoolean();
+        try
+        {
+            for (boolean fallback : new boolean[]{ false, true })
+            {
+                CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(fallback);
+                assertThatPlanFor(query + "'intersection_clause_limit': '2'}", row(0), row(1), row(2), row(3), row(4)).uses(2);
+                assertThatPlanFor(query + "'intersection_clause_limit': '1'}", row(0), row(1), row(2), row(3), row(4)).uses(2);
+            }
+
+            // Multi-partition multi-predicate query whose optimizer result stays filter-then-sort under explicit
+            // filter_then_sort, so intersection_clause_limit = 1 keeps 1 index regardless of the fallback flag.
+            createTable("CREATE TABLE %s (pk int, ck int, r int, r2 int, spread int, PRIMARY KEY (pk, ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(r2) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(spread) USING 'StorageAttachedIndex'");
+            for (int i = 0; i < 3000; i++)
+                execute("INSERT INTO %s (pk, ck, r, r2, spread) VALUES (?, ?, ?, ?, ?)",
+                        i / 1500, i % 1500, i, i, i * 7 % 3000);
+            flush();
+
+            String multiPartitionQuery = "SELECT spread FROM %s WHERE r < 1500 AND r2 < 1500 ORDER BY spread LIMIT 5 " +
+                                         "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort', 'intersection_clause_limit': '1'}";
+            for (boolean fallback : new boolean[]{ false, true })
+            {
+                CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(fallback);
+                assertThatPlanFor(multiPartitionQuery, row(0), row(2), row(3), row(6), row(7)).uses(1);
+            }
+        }
+        finally
+        {
+            CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(savedFallback);
+        }
     }
 
     // -----------------------------------------------------------------------

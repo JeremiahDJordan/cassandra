@@ -104,7 +104,10 @@ For hybrid queries that combine predicate filtering with ordering (including `OR
 `ORDER BY ... BM25`, and generic `ORDER BY`), controls whether the optimizer materializes
 WHERE-clause keys before scoring (`filter_then_sort`) or fetches scored results first and then
 applies the predicate (`sort_then_filter`).
-The default `auto` leaves the choice to the optimizer.
+The default `auto` leaves the choice to the optimizer. With the system property
+`cassandra.sai.sort_then_filter_fallback` (on by default), a generic `ORDER BY` that the optimizer runs as
+`sort_then_filter` falls back to `filter_then_sort` if it reads many more rows than expected. Setting
+`sort_then_filter` prevents that.
 
 | Value              | Meaning |
 |--------------------|---------|

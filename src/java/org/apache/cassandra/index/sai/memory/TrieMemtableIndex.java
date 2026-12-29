@@ -192,6 +192,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         return true;
     }
 
+    public boolean hasSkippedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms())
+                return true;
+        }
+        return false;
+    }
+
     public boolean hasSkippedRemovals()
     {
         for (TrieMemoryIndex memoryIndex : rangeIndexes)

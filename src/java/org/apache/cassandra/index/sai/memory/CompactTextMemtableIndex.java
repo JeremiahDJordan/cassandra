@@ -227,7 +227,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         return false;
     }
 
-    private boolean hasSkippedTerms()
+    public boolean hasSkippedTerms()
     {
         for (int i = 0; i < parts.length; i++)
         {
