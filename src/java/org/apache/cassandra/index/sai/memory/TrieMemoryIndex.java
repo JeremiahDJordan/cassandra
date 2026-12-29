@@ -120,6 +120,8 @@ public class TrieMemoryIndex extends MemoryIndex
     private DecoratedKey lastPartitionKey;
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
+    private volatile boolean hasSkippedTerms = false;
+    private volatile boolean hasSkippedRemovals = false;
 
     private final Memtable memtable;
     private AbstractBounds<PartitionPosition> keyBounds;
@@ -174,6 +176,16 @@ public class TrieMemoryIndex extends MemoryIndex
     public synchronized Map<PrimaryKey, Integer> getDocLengths()
     {
         return docLengths;
+    }
+
+    public boolean hasSkippedTerms()
+    {
+        return hasSkippedTerms;
+    }
+
+    public boolean hasSkippedRemovals()
+    {
+        return hasSkippedRemovals;
     }
 
     @Override
@@ -292,9 +304,10 @@ public class TrieMemoryIndex extends MemoryIndex
         // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
         // in memtables and sstables.
         value = indexContext.asIndexTerm(value, version);
-        Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && transformer == primaryKeysAccumulator ? new HashMap<>() : null;
+        boolean isAdd = transformer == primaryKeysAccumulator;
+        Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && isAdd ? new HashMap<>() : null;
         List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
-        boolean warn = row != null && transformer == primaryKeysAccumulator;
+        boolean warn = row != null && isAdd;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
         final long initialSizeOnHeap = data.usedSizeOnHeap();
@@ -321,7 +334,8 @@ public class TrieMemoryIndex extends MemoryIndex
             }
 
             // Note that this term is already encoded once by the TypeUtil.encode call above.
-            setMinMaxTerm(term.duplicate());
+            if (isAdd)
+                setMinMaxTerm(term.duplicate());
 
             final ByteComparable encodedTerm = asByteComparable(term.duplicate());
 
@@ -339,6 +353,13 @@ public class TrieMemoryIndex extends MemoryIndex
             {
                 primaryKeysAccumulator.positions = null;
             }
+        }
+
+        if (terms == ByteLimitedMaterializer.NOT_INDEXED || termNotIndexed)
+        {
+            hasSkippedTerms = true;
+            if (!isAdd)
+                hasSkippedRemovals = true;
         }
 
         if (warn && termNotIndexed && indexContext.isLiveValue(row, rowValue))

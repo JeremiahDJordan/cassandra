@@ -19,9 +19,10 @@ package org.apache.cassandra.index.sai.disk;
 
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
-import java.util.Objects;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -154,14 +155,25 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         this.opType = lifecycleNewTracker.opType();
         this.rowMappingVersion = version.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS,
                                                                   indexDescriptor.descriptor.version);
-        this.rowMapping = RowMapping.create(opType, primaryKeyFactory, rowMappingVersion);
-        this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
-                                                                                        indexDescriptor,
-                                                                                        lifecycleNewTracker,
-                                                                                        rowMapping,
-                                                                                        keyCount))
-                                      .filter(Objects::nonNull) // a null here means the column had no data to flush
-                                      .collect(Collectors.toList());
+        RowMapping candidateRowMapping = RowMapping.create(opType, primaryKeyFactory, rowMappingVersion);
+        List<PerIndexWriter> writers = new ArrayList<>(indices.size());
+        boolean hasMemtableIndexWriter = false;
+        for (StorageAttachedIndex i : indices)
+        {
+            PerIndexWriter writer = onDiskFormat.newPerIndexWriter(i,
+                                                                   indexDescriptor,
+                                                                   lifecycleNewTracker,
+                                                                   candidateRowMapping,
+                                                                   keyCount);
+            if (writer != null) // a null here means the column had no data to flush
+            {
+                writers.add(writer);
+                if (writer instanceof MemtableIndexWriter)
+                    hasMemtableIndexWriter = true;
+            }
+        }
+        this.perIndexWriters = writers;
+        this.rowMapping = hasMemtableIndexWriter ? candidateRowMapping : RowMapping.DUMMY;
 
         // If the SSTable components are already being built by another index build then we don't want
         // to build them again so use a NO-OP writer

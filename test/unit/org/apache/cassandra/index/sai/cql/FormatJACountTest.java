@@ -37,6 +37,7 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -46,6 +47,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -55,6 +57,8 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
@@ -75,9 +79,11 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_COST_CALCULATOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FACTORY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_L0_SHARDS_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -554,6 +560,148 @@ public class FormatJACountTest extends SAITester
             assertTrue(ReadCostCalculator.lastReadCost > 0);
             assertEquals(ReadCostCalculator.lastReadCost, response.getCustomPayload().get("READ_COST_REQUEST").getDouble(0), 0);
         }
+    }
+
+    @Test
+    public void testMemtableIndexFlushWithTrieTableAndMultiShard() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try (WithProperties l0Shards = new WithProperties().set(UCS_L0_SHARDS_ENABLED, true))
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, n int, s text, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', 'min_sstable_size': '0B', 'enabled': false}");
+            String nIndex = createSAIIndex("n", null);
+            String sIndex = createSAIIndex("s", null);
+
+            for (int pk = 0; pk < 200; pk++)
+                execute("INSERT INTO %s (pk, ck, n, s) VALUES (?, 0, ?, ?)", pk, pk % 5, pk % 2 == 0 ? "even" : "odd");
+            // Overwrite values in the same memtable before flushing.
+            for (int pk = 0; pk < 20; pk++)
+                execute("UPDATE %s SET n = 99, s = 'updated' WHERE pk = ? AND ck = 0", pk);
+            flush();
+
+            int flushedSSTables = getCurrentColumnFamilyStore().getLiveSSTables().size();
+            assertTrue("Expected multi-shard flush", flushedSSTables > 1);
+            IndexMetrics nMetrics = getIndexContext(nIndex).getIndexMetrics().orElseThrow();
+            IndexMetrics sMetrics = getIndexContext(sIndex).getIndexMetrics().orElseThrow();
+            assertEquals(flushedSSTables, nMetrics.memtableIndexFlushCount.getCount());
+            assertEquals(0, nMetrics.compactionCount.getCount());
+            assertEquals(flushedSSTables, sMetrics.memtableIndexFlushCount.getCount());
+            assertEquals(0, sMetrics.compactionCount.getCount());
+
+            long rowsFetchedBefore = metrics().totalRowsFetched.getCount();
+            assertPushed("n = 99", 20);
+            assertPushed("n = 0", 36);
+            assertPushed("n >= 0 AND n <= 4", 180);
+            assertPushed("s = 'updated'", 20);
+            assertPushed("s = 'even'", 90);
+            assertPushed("s = 'odd'", 90);
+            assertEquals(rowsFetchedBefore, metrics().totalRowsFetched.getCount());
+
+            // Deletes in a subsequent memtable flush fall back and return exact counts.
+            for (int pk = 0; pk < 10; pk++)
+                execute("DELETE FROM %s WHERE pk = ? AND ck = 0", pk);
+            execute("DELETE n FROM %s WHERE pk = 10 AND ck = 0");
+            flush();
+
+            assertEquals(0, nMetrics.compactionCount.getCount());
+            assertEquals(0, sMetrics.compactionCount.getCount());
+            assertFallback("n = 99", 9);
+            assertFallback("s = 'updated'", 10);
+            assertFallback("n >= 0", 189);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    @Test
+    public void testMemtableIndexFlushWithInexactAndOversizedValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, f float, d double, s text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+        String fIndex = createSAIIndex("f", null);
+        String dIndex = createSAIIndex("d", null);
+        String sIndex = createSAIIndex("s", null);
+
+        execute("INSERT INTO %s (pk, ck, f, d, s) VALUES (1, 0, 1.0, 1.0, 'a')");
+        execute("INSERT INTO %s (pk, ck, f, d, s) VALUES (2, 0, NaN, NaN, '')");
+        flush();
+
+        for (String name : new String[]{ fIndex, dIndex, sIndex })
+        {
+            IndexMetrics idxMetrics = getIndexContext(name).getIndexMetrics().orElseThrow();
+            assertEquals(1, idxMetrics.memtableIndexFlushCount.getCount());
+            assertEquals(0, idxMetrics.compactionCount.getCount());
+        }
+        assertFallback("f = 1.0", 1);
+        assertFallback("d = 1.0", 1);
+        assertFallback("s = 'a'", 1);
+        assertFallback("s = ''", 1);
+
+        createTable("CREATE TABLE %s (pk int, ck int, s text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+        String oversizedIndex = createSAIIndex("s", null);
+        try (WithProperties skipCoordinatorValidation = new WithProperties().set(SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR, false))
+        {
+            execute("INSERT INTO %s (pk, ck, s) VALUES (1, 0, 'a')");
+            execute("INSERT INTO %s (pk, ck, s) VALUES (1, 1, ?)", "x".repeat(IndexContext.MAX_STRING_TERM_SIZE + 1));
+            flush();
+        }
+        IndexMetrics oversizedMetrics = getIndexContext(oversizedIndex).getIndexMetrics().orElseThrow();
+        assertEquals(1, oversizedMetrics.memtableIndexFlushCount.getCount());
+        assertEquals(0, oversizedMetrics.compactionCount.getCount());
+        assertFallback("s = 'a'", 1);
+
+        // Lowering the string term guardrail before overwriting a long value skips removal in the
+        // memtable index and falls back to SSTableIndexWriter on flush so the old posting is not left on disk.
+        createTable("CREATE TABLE %s (pk int, ck int, s text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+        String guardrailIndex = createSAIIndex("s", null);
+        String warn = Guardrails.instance.getSaiStringTermSizeWarnThreshold();
+        String fail = Guardrails.instance.getSaiStringTermSizeFailThreshold();
+        String longValue = "x".repeat(2048);
+        try
+        {
+            execute("INSERT INTO %s (pk, ck, s) VALUES (1, 0, ?)", longValue);
+            Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
+            execute("UPDATE %s SET s = 'short' WHERE pk = 1 AND ck = 0");
+        }
+        finally
+        {
+            Guardrails.instance.setSaiStringTermSizeThreshold(warn, fail);
+        }
+        flush();
+        IndexMetrics guardrailMetrics = getIndexContext(guardrailIndex).getIndexMetrics().orElseThrow();
+        assertEquals(0, guardrailMetrics.memtableIndexFlushCount.getCount());
+        assertEquals(1, guardrailMetrics.compactionCount.getCount());
+        assertPushed("s = '" + longValue + "'", 0);
+        assertPushed("s = 'short'", 1);
+        assertRows(execute("SELECT pk FROM %s WHERE s NOT LIKE 'x%%'"), row(1));
+
+        // Lowering the string term guardrail before overwriting a non-frozen set with a long element
+        // falls back to SSTableIndexWriter on flush so the removed element is not left on disk.
+        createTable("CREATE TABLE %s (pk int, ck int, vals set<text>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+        String collectionGuardrailIndex = createSAIIndex("vals", null);
+        try
+        {
+            execute("INSERT INTO %s (pk, ck, vals) VALUES (1, 0, {?, 'short'})", longValue);
+            Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
+            execute("UPDATE %s SET vals = {'short'} WHERE pk = 1 AND ck = 0");
+        }
+        finally
+        {
+            Guardrails.instance.setSaiStringTermSizeThreshold(warn, fail);
+        }
+        flush();
+        IndexMetrics collectionMetrics = getIndexContext(collectionGuardrailIndex).getIndexMetrics().orElseThrow();
+        assertEquals(0, collectionMetrics.memtableIndexFlushCount.getCount());
+        assertEquals(1, collectionMetrics.compactionCount.getCount());
+        assertEmpty(execute("SELECT pk FROM %s WHERE vals CONTAINS ?", longValue));
+        assertRows(execute("SELECT pk FROM %s WHERE vals CONTAINS 'short'"), row(1));
     }
 
     private TableQueryMetrics.PerTableAll metrics()

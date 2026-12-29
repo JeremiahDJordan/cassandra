@@ -47,6 +47,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
@@ -91,6 +92,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
     // Whether some row had an empty value of a type whose empty values aren't indexed
     private volatile boolean hasUnindexedValues;
+    // Whether some row had a value without exact order (e.g. empty value or NaN)
+    private volatile boolean hasNonExactOrderValues;
 
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
@@ -163,11 +166,42 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         return hasUnindexedValues;
     }
 
+    /**
+     * Whether every non-null value written to this index has exact order and no term was skipped
+     * (see {@link V10OnDiskFormat#EXACT_COUNT}).
+     */
+    public boolean hasExactCount()
+    {
+        if (hasUnindexedValues || hasNonExactOrderValues)
+            return false;
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms())
+                return false;
+        }
+        return true;
+    }
+
+    public boolean hasSkippedRemovals()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedRemovals())
+                return true;
+        }
+        return false;
+    }
+
     private boolean indexesValue(@Nullable ByteBuffer value)
     {
         boolean indexed = TypeUtil.indexesValue(value, validator);
-        if (value != null && !indexed && !hasUnindexedValues)
-            hasUnindexedValues = true;
+        if (value != null)
+        {
+            if (!indexed && !hasUnindexedValues)
+                hasUnindexedValues = true;
+            if (!hasNonExactOrderValues && !V10OnDiskFormat.hasExactOrder(validator, value))
+                hasNonExactOrderValues = true;
+        }
         return indexed;
     }
 

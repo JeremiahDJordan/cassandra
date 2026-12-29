@@ -37,6 +37,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.MemtableTermsIterator;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.ImmutableOneDimPointValues;
@@ -296,6 +297,13 @@ public class MemtableIndexWriter implements PerIndexWriter
 
             if (v10Outputs != null)
                 v10Outputs.finish();
+
+            if (perIndexComponents.version() == Version.JA
+                && V10OnDiskFormat.supportsCount(indexContext())
+                && ((TrieMemtableIndex) memtableIndex).hasExactCount())
+            {
+                indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
+            }
 
             metadataBuilder.setNumRows(numRows);
             metadataBuilder.setTotalTermCount(totalTermCount);
