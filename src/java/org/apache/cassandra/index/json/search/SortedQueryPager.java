@@ -220,7 +220,7 @@ public final class SortedQueryPager implements QueryPager
      * its rows aren't in token order. Adjacent parts are one if they have the same replicas, so none has fewer
      * candidates than its tokens.
      */
-    private static List<ReplicaPlan.ForRangeRead> allReplicaPlans(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
+    static List<ReplicaPlan.ForRangeRead> allReplicaPlans(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
     {
         Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
         ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),

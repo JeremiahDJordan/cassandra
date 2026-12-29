@@ -120,22 +120,51 @@ public final class SearchRequest
         return range >= 0 && rangesWithRows.get(range);
     }
 
+    static void writeRanges(List<AbstractBounds<PartitionPosition>> ranges, DataOutputPlus out, int version) throws IOException
+    {
+        boolean named = NamedPartitions.areNamed(ranges);
+        out.writeBoolean(named);
+        out.writeUnsignedVInt32(ranges.size());
+        for (AbstractBounds<PartitionPosition> range : ranges)
+        {
+            if (named)
+                ByteBufferUtil.writeWithVIntLength(NamedPartitions.key(range).getKey(), out);
+            else
+                AbstractBounds.rowPositionSerializer.serialize(range, out, version);
+        }
+    }
+
+    static List<AbstractBounds<PartitionPosition>> readRanges(PartitionRangeReadCommand command, DataInputPlus in, int version) throws IOException
+    {
+        List<AbstractBounds<PartitionPosition>> ranges;
+        if (in.readBoolean())
+            ranges = NamedPartitions.readFrom(in).ranges;
+        else
+        {
+            int count = CheckedInput.readCount(in, Integer.MAX_VALUE);
+            ranges = new ArrayList<>();
+            for (int i = 0; i < count; i++)
+                ranges.add(AbstractBounds.rowPositionSerializer.deserialize(in, command.metadata().partitioner, version));
+        }
+        return ranges;
+    }
+
+    static long sizeOfRanges(List<AbstractBounds<PartitionPosition>> ranges, int version)
+    {
+        long size = TypeSizes.BOOL_SIZE + TypeSizes.sizeofUnsignedVInt(ranges.size());
+        boolean named = NamedPartitions.areNamed(ranges);
+        for (AbstractBounds<PartitionPosition> range : ranges)
+            size += named ? ByteBufferUtil.serializedSizeWithVIntLength(NamedPartitions.key(range).getKey()) : AbstractBounds.rowPositionSerializer.serializedSize(range, version);
+        return size;
+    }
+
     private static final class Serializer implements IVersionedSerializer<SearchRequest>
     {
         @Override
         public void serialize(SearchRequest request, DataOutputPlus out, int version) throws IOException
         {
             ReadCommand.serializer.serialize(request.command, out, version);
-            boolean named = NamedPartitions.areNamed(request.ranges);
-            out.writeBoolean(named);
-            out.writeUnsignedVInt32(request.ranges.size());
-            for (AbstractBounds<PartitionPosition> range : request.ranges)
-            {
-                if (named)
-                    ByteBufferUtil.writeWithVIntLength(NamedPartitions.key(range).getKey(), out);
-                else
-                    AbstractBounds.rowPositionSerializer.serialize(range, out, version);
-            }
+            writeRanges(request.ranges, out, version);
             out.writeBoolean(request.after != null);
             if (request.after != null)
                 SearchBatch.writePlace(request.after, out);
@@ -157,16 +186,7 @@ public final class SearchRequest
         public SearchRequest deserialize(DataInputPlus in, int version) throws IOException
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) ReadCommand.serializer.deserialize(in, version);
-            List<AbstractBounds<PartitionPosition>> ranges;
-            if (in.readBoolean())
-                ranges = NamedPartitions.readFrom(in).ranges;
-            else
-            {
-                int count = CheckedInput.readCount(in, Integer.MAX_VALUE);
-                ranges = new ArrayList<>();
-                for (int i = 0; i < count; i++)
-                    ranges.add(AbstractBounds.rowPositionSerializer.deserialize(in, command.metadata().partitioner, version));
-            }
+            List<AbstractBounds<PartitionPosition>> ranges = readRanges(command, in, version);
             SortedPlace after = in.readBoolean() ? SearchBatch.readPlace(in) : null;
             RankedText rankedText = in.readBoolean() ? RankedText.serializer.deserialize(in, version) : null;
             int fewRows = NarrowSearch.readFewRows(in);
@@ -184,20 +204,16 @@ public final class SearchRequest
         public long serializedSize(SearchRequest request, int version)
         {
             long size = ReadCommand.serializer.serializedSize(request.command, version)
-                        + TypeSizes.sizeofUnsignedVInt(request.ranges.size())
+                        + sizeOfRanges(request.ranges, version)
                         + TypeSizes.sizeof(request.after != null)
                         + TypeSizes.sizeof(request.rankedText != null)
                         + NarrowSearch.sizeOfFewRows(request.fewRows)
                         + TypeSizes.sizeofUnsignedVInt(request.foundWords - UNKNOWN_WORDS)
                         + TypeSizes.sizeofUnsignedVInt(request.page)
                         + TypeSizes.sizeofUnsignedVInt(request.usedSteps)
-                        + TypeSizes.BOOL_SIZE
                         + TypeSizes.sizeof(request.needsDigests)
                         + TypeSizes.sizeof(request.mayRefuse)
                         + TypeSizes.sizeofUnsignedVInt(request.maxRowBytes - ALL_ROWS);
-            boolean named = NamedPartitions.areNamed(request.ranges);
-            for (AbstractBounds<PartitionPosition> range : request.ranges)
-                size += named ? ByteBufferUtil.serializedSizeWithVIntLength(NamedPartitions.key(range).getKey()) : AbstractBounds.rowPositionSerializer.serializedSize(range, version);
             if (request.maxRowBytes > 0)
             {
                 int bytes = (request.rangesWithRows.length() + 7) >>> 3;

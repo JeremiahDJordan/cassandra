@@ -35,16 +35,20 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.ReplicaRead;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -284,6 +288,13 @@ final class NodeSearches
         startWaiting();
     }
 
+    static <T> Future<T> read(Supplier<T> local)
+    {
+        AsyncPromise<T> promise = new AsyncPromise<>();
+        Stage.READ.execute(() -> complete(promise, local));
+        return promise;
+    }
+
     static <T> void complete(AsyncPromise<T> promise, Supplier<T> answer)
     {
         try
@@ -295,10 +306,11 @@ final class NodeSearches
             if (t instanceof RefusedSearchException)
                 ((RefusedSearchException) t).report();
             promise.tryFailure(t);
-            if (t instanceof RejectException)
+            if (t instanceof IndexNotAvailableException || t instanceof IndexBuildInProgressException)
+                NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, SECONDS, t.getMessage());
+            else if (t instanceof RejectException)
                 logger.error(t.getMessage());
-            // the client gets the error
-            if (!(t instanceof AbortedOperationException || t instanceof RefusedSearchException || t instanceof RejectException))
+            else if (!(t instanceof AbortedOperationException || t instanceof RefusedSearchException))
                 throw t;
         }
     }

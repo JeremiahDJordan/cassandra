@@ -1433,7 +1433,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             Index.CountingQueryPlan plan = (Index.CountingQueryPlan) query.indexQueryPlan();
             ReadExecutionController local = pager instanceof Pager.InternalPager ? ((Pager.InternalPager) pager).executionController : null;
-            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, local, indexCountConsistency(pager, options, state), requestTime);
+            ConsistencyLevel consistency = indexCountConsistency(pager, options, state);
+            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, local, consistency, requestTime,
+                                               part -> countRows(part, options, state.getClientState(), requestTime));
             if (count.isPresent())
             {
                 ResultSet result = new ResultSet(getResultMetadata().copy());
@@ -1466,6 +1468,28 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             msg.result.metadata.setHasMorePages(pager.state());
 
         return msg;
+    }
+
+    /** The aggregation pager uses the time left from the original request for each range the index could not count. */
+    private long countRows(PartitionRangeReadCommand command, QueryOptions options, ClientState clientState, Dispatcher.RequestTime requestTime)
+    {
+        QueryPager pager = getPager(command, options);
+        long count = 0;
+        try (PartitionIterator partitions = pager.fetchPage(options.getPageSize(), options.getConsistency(), clientState, requestTime))
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    while (rows.hasNext())
+                    {
+                        rows.next();
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     private ResultMessage.Rows executeFacets(QueryState state,

@@ -26,6 +26,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.Config;
@@ -66,6 +67,7 @@ import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchCounts;
 import org.apache.cassandra.index.json.search.SortedQueryPager;
 import org.apache.cassandra.index.json.text.ChosenWords;
@@ -570,8 +572,15 @@ public abstract class AbstractJsonIndex implements Index
         return new JsonQueryPlan(filter);
     }
 
+    /** An empty answer asks the coordinator to read these ranges. */
+    public OptionalLong countRanges(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges, PageLimit work)
+    {
+        return OptionalLong.empty();
+    }
+
     protected OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
-                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                    ToLongFunction<PartitionRangeReadCommand> read)
     {
         return OptionalLong.empty();
     }
@@ -585,9 +594,10 @@ public abstract class AbstractJsonIndex implements Index
 
         @Override
         public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
-                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                    ToLongFunction<PartitionRangeReadCommand> read)
         {
-            return AbstractJsonIndex.this.tryCount(command, local, consistency, requestTime);
+            return AbstractJsonIndex.this.tryCount(command, local, consistency, requestTime, read);
         }
 
         /**

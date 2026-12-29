@@ -22,13 +22,16 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import com.google.common.hash.Hashing;
@@ -37,12 +40,14 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.gms.IFailureDetector;
@@ -60,8 +65,17 @@ import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.pager.AggregationQueryPager;
+import org.apache.cassandra.service.reads.range.RangeCommandIterator;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -80,7 +94,7 @@ import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
  * pattern asks as many replicas of each row as its consistency level reads. The counts are still those of one replica of
  * each row, as a word that counts twice isn't as rare. The others give the words that these don't have.
  */
-class StatisticsRound
+public class StatisticsRound
 {
     /** In place of the name of a datacenter. */
     private static final String OTHER_DATACENTERS = "";
@@ -188,6 +202,114 @@ class StatisticsRound
             }
         }
         return ranked.withWords(answer(Question.WORDS, best).words);
+    }
+
+    /** Each range contributes one answer, either from the index of one full replica or from the ordinary pager. */
+    public static OptionalLong count(PartitionRangeReadCommand command, ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                     ToLongFunction<PartitionRangeReadCommand> read)
+    {
+        ClientRangeRequestMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace).rangeMetrics;
+        List<AbstractBounds<PartitionPosition>> joined = new ArrayList<>();
+        RequestSensors sensors;
+        OptionalLong counted;
+        try
+        {
+            List<ReplicaPlan.ForRangeRead> plans = SortedQueryPager.allReplicaPlans(command, consistency);
+            if (plans.isEmpty())
+                return OptionalLong.empty();
+            for (ReplicaPlan.ForRangeRead plan : plans)
+                if (plan.contacts().size() != 1 || !plan.contacts().get(0).isFull())
+                    return OptionalLong.empty();
+
+            sensors = StorageProxy.startRangeReadSensors(command);
+            PageRequests requests = new PageRequests(command, requestTime, QueryInfoTracker.ReadTracker.NOOP);
+            StatisticsRound round = new StatisticsRound(command, null, consistency, requests, requestTime, false);
+            counted = round.count(plans, joined);
+            AggregationQueryPager.checkTimeout(requestTime.baseTimeNanos(), DatabaseDescriptor.getAggregationRpcTimeout(NANOSECONDS), consistency);
+        }
+        catch (RequestExecutionException e)
+        {
+            RangeCommandIterator.recordFailure(metrics, command, e);
+            throw e;
+        }
+        if (counted.isEmpty())
+            return counted;
+
+        // The ordinary pager records the latency and sensors of each page it reads.
+        if (joined.isEmpty())
+        {
+            RangeCommandIterator.recordLatency(metrics, command, requestTime);
+            CostCalculator.populateCostSensors(sensors);
+            return counted;
+        }
+
+        long total = counted.getAsLong();
+        for (AbstractBounds<PartitionPosition> range : joined)
+            total += read.applyAsLong(command.forSubRange(range, false));
+        return OptionalLong.of(total);
+    }
+
+    private OptionalLong count(List<ReplicaPlan.ForRangeRead> plans, List<AbstractBounds<PartitionPosition>> joined)
+    {
+        long total = 0;
+        Set<AbstractBounds<PartitionPosition>> toRead = new HashSet<>();
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            Map<InetAddressAndPort, List<AbstractBounds<PartitionPosition>>> ranges = new LinkedHashMap<>();
+            for (ReplicaPlan.ForRangeRead plan : plans)
+            {
+                Replica replica = plan.contacts().get(0);
+                if (attempt > 0)
+                {
+                    if (!failures.containsKey(replica.endpoint()))
+                        continue;
+                    replica = plan.firstUncontactedCandidate(candidate -> candidate.isFull() && canAnswer(candidate));
+                    if (replica == null)
+                        throw failure();
+                }
+                ranges.computeIfAbsent(replica.endpoint(), key -> new ArrayList<>()).add(plan.range());
+            }
+            List<InetAddressAndPort> asked = new ArrayList<>(ranges.keySet());
+            List<StatisticsAnswer> answers = ask(Question.EXACT_COUNT, null, asked, null, ranges);
+            for (int i = 0; i < asked.size(); i++)
+            {
+                StatisticsAnswer answer = answers.get(i);
+                if (answer == null)
+                {
+                    if (attempt > 0)
+                        throw failure();
+                    continue;
+                }
+                if (answer.filteredRows == StatisticsAnswer.NOT_COUNTED)
+                    toRead.addAll(ranges.get(asked.get(i)));
+                else
+                    total += answer.filteredRows;
+            }
+            if (failures.isEmpty())
+                break;
+        }
+        if (toRead.isEmpty())
+            return OptionalLong.of(total);
+        if (toRead.size() == plans.size())
+            return OptionalLong.empty();
+
+        // A pager can read adjacent ranges concurrently, but each gap costs another pager.
+        for (int i = 0; i < plans.size(); i++)
+        {
+            AbstractBounds<PartitionPosition> first = plans.get(i).range();
+            if (!toRead.contains(first))
+                continue;
+            if (joined.size() == FBUtilities.getAvailableProcessors())
+            {
+                Tracing.trace("Counting JSON documents by reading the whole ring because too many separate ranges need rows");
+                return OptionalLong.empty();
+            }
+            AbstractBounds<PartitionPosition> last = first;
+            while (!last.right.isMinimum() && i + 1 < plans.size() && toRead.contains(plans.get(i + 1).range()))
+                last = plans.get(++i).range();
+            joined.add(first == last ? first : first.withNewRight(last.right));
+        }
+        return OptionalLong.of(total);
     }
 
     private boolean canCache()
@@ -513,6 +635,13 @@ class StatisticsRound
     final List<StatisticsAnswer> ask(Question question, @Nullable RankedText ranked, List<InetAddressAndPort> nodes,
                                      @Nullable List<NamedPartitions> partitions)
     {
+        return ask(question, ranked, nodes, partitions, null);
+    }
+
+    private List<StatisticsAnswer> ask(Question question, @Nullable RankedText ranked, List<InetAddressAndPort> nodes,
+                                       @Nullable List<NamedPartitions> partitions,
+                                       @Nullable Map<InetAddressAndPort, List<AbstractBounds<PartitionPosition>>> ranges)
+    {
         if (nodes.isEmpty())
             return Collections.emptyList();
         try
@@ -538,7 +667,8 @@ class StatisticsRound
                     continue;
                 }
                 before[i] = requests.usedSteps(node);
-                StatisticsRequest request = new StatisticsRequest(command, countRows, question, ranked, named, requests.page, before[i], requests.mayRefuse(deadline));
+                StatisticsRequest request = new StatisticsRequest(command, countRows, question, ranked, named, ranges == null ? null : ranges.get(node),
+                                                                   requests.page, before[i], requests.mayRefuse(deadline));
                 answers.add(null);
                 asked.add(requests.send(node, Verb.JSON_STATISTICS_REQ, request, () -> request.execute(node, approxTime.now(), deadline)));
                 sent++;
@@ -574,6 +704,8 @@ class StatisticsRound
         catch (ReadFailureException e)
         {
             requests.stop(false);
+            if (question == Question.EXACT_COUNT)
+                throw e;
             throw question == Question.FILTERED_ROWS ? ExpensiveSearch.explainFilter(e, command) : ExpensiveSearch.explainWords(e, command, false);
         }
         catch (Throwable t)

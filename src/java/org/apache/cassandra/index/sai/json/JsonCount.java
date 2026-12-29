@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
@@ -32,11 +33,13 @@ import org.apache.lucene.util.BitSet;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
@@ -44,6 +47,7 @@ import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.RefusedSearchException;
 import org.apache.cassandra.index.json.search.SearchCounts;
+import org.apache.cassandra.index.json.search.StatisticsRound;
 import org.apache.cassandra.index.json.search.UnorderedRows;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -58,6 +62,8 @@ import org.apache.cassandra.index.sai.json.JsonIndexView.Shard;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Source;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 
@@ -72,47 +78,80 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     private final JsonExpression expression;
     @Nullable
     private final ReadExecutionController local;
+    private final List<AbstractBounds<PartitionPosition>> ranges;
+    @Nullable
+    private final PageLimit supplied;
     private final int[] batch = new int[1024];
     private OptionalLong result = OptionalLong.empty();
     private int read;
     private boolean noCandidates;
 
-    private JsonCount(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression, @Nullable ReadExecutionController local)
+    private JsonCount(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression,
+                      @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied)
     {
         this.group = group;
         this.table = table;
         this.command = command;
         this.expression = expression;
         this.local = local;
+        this.ranges = ranges;
+        this.supplied = supplied;
     }
 
     static OptionalLong tryCount(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
-                                 @Nullable ReadExecutionController local, @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+                                 @Nullable ReadExecutionController local, @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                 ToLongFunction<PartitionRangeReadCommand> read)
     {
-        if (!CassandraRelevantProperties.JSON_INDEX_COUNT_FROM_LISTS.getBoolean())
-            return readInstead(group, "index counts are disabled");
         // A prepared statement can outlive a change to the table options.
         TableMetadata table = group.cfs.metadata();
+        String reason = reasonToRead(group, table, command, expression);
+        if (reason != null)
+            return readInstead(group, reason);
+        if (consistency != null && consistency != ConsistencyLevel.ONE && consistency != ConsistencyLevel.LOCAL_ONE && consistency != ConsistencyLevel.NODE_LOCAL)
+            return readInstead(group, "the consistency level needs ordinary reads");
+        // The pager still needs the original command if the view cannot be counted.
+        PartitionRangeReadCommand copy = command.copy();
+        if (consistency == ConsistencyLevel.ONE || consistency == ConsistencyLevel.LOCAL_ONE)
+        {
+            if (DatabaseDescriptor.getPartitionDenylistEnabled() || StorageProxy.queryTracker() != QueryInfoTracker.NOOP)
+                return readInstead(group, "the range read needs denylist checks or tracking");
+            StorageProxy.checkRangeReadGates(command);
+            return StatisticsRound.count(copy, consistency, requestTime, read);
+        }
+        JsonCount count = new JsonCount(group, table, copy, expression, local, List.of(command.dataRange().keyRange()), null);
+        StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, copy, consistency, requestTime);
+        return count.result;
+    }
+
+    static OptionalLong countRanges(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
+                                    List<AbstractBounds<PartitionPosition>> ranges, PageLimit work)
+    {
+        TableMetadata table = group.cfs.metadata();
+        String reason = reasonToRead(group, table, command, expression);
+        if (reason != null)
+            return readInstead(group, reason);
+        JsonCount count = new JsonCount(group, table, command, expression, null, ranges, work);
+        StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, command, null, Dispatcher.RequestTime.forImmediateExecution());
+        return count.result;
+    }
+
+    @Nullable
+    private static String reasonToRead(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression)
+    {
+        if (!CassandraRelevantProperties.JSON_INDEX_COUNT_FROM_LISTS.getBoolean())
+            return "index counts are disabled";
         RowFilter.FilterElement filter = command.rowFilter().root;
         if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().size() != 1 ||
             expression.isOrdered() || expression.query().usesId() || !command.limits().isUnlimited() ||
             command.dataRange().isPaging() || !command.dataRange().isUnrestricted(table))
-            return readInstead(group, "the query has other restrictions, ordering or limits");
+            return "the query has other restrictions, ordering or limits";
         if (table.comparator.size() != 0 || table.hasStaticColumns() || table.enforceStrictLiveness())
-            return readInstead(group, "the table has clustering columns, static columns or strict liveness");
+            return "the table has clustering columns, static columns or strict liveness";
         if (table.params.defaultTimeToLive != 0)
-            return readInstead(group, "the table has a default TTL");
+            return "the table has a default TTL";
         if (table.hasMaskedColumns() || table.getDroppedColumn(group.index.column().name.bytes) != null)
-            return readInstead(group, "the table has a mask or the indexed column was dropped");
-        if (consistency != null && consistency != ConsistencyLevel.ONE && consistency != ConsistencyLevel.LOCAL_ONE && consistency != ConsistencyLevel.NODE_LOCAL)
-            return readInstead(group, "the consistency level needs ordinary reads");
-        if (consistency != null && !StorageAttachedIndexQueryPlan.readsOnlyLocalData(command, consistency))
-            return readInstead(group, "the ranges cannot all be counted locally");
-
-        // The pager still needs the original command if the view cannot be counted.
-        JsonCount count = new JsonCount(group, table, command.copy(), expression, local);
-        StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, count.command, consistency, requestTime);
-        return count.result;
+            return "the table has a mask or the indexed column was dropped";
+        return null;
     }
 
     private static OptionalLong readInstead(JsonIndexGroup group, String reason)
@@ -142,7 +181,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         boolean failed = false;
         try (ReadExecutionController created = local == null ? command.executionController() : null)
         {
-            PageLimit limit = PageLimit.ofSteps(command);
+            PageLimit limit = supplied == null ? PageLimit.ofSteps(command) : supplied;
             SearchLimit work = limit.withCheck(context::checkpoint);
             List<SegmentCondition> cut = new ArrayList<>();
             Filter filter = expression.query().filter();
@@ -162,7 +201,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             JsonIndexView opened;
             try
             {
-                opened = group.viewForComparison(List.of(command.dataRange().keyRange()), true, work, wait);
+                opened = group.viewForComparison(ranges, true, work, wait);
             }
             catch (IllegalStateException | IndexNotAvailableException e)
             {
@@ -417,7 +456,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             try
             {
                 BitSet mask = excluded == null || lookup ? null : excluded.maskFor(shard, work);
-                if (doubtful == null && !lookup && mask == null && !divided && command.dataRange().isUnrestricted(table))
+                if (doubtful == null && !lookup && mask == null && !divided &&
+                    ranges.size() == 1 && ranges.get(0).left.isMinimum() && ranges.get(0).right.isMinimum())
                 {
                     found += matches.size();
                     continue;

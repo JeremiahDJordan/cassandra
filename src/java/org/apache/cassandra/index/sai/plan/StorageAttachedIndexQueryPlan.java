@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
@@ -84,8 +85,6 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
 import org.apache.cassandra.sensors.RequestSensors;
-import org.apache.cassandra.sensors.RequestTracker;
-import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.DseReadGuard;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -319,7 +318,8 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
     /** A null consistency denotes internal execution, which reads only local data. */
     @Override
     public OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
-                                 @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+                                 @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                 ToLongFunction<PartitionRangeReadCommand> read)
     {
         if (indexes.size() != 1 || isTopK() || !command.limits().isUnlimited()
             || command.dataRange().isPaging() || !command.dataRange().isUnrestricted(command.metadata())
@@ -588,16 +588,9 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
     /** Sets the sensors that a range read has. The bytes read stay 0, as they are those of the rows. */
     private static void trackSensors(PartitionRangeReadCommand command, long executionTimeNanos)
     {
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
-        Context tableContext = Context.from(command);
-        sensors.registerSensor(tableContext, Type.READ_BYTES);
-        sensors.registerSensor(tableContext, Type.READ_EXECUTION_TIME);
-        Context requestContext = Context.from(sensors);
-        sensors.registerSensor(requestContext, Type.READ_COST);
-        sensors.registerSensor(requestContext, Type.TOTAL_COST);
-        sensors.incrementSensor(tableContext, Type.READ_EXECUTION_TIME, executionTimeNanos);
+        RequestSensors sensors = StorageProxy.startRangeReadSensors(command);
+        sensors.incrementSensor(Context.from(command), Type.READ_EXECUTION_TIME, executionTimeNanos);
         CostCalculator.populateCostSensors(sensors);
-        RequestTracker.instance.set(sensors);
     }
 
     @Override

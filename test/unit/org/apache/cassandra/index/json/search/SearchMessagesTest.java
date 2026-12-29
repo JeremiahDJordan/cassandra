@@ -123,9 +123,15 @@ public class SearchMessagesTest extends JsonCQLTester
             check(new RowsBatch(Collections.singletonList(row), 300), RowsBatch.serializer);
             for (StatisticsRequest.Question question : StatisticsRequest.Question.values())
             {
+                if (question == StatisticsRequest.Question.EXACT_COUNT)
+                {
+                    StatisticsRequest count = new StatisticsRequest(command, false, question, null, null, List.of(range), 7, 300, false);
+                    assertThat(check(count, StatisticsRequest.serializer).ranges).containsExactly(range);
+                    continue;
+                }
                 RankedText known = question == StatisticsRequest.Question.WORDS ? ranked : null;
-                check(new StatisticsRequest(command, true, question, known, null, 7, 300, true), StatisticsRequest.serializer);
-                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), 7, 300, false), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, null, null, 7, 300, true), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), null, 7, 300, false), StatisticsRequest.serializer);
             }
             check(new StatisticsAnswer(300, 5, statistics, null), StatisticsAnswer.serializer);
             check(new StatisticsAnswer(300, 0, null, chosenWords()), StatisticsAnswer.serializer);

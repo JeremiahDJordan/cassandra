@@ -27,6 +27,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.function.ToLongFunction;
 
 import javax.annotation.Nullable;
 
@@ -586,10 +587,17 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
-    protected OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
-                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime)
+    public OptionalLong countRanges(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges, PageLimit work)
     {
-        return JsonCount.tryCount(group, command, expression(command), local, consistency, requestTime);
+        return JsonCount.countRanges(group, command, expression(command), ranges, work);
+    }
+
+    @Override
+    protected OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                                    @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                                    ToLongFunction<PartitionRangeReadCommand> read)
+    {
+        return JsonCount.tryCount(group, command, expression(command), local, consistency, requestTime, read);
     }
 
     @Override

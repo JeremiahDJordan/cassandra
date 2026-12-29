@@ -3123,16 +3123,7 @@ public class StorageProxy implements StorageProxyMBean
                                                                               command.metadata(),
                                                                               command,
                                                                               consistencyLevel);
-        // Request sensors are utilized to track usages from replicas serving a range request
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
-        Context context = Context.from(command);
-        sensors.registerSensor(context, Type.READ_BYTES);
-        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
-        Context requestContext = Context.from(sensors);
-        sensors.registerSensor(requestContext, Type.READ_COST);
-        sensors.registerSensor(requestContext, Type.TOTAL_COST);
-        RequestTracker.instance.set(sensors);
-
+        RequestSensors sensors = startRangeReadSensors(command);
         PartitionIterator partitions = read.apply(readTracker);
         partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
 
@@ -3147,6 +3138,19 @@ public class StorageProxy implements StorageProxyMBean
                 readTracker.onDone();
             }
         });
+    }
+
+    public static RequestSensors startRangeReadSensors(PartitionRangeReadCommand command)
+    {
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
+        Context context = Context.from(command);
+        sensors.registerSensor(context, Type.READ_BYTES);
+        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        RequestTracker.instance.set(sensors);
+        return sensors;
     }
 
     public Map<String, List<String>> getSchemaVersions()

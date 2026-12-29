@@ -67,8 +67,9 @@ public final class PageLimit implements SearchLimit
     private static final int PART_OF_THE_HEAP = 8;
 
     final long expiresAtNanos;
-    /** When 80% of the time are over and the search has run for half of it, or {@link Long#MAX_VALUE}. */
+    /** When the search is late, or {@link Long#MAX_VALUE} if it has no deadline. */
     private long lateAtNanos;
+    private boolean isCount;
     private final long maxSteps;
     private final long maxStepsOnCounts;
     /** Without those to read and judge the rows, which are of all words together. */
@@ -130,6 +131,16 @@ public final class PageLimit implements SearchLimit
     static PageLimit ofStatistics(long expiresAtNanos, long usedSteps)
     {
         return new PageLimit(expiresAtNanos, approxTime.now(), usedSteps, PART_OF_COUNTS, 1, Integer.MAX_VALUE);
+    }
+
+    /** Leave half the remaining time for reading rows if the replica cannot finish the count. */
+    static PageLimit ofCount(long expiresAtNanos, long usedSteps)
+    {
+        long start = approxTime.now();
+        PageLimit work = new PageLimit(expiresAtNanos, start, usedSteps);
+        work.lateAtNanos = expiresAtNanos == Long.MAX_VALUE ? Long.MAX_VALUE : start + (expiresAtNanos - start) / 2;
+        work.isCount = true;
+        return work;
     }
 
     static PageLimit ofOtherWords(long expiresAtNanos, long usedSteps, int maxOpenLists)
@@ -241,7 +252,7 @@ public final class PageLimit implements SearchLimit
         long used = usedSteps.addAndGet(steps);
         if (used > maxSteps)
             throw new SearchTooExpensiveException("The search took more than " + maxSteps + " steps on this node" + advice);
-        if (used > maxSteps / PART_OF_A_LATE_SEARCH && lateAtNanos != Long.MAX_VALUE && approxTime.isAfter(lateAtNanos))
+        if ((isCount || used > maxSteps / PART_OF_A_LATE_SEARCH) && lateAtNanos != Long.MAX_VALUE && approxTime.isAfter(lateAtNanos))
             throw new SearchTooExpensiveException("The search took " + used + " steps on this node and most of its time" + advice, true);
     }
 

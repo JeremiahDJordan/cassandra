@@ -34,6 +34,7 @@ import java.util.concurrent.Callable;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -1295,7 +1296,8 @@ public interface Index
     {
         /** An empty result leaves the count to the pager. A null consistency denotes an internal read. */
         OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
-                              @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime);
+                              @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                              ToLongFunction<PartitionRangeReadCommand> read);
     }
 
     /**

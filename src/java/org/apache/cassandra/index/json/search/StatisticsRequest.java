@@ -45,8 +45,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.concurrent.Future;
 
 /**
- * Asks a replica about its rows before a page of a sort by score. The answer is about everything that the replica has, as
- * its counts aren't kept by token.
+ * Asks a replica for statistics before a sort by score, or for the count of its part of a query.
  */
 public final class StatisticsRequest
 {
@@ -57,7 +56,14 @@ public final class StatisticsRequest
         ReplicaRead.checkReadiness(table);
         if (message.trackWarnings())
             message.payload.command.trackWarnings();
-        NodeSearches.respond(message, ReplicaRead.start(message, table), message.payload.execute(message.from(), message.createdAtNanos(), message.expiresAtNanos()));
+        ReplicaRead read = ReplicaRead.start(message, table);
+        if (message.payload.question == Question.EXACT_COUNT)
+        {
+            ReplicaAnswer<StatisticsAnswer> answer = message.payload.exactCount(message.from(), message.createdAtNanos(), message.expiresAtNanos());
+            read.respond(answer.answer, answer.params, answer.elapsedNanos);
+        }
+        else
+            NodeSearches.respond(message, read, message.payload.execute(message.from(), message.createdAtNanos(), message.expiresAtNanos()));
     };
 
     enum Question
@@ -69,7 +75,9 @@ public final class StatisticsRequest
         /** How frequent can a word be that begins with what somebody types? */
         COUNTS_OF_START,
         /** Which words have the hashes of a paging state? */
-        WORDS;
+        WORDS,
+        /** How many rows match in the ranges assigned to this replica? */
+        EXACT_COUNT;
 
         boolean isAboutCounts()
         {
@@ -77,7 +85,6 @@ public final class StatisticsRequest
         }
     }
 
-    /** Names the index; the token range has no effect. */
     private final PartitionRangeReadCommand command;
     private final boolean countRows;
     private final Question question;
@@ -87,6 +94,8 @@ public final class StatisticsRequest
     /** Those of the query that the question is about, {@code null} if it has token ranges. */
     @Nullable
     private final NamedPartitions partitions;
+    @Nullable
+    final List<AbstractBounds<PartitionPosition>> ranges;
     /** By which the coordinator knows the page. */
     private final long page;
     /** What the replica has used for this page before. */
@@ -94,13 +103,14 @@ public final class StatisticsRequest
     private final boolean mayRefuse;
 
     StatisticsRequest(PartitionRangeReadCommand command, boolean countRows, Question question, @Nullable RankedText ranked,
-                      @Nullable NamedPartitions partitions, long page, long usedSteps, boolean mayRefuse)
+                      @Nullable NamedPartitions partitions, @Nullable List<AbstractBounds<PartitionPosition>> ranges, long page, long usedSteps, boolean mayRefuse)
     {
         this.command = command;
         this.countRows = countRows;
         this.question = question;
         this.ranked = ranked;
         this.partitions = partitions;
+        this.ranges = ranges;
         this.page = page;
         this.usedSteps = usedSteps;
         this.mayRefuse = mayRefuse;
@@ -111,12 +121,22 @@ public final class StatisticsRequest
      */
     Future<ReplicaAnswer<StatisticsAnswer>> execute(InetAddressAndPort coordinator, long createdAtNanos, long expiresAtNanos)
     {
+        if (question == Question.EXACT_COUNT)
+            return NodeSearches.read(() -> exactCount(coordinator, createdAtNanos, expiresAtNanos));
         PageLimit work = PageLimit.ofStatistics(expiresAtNanos, usedSteps);
         MonitoredSearch monitored = new MonitoredSearch(command::name, question.name().toLowerCase(Locale.ROOT), false, work, coordinator, createdAtNanos);
         Future<ReplicaAnswer<StatisticsAnswer>> answer = NodeSearches.instance.submitRanked(coordinator, page, work, 1, mayRefuse, () -> ReplicaAnswer.of(() -> answer(work, coordinator), command.isTrackingWarnings(),
                                                                                                                                                         new StatisticsAnswer(usedSteps, 0, null, null)));
         answer.addListener(monitored::end);
         return answer;
+    }
+
+    private ReplicaAnswer<StatisticsAnswer> exactCount(InetAddressAndPort coordinator, long createdAtNanos, long expiresAtNanos)
+    {
+        PageLimit work = PageLimit.ofCount(expiresAtNanos, usedSteps);
+        MonitoredSearch monitored = new MonitoredSearch(command::name, "count", false, work, coordinator, createdAtNanos);
+        return NodeSearches.instance.run(coordinator, page, work, () -> monitored.run(() ->
+            ReplicaAnswer.of(() -> answer(work, coordinator), command.isTrackingWarnings(), new StatisticsAnswer(usedSteps, StatisticsAnswer.NOT_COUNTED, null, null))));
     }
 
     private StatisticsAnswer answer(PageLimit work, InetAddressAndPort coordinator)
@@ -126,6 +146,9 @@ public final class StatisticsRequest
         List<AbstractBounds<PartitionPosition>> named = partitions == null ? null : partitions.ranges;
         switch (question)
         {
+            case EXACT_COUNT:
+                long matches = index.countRanges(command, ranges, work).orElse(StatisticsAnswer.NOT_COUNTED);
+                return new StatisticsAnswer(work.usedSteps(), matches, null, null);
             case FILTERED_ROWS:
                 long rows = count(index, expression, named, work);
                 return new StatisticsAnswer(work.usedSteps(), rows, null, null);
@@ -182,9 +205,14 @@ public final class StatisticsRequest
                 out.writeBoolean(request.countRows);
             if (request.question == Question.WORDS)
                 RankedText.stateSerializer.serialize(request.ranked, out, version);
-            out.writeBoolean(request.partitions != null);
-            if (request.partitions != null)
-                request.partitions.writeTo(out);
+            if (request.question == Question.EXACT_COUNT)
+                SearchRequest.writeRanges(request.ranges, out, version);
+            else
+            {
+                out.writeBoolean(request.partitions != null);
+                if (request.partitions != null)
+                    request.partitions.writeTo(out);
+            }
             out.writeUnsignedVInt(request.page);
             out.writeUnsignedVInt(request.usedSteps);
             out.writeBoolean(request.mayRefuse);
@@ -197,8 +225,9 @@ public final class StatisticsRequest
             Question question = Question.values()[in.readByte()];
             boolean countRows = question.isAboutCounts() && in.readBoolean();
             RankedText ranked = question == Question.WORDS ? RankedText.stateSerializer.deserialize(in, version) : null;
-            NamedPartitions partitions = in.readBoolean() ? NamedPartitions.readFrom(in) : null;
-            return new StatisticsRequest(command, countRows, question, ranked, partitions, in.readUnsignedVInt(), in.readUnsignedVInt(), in.readBoolean());
+            List<AbstractBounds<PartitionPosition>> ranges = question == Question.EXACT_COUNT ? SearchRequest.readRanges(command, in, version) : null;
+            NamedPartitions partitions = ranges == null && in.readBoolean() ? NamedPartitions.readFrom(in) : null;
+            return new StatisticsRequest(command, countRows, question, ranked, partitions, ranges, in.readUnsignedVInt(), in.readUnsignedVInt(), in.readBoolean());
         }
 
         @Override
@@ -207,8 +236,8 @@ public final class StatisticsRequest
             return ReadCommand.serializer.serializedSize(request.command, version)
                    + 1 + (request.question.isAboutCounts() ? TypeSizes.BOOL_SIZE : 0)
                    + (request.question == Question.WORDS ? RankedText.stateSerializer.serializedSize(request.ranked, version) : 0)
-                   + TypeSizes.sizeof(request.partitions != null)
-                   + (request.partitions == null ? 0 : request.partitions.size())
+                   + (request.question == Question.EXACT_COUNT ? SearchRequest.sizeOfRanges(request.ranges, version)
+                                                               : TypeSizes.BOOL_SIZE + (request.partitions == null ? 0 : request.partitions.size()))
                    + TypeSizes.sizeofUnsignedVInt(request.page) + TypeSizes.sizeofUnsignedVInt(request.usedSteps) + TypeSizes.sizeof(request.mayRefuse);
         }
     }

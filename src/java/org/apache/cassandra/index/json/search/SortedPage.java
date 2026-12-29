@@ -32,10 +32,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
-import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
@@ -76,7 +74,6 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -501,14 +498,7 @@ final class SortedPage
     {
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         long now = approxTime.now();
-        return request.rankedText != null ? ReplicaSearch.searchRanked(request, self, now, deadline) : read(() -> ReplicaSearch.searchByPath(request, self, now, deadline));
-    }
-
-    private static <T> Future<T> read(Supplier<T> local)
-    {
-        AsyncPromise<T> promise = new AsyncPromise<>();
-        Stage.READ.execute(() -> NodeSearches.complete(promise, local));
-        return promise;
+        return request.rankedText != null ? ReplicaSearch.searchRanked(request, self, now, deadline) : NodeSearches.read(() -> ReplicaSearch.searchByPath(request, self, now, deadline));
     }
 
     /**
@@ -697,7 +687,7 @@ final class SortedPage
                 for (int i = 0; i < size; i++)
                     keys.add(read.getValue().get(i).key());
                 RowsRequest request = new RowsRequest(command, keys, requests.page, requests.usedSteps(read.getKey()));
-                answers.put(read.getKey(), requests.send(read.getKey(), Verb.JSON_ROWS_REQ, request, () -> read(() -> ReplicaSearch.rows(request, self, now, deadline))));
+                answers.put(read.getKey(), requests.send(read.getKey(), Verb.JSON_ROWS_REQ, request, () -> NodeSearches.read(() -> ReplicaSearch.rows(request, self, now, deadline))));
             }
 
             lastAsked.putAll(answers);
