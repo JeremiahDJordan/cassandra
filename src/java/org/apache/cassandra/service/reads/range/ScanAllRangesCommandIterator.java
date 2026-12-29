@@ -23,6 +23,7 @@ import java.util.Set;
 
 import com.google.common.base.Preconditions;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.Keyspace;
@@ -37,12 +38,14 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * A custom {@link RangeCommandIterator} that queries all replicas required by consistency level at once with data range
@@ -92,13 +95,25 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler = new ReadCallback<>(resolver, command, sharedReplicaPlan, requestTime);
 
         int nodes = 0;
+        boolean isReadLocally = false;
         for (InetAddressAndPort endpoint : replicasToQuery)
         {
             Tracing.trace("Enqueuing request to {}", endpoint);
-            Message<ReadCommand> message = command.createMessage(false, requestTime);
-            MessagingService.instance().sendWithCallback(message, endpoint, handler);
+            // the handler of the message refuses a read of a table that isn't ready
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) && Keyspace.openAndGetStore(command.metadata()).isReadyToServeData())
+            {
+                isReadLocally = true;
+            }
+            else
+            {
+                Message<ReadCommand> message = command.createMessage(false, requestTime);
+                MessagingService.instance().sendWithCallback(message, endpoint, handler);
+            }
             nodes++;
         }
+        // after the messages, which are made from the same command
+        if (isReadLocally)
+            Stage.READ.execute(new StorageProxy.LocalReadRunnable(command, handler, requestTime));
 
         rangesQueried += plan.vnodeCount();
         batchesRequested++;
