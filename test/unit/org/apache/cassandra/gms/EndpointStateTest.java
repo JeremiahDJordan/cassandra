@@ -238,12 +238,29 @@ public class EndpointStateTest
         assertEquals("10.0.0.1", filtered.get(DSE__INTERNAL_IP).value);
         assertEquals("7000", filtered.get(DSE__STORAGE_PORT).value);
         assertEquals("9042", filtered.get(DSE__NATIVE_TRANSPORT_PORT).value);
-        assertEquals("NORMAL", filtered.get(DSE__STATUS).value);
+        assertEquals(states.get(ApplicationState.STATUS_WITH_PORT).value, filtered.get(DSE__STATUS).value);
         assertFalse(filtered.containsKey(ApplicationState.SSTABLE_VERSIONS));
         assertFalse(filtered.containsKey(ApplicationState.INDEX_STATUS));
         assertEquals("datacenter1", filtered.get(ApplicationState.DC).value);
         assertEquals("u:0.5", filtered.get(DSE__DISK_USAGE).value);
         assertEquals(6, filtered.size());
+    }
+
+    @Test
+    public void testStatusSentOnceToOlderNodes()
+    {
+        Token token = DatabaseDescriptor.getPartitioner().getTokenFactory().fromString("1");
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.STATUS_WITH_PORT, valueFactory.left(Collections.singleton(token), 1000));
+        states.put(ApplicationState.STATUS, valueFactory.left(Collections.singleton(token), 1000));
+
+        Set<Map.Entry<ApplicationState, VersionedValue>> filtered =
+            EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_30);
+
+        assertEquals(1, filtered.size());
+        assertEquals(DSE__STATUS, filtered.iterator().next().getKey());
+        assertEquals(states.get(ApplicationState.STATUS).value, filtered.iterator().next().getValue().value);
+        assertEquals(states.get(ApplicationState.STATUS).version, filtered.iterator().next().getValue().version);
     }
 
     @Test
