@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -29,6 +30,8 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -156,6 +159,34 @@ public class JsonIndexOnTrieTableTest extends JsonIndexTester
         assertThat(ofFormats.get(0)).isNotEmpty();
         assertThat(ofFormats.get(1).keySet()).isEqualTo(ofFormats.get(0).keySet());
         ofFormats.get(0).forEach((file, bytes) -> assertThat(ofFormats.get(1).get(file)).as(file).isEqualTo(bytes));
+    }
+
+    /**
+     * The TOC tells which build counts, not the highest generation on the disk.
+     */
+    @Test
+    public void testFilesOfABuildThatIsNotInTheTOC() throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, note text) WITH memtable = 'trie'");
+        disableCompaction();
+        createJsonIndex();
+        write(false, 10);
+        flush();
+        SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        String name = getCurrentColumnFamilyStore().indexManager.listIndexes().iterator().next().getIndexMetadata().name;
+        int generation = SSTableIndexComponentsState.of(sstable).perIndexBuild(name).generation();
+        int copied = 0;
+        for (Component component : sstable.components())
+        {
+            String copy = component.name.replace("+" + generation + "+" + name + "+", "+" + (generation + 5) + "+" + name + "+");
+            if (copy.equals(component.name))
+                continue;
+            Files.copy(sstable.descriptor.fileFor(component).toPath(), sstable.descriptor.fileFor(new Component(component.type, copy)).toPath());
+            copied++;
+        }
+        assertThat(copied).isPositive();
+        assertThat(SSTableIndexComponentsState.of(sstable).perIndexBuild(name).generation()).isEqualTo(generation);
     }
 
     private void write(boolean hasClusterings, long timestamp)
