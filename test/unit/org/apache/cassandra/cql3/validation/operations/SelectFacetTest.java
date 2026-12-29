@@ -27,6 +27,7 @@ import java.util.UUID;
 
 import com.datastax.driver.core.ExecutionInfo;
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -60,6 +61,19 @@ import static org.junit.Assert.assertNull;
  */
 public class SelectFacetTest extends CQLTester
 {
+    @Test
+    public void testAnnOptionsWithoutOrdering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, brand text)");
+        String select = "SELECT FACET(brand) FROM %s WITH ann_options = ";
+        String error = "ANN options specified without ORDER BY ... ANN OF ...";
+        assertInvalidMessageNet(error, select + "{'rerank_k': 10}");
+        assertThatThrownBy(() -> executeNet(sessionNet().prepare(formatQuery(select + "{'rerank_k': ?}")).bind(10)))
+        .isInstanceOf(InvalidQueryException.class).hasMessageContaining(error);
+        assertThatThrownBy(() -> executeNet(sessionNet().prepare(formatQuery(select + "{'use_pruning': ?}")).bind(true)))
+        .isInstanceOf(InvalidQueryException.class).hasMessageContaining(error);
+    }
+
     @Test
     public void testFieldFacets() throws Throwable
     {

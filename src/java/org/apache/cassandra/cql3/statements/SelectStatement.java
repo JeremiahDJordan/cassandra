@@ -2615,7 +2615,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        limit,
                                        null,
                                        null,
-                                       options,
+                                       options.prepare(table, bindVariables),
                                        prepared,
                                        null);
         }
