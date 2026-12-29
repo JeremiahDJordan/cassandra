@@ -112,6 +112,17 @@ public final class PartialText implements TextIndex
         return (path, word) -> count(segment.rowsWith(lookup.find(path, word)));
     }
 
+    @Override
+    public WordCounts wordCounts(LimitedWords.Steps steps)
+    {
+        TextWordsReader.Lookup lookup = text instanceof TextSegment ? ((TextSegment) text).words().newLookup() : null;
+        return (path, word) -> {
+            Count count = new Count(lookup == null ? text.rowsWith(path, word) : ((TextSegment) text).rowsWith(lookup.find(path, word)));
+            steps.addCount(count.steps);
+            return count.found;
+        };
+    }
+
     private long count(RowIterator rows) throws IOException
     {
         Count count = new Count(rows);

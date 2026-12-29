@@ -50,6 +50,14 @@ public interface TextIndex
     }
 
     /**
+     * @param steps gets those to count rows, if the index has to do that for each word
+     */
+    default WordCounts wordCounts(LimitedWords.Steps steps)
+    {
+        return wordCounts();
+    }
+
+    /**
      * @return the different words at the path
      */
     Words wordList(int path) throws IOException;

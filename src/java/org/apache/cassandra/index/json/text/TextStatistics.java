@@ -119,16 +119,20 @@ public final class TextStatistics
         }
         for (TextIndex index : all)
             statistics.addTerms(query, index, work);
+        boolean[][] namedAll = new boolean[limits.length][query.pathCount()];
         for (int i = 0; patterns > 0 && i < query.pathCount(); i++)
         {
             for (int word = 0; word < query.words().size(); word++)
             {
                 if (query.words().get(word).isAt(i) && query.words().get(word).pattern() != null)
-                    statistics.addExpansions(query, word, i, all, limits[word], work);
+                    namedAll[word][i] = statistics.addExpansions(query, word, i, all, limits[word], work);
             }
         }
-        for (int word = 0; query.hasRarityPerPath() && word < query.words().size(); word++)
-            statistics.addAtOtherPaths(query, word, all, limits[word], work);
+        for (int word = 0; patterns > 0 && query.hasRarityPerPath() && word < query.words().size(); word++)
+        {
+            if (query.words().get(word).pattern() != null)
+                statistics.addAtOtherPaths(query, word, namedAll[word], all, limits[word], work);
+        }
         do
         {
             for (int word = 0; word < query.words().size(); word++)
@@ -338,9 +342,9 @@ public final class TextStatistics
     }
 
     /**
-     * @param least that count at each path, however few others have
+     * @param ofOther the counts of a node that has the same rows, which only count if this one doesn't have the term at all, or {@code null}
      */
-    private void addUnknown(int word, byte[] term, long[] rest, int least)
+    private void addUnknown(int word, byte[] term, long[] rest, @Nullable long[] ofOther)
     {
         if (unknown == null)
         {
@@ -350,7 +354,7 @@ public final class TextStatistics
         }
         long[] ofTerm = unknown.get(word).computeIfAbsent(term, t -> new long[documents.length]);
         for (int path = 0; path < ofTerm.length; path++)
-            ofTerm[path] += Math.max(least, rest[path]);
+            ofTerm[path] += rest[path] == 0 && ofOther != null && ofOther[path] > 0 ? 1 : rest[path];
     }
 
     private void addTerms(TextQuery query, TextIndex index, SearchLimit work) throws IOException
@@ -376,7 +380,10 @@ public final class TextStatistics
         }
     }
 
-    private void addExpansions(TextQuery query, int word, int i, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
+    /**
+     * @return whether these are all words at the path that match
+     */
+    private boolean addExpansions(TextQuery query, int word, int i, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
     {
         byte[] itself = query.words().get(word).terms().get(0);
         List<Words> sources = new ArrayList<>(all.size());
@@ -396,31 +403,56 @@ public final class TextStatistics
             if (!Arrays.equals(expansion.word, itself))
                 addTerm(word, expansion.word, i, expansion.documents);
         }
+        return expansions.size() <= limit && !steps.isStopped();
     }
 
     /**
      * Drops the terms after the best ones. The others get their counts at the paths where they aren't among the best.
+     *
+     * @param namedAll by path, whether all words that it has are there
      */
-    private void addAtOtherPaths(TextQuery query, int word, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
+    private void addAtOtherPaths(TextQuery query, int word, boolean[] namedAll, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
     {
-        // without a rest the path has named each word that it has
-        long[] rest = rests[word].clone();
         keepBest(query.words().get(word), word, limit);
-        for (Map.Entry<byte[], long[]> entry : terms.get(word).entrySet())
+        termBytes = -1;
+        byte[] itself = query.words().get(word).terms().get(0);
+        for (int i = 0; i < namedAll.length && !isStopped[word]; i++)
         {
-            long[] counts = entry.getValue();
-            for (int i = 0; i < counts.length; i++)
+            if (namedAll[i] || !query.words().get(word).isAt(i))
+                continue;
+            List<Map.Entry<byte[], long[]>> missing = new ArrayList<>();
+            for (Map.Entry<byte[], long[]> entry : terms.get(word).entrySet())
             {
-                if (counts[i] > 0 || (rest[i] == 0 && !isStopped[word]) || !query.words().get(word).isAt(i))
-                    continue;
-                for (TextIndex index : all)
+                // the word itself was looked up at each path
+                if (entry.getValue()[i] == 0 && !Arrays.equals(entry.getKey(), itself))
+                    missing.add(entry);
+            }
+            if (!missing.isEmpty() && !addCounts(missing, query.path(i), i, all, new LimitedWords.Steps(work, true)))
+                isStopped[word] = true;
+        }
+    }
+
+    /**
+     * @return whether the limit has let it count all of them
+     */
+    private static boolean addCounts(List<Map.Entry<byte[], long[]>> words, int path, int i, List<? extends TextIndex> all, LimitedWords.Steps steps) throws IOException
+    {
+        for (TextIndex index : all)
+        {
+            try (TextInput.Chunks chunks = index instanceof TextSegment ? TextInput.chunksOfSearch() : null)
+            {
+                TextIndex.WordCounts counts = index.wordCounts(steps);
+                for (Map.Entry<byte[], long[]> word : words)
                 {
-                    work.spend(SearchSteps.LOOKUP);
-                    counts[i] += index.documents(query.path(i), entry.getKey());
+                    if (steps.isStopped())
+                        return false;
+                    steps.add(SearchSteps.LOOKUP);
+                    word.getValue()[i] += counts.documents(path, word.getKey());
                 }
             }
         }
-        termBytes = -1;
+        steps.spend();
+        return true;
     }
 
     /**
@@ -534,12 +566,12 @@ public final class TextStatistics
             for (byte[] term : terms.get(word).keySet())
             {
                 if (hasRest(other.rests[word]) && !other.terms.get(word).containsKey(term))
-                    addUnknown(word, term, other.rests[word], 0);
+                    addUnknown(word, term, other.rests[word], null);
             }
             for (byte[] term : other.terms.get(word).keySet())
             {
                 if (hasRest(rests[word]) && !terms.get(word).containsKey(term))
-                    addUnknown(word, term, rests[word], 0);
+                    addUnknown(word, term, rests[word], null);
             }
             for (int path = 0; path < documents.length; path++)
                 rests[word][path] += other.rests[word][path];
@@ -582,7 +614,7 @@ public final class TextStatistics
                 {
                     // a node of these counts can have the word at any path, and then those of the other node don't count
                     if (counts == null && hasRest(rests[word]))
-                        addUnknown(word, entry.getKey(), rests[word], 1);
+                        addUnknown(word, entry.getKey(), rests[word], entry.getValue());
                     if (termBytes >= 0)
                         termBytes += countsSize(entry.getValue()) + (counts == null ? ByteArrayUtil.serializedSizeWithVIntLength(entry.getKey()) : -counts.length);
                     known.put(entry.getKey(), entry.getValue());

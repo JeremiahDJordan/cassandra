@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -433,6 +434,35 @@ public class TextScorerTest
         assertThat(statistics.terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(10, 100);
         assertThat(TextStatistics.of(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, false)),
                                      List.of(new Texts.CountedWords(documents)), steps -> {}).terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(0, 100);
+    }
+
+    /**
+     * A word whose counts are all known isn't cut off when another one takes the last steps.
+     */
+    @Test
+    public void testLimitReachedByAnotherWord() throws Exception
+    {
+        TextPaths paths = paths("standard", "title");
+        List<TextDocument> documents = new ArrayList<>();
+        for (int i = 0; i < 2000; i++)
+            documents.add(document(paths, "{\"title\": \"rad co" + (char) ('a' + i / 676) + (char) ('a' + i / 26 % 26) + (char) ('a' + i % 26) + "\"}"));
+        TextQuery query = paths.query("red co", weights("title", 1), new TextQuery.Options(false, 1, 1, true, 1));
+        AtomicLong left = new AtomicLong(20_000);
+        TextStatistics statistics = TextStatistics.of(query, List.of(new Texts.CountedWords(documents)), new SearchLimit()
+        {
+            @Override
+            public void spend(int steps)
+            {
+            }
+
+            @Override
+            public boolean spendOnWords(int steps, int matching)
+            {
+                return left.addAndGet(-steps) >= 0;
+            }
+        });
+        assertThat(statistics.isStopped(0)).isFalse();
+        assertThat(statistics.isStopped(1)).isTrue();
     }
 
     /**

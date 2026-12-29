@@ -292,6 +292,40 @@ public class StartCountsTest
     }
 
     /**
+     * A word that only another replica has named changes nothing at a path where neither has it.
+     */
+    @Test
+    public void testWordOfAnotherReplicaAtOnePath() throws Exception
+    {
+        TextPaths paths = Texts.paths("whitespace", "a", "b");
+        TextQuery query = paths.query("co", Map.of("a", 1f, "b", 1f), Texts.options(true, 0, true));
+        TextStatistics all = null;
+        for (int replica = 0; replica < 2; replica++)
+        {
+            TextBatch batch = new TextBatch(paths);
+            for (int row = 0; row < 1000; row++)
+            {
+                StringBuilder text = new StringBuilder(row < 900 ? "cola" : "x");
+                for (int word = 0; row < 20 && word < 20; word++)
+                    text.append(" co").append((char) ('a' + word)).append('y');
+                if (replica == 1 && row < 60)
+                    text.append(" cozy");
+                batch.add(row, Texts.document(paths, "{\"a\": \"x\", \"b\": \"" + text + "\"}"));
+            }
+            try (TextSegment segment = segment(paths, batch))
+            {
+                TextStatistics ofReplica = TextStatistics.ofStart(query, List.of(segment), new WordsAhead(List.of(), null, new RepeatableWork(steps -> {})), steps -> {});
+                if (all == null)
+                    all = ofReplica;
+                else
+                    all.addUnknownTerms(ofReplica);
+            }
+        }
+        assertThat(all.terms(0)).containsKey(utf8("cozy"));
+        assertThat(all.isBestKnown(true)).isTrue();
+    }
+
+    /**
      * The best word of all is known, but not the best one of the second path.
      */
     @Test

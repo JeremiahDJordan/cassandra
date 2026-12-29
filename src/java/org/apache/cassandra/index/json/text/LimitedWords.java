@@ -131,7 +131,7 @@ final class LimitedWords implements Words
                 spend();
         }
 
-        private void addCount(int steps)
+        void addCount(int steps)
         {
             unspentOnCounts += steps;
             if (unspentOnCounts >= MAX_UNSPENT)
