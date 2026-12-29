@@ -63,7 +63,7 @@ public final class SortedFields
     final KeyColumns keyColumns;
     @Nullable
     private final Keys keys;
-    private final SortOrder order;
+    final SortOrder order;
     private final Documents documents;
     private final byte[][] prefixes;
     private final StepCounter steps;
@@ -86,7 +86,7 @@ public final class SortedFields
                 prefixes[i] = SegmentKeys.prefix(order.fields().get(i).path, SegmentKeys.VALUE);
     }
 
-    private static boolean isMissing(byte[] value)
+    static boolean isMissing(byte[] value)
     {
         return value[0] == Encodings.SORT_MISSING || value[0] == Encodings.SORT_MISSING_LAST;
     }
@@ -105,6 +105,27 @@ public final class SortedFields
     SortOrder.Missing missing()
     {
         return order.fields().get(0).missing;
+    }
+
+    /** A walk of the second field needs only the rest of each place, including when a string is cut. */
+    SortedFields afterFirst(int[] positions)
+    {
+        SortOrder rest = order.afterFirst();
+        return new SortedFields(rest, (input, row) -> {
+            byte[] key = documents.read(positions[input], row);
+            if (key == null)
+                return null;
+            byte[][] values = order.split(key);
+            return rest.join(Arrays.copyOfRange(values, 1, values.length));
+        }, steps.limit());
+    }
+
+    byte[] withFirst(@Nullable byte[] value, byte[][] rest)
+    {
+        byte[][] values = new byte[rest.length + 1][];
+        values[0] = order.fields().get(0).value(value == null ? MISSING : value);
+        System.arraycopy(rest, 0, values, 1, rest.length);
+        return order.join(values);
     }
 
     public void finish()

@@ -64,6 +64,7 @@ import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -481,6 +482,139 @@ public class SegmentTest
                 }
                 assertThat(steps[1]).isLessThanOrEqualTo(steps[0] + SearchSteps.LOOKUP);
             }
+        }
+    }
+
+    @Test
+    public void testSecondPathWithinALargeTie() throws Exception
+    {
+        String[] first = { "", "null", "1", "{}", "[1, null]" };
+        String[] other = { "", "null", "1.0", "{\"x\": 1}", "[]" };
+        String[] documents = new String[30_000];
+        for (int row = 0; row < documents.length; row++)
+        {
+            String group = (row % 2 == 0 ? first : other)[row % first.length];
+            documents[row] = "{\"n\":" + row + (group.isEmpty() ? "" : ",\"group\":" + group) + '}';
+        }
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            for (int i = 0; i < first.length; i++)
+            {
+                for (int direction : new int[]{ 1, -1 })
+                {
+                    SortOrder sort = JsonTableModel.byFields("\"group\": 1, \"n\": " + direction);
+                    byte[] value = first[i].isEmpty() ? null : SegmentKeys.typedValue(value(first[i]));
+                    byte[] place = value == null ? Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES) : value;
+                    int boundary = 10000 + i;
+                    SortedSearch.Start start = SortedSearch.Start.afterFields(value, new byte[][]{ place, SegmentKeys.typedValue(number(boundary)) },
+                                                                             boundary, ByteBufferUtil.bytes(boundary), null);
+                    long[] steps = { 0 };
+                    SearchLimit work = count -> steps[0] += count;
+                    SortedFields fields = new SortedFields(sort, (input, row) -> null, work);
+                    SortedSearch search = new SortedSearch(inputs, "group", false, List.of(), start, 10, work);
+                    List<SortedSearch.Hit> page = search.search(fields);
+                    fields.finish();
+                    assertEquals(10, page.size());
+                    for (int j = 0; j < page.size(); j++)
+                        assertEquals(boundary + direction * (j + 1) * first.length, page.get(j).row);
+                    assertThat(steps[0]).isLessThan((long) documents.length / first.length * SearchSteps.ENTRY_OF_SEVERAL);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSecondPathWithFewValuesInAnotherSegment() throws Exception
+    {
+        String[] documents = new String[10_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"status\":1,\"created\":" + row + '}';
+        // as of an SSTable that has only deletions
+        try (SegmentReader empty = segment();
+             SegmentReader large = segment(documents);
+             SegmentReader few = segment("{\"status\":1}", "{\"status\":1,\"created\":10000}");
+             SegmentReader absent = segment("{\"status\":1}"))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(empty, rows(0), 0),
+                                                      new SortedSearch.Input(large, rows(documents.length), 0),
+                                                      new SortedSearch.Input(few, rows(2), 0),
+                                                      new SortedSearch.Input(absent, rows(1), 0));
+            SortOrder sort = JsonTableModel.byFields("\"status\": 1, \"created\": -1");
+            for (int skip : new int[]{ 0, 90 })
+            {
+                byte[] status = SegmentKeys.typedValue(number(1));
+                int boundary = documents.length - skip + 1;
+                SortedSearch.Start start = skip == 0 ? null : SortedSearch.Start.afterFields(status, new byte[][]{ status, SegmentKeys.typedValue(number(boundary)) },
+                                                                                             boundary, ByteBufferUtil.bytes(boundary), null);
+                long[] steps = { 0 };
+                SearchLimit work = count -> steps[0] += count;
+                SortedFields fields = new SortedFields(sort, (input, row) -> null, work);
+                List<SortedSearch.Hit> page = new SortedSearch(inputs, "status", false, List.of(), start, 10, work).search(fields);
+                fields.finish();
+                assertEquals(10, page.size());
+                for (int i = 0; i < page.size(); i++)
+                {
+                    boolean newest = skip + i == 0;
+                    assertEquals(newest ? 2 : 1, page.get(i).input);
+                    assertEquals(newest ? 1 : documents.length - skip - i, page.get(i).row);
+                }
+                assertThat(steps[0]).isLessThan((long) documents.length * SearchSteps.ENTRY_OF_SEVERAL);
+            }
+        }
+    }
+
+    @Test
+    public void testCutSecondPathAmongMissingAndNull() throws Exception
+    {
+        String prefix = "a".repeat(150);
+        String[] documents = new String[10_000];
+        for (int row = 0; row < documents.length; row++)
+        {
+            String name = row < 3 ? prefix + (row == 2 ? "a" : "b") : "z" + row;
+            documents[row] = "{\"name\":\"" + name + "\",\"n\":" + row + (row % 2 == 0 ? "}" : ",\"status\":null}");
+        }
+        try (SegmentReader other = segment("{\"status\":1}");
+             SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(other, rows(1), 0),
+                                                      new SortedSearch.Input(segment, rows(documents.length), 0));
+            for (String missing : List.of("_first", "_last"))
+            {
+                SortOrder sort = JsonTableModel.byFields("\"status\":{\"missing\":\"" + missing + "\"},\"name\":1,\"n\":-1");
+                byte[] status = sort.fields().get(0).value(Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES));
+                byte[] first = Encodings.sortKey(value("\"" + prefix + "a\""), 256);
+                byte[] next = Encodings.sortKey(value("\"" + prefix + "b\""), 256);
+                SortedSearch.Start start = SortedSearch.Start.afterFields(null, new byte[][]{ status, first, SegmentKeys.typedValue(number(2)) },
+                                                                         2, ByteBufferUtil.bytes(2), null);
+                long[] steps = { 0 };
+                SearchLimit work = count -> steps[0] += count;
+                SortedFields fields = new SortedFields(sort, (input, row) -> {
+                    assertEquals(1, input);
+                    return sort.join(new byte[][]{ status, row == 2 ? first : next, SegmentKeys.typedValue(number(row)) });
+                }, work);
+                List<SortedSearch.Hit> page = new SortedSearch(inputs, "status", false, List.of(), start, 2, work).search(fields);
+                fields.finish();
+                assertThat(rowsOf(page)).containsExactly(1, 0);
+                assertThat(page).allMatch(hit -> hit.input == 1);
+                assertThat(steps[0]).isLessThan((long) documents.length * SearchSteps.ENTRY_OF_SEVERAL);
+            }
+        }
+    }
+
+    @Test
+    public void testSecondPathWithTheRestOfTheTieAtTheEnd() throws Exception
+    {
+        String[] documents = new String[10_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"status\":" + (row == 0 || row >= 5000 ? 0 : 1) + ",\"created\":" + row + '}';
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            SortedFields fields = new SortedFields(JsonTableModel.byFields("\"status\":1,\"created\":1"), (input, row) -> null, steps -> {});
+            List<SortedSearch.Hit> page = new SortedSearch(inputs, "status", false, List.of(), null, 3).search(fields);
+            fields.finish();
+            assertThat(rowsOf(page)).containsExactly(0, 5000, 5001);
         }
     }
 

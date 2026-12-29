@@ -279,6 +279,7 @@ public final class SortedSearch
     /** What it costs to collect in the segments that are needed for the first row, in tests of the walk. */
     private double costOfCollecting;
     private int tested;
+    private boolean gaveUp;
     /** After so many tests the walk is given up, unless {@link #isGivenUp} finds that collecting costs more. */
     private long budgetOfWalk = Long.MAX_VALUE;
     /** The tests that the walk needs, about, as if the conditions and the order had nothing to do with each other. */
@@ -397,7 +398,7 @@ public final class SortedSearch
             testsOfSegment = (long) expected / searched.size();
             expectedTests = (int) Math.min(MAX_BATCH, 1.25 * limit * walked / mostMatching);
             if (isWalk)
-                walk(expectedTests);
+                gaveUp = !walk(expectedTests);
             else
             {
                 openCollectedAgain();
@@ -575,7 +576,7 @@ public final class SortedSearch
      */
     private boolean isGivenUp()
     {
-        if (tested < budgetOfWalk || testsOfWalk >= 0 || testsRanges())
+        if (tested < budgetOfWalk || way == Way.WALK || testsOfWalk >= 0 || testsRanges())
             return tested >= budgetOfWalk;
         double cost = 0;
         for (Searched segment : searched)
@@ -849,6 +850,8 @@ public final class SortedSearch
     private boolean walkFields(List<GroupRows> streams, @Nullable byte[] value, boolean isStart) throws IOException
     {
         int wanted = limit - hits.size();
+        if (walkSecond(streams, value, isStart, wanted))
+            return true;
         PriorityQueue<Hit> best = new PriorityQueue<>((a, b) -> compareFields(b, a));
         for (GroupRows stream : streams)
         {
@@ -873,6 +876,85 @@ public final class SortedSearch
         while (!best.isEmpty())
             hits.add(best.poll());
         Collections.reverse(hits.subList(from, hits.size()));
+        return true;
+    }
+
+    /**
+     * A large tie without a filter can cost more to read than a walk through the next path.
+     * A cut first value is only a prefix, so its rows still have to compare the whole first field.
+     */
+    private boolean walkSecond(List<GroupRows> streams, @Nullable byte[] value, boolean isStart, int wanted) throws IOException
+    {
+        if (!conditions.isEmpty() || fields.keyColumns != null || fields.order.fields().size() < 2 ||
+            value != null && SegmentKeys.isCut(value) || isStart && start.fields == null)
+            return false;
+
+        long tied = 0;
+        int segments = 0;
+        Searched previous = null;
+        for (GroupRows stream : streams)
+        {
+            tied += stream.rows.size();
+            // Null and absent can have separate lists in the same segment.
+            if (previous != stream.segment)
+                segments++;
+            previous = stream.segment;
+        }
+        long scan = tied * (SearchSteps.ENTRY_OF_SEVERAL + SearchSteps.ENTRY);
+        long lookups = (long) segments * (SearchSteps.LOOKUP + SearchSteps.lookedUp(1));
+        if (scan <= lookups || tied <= wanted)
+            return false;
+
+        SortOrder.Field second = fields.order.fields().get(1);
+        byte[] path = SegmentKeys.prefix(second.path, SegmentKeys.PATH);
+        long documents = 0;
+        long oneGroup = 0;
+        List<Input> group = new ArrayList<>(segments);
+        int[] positions = new int[segments];
+        previous = null;
+        for (GroupRows stream : streams)
+        {
+            if (previous == stream.segment)
+                continue;
+            previous = stream.segment;
+            Input input = stream.segment.input;
+            positions[group.size()] = stream.segment.position;
+            group.add(input);
+            documents += input.segment.documents();
+            work.spend(SearchSteps.LOOKUP);
+            try (SegmentCursor cursor = input.segment.cursor())
+            {
+                SegmentCursor.PathEntry entry = cursor.find(path, path.length) ? cursor.path() : null;
+                // A walk still has to finish the last tie, and may have to visit the rows without the path.
+                if (entry == null || entry.column < 0 || entry.values == 0)
+                    oneGroup += input.segment.documents();
+                else
+                    oneGroup += Math.max(entry.rows / entry.values, input.segment.documents() - entry.rows);
+            }
+        }
+        double tests = (double) wanted * documents / tied + oneGroup;
+        long budget = (scan - lookups) / (SearchSteps.ENTRY_OF_SEVERAL + SearchSteps.ROW_TESTED);
+        if (tests >= budget)
+            return false;
+
+        Start from = null;
+        if (isStart)
+        {
+            byte[][] rest = Arrays.copyOfRange(start.fields, 1, start.fields.length);
+            byte[] key = SortedFields.isMissing(rest[0]) ? null : SegmentKeys.cut(rest[0]);
+            from = Start.afterFields(key, rest, start.token, start.key, start.clustering);
+        }
+        SegmentCondition rank = SegmentCondition.atRank(prefix, value, missing != null);
+        SortedSearch search = new SortedSearch(group, second.path, second.isDescending, List.of(rank), from, wanted, Way.WALK, work);
+        search.budgetOfWalk = budget;
+        SortedFields rest = fields.afterFirst(positions);
+        List<Hit> page = search.search(rest);
+        rest.finish();
+        tested += search.tested();
+        if (search.gaveUp)
+            return false;
+        for (Hit hit : page)
+            hits.add(new Hit(positions[hit.input], hit.row, value, fields.withFirst(value, rest.order.split(hit.sortKey))));
         return true;
     }
 

@@ -206,6 +206,32 @@ public class JsonIndexTest extends JsonIndexTester
     }
 
     @Test
+    public void testSortBySeveralFieldsBesideDeletions()
+    {
+        createTableWithIndex();
+        disableCompaction();
+        execute("DELETE FROM %s WHERE id = 'none'");
+        flush();
+        for (int n = 0; n < 3000; n++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", String.format("k%04d", n), "{\"s\": 1, \"n\": " + n + '}');
+        flush();
+        execute("DELETE FROM %s WHERE id = 'k2998'");
+        flush();
+        for (String first : new String[]{ "\"s\": 1", "\"s\": -1", "\"gone\": 1", "\"s\": {\"missing\": \"_last\"}", "\"gone\": {\"order\": \"desc\", \"missing\": \"_first\"}" })
+        {
+            for (String second : new String[]{ "\"n\": -1", "\"$key.id\": -1" })
+            {
+                for (String filter : new String[]{ "", "\"filter\": {\"n\": {\"$gte\": 5}}, " })
+                {
+                    String select = "SELECT id FROM %s WHERE expr(" + index + ", '{" + filter + "\"sort\": {" + first + ", " + second + "}}') LIMIT 6";
+                    assertThat(executeNetWithPaging(select, 2).all()).extracting(row -> row.getString(0))
+                                                                     .as(select).containsExactly("k2999", "k2997", "k2996", "k2995", "k2994", "k2993");
+                }
+            }
+        }
+    }
+
+    @Test
     public void testChangedAndDeletedDocuments()
     {
         createTableWithIndex();

@@ -172,6 +172,11 @@ public final class SortOrder
         return fields.size() > 1 || !fields.isEmpty() && (fields.get(0).keyColumn != null || fields.get(0).missing != null);
     }
 
+    public SortOrder afterFirst()
+    {
+        return new SortOrder(fields.subList(1, fields.size()));
+    }
+
     public List<Field> fields()
     {
         return fields;

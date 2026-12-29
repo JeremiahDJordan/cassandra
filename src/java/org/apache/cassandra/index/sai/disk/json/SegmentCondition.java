@@ -261,6 +261,19 @@ public final class SegmentCondition
         return condition;
     }
 
+    /** A sort compares the value at the path, never an element of an array there. */
+    static SegmentCondition atRank(byte[] prefix, @Nullable byte[] value, boolean withNull)
+    {
+        if (value == null)
+        {
+            SegmentCondition absent = not(new SegmentCondition(Kind.EXISTS, prefix, null, null, List.of()));
+            return withNull ? union(List.of(absent, atRank(prefix, SortedFields.NULL, false))) : absent;
+        }
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, prefix, null, null, List.of());
+        condition.keys.add(SegmentKeys.key(prefix, value));
+        return condition;
+    }
+
     /**
      * The value at the path equals this one, which is no object or array, whatever the elements of an array are.
      */
