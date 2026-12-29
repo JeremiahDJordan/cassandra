@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -500,6 +501,27 @@ public class AccordService implements IAccordService, Shutdownable
         IAccordService accord = replyInstance;
         if (accord == null) return ignore -> {};
         return accord.responseHandler();
+    }
+
+    /**
+     * Starts Accord with the id this node has registered with before, if it has. The metadata can have another node at its
+     * address, for example one that has left, so the saved host id has to be the one of that node.
+     */
+    public static void localStartupBeforeRegistration()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId self = metadata.myNodeId();
+        UUID hostId = SystemKeyspace.getLocalHostId();
+        if (self != NodeId.UNREGISTERED && (self.toUUID().equals(hostId) || metadata.directory.hostId(self).equals(hostId)))
+            localStartup(self);
+    }
+
+    public static void localStartupAfterRegistration(NodeId registered)
+    {
+        if (!isSetupOrStarting())
+            localStartup(registered);
+        else if (unsafeInstance instanceof AccordService && !tcmIdToAccord(registered).equals(nodeId))
+            throw new IllegalStateException(String.format("Accord runs with node id %s, but this node has registered with node id %s", nodeId, registered.id()));
     }
 
     @VisibleForTesting

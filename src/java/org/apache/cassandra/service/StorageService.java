@@ -953,8 +953,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (!joinRing && GossipTopologyDriver.routes() && SystemKeyspace.getLocalHostId() == null)
             throw new ConfigurationException("A new node can't start with -D" + JOIN_RING.getKey() + "=false before the cluster metadata service is initialized");
         NodeId self = Register.maybeRegister();
-        if (!AccordService.isSetupOrStarting())
-            AccordService.localStartup(self);
+        AccordService.localStartupAfterRegistration(self);
         AccordService.distributedStartup();
 
         RegistrationStatus.instance.onRegistration();

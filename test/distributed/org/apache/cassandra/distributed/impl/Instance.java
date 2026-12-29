@@ -867,9 +867,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         // Start up virtual table support
         CassandraDaemon.getInstanceForTesting().setupVirtualKeyspaces();
 
-        NodeId self = ClusterMetadata.current().myNodeId();
-        if (self != NodeId.UNREGISTERED)
-            AccordService.localStartup(self);
+        AccordService.localStartupBeforeRegistration();
 
         Verb.HINT_REQ.unsafeSetSerializer(DTestSerializer::new);
 
@@ -918,11 +916,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             ClusterMetadataService cms = ClusterMetadataService.instance();
             cms.processor().fetchLogAndWait();
-            self = Register.maybeRegister();
+            NodeId self = Register.maybeRegister();
 
             RegistrationStatus.instance.onRegistration();
-            if (!AccordService.isSetupOrStarting())
-                AccordService.localStartup(self);
+            AccordService.localStartupAfterRegistration(self);
             AccordService.distributedStartup();
 
             boolean joinRing = config.get(Constants.KEY_DTEST_JOIN_RING) == null || (boolean) config.get(Constants.KEY_DTEST_JOIN_RING);
@@ -986,8 +983,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
         NodeId self = Register.maybeRegister();
         RegistrationStatus.instance.onRegistration();
-        if (!AccordService.isSetupOrStarting())
-            AccordService.localStartup(self);
+        AccordService.localStartupAfterRegistration(self);
         AccordService.distributedStartup();
 
         boolean joinRing = config.get(Constants.KEY_DTEST_JOIN_RING) == null || (boolean) config.get(Constants.KEY_DTEST_JOIN_RING);

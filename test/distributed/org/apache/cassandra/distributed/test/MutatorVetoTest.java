@@ -110,7 +110,7 @@ public class MutatorVetoTest extends CASTestBase
         CassandraRelevantProperties.CUSTOM_MUTATOR_CLASS.setString(VetoMutator.class.getName());
         TestBaseImpl.beforeClass();
         cluster = init(Cluster.build(4)
-                              // {4} rejoins with the same address, which Accord does not support (CASSANDRA-21026)
+                              // {4} registers again without a restart, after which Accord would run with its earlier id
                               .withConfig(config -> config.set("paxos_variant", "v2")
                                                           .set("accord.enabled", false)
                                                           .set("write_request_timeout", REQUEST_TIMEOUT)
