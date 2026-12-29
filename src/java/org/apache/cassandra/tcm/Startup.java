@@ -1111,6 +1111,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         if (replaced == null || directory.peerState(replaced) != JOINED)
             throw new RuntimeException(String.format("Cannot replace node %s which is not currently joined", replaceAddress));
 
+        // the registration through gossip is too late for this check, because by then the other nodes have dropped a node
+        // that this one replaces at the same address
+        if (GossipTopologyDriver.routes())
+            DatabaseDescriptor.getInitialLocationProvider().validate(metadata);
+
         if (replaceAddress.equals(getBroadcastAddressAndPort()))
             return;
 

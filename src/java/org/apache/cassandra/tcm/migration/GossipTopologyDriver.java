@@ -620,6 +620,7 @@ public final class GossipTopologyDriver
         if (present && metadata.directory.hostId(id).equals(hostId))
             return id;
 
+        DatabaseDescriptor.getInitialLocationProvider().validate(metadata);
         if (StorageService.isReplacingSameAddress())
         {
             if (replacedHostId == null)
