@@ -50,11 +50,6 @@ import static org.junit.Assert.fail;
  */
 public class IndexFailureAfterApplyTest extends SAITester
 {
-    static
-    {
-        SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.setBoolean(true);
-    }
-
     private static final String[] MEMTABLES = { "skiplist", "skiplist_sharded", "skiplist_sharded_locking", "trie" };
 
     private Injection failure;
@@ -63,8 +58,10 @@ public class IndexFailureAfterApplyTest extends SAITester
     private static StorageCompatibilityMode initialMode;
 
     @BeforeClass
-    public static void allowShardedMemtables()
+    public static void setUpClass()
     {
+        SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.setBoolean(true);
+        SAITester.setUpClass();
         initialMode = DatabaseDescriptor.getStorageCompatibilityMode();
         // The sharded memtable configurations cannot be written to the schema in the CC4-compatible storage
         // compatibility modes (HCD_1, the test default, and CASSANDRA_4), see MemtableParams.asSchemaValueMap
