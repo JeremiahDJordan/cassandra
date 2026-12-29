@@ -104,6 +104,37 @@ public class GossiperTest
         Gossiper.instance.stop();
     }
 
+    /** A peer asks for the states above a version, and we learn that the node has restarted before we answer. */
+    @Test
+    public void testAckOfNodeThatRestartedSinceTheDigest() throws UnknownHostException
+    {
+        InetAddressAndPort restarted = InetAddressAndPort.getByName("127.0.0.252");
+        try
+        {
+            EndpointState before = new EndpointState(new HeartBeatState(1, 0));
+            before.addApplicationState(ApplicationState.DC, VersionedValue.unsafeMakeVersionedValue("dc1", 15));
+            Gossiper.instance.endpointStateMap.put(restarted, before);
+            List<GossipDigest> requested = new ArrayList<>();
+            Gossiper.instance.examineGossiper(Collections.singletonList(new GossipDigest(restarted, 1, 22)), requested, Maps.newHashMap());
+            Assertions.assertThat(requested).hasSize(1);
+            Assertions.assertThat(requested.get(0).getMaxVersion()).isEqualTo(15);
+            Assertions.assertThat(GossipDigestAckVerbHandler.requestedStates(requested)).doesNotContainKey(restarted);
+
+            EndpointState after = new EndpointState(new HeartBeatState(2, 0));
+            after.addApplicationState(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8));
+            after.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("12", 19));
+            Gossiper.instance.endpointStateMap.put(restarted, after);
+            EndpointState sent = GossipDigestAckVerbHandler.requestedStates(requested).get(restarted);
+            Assertions.assertThat(sent.getHeartBeatState().getGeneration()).isEqualTo(2);
+            Assertions.assertThat(sent.getApplicationState(ApplicationState.HOST_ID)).isNotNull();
+            Assertions.assertThat(sent.getApplicationState(ApplicationState.NET_VERSION)).isNotNull();
+        }
+        finally
+        {
+            Gossiper.instance.unsafeAnnulEndpoint(restarted);
+        }
+    }
+
     @Test
     public void testPaddingIntact() throws Exception
     {
