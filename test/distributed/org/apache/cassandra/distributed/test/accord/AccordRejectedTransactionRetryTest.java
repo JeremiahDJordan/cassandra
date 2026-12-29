@@ -68,6 +68,7 @@ import org.apache.cassandra.utils.Shared;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -93,6 +94,7 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
     {
         setupCluster(builder -> builder.withInstanceInitializer(Reject::install)
                                        .appendConfig(c -> c.with(NETWORK)
+                                                           .set("paxos_variant", "v2")
                                                            .set("write_request_timeout", WRITE_TIMEOUT_SECONDS + "s")
                                                            .set("read_request_timeout", "15s")
                                                            .set("accord.expire_txn", "6s")
@@ -227,6 +229,17 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
         result.get(10, SECONDS);
         assertAttempts(2);
         assertRows(execute(SELECT), row(2));
+    }
+
+    @Test
+    public void testKeyMigration()
+    {
+        createTable();
+        execute(INSERT);
+        SHARED_CLUSTER.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " WITH transactional_mode = 'off'");
+        reject(1);
+        assertRows(SHARED_CLUSTER.coordinator(1).execute(String.format(SELECT, qualifiedAccordTableName), SERIAL), row(1));
+        assertAttempts(2);
     }
 
     private void createTable()
