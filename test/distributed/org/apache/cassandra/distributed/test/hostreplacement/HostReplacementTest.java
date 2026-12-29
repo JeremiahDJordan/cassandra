@@ -23,6 +23,7 @@ import java.io.RandomAccessFile;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -35,16 +36,20 @@ import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.assertj.core.api.Assertions;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_REPLACE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SKIP_SCHEMA_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_QUARANTINE_DELAY;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.assertInRing;
@@ -111,6 +116,45 @@ public class HostReplacementTest extends TestBaseImpl
             validateRows(seed.coordinator(), expectedState);
             validateRows(replacingNode.coordinator(), expectedState);
         }
+    }
+
+    /**
+     * Attempt to do a host replacement with a node in another rack
+     */
+    @Test
+    public void replaceDownedHostInAnotherRack() throws IOException
+    {
+        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(2);
+        try (Cluster cluster = Cluster.build(2)
+                                      .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
+                                                        .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                      .withTokenSupplier(node -> even.token(node > 2 ? 2 : node))
+                                      .start())
+        {
+            IInvokableInstance seed = cluster.get(1);
+            IInvokableInstance nodeToRemove = cluster.get(2);
+
+            setupCluster(cluster);
+            stopUnchecked(nodeToRemove);
+
+            Assertions.assertThatThrownBy(() -> replaceInAnotherRack(cluster, nodeToRemove, props -> {}))
+                      .hasMessageContaining("Replacing a node with one in another datacenter or rack risks invalidating consistency");
+
+            IInvokableInstance replacingNode = replaceInAnotherRack(cluster, nodeToRemove, props -> props.set(ALLOW_UNSAFE_REPLACE, true));
+            awaitRingJoin(seed, replacingNode);
+            awaitRingJoin(replacingNode, seed);
+            assertRingIs(seed, seed, replacingNode);
+        }
+    }
+
+    private static IInvokableInstance replaceInAnotherRack(Cluster cluster, IInvokableInstance toReplace, Consumer<WithProperties> fn)
+    {
+        return replaceHostAndStart(cluster, toReplace, props -> {
+            IInstanceConfig config = cluster.get(cluster.size()).config();
+            config.networkTopology().put(config.broadcastAddress(), NetworkTopology.dcAndRack(config.localDatacenter(), "rack1"));
+            props.set(BOOTSTRAP_SKIP_SCHEMA_CHECK, true);
+            fn.accept(props);
+        });
     }
 
     /**

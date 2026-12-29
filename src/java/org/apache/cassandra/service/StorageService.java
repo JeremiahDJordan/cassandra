@@ -764,6 +764,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             throw new RuntimeException(String.format("Cannot replace_address %s because it doesn't exist in gossip", replaceAddress));
 
         validateEndpointSnitch(epStates.values().iterator());
+        validateReplacementLocation(replaceAddress, state);
 
         try
         {
@@ -915,6 +916,43 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                     throw new UnsupportedOperationException("Other bootstrapping/leaving/moving nodes detected, cannot bootstrap while " + CONSISTENT_RANGE_MOVEMENT.getKey() + " is true");
             }
         }
+    }
+
+    /**
+     * Only the replacing node streams data. In another datacenter or rack, other nodes can become replicas of the ranges
+     * of the replaced node without getting their data.
+     */
+    private static void validateReplacementLocation(InetAddressAndPort replaceAddress, EndpointState replaced)
+    {
+        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
+        VersionedValue datacenter = replaced.getApplicationState(ApplicationState.DC);
+        VersionedValue rack = replaced.getApplicationState(ApplicationState.RACK);
+        if (datacenter == null || rack == null)
+            logger.warn("The datacenter or rack of {} is unknown. If it differs from this node's ({} and {}), other nodes can become replicas " +
+                        "without the expected data until a full repair is run.",
+                        replaceAddress, snitch.getLocalDatacenter(), snitch.getLocalRack());
+
+        if ((datacenter == null || datacenter.value.equals(snitch.getLocalDatacenter()))
+            && (rack == null || rack.value.equals(snitch.getLocalRack())))
+            return;
+
+        if (!ALLOW_UNSAFE_REPLACE.getBoolean())
+            throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node in datacenter %s and rack %s. " +
+                                                           "Replacing a node with one in another datacenter or rack risks invalidating consistency " +
+                                                           "guarantees, as other nodes can become replicas without the expected data until a full repair is run. " +
+                                                           "To start this node in the datacenter and rack of the replaced one, correct its configuration " +
+                                                           "and clear its data directories. To perform this operation, please restart with " +
+                                                           "-D%s=true and another address than the replaced node's, as with the " +
+                                                           "same address data can go missing that a repair doesn't bring back.",
+                                                           replaceAddress,
+                                                           datacenter == null ? "unknown" : datacenter.value,
+                                                           rack == null ? "unknown" : rack.value,
+                                                           snitch.getLocalDatacenter(),
+                                                           snitch.getLocalRack(),
+                                                           ALLOW_UNSAFE_REPLACE.getKey()));
+
+        logger.warn("Replacing {} with a node in another datacenter or rack. Run a full repair of the datacenters of both nodes " +
+                    "after the replacement, as other nodes can become replicas without the expected data.", replaceAddress);
     }
 
     private static void validateEndpointSnitch(Iterator<EndpointState> endpointStates)
