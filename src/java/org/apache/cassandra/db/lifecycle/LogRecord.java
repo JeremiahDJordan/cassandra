@@ -239,8 +239,8 @@ final class LogRecord
             {
                 if (!f.name().endsWith(TMP_EXT))
                 {
-                    Component component = Descriptor.fromFilenameWithComponent(f).right;
-                    if (component == Component.STATS)
+                    // the directory can also have files that aren't components of the sstable
+                    if (Descriptor.validFilenameWithComponent(f.name()) == Component.STATS)
                         statsFile = f;
                     else
                         toVerify.add(f);
