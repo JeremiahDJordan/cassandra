@@ -241,6 +241,7 @@ public class TrieSaiTopKDistributedTest extends TestBaseImpl
 
         for (String q : Arrays.asList(
             String.format("SELECT pk, ck, meta FROM %s.t_rf1 ORDER BY v ANN OF [1.0, 0.0] LIMIT 5", keyspace),
+            String.format("SELECT pk, ck, meta FROM %s.t_rf1 WHERE pk IN (12, 4, 8, 1) ORDER BY v ANN OF [1.0, 0.0] LIMIT 2", keyspace),
             String.format("SELECT pk, ck, n, meta FROM %s.t_rf1 ORDER BY n ASC LIMIT 5", keyspace),
             String.format("SELECT pk, ck, n, meta FROM %s.t_rf1 ORDER BY n DESC LIMIT 5", keyspace)))
         {

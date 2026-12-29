@@ -379,11 +379,13 @@ New features
       WHERE pk IN (1, 2) AND status = 'open' filters each of the two partitions. For a composite
       partition key, WHERE (a, b) IN ((1, 2), (3, 4)) selects those pairs in a top-level restriction
       naming all the components in declaration order. If the statement has several tuples, it does
-      not report a routing key to drivers. Legacy secondary index queries and index ordering still
-      do not support IN on the complete partition key: a query is rejected if a legacy index is
-      chosen for it, because of included_indexes or of sai_options.prioritize_over_legacy_index:
-      false, even if SAI could serve it. Clustering ORDER BY remains unavailable with a secondary
-      index.
+      not report a routing key to drivers. ANN queries accept IN on the partition key, e.g.
+      WHERE pk IN (1, 2) ORDER BY v ANN OF [1, 1] LIMIT 10. Each partition is searched for up to
+      LIMIT rows, and the nearest rows of all of them are returned. Other index orderings and legacy
+      secondary indexes do not support IN on the complete partition key. A query is rejected if a
+      legacy index is chosen for it, because of included_indexes or of
+      sai_options.prioritize_over_legacy_index: false, even if SAI could serve it. Clustering
+      ORDER BY remains unavailable with a secondary index.
     - The new cassandra.yaml setting adaptive_sstable_chunk_length_enabled (false by default) chooses the compression
       chunk length of every SSTable from the data that a flush or a compaction writes to it, instead of using the
       chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that

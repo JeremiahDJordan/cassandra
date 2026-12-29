@@ -81,9 +81,9 @@ public class Orderer
     // The orderings by the columns after the first one of a multi-column ORDER BY
     private final List<RowFilter.Expression> tieBreakers;
 
-    // Vector search parameters
-    private float[] rawVector;
-    private VectorFloat<?> vector;
+    // Vector search parameters, volatile as the commands of several partitions share the orderer
+    private volatile float[] rawVector;
+    private volatile VectorFloat<?> vector;
     private final ANNOptions annOptions;
 
     // The distance, if the rows are ordered by one
@@ -92,7 +92,7 @@ public class Orderer
 
     // BM25 search parameter
     public final BM25Options bm25Options;
-    private List<ByteBuffer> queryTerms;
+    private volatile List<ByteBuffer> queryTerms;
 
     // BM25 aggregated statistics
     public final DocBm25Stats bm25stats = new DocBm25Stats();

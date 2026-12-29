@@ -115,8 +115,8 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'foo' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bar' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bob' LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2");
+        assertRows(execute("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2"), row(0), row(1));
+        assertRows(execute("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2"), row(1), row(0));
     }
 
     @Test
@@ -213,8 +213,8 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'foo' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bar' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bob' LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2");
+        assertRows(execute("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2"), row(1, 3), row(1, 2));
 
         // single-row single-partition queries
         assertHasNoQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c = 0 AND n = 0", row(0, 0));

@@ -762,8 +762,12 @@ public class StatementRestrictions
             // must be added to the filter restrictions, unless the clustering index filter of the query applies them:
             // see clusteringRestrictionsAppliedBySlices (CASSANDRA-19544).
             boolean hasNonClusteredOrdering = false;
+            boolean isOrderedByAnn = false;
             for (Ordering ordering : orderings)
+            {
                 hasNonClusteredOrdering |= orderingOfExpression == null && ordering.expression.hasNonClusteredOrdering();
+                isOrderedByAnn |= orderingOfExpression == null && ordering.expression instanceof Ordering.Ann;
+            }
             if (hasNonClusteredOrdering)
                 usesSecondaryIndexing = true;
 
@@ -824,12 +828,12 @@ public class StatementRestrictions
                 filterRestrictionsBuilder.add(nonPrimaryKeyRestrictions);
             }
 
-            // SAI filters each single-partition read in the group. Index ordering would require a
-            // single top-K across the partitions. The index that the reads use is checked when they are built
+            // SAI filters each single-partition read in the group. For ANN the coordinator merges the rows by
+            // score across partitions. The index that the reads use is checked when they are built
             // (see SelectStatement#checkPartitionKeyINIndex).
             if (usesSecondaryIndexing && !isKeyRange && partitionKeyRestrictions.hasIN())
             {
-                checkFalse(hasNonClusteredOrdering
+                checkFalse((hasNonClusteredOrdering && !isOrderedByAnn)
                            || element.containsCustomExpressions()
                            || isServedOnlyByOtherIndexes(clusteringColumnsRestrictions.needFiltering()
                                                          ? allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions)
