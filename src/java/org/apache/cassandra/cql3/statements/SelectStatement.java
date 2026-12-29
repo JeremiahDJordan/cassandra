@@ -967,6 +967,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // that when it binds them. The read of their rows does it here, as it is the first of the two.
         boolean guardFilters = facets == null && facetCounts == null;
         RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
+        if (facetStatement != null && restrictionsFilter.customExpression != null)
+            restrictionsFilter.customExpression.validateForFacets();
+        if (facets != null && facetCounts != null)
+            restrictionsFilter = restrictionsFilter.forFacets();
         if (facets == null && facetCounts != null)
         {
             facetCounts.guardFilters(restrictionsFilter, state);

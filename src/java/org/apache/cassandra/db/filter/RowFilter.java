@@ -256,6 +256,17 @@ public class RowFilter
         return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, orderingCursor, custom);
     }
 
+    /**
+     * An index can order the rows by the expression that selects them. The facets only need the selection.
+     */
+    public RowFilter forFacets()
+    {
+        if (customExpression == null || root.size() != 1)
+            return this;
+        CustomExpression selection = customExpression.forFacets();
+        return selection == customExpression ? this : with(new FilterElement(false, List.of(selection), List.of()), needsReconciliation, relaxable);
+    }
+
     public RowFilter withBM25Options(BM25Options options)
     {
         if (options == bm25Options || isUnsatisfiable())
@@ -4000,6 +4011,16 @@ public class RowFilter
         public boolean isOrdered()
         {
             return false;
+        }
+
+        public void validateForFacets()
+        {
+        }
+
+        /** The expression without the order of the rows, when it is the only restriction of the filter. */
+        protected CustomExpression forFacets()
+        {
+            return this;
         }
 
         /**

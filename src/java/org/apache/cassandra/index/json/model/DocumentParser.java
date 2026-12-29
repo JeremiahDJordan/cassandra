@@ -280,6 +280,32 @@ public final class DocumentParser
     }
 
     /**
+     * @return an expression with just the filter of a validated query, in its original spelling for the replicas
+     */
+    public static ByteBuffer filterOfExpression(ByteBuffer utf8)
+    {
+        String text = StandardCharsets.UTF_8.decode(utf8.duplicate()).toString();
+        try (JsonParser parser = FACTORY.createParser(text))
+        {
+            parser.nextToken();
+            while (parser.nextToken() == JsonToken.FIELD_NAME)
+            {
+                boolean filter = "filter".equals(parser.currentName());
+                parser.nextToken();
+                int start = (int) parser.currentTokenLocation().getCharOffset();
+                parser.skipChildren();
+                if (filter)
+                    return StandardCharsets.UTF_8.encode("{\"filter\":" + text.substring(start, (int) parser.currentLocation().getCharOffset()) + '}');
+            }
+            return StandardCharsets.UTF_8.encode("{}");
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
      * The messages of Jackson quote the text, so only the position is kept.
      */
     private static InvalidJsonException invalid(IOException e)

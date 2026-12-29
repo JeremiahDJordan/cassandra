@@ -877,6 +877,37 @@ private void createTableWithIndexes(String similarity)
     }
 
     @Test
+    public void testFacetsOfSortedRows() throws Throwable
+    {
+        createTableWithIndexes("cosine", TEXT_AND_PATTERNS);
+        float[] vector = randomVector();
+        for (int i = 0; i < 10; i++)
+            insert("c" + i, i % 2, i, i == 1 ? vector : randomVector());
+        execute("INSERT INTO %s (id, doc, note) VALUES ('missing', '{\"tenant\": \"t1\", \"kind\": 100}', 'n')");
+        execute("UPDATE %s SET note = 'blue' WHERE id IN ('c0', 'c1', 'c3')");
+        String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1 FACET BY note";
+        String nearest = "{\"sort\": {\"$vector\": " + binary(vector) + "}, \"candidates\": 3, \"filter\": {\"tenant\": \"t1\"}}";
+        String byKind = "{\"filter\": {\"tenant\": \"t1\"}, \"sort\": {\"kind\": 1}}";
+        beforeAndAfterFlush(() -> {
+            for (String expression : List.of(nearest, byKind))
+            {
+                ResultSet result = executeNet(select, expression);
+                assertThat(ids(result)).containsExactly("c1");
+                assertThat(UTF8Type.instance.compose(result.getExecutionInfo().getIncomingPayload().get("facets")))
+                .isEqualTo("{\"note\": [{\"value\": \"n\", \"count\": 4}, {\"value\": \"blue\", \"count\": 2}]}");
+            }
+            ResultSet result = executeNet(query("id", null, binary(vector), 1) + " FACET BY note");
+            assertThat(ids(result)).containsExactly("c1");
+            assertThat(UTF8Type.instance.compose(result.getExecutionInfo().getIncomingPayload().get("facets")))
+            .isEqualTo("{\"note\": [{\"value\": \"n\", \"count\": 8}, {\"value\": \"blue\", \"count\": 3}]}");
+
+            String error = "FACET BY is not supported with a JSON sort by text score";
+            assertInvalidMessageNet(error, select, "{\"sort\": {\"text\": \"leave\"}}");
+            assertInvalidMessageNet(error, select, "{\"sort\": {\"$search\": {\"query\": \"leave\", \"path\": \"text\"}}}");
+        });
+    }
+
+    @Test
     public void testOrderByOfTheStatement() throws Throwable
     {
         createTableWithIndexes("cosine");

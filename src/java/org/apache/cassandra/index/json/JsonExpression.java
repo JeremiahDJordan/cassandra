@@ -41,6 +41,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
+import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
@@ -275,6 +276,23 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public boolean isOrdered()
     {
         return query().sort() != null;
+    }
+
+    @Override
+    public void validateForFacets()
+    {
+        SortOrder sort = query().sort();
+        if (sort != null && sort.search() != null)
+            throw new InvalidRequestException("FACET BY is not supported with a JSON sort by text score");
+    }
+
+    @Override
+    protected JsonExpression forFacets()
+    {
+        if (!isOrdered())
+            return this;
+        ByteBuffer filter = DocumentParser.filterOfExpression(getValue());
+        return new JsonExpression(table, getTargetIndex(), filter, column, idType, textPaths, vectorColumn);
     }
 
     @Override
