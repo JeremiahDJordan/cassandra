@@ -33,7 +33,6 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.VectorType;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
@@ -110,10 +109,10 @@ public final class JsonExpression extends RowFilter.CustomExpression
     private static final class Match
     {
         private final DecoratedKey key;
-        private final Cell<?> document;
+        private final RowDocument document;
         private final boolean matches;
 
-        private Match(DecoratedKey key, Cell<?> document, boolean matches)
+        private Match(DecoratedKey key, RowDocument document, boolean matches)
         {
             this.key = key;
             this.document = document;
@@ -123,6 +122,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
 
     private final TableMetadata table;
     private final ColumnMetadata column;
+    private final DocumentSource documents;
     @Nullable
     private final IdType idType;
     private final TextPaths textPaths;
@@ -138,14 +138,16 @@ public final class JsonExpression extends RowFilter.CustomExpression
     private boolean isScoreSelected;
 
     /**
+     * @param documents of the index
      * @param idType of the partition key, {@code null} when it has several columns
      * @param textPaths of the index
      */
-    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, ColumnMetadata column, @Nullable IdType idType, TextPaths textPaths)
+    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, ColumnMetadata column, DocumentSource documents, @Nullable IdType idType, TextPaths textPaths)
     {
         super(table, index, value);
         this.table = table;
         this.column = column;
+        this.documents = documents;
         this.idType = idType;
         this.textPaths = textPaths;
         this.rankedText = null;
@@ -157,6 +159,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         super(other.table, other.getTargetIndex(), other.getValue());
         this.table = other.table;
         this.column = other.column;
+        this.documents = other.documents;
         this.idType = other.idType;
         this.textPaths = other.textPaths;
         this.parsed = parsed;
@@ -280,7 +283,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (!isOrdered())
             return this;
         ByteBuffer filter = DocumentParser.filterOfExpression(getValue());
-        return new JsonExpression(table, getTargetIndex(), filter, column, idType, textPaths);
+        return new JsonExpression(table, getTargetIndex(), filter, column, documents, idType, textPaths);
     }
 
     @Override
@@ -369,19 +372,19 @@ public final class JsonExpression extends RowFilter.CustomExpression
      * @param indexed tells of the document that an index has found it, and that it needn't be tested
      * @param work gets the steps for the words of the document
      */
-    public boolean isSatisfiedBy(DecoratedKey partitionKey, Row row, long nowInSec, @Nullable Predicate<Cell<?>> indexed, SearchLimit work)
+    public boolean isSatisfiedBy(DecoratedKey partitionKey, Row row, long nowInSec, @Nullable Predicate<RowDocument> indexed, SearchLimit work)
     {
-        Cell<?> document = row.getCell(column);
+        RowDocument document = documents.documentOf(partitionKey, row);
         if (document == null || !document.isLive(nowInSec))
             return false;
 
-        // The matcher sees only the partition key and the live cell. The cell can wrap its value in a new buffer on each call.
+        // the matcher sees only the partition key and the live document
         Match last = lastMatch;
-        if (last != null && last.key == partitionKey && last.document == document)
+        if (last != null && last.key == partitionKey && last.document.isSameAs(document))
             return last.matches;
 
         boolean matches = indexed != null && indexed.test(document) ||
-                          parsed().matcher.matches(partitionKey.getKey(), document.buffer(), words -> work.spend(SearchSteps.wordsTested(words)));
+                          document.matches(parsed().matcher, partitionKey.getKey(), words -> work.spend(SearchSteps.wordsTested(words)));
         lastMatch = new Match(partitionKey, document, matches);
         return matches;
     }
@@ -417,7 +420,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
 
     public boolean matches(SortedEntries.Entry entry, Row row, long nowInSec)
     {
-        Cell<?> document = row.getCell(column);
+        RowDocument document = documents.documentOf(entry.place.key.partitionKey, row);
         return document != null && document.isLive(nowInSec) && entry.matches(document);
     }
 
@@ -436,8 +439,8 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Nullable
     public SortedPlace place(RowKey key, Row row, long nowInSec, SearchLimit work)
     {
-        Cell<?> cell = row.getCell(column);
-        MatchedDocument document = cell == null || !cell.isLive(nowInSec) ? null : parsed().matcher.parse(cell.buffer());
+        RowDocument live = documents.documentOf(key.partitionKey, row);
+        MatchedDocument document = live == null || !live.isLive(nowInSec) ? null : live.parse(parsed().matcher);
         if (document == null)
             return null;
         byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document) : null;
@@ -450,10 +453,10 @@ public final class JsonExpression extends RowFilter.CustomExpression
      * text isn't valid or isn't found by the search that gives the order
      */
     @Nullable
-    public byte[] sortKey(ByteBuffer text)
+    public byte[] sortKey(RowDocument document)
     {
-        MatchedDocument document = parsed().matcher.parse(text);
-        return document == null ? null : sortKey(document);
+        MatchedDocument parsed = document.parse(parsed().matcher);
+        return parsed == null ? null : sortKey(parsed);
     }
 
     @Nullable

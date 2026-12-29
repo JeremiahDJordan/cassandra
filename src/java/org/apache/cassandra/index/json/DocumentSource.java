@@ -1,0 +1,69 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json;
+
+import java.util.Set;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.schema.ColumnMetadata;
+
+/**
+ * Where an index finds the document of a row.
+ */
+public interface DocumentSource
+{
+    /**
+     * @return {@code null} if the row has neither a document nor a deletion of one
+     */
+    @Nullable
+    RowDocument documentOf(DecoratedKey key, Row row);
+
+    /**
+     * @return whether an update of the columns can change a document
+     */
+    boolean isIn(RegularAndStaticColumns columns);
+
+    /**
+     * @return whether a search needs the column to test a row
+     */
+    boolean reads(ColumnMetadata column);
+
+    /**
+     * Can be called without the lock of the memtable. The answer can be out of date.
+     *
+     * @return the write time of the document that the memtable has, or {@link Long#MIN_VALUE} if there is none or it isn't known
+     */
+    long timestampIn(Memtable memtable, DecoratedKey key, Clustering<?> clustering);
+
+    /**
+     * @param minBytesToCount a shorter document isn't analyzed
+     * @throws InvalidRequestException if the document can't be written
+     */
+    void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount);
+
+    /**
+     * @return what messages call the documents
+     */
+    String name();
+}

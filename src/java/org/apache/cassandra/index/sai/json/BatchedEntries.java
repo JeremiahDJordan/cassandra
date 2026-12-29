@@ -33,17 +33,17 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -53,7 +53,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 abstract class BatchedEntries implements SortedEntries
 {
     final ColumnFamilyStore cfs;
-    final ColumnMetadata column;
+    final DocumentSource documents;
     final JsonExpression expression;
     final List<AbstractBounds<PartitionPosition>> ranges;
     final Comparator<SortedPlace> order;
@@ -85,9 +85,9 @@ abstract class BatchedEntries implements SortedEntries
         private long hash;
 
         @Override
-        public boolean matches(Cell<?> document)
+        public boolean matches(RowDocument document)
         {
-            return hash != 0 && timestamp == document.timestamp() && hash == SegmentSource.hash(document.buffer());
+            return hash != 0 && timestamp == document.timestamp() && hash == SegmentSource.hash(document);
         }
 
         Found(SortedPlace place, JsonIndexView.Source source, int row, long timestamp)
@@ -103,11 +103,11 @@ abstract class BatchedEntries implements SortedEntries
      * @param limit how many entries are wanted, about
      * @param read how the row of each entry is read
      */
-    BatchedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, ColumnMetadata column, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
+    BatchedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
                    Comparator<SortedPlace> order, @Nullable SortedPlace after, int limit, ConditionChoice.Read read, SearchLimit work)
     {
         this.cfs = cfs;
-        this.column = column;
+        this.documents = group.index.documents();
         this.expression = expression;
         this.ranges = ranges;
         this.order = order;
@@ -239,9 +239,9 @@ abstract class BatchedEntries implements SortedEntries
     public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
     {
         Found rejected = (Found) entry;
-        Cell<?> document = row == null ? null : row.getCell(column);
+        RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
         // otherwise it is the document of the entry, which has expired or doesn't match
-        if (document != null && !document.isTombstone() && document.timestamp() == rejected.timestamp)
+        if (document != null && !document.isDeletion() && document.timestamp() == rejected.timestamp)
             return;
         try
         {

@@ -41,6 +41,8 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.json.DocumentSource;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -53,7 +55,6 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.Prefetches;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.SparseFixedBitSet;
 
@@ -76,7 +77,7 @@ final class JsonIndexView implements Closeable
     }
 
     private final JsonIndexGroup group;
-    private final ColumnMetadata column;
+    private final DocumentSource documentSource;
     private final ColumnFamilyStore.RefViewFragment fragment;
     @Nullable
     private SSTableSegments.Snapshot snapshot;
@@ -102,14 +103,14 @@ final class JsonIndexView implements Closeable
      * @param deletedPartitions the times of the deletions of partitions of the ranges that memtables had before the view
      * @param newPrefetches for the reads of the search, called at most once
      */
-    JsonIndexView(JsonIndexGroup group, ColumnMetadata column, ColumnFamilyStore.RefViewFragment fragment, SSTableSegments.Snapshot snapshot, long time,
+    JsonIndexView(JsonIndexGroup group, ColumnFamilyStore.RefViewFragment fragment, SSTableSegments.Snapshot snapshot, long time,
                   List<AbstractBounds<PartitionPosition>> ranges, Map<DecoratedKey, Long> deletedPartitions, Supplier<Prefetches> newPrefetches)
     {
         this.newPrefetches = newPrefetches;
         this.deletedPartitions = deletedPartitions;
         this.ranges = ranges;
         this.group = group;
-        this.column = column;
+        this.documentSource = group.index.documents();
         this.fragment = fragment;
         this.snapshot = snapshot;
         this.time = time;
@@ -472,7 +473,7 @@ final class JsonIndexView implements Closeable
     private void checkNotWhole(int[] rows, Object owner)
     {
         if (rows.length > SegmentReader.MAX_NOT_WHOLE)
-            throw new IllegalStateException("More than " + SegmentReader.MAX_NOT_WHOLE + " documents in " + owner + " are over the limits of the JSON index on " + column.name
+            throw new IllegalStateException("More than " + SegmentReader.MAX_NOT_WHOLE + " documents in " + owner + " are over the limits of the JSON index on " + documentSource.name()
                                             + " and not indexed whole, too many to read them for a query. Those that were replaced or deleted count until they are compacted");
     }
 
@@ -676,9 +677,9 @@ final class JsonIndexView implements Closeable
         Row row = partition.getRow(clustering);
         if (row == null)
             return false;
-        Cell<?> document = row.getCell(column);
+        RowDocument document = documentSource.documentOf(partition.partitionKey(), row);
         return row.deletion().time().deletes(timestamp)
-               || document != null && (document.timestamp() > timestamp || document.isTombstone() && document.timestamp() == timestamp);
+               || document != null && (document.timestamp() > timestamp || document.isDeletion() && document.timestamp() == timestamp);
     }
 
     /**

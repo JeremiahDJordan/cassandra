@@ -86,6 +86,7 @@ import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -1836,12 +1837,13 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         execute("INSERT INTO %s (id, doc) VALUES ('twice', '{\"tenant\": 2, \"price\": 5}') USING TIMESTAMP 1000");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         JsonIndex json = (JsonIndex) cfs.indexManager.getIndexByName(index);
+        ColumnMetadata column = cfs.metadata().getColumn(ByteBufferUtil.bytes("doc"));
         try (WriteContext context = cfs.keyspace.getWriteHandler().createContextForIndexing())
         {
-            Index.Indexer indexer = json.indexerFor(cfs.decorateKey(ByteBufferUtil.bytes("twice")), RegularAndStaticColumns.of(json.column()), null, context, IndexTransaction.Type.UPDATE,
+            Index.Indexer indexer = json.indexerFor(cfs.decorateKey(ByteBufferUtil.bytes("twice")), RegularAndStaticColumns.of(column), null, context, IndexTransaction.Type.UPDATE,
                                                     cfs.getCurrentMemtable());
             indexer.begin();
-            indexer.insertRow(BTreeRow.singleCellRow(Clustering.EMPTY, BufferCell.live(json.column(), 1000, ByteBufferUtil.bytes("{\"tenant\": 1, \"price\": 7}"))));
+            indexer.insertRow(BTreeRow.singleCellRow(Clustering.EMPTY, BufferCell.live(column, 1000, ByteBufferUtil.bytes("{\"tenant\": 1, \"price\": 7}"))));
             indexer.finish();
             indexer.afterPut();
         }

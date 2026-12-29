@@ -41,13 +41,13 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.NamedPartitions;
@@ -373,7 +373,7 @@ final class JsonIndexSearcher implements Index.Searcher
                     // for the rows that are skipped, as only the others are read, which ends when the time is over
                     work.spend(SearchSteps.ROW_TESTED);
                     boolean isSkipped = last != null && key.compareTo(last) <= 0 || !view.isInRanges(key.partitionKey) || hit.isReplaced(key);
-                    Predicate<Cell<?>> indexed = !isSkipped && hit.hash != 0 && filter != null && filter.isExact() ? sameDocument(hit.timestamp, hit.hash) : null;
+                    Predicate<RowDocument> indexed = !isSkipped && hit.hash != 0 && filter != null && filter.isExact() ? sameDocument(hit.timestamp, hit.hash) : null;
                     if (hit.advance())
                         queue.add(hit);
                     if (isSkipped)
@@ -809,9 +809,9 @@ final class JsonIndexSearcher implements Index.Searcher
         }
     }
 
-    private static Predicate<Cell<?>> sameDocument(long timestamp, long hash)
+    private static Predicate<RowDocument> sameDocument(long timestamp, long hash)
     {
-        return document -> timestamp == document.timestamp() && hash == SegmentSource.hash(document.buffer());
+        return document -> timestamp == document.timestamp() && hash == SegmentSource.hash(document);
     }
 
     private interface RowsOfShard

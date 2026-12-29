@@ -18,16 +18,15 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.text.TextSource;
 import org.apache.cassandra.index.sai.disk.json.KeySource;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.RowNumbers;
-import org.apache.cassandra.utils.MurmurHash;
 
 /**
  * A segment whose documents go into new sstables, by a flush or a compaction.
@@ -72,11 +71,9 @@ interface SegmentSource extends Closeable
      *
      * @return a number of 6 bytes that isn't {@link KeyedRows#DELETION}
      */
-    static long hash(ByteBuffer json)
+    static long hash(RowDocument document)
     {
-        long[] hash = new long[2];
-        MurmurHash.hash3_x64_128(json, json.position(), json.remaining(), 0, hash);
-        return numberOf(hash[0]);
+        return numberOf(document.hash());
     }
 
     @VisibleForTesting

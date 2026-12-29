@@ -21,7 +21,6 @@ import java.util.Iterator;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 
 /**
@@ -43,7 +42,7 @@ public interface SortedEntries extends AutoCloseable
         }
 
         /** Whether this entry proves both the filter and the order for the live document. */
-        public boolean matches(Cell<?> document)
+        public boolean matches(RowDocument document)
         {
             return false;
         }

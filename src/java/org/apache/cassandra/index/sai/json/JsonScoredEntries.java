@@ -29,10 +29,10 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.text.After;
@@ -49,7 +49,6 @@ import org.apache.cassandra.index.json.text.WorstScore;
 import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.tracing.Tracing;
 
 /**
@@ -76,10 +75,10 @@ final class JsonScoredEntries extends BatchedEntries
      * @param ranges in their order
      * @param limit how many entries are wanted, about
      */
-    JsonScoredEntries(ColumnFamilyStore cfs, JsonIndexGroup group, ColumnMetadata column, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
+    JsonScoredEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
                       @Nullable SortedPlace after, int limit, RepeatableWork work)
     {
-        super(cfs, group, column, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, work);
+        super(cfs, group, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, work);
         this.ranked = expression.rankedText();
         this.repeatable = work;
         this.limit = limit;
@@ -132,8 +131,8 @@ final class JsonScoredEntries extends BatchedEntries
         work.readRows(1);
         ImmutableBTreePartition partition = read(key);
         Row current = row(partition, key);
-        Cell<?> document = current == null ? null : current.getCell(column);
-        boolean hasDocument = document != null && !document.isTombstone();
+        RowDocument document = current == null ? null : documents.documentOf(key.partitionKey, current);
+        boolean hasDocument = document != null && !document.isDeletion();
         if (!hasDocument || document.timestamp() != timestamp)
             rejected(new Found(new SortedPlace(NO_SCORE, key), source, row, timestamp), partition.partitionLevelDeletion(), current);
         // a newer document may have come after the view was taken, so nothing else finds the row

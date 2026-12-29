@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.index.sai.json;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -50,7 +49,6 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -61,8 +59,10 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
@@ -207,6 +207,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         return column;
     }
 
+    DocumentSource documents()
+    {
+        return documents;
+    }
+
     @Override
     public void register(IndexRegistry registry)
     {
@@ -325,7 +330,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     @Override
     public String columnName()
     {
-        return column.name.toString();
+        return documents.name();
     }
 
     @Override
@@ -413,12 +418,12 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         long bytesLeft = DatabaseDescriptor.getMaxMutationSize();
         for (Row row : update.rows())
         {
-            Cell<?> document = row.getCell(column);
-            if (document == null || document.isTombstone())
+            RowDocument document = documents.documentOf(update.partitionKey(), row);
+            if (document == null || document.isDeletion())
                 continue;
             if (hasNewer(memtable, update.partitionKey(), row.clustering(), document.timestamp()))
                 continue;
-            PreparedRow prepared = prepare(row.clustering(), document.buffer());
+            PreparedRow prepared = prepare(row.clustering(), document);
             if (first == null)
                 first = prepared;
             else
@@ -436,7 +441,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         // another write can replace the cell, and its memory is used again when no read is left that can see it
         try (OpOrder.Group reading = baseCfs.readOrdering.start())
         {
-            return memtable.getCellTimestamp(key, clustering, column) > timestamp;
+            return documents.timestampIn(memtable, key, clustering) > timestamp;
         }
     }
 
@@ -445,31 +450,34 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      */
     static final class PreparedRow
     {
-        static final PreparedRow DELETION = new PreparedRow(Clustering.EMPTY, new PreparedDocument(null, Set.of(), null), KeyedRows.DELETION);
+        static final PreparedRow DELETION = new PreparedRow(Clustering.EMPTY, new PreparedDocument(null, Set.of(), null), KeyedRows.DELETION, null);
 
         private final Clustering<?> clustering;
         final PreparedDocument document;
         final long hash;
         @Nullable
+        private final RowDocument prepared;
+        @Nullable
         private PreparedRow next;
 
-        private PreparedRow(Clustering<?> clustering, PreparedDocument document, long hash)
+        private PreparedRow(Clustering<?> clustering, PreparedDocument document, long hash, @Nullable RowDocument prepared)
         {
+            this.prepared = prepared;
             this.clustering = clustering;
             this.document = document;
             this.hash = hash;
         }
     }
 
-    private PreparedRow prepare(Clustering<?> clustering, ByteBuffer json)
+    private PreparedRow prepare(Clustering<?> clustering, RowDocument document)
     {
-        PreparedDocument document = new PreparedDocument(json, patternPaths(), textPaths());
-        if (document.hasLongWord())
+        PreparedDocument prepared = document.prepare(patternPaths(), textPaths());
+        if (prepared.hasLongWord())
         {
-            String warning = String.format(IndexContext.TERM_NOT_INDEXED_WARNING, column.name, baseCfs.getKeyspaceName(), getIndexMetadata().name);
+            String warning = String.format(IndexContext.TERM_NOT_INDEXED_WARNING, documents.name(), baseCfs.getKeyspaceName(), getIndexMetadata().name);
             ClientWarn.instance.warn(warning, warning);
         }
-        return new PreparedRow(clustering, document, SegmentSource.hash(json));
+        return new PreparedRow(clustering, prepared, SegmentSource.hash(document), document);
     }
 
     /**
@@ -484,11 +492,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                        Memtable memtable)
     {
         // the deletion of a partition has no columns
-        if (transactionType != IndexTransaction.Type.UPDATE || memtable == null || !columns.isEmpty() && !columns.contains(column))
+        if (transactionType != IndexTransaction.Type.UPDATE || memtable == null || !columns.isEmpty() && !documents.isIn(columns))
             return null;
 
-        MemtableDocuments documents = group.documents(memtable);
-        MemtableDocuments.Shard shard = documents.shard(key);
+        MemtableDocuments ofMemtable = group.documents(memtable);
+        MemtableDocuments.Shard shard = ofMemtable.shard(key);
         ClusteringComparator comparator = baseCfs.metadata().comparator;
         OpOrder.Group write = CassandraWriteContext.fromContext(context).getGroup();
         return new Indexer()
@@ -525,13 +533,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                     if (!row.deletion().isLive())
                         shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable, write);
                     // a document that isn't the newest one does no harm, because searches read the row of each hit
-                    Cell<?> document = row.getCell(column);
+                    RowDocument document = documents.documentOf(key, row);
                     if (document != null)
                     {
-                        if (document.isTombstone())
+                        if (document.isDeletion())
                             shard.delete(key, clustering, document.timestamp(), memtable, write);
                         else
-                            shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document.buffer()), memtable, write);
+                            shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document), memtable, write);
                     }
                     needsFlush |= shard.isNearlyFull();
                 }
@@ -545,12 +553,12 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 }
             }
 
-            private PreparedRow prepared(Clustering<?> clustering, ByteBuffer json)
+            private PreparedRow prepared(Clustering<?> clustering, RowDocument document)
             {
                 while (prepared != null && comparator.compare(prepared.clustering, clustering) < 0)
                     prepared = prepared.next;
                 // the memtable can have chosen another document with the same write time
-                return prepared != null && prepared.document.isOf(json) ? prepared : prepare(clustering, json);
+                return prepared != null && prepared.prepared.hasSameContent(document) ? prepared : prepare(clustering, document);
             }
 
             @Override
@@ -597,10 +605,10 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                     firstPrepared.document.release();
                 // searches leave out older rows then, so the newer ones of the update have to be there
                 if (!partitionDeletion.isLive() && comparator.size() > 0 && !hasFailed && isDeleted())
-                    documents.addDeletedPartition(key, partitionDeletion.markedForDeleteAt());
+                    ofMemtable.addDeletedPartition(key, partitionDeletion.markedForDeleteAt());
                 // here the write has no lock of the memtable any more
                 if (needsFlush)
-                    documents.requestFlush(memtable);
+                    ofMemtable.requestFlush(memtable);
             }
         };
     }
@@ -629,8 +637,8 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     public SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
     {
         if (expression.query().sort().search() != null)
-            return new JsonScoredEntries(baseCfs, group, column, expression, ranges, after, limit, new RepeatableWork(work));
-        return new JsonSortedEntries(baseCfs, group, column, expression, ranges, after, limit, work);
+            return new JsonScoredEntries(baseCfs, group, expression, ranges, after, limit, new RepeatableWork(work));
+        return new JsonSortedEntries(baseCfs, group, expression, ranges, after, limit, work);
     }
 
     @Override

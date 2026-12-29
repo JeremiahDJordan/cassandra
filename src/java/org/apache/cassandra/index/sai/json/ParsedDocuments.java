@@ -18,7 +18,6 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,6 +26,7 @@ import java.util.function.IntFunction;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextSource;
 import org.apache.cassandra.index.sai.disk.json.KeySource;
@@ -105,15 +105,15 @@ final class ParsedDocuments implements Closeable
     /**
      * @param row in the sstable, greater than the last one
      */
-    void add(ByteBuffer json, int row) throws IOException
+    void add(RowDocument document, int row) throws IOException
     {
         if (memory == null)
             memory = new MemorySegment(readOrder, BufferType.OFF_HEAP, patternPaths, textPaths);
-        PreparedDocument document = new PreparedDocument(json, patternPaths, textPaths);
-        numbers.set(memory.add(document), row);
-        if (document.hasLongWord())
+        PreparedDocument prepared = document.prepare(patternPaths, textPaths);
+        numbers.set(memory.add(prepared), row);
+        if (prepared.hasLongWord())
             onLongWord.run();
-        document.release();
+        prepared.release();
         count++;
         if (memory.usedBytes() > maxBytes)
             writePart();

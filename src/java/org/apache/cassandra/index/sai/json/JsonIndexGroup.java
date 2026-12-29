@@ -244,7 +244,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (transactionType != IndexTransaction.Type.UPDATE || memtable == null || !indexSelector.test(index))
             return null;
         RegularAndStaticColumns columns = update.columns();
-        boolean hasDocument = columns.contains(index.column());
+        boolean hasDocument = index.documents().isIn(columns);
         if (!hasDocument && !columns.isEmpty())
         {
             if (!hasDeletion(update))
@@ -337,7 +337,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         OperationSegments operation = start(tracker, stop);
         try
         {
-            return new SSTableSegmentWriter(descriptor, index.column(), cfs.metadata().comparator, files, operation, tracker == null, writer -> end(tracker, operation), () -> segments.discardPrepared(descriptor),
+            return new SSTableSegmentWriter(descriptor, index.documents(), cfs.metadata().comparator, files, operation, tracker == null, writer -> end(tracker, operation), () -> segments.discardPrepared(descriptor),
                                             () -> segments.refuse(descriptor));
         }
         catch (IOException e)
@@ -909,7 +909,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             long time = clock.get();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
             SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
-            JsonIndexView view = new JsonIndexView(this, index.column(), fragment, snapshot, time, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
+            JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
                 if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, work))

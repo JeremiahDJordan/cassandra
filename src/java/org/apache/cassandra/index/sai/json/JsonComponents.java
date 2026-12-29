@@ -202,7 +202,7 @@ final class JsonComponents implements ComponentsContext
 
     SegmentFiles files(IndexComponents.ForWrite components)
     {
-        return new SegmentFiles(components, index.column().name.toString(), index.patternPaths(), index.textPaths());
+        return new SegmentFiles(components, index.documents().name(), index.patternPaths(), index.textPaths());
     }
 
     /**

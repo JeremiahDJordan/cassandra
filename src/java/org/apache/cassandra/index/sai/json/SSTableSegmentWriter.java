@@ -33,9 +33,10 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.index.json.DocumentSource;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -50,7 +51,6 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.NoSpamLogger;
 
@@ -68,7 +68,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     static volatile int maxRows = Integer.MAX_VALUE;
 
     private final Descriptor descriptor;
-    private final ColumnMetadata column;
+    private final DocumentSource documents;
     private final SegmentFiles files;
     private final OperationSegments operation;
     private final Consumer<SSTableSegmentWriter> onEnd;
@@ -105,12 +105,12 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
      * @param onAbort called when the sstable is given up, which can be after its segment was written
      * @param onRefused called when the sstable has a row that a segment can't have
      */
-    SSTableSegmentWriter(Descriptor descriptor, ColumnMetadata column, ClusteringComparator comparator, SegmentFiles files, OperationSegments operation,
+    SSTableSegmentWriter(Descriptor descriptor, DocumentSource documents, ClusteringComparator comparator, SegmentFiles files, OperationSegments operation,
                          boolean isBuild, Consumer<SSTableSegmentWriter> onEnd, Runnable onAbort, Runnable onRefused)
     throws IOException
     {
         this.descriptor = descriptor;
-        this.column = column;
+        this.documents = documents;
         this.comparator = comparator;
         this.files = files;
         this.operation = operation;
@@ -195,15 +195,15 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         if (!unfiltered.isRow() || isGivenUp)
             return;
         Row row = (Row) unfiltered;
-        Cell<?> document = row.getCell(column);
-        boolean hasDocument = document != null && !document.isTombstone();
+        RowDocument document = documents.documentOf(key, row);
+        boolean hasDocument = document != null && !document.isDeletion();
         long deletionOfRow = row.deletion().time().markedForDeleteAt();
         if (document != null && !hasDocument)
             deletionOfRow = Math.max(deletionOfRow, document.timestamp());
         try
         {
             if (hasDocument)
-                add(row.clustering(), document.buffer(), document.timestamp());
+                add(row.clustering(), document, document.timestamp());
             else if (comparator.size() == 0)
                 deletion = Math.max(deletion, deletionOfRow);
             else if (deletionOfRow != RowKeysReader.NO_DELETION)
@@ -269,9 +269,9 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     }
 
     /**
-     * @param json {@code null} for a deletion
+     * @param document {@code null} for a deletion
      */
-    private void add(Clustering<?> clustering, @Nullable ByteBuffer json, long timestamp) throws IOException
+    private void add(Clustering<?> clustering, @Nullable RowDocument document, long timestamp) throws IOException
     {
         int row = startRow(clustering);
         if (row < 0)
@@ -279,9 +279,9 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         if (row == 0 && shard == null)
             start(key.getToken().getLongValue());
         ByteBuffer clusteringBytes = comparator.size() == 0 ? ByteBufferUtil.EMPTY_BYTE_BUFFER : ByteBuffer.wrap(RowKey.bytesOf(clustering, comparator));
-        long hash = json == null ? KeyedRows.DELETION : SegmentSource.hash(json);
-        if (json != null && !findInSources(clusteringBytes, timestamp, hash, row))
-            parsed.add(json, row);
+        long hash = document == null ? KeyedRows.DELETION : SegmentSource.hash(document);
+        if (document != null && !findInSources(clusteringBytes, timestamp, hash, row))
+            parsed.add(document, row);
         rowKeys.add(clusteringBytes, timestamp, hash);
     }
 
@@ -296,7 +296,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
      */
     private void refuse(String reason)
     {
-        String message = descriptor + " can't have a segment of the JSON index on " + column.name + ". " + reason;
+        String message = descriptor + " can't have a segment of the JSON index on " + documents.name() + ". " + reason;
         onRefused.run();
         if (isBuild)
             throw new IllegalArgumentException(message);
@@ -405,7 +405,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
             if (!files.isComplete())
                 sstable.unregisterComponents(IndexDescriptor.perIndexComponentsForBuild(files.indexComponents().componentsContext(), files.indexComponents().buildId()), null);
             if (parsed.count() > 0)
-                logger.debug("Parsed {} of the {} documents of {} for {}", parsed.count(), rowCount(), descriptor, column.name);
+                logger.debug("Parsed {} of the {} documents of {} for {}", parsed.count(), rowCount(), descriptor, documents.name());
         }
         catch (IOException e)
         {

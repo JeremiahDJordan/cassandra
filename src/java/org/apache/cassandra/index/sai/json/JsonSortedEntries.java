@@ -27,17 +27,16 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.tracing.Tracing;
 
 /**
@@ -63,10 +62,10 @@ final class JsonSortedEntries extends BatchedEntries
     private SortedSearch.Start start;
     private int batch;
 
-    JsonSortedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, ColumnMetadata column, JsonExpression expression,
+    JsonSortedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression,
                       List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
     {
-        super(cfs, group, column, expression, ranges, SortedPlace.comparator(expression.query().sort().isDescending()), after, limit,
+        super(cfs, group, expression, ranges, SortedPlace.comparator(expression.query().sort().isDescending()), after, limit,
               ConditionChoice.Read.IN_ORDER, work);
         this.group = group;
         this.path = expression.query().sort().path();
@@ -169,9 +168,9 @@ final class JsonSortedEntries extends BatchedEntries
             work.readRows(1);
             ImmutableBTreePartition partition = read(hit.key);
             Row row = row(partition, hit.key);
-            Cell<?> document = row == null ? null : row.getCell(column);
-            boolean hasDocument = document != null && !document.isTombstone();
-            sortKey = hasDocument ? expression.sortKey(document.buffer()) : null;
+            RowDocument document = row == null ? null : documents.documentOf(hit.key.partitionKey, row);
+            boolean hasDocument = document != null && !document.isDeletion();
+            sortKey = hasDocument ? expression.sortKey(document) : null;
             // a newer document may have come after the view was taken, so nothing else finds the row at its place
             if (hasDocument && document.timestamp() == hit.timestamp)
                 known.put(path, hit.row, sortKey == null ? SortKeys.NOT_VALID : sortKey);

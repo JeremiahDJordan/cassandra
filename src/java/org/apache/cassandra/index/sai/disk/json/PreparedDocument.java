@@ -41,7 +41,6 @@ public final class PreparedDocument
     /** Few, as the table is cleared for each document, and most strings for patterns are short. */
     private static final int MAX_KEPT_PLACES = 2048;
 
-    private final ByteBuffer json;
     @Nullable
     private final KeyCount count;
     @Nullable
@@ -77,7 +76,6 @@ public final class PreparedDocument
                             @Nullable ParsedDocument parsed, @Nullable KeyCount count)
     {
         this.count = count;
-        this.json = json;
         keys = BUFFER.get();
         if (keys == null)
             keys = new byte[2048];
@@ -202,10 +200,5 @@ public final class PreparedDocument
     public long bytes()
     {
         return (long) keys.length + (texts == null ? 0 : texts.bytes());
-    }
-
-    public boolean isOf(ByteBuffer other)
-    {
-        return other.equals(json);
     }
 }

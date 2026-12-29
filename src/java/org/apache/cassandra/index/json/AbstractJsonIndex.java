@@ -61,10 +61,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SingletonIndexQueryPlan;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.json.model.DocumentLimits;
-import org.apache.cassandra.index.json.model.DocumentValidator;
 import org.apache.cassandra.index.json.model.EscapedPaths;
-import org.apache.cassandra.index.json.model.InvalidJsonException;
-import org.apache.cassandra.index.json.model.ParsedDocument;
 import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.SortOrder;
@@ -83,7 +80,6 @@ import org.apache.cassandra.index.json.vector.VectorColumn;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
-import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -132,6 +128,7 @@ public abstract class AbstractJsonIndex implements Index
 
     protected final ColumnFamilyStore baseCfs;
     protected final ColumnMetadata column;
+    protected final DocumentSource documents;
     /** In the form of {@link EscapedPaths}. */
     protected final List<String> patternPaths;
     protected final Set<String> setOfPatternPaths;
@@ -148,6 +145,7 @@ public abstract class AbstractJsonIndex implements Index
         this.metadata = metadata;
         TableMetadata table = baseCfs.metadata();
         this.column = target(metadata.options, table);
+        this.documents = new ColumnDocuments(column);
         this.patternPaths = paths(metadata.options, PATTERN_PATHS_OPTION);
         this.setOfPatternPaths = Set.copyOf(patternPaths);
         this.textPaths = textPaths(metadata.options);
@@ -433,7 +431,7 @@ public abstract class AbstractJsonIndex implements Index
     @Override
     public JsonExpression customExpressionFor(TableMetadata table, ByteBuffer value)
     {
-        return new JsonExpression(table, metadata, value, column, idType, textPaths);
+        return new JsonExpression(table, metadata, value, column, documents, idType, textPaths);
     }
 
     @Override
@@ -520,21 +518,9 @@ public abstract class AbstractJsonIndex implements Index
         {
             if (isDeletedInUpdate(row, update))
                 throw new InvalidRequestException(DELETED_ROW_IN_UPDATE_ERROR);
-            Cell<?> document = row.getCell(column);
-            if (document == null || document.isTombstone())
-                continue;
-            ByteBuffer json = document.buffer();
-            ParsedDocument parsed;
-            try
-            {
-                parsed = DocumentValidator.validate(json, LIMITS);
-            }
-            catch (InvalidJsonException e)
-            {
-                throw new InvalidRequestException("Invalid document in column " + column.name + ": " + e.getMessage());
-            }
-            if (json.remaining() >= minBytesToCount)
-                new PreparedDocument(json, setOfPatternPaths, textPaths(), parsed, new KeyCount(column.name.toString())).release();
+            RowDocument document = documents.documentOf(update.partitionKey(), row);
+            if (document != null && !document.isDeletion())
+                documents.validate(document, setOfPatternPaths, textPaths(), minBytesToCount);
         }
     }
 
@@ -580,7 +566,7 @@ public abstract class AbstractJsonIndex implements Index
     @Override
     public boolean dependsOn(ColumnMetadata column)
     {
-        return this.column.name.equals(column.name);
+        return documents.reads(column);
     }
 
     @Override
