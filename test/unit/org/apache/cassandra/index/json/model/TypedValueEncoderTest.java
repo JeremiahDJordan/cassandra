@@ -323,7 +323,7 @@ public class TypedValueEncoderTest
             case DATE:
                 return concat(hex("40"), sortable(((DateValue) value).millis()));
             case UUID:
-                return hex("48" + ((UuidValue) value).uuid().toString().replace("-", ""));
+                return hex("48" + Hex.bytesToHex(((UuidValue) value).comparableBytes()));
             case OBJECT_ID:
                 return concat(hex("4c"), ((ObjectIdValue) value).bytes());
             case STRING:

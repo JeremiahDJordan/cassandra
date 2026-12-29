@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.json.matcher;
 
 import java.util.Arrays;
-import java.util.UUID;
 
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
@@ -138,7 +137,7 @@ final class ValueOrder
             case DATE:
                 return Long.compare(((DateValue) left).millis(), ((DateValue) right).millis());
             case UUID:
-                return compareUuids(((UuidValue) left).uuid(), ((UuidValue) right).uuid());
+                return Arrays.compareUnsigned(((UuidValue) left).comparableBytes(), ((UuidValue) right).comparableBytes());
             case OBJECT_ID:
                 return Arrays.compareUnsigned(((ObjectIdValue) left).bytes(), ((ObjectIdValue) right).bytes());
             case STRING:
@@ -172,15 +171,6 @@ final class ValueOrder
         if (leftNumber == null && rightNumber == null)
             return left.text().compareTo(right.text());
         return leftNumber == null ? 1 : -1;
-    }
-
-    /**
-     * Compares the bytes of two UUIDs, which have the order of their texts. That of {@link UUID#compareTo} is another one.
-     */
-    private static int compareUuids(UUID left, UUID right)
-    {
-        int order = Long.compareUnsigned(left.getMostSignificantBits(), right.getMostSignificantBits());
-        return order != 0 ? order : Long.compareUnsigned(left.getLeastSignificantBits(), right.getLeastSignificantBits());
     }
 
     /**

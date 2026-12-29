@@ -17,10 +17,20 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.inject.Injections;
@@ -30,7 +40,25 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.ByteType;
+import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.DecimalType;
+import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.NumberType;
+import org.apache.cassandra.db.marshal.ShortType;
 import org.apache.cassandra.db.marshal.SimpleDateType;
+import org.apache.cassandra.db.marshal.TimeType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.TimestampType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.UUIDType;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -103,7 +131,7 @@ public class RowIndexTest extends JsonIndexTester
             for (String filter : new String[]{ "'a': 'text'", "'t': -1", "'s': 2", "'i': {'$lt': 0}", "'b': 9007199254740993", "'v': 12345678901234567890", "'d': 1.1", "'f': 0.1", "'g': 1e300",
                                                "'o': true", "'w': '2020-01-02T03:04:05Z'", "'w': '2020-01-02 03:04:05'", "'w': '2020-01-02T04:04:05+01:00'", "'w': '1577934245000'", "'w': 1577934245000", "'w': {'$date': 1577934245000}", "'w': {'$gt': '2020-01-01'}",
                                                "'u': '123E4567-E89B-12d3-a456-426614174000'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', '00000000-e89b-12d3-a456-426614174000']}", "'u': {'$uuid': '123e4567-e89b-12d3-a456-426614174000'}", "'u': {'$gt': '103e4567-e89b-12d3-a456-426614174000'}",
-                                               "'n': '50554d6e-29bb-11e5-b345-feff819cdc9f'", "'e': '10.0.0.1'", "'y': '2020-02-03'", "'y': {'$gte': '2020-02-03'}",
+                                               "'n': '50554d6e-29bb-11e5-b345-feff819cdc9f'", "'n': {'$uuid': '50554d6e-29bb-11e5-b345-feff819cdc9f'}", "'e': '10.0.0.1'", "'y': '2020-02-03'", "'y': {'$gte': '2020-02-03'}",
                                                "'m': '10:11:12'", "'x': '0xCAFE'", "'l': 8", "'l': [7, 8]", "'l.0': 7", "'k': '123E4567-e89b-12d3-a456-426614174000'",
                                                "'k': ['123E4567-e89b-12d3-a456-426614174000']", "'h.a&.b': 0.7", "'p.1': 'four'", "'p': [4, 'four']",
                                                "'z.number': 5", "'q.street': 'Side'", "'r': '2021-01-01'", "'j': '2020-01-02T03:04:05Z'", "'j': {'$size': 1}" })
@@ -111,8 +139,136 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"g\": {\"$exists\": true}, \"f\": {\"$exists\": true}, \"i\": 5}}"), row("2"));
             assertRows(search("{\"filter\": {\"$not\": {\"j\": {\"$elemMatch\": {\"$gte\": \"2021-01-01\", \"$lt\": 1700000000000}}}, \"i\": {\"$lt\": 0}}}"), row("1"));
         });
-        for (String filter : new String[]{ "'u': 'no uuid'", "'e': 'example.com'", "'y': {'$lt': 'no date'}", "'w': 'now'", "'x': 'cafe'", "'x': '0x\u20ac0'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', 'other']}", "'j': {'$elemMatch': {'$gt': 'no date'}}" })
+        for (String filter : new String[]{ "'u': 'no uuid'", "'n': '123e4567-e89b-42d3-a456-426614174000'", "'n': {'$uuid': '123e4567-e89b-42d3-a456-426614174000'}", "'e': 'example.com'", "'y': {'$lt': 'no date'}", "'w': 'now'", "'x': 'cafe'", "'x': '0x\u20ac0'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', 'other']}", "'j': {'$elemMatch': {'$gt': 'no date'}}" })
             assertInvalidMessage("Not a value of the type", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {" + filter.replace('\'', '"') + "}}");
+    }
+
+    /**
+     * Sorts and ranges have the order of the CQL type.
+     */
+    @Test
+    public void testOrderOfTypes() throws Throwable
+    {
+        Random random = new Random(7);
+        Map<AbstractType<?>, Supplier<ByteBuffer>> values = new LinkedHashMap<>();
+        values.put(UUIDType.instance, () -> UUIDType.instance.decompose(uuid(random, random.nextBoolean() ? 1 : 4)));
+        values.put(TimeUUIDType.instance, () -> UUIDType.instance.decompose(uuid(random, 1)));
+        values.put(ByteType.instance, () -> ByteType.instance.decompose((byte) random.nextInt()));
+        values.put(ShortType.instance, () -> ShortType.instance.decompose((short) random.nextInt()));
+        values.put(Int32Type.instance, () -> Int32Type.instance.decompose(random.nextInt()));
+        values.put(LongType.instance, () -> LongType.instance.decompose(random.nextLong()));
+        values.put(IntegerType.instance, () -> IntegerType.instance.decompose(BigInteger.valueOf(random.nextLong())));
+        values.put(DecimalType.instance, () -> DecimalType.instance.decompose(BigDecimal.valueOf(random.nextInt(), 2)));
+        values.put(FloatType.instance, () -> FloatType.instance.decompose((float) random.nextGaussian()));
+        values.put(DoubleType.instance, () -> DoubleType.instance.decompose(random.nextGaussian()));
+        values.put(BooleanType.instance, () -> BooleanType.instance.decompose(random.nextBoolean()));
+        values.put(TimestampType.instance, () -> LongType.instance.decompose((long) random.nextInt() * 1000));
+        // years of four digits
+        values.put(SimpleDateType.instance, () -> SimpleDateType.instance.decompose(Integer.MIN_VALUE + random.nextInt(2_900_000)));
+        values.put(TimeType.instance, () -> TimeType.instance.decompose(random.nextInt() & Integer.MAX_VALUE | (long) random.nextInt(20_000) << 32));
+        values.put(UTF8Type.instance, () -> UTF8Type.instance.decompose(text(random, "aB\u00e9\uffee\ud83d\ude00")));
+        values.put(AsciiType.instance, () -> AsciiType.instance.decompose(text(random, "aBcD ~")));
+        values.put(BytesType.instance, () -> ByteBuffer.wrap(UTF8Type.instance.decompose(text(random, "\u0000a\u00e9\uffee")).array()));
+
+        for (Map.Entry<AbstractType<?>, Supplier<ByteBuffer>> entry : values.entrySet())
+        {
+            AbstractType<?> type = entry.getKey();
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, v " + type.asCQL3Type() + ')');
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100";
+            List<ByteBuffer> written = new ArrayList<>();
+            for (int id = 0; id < 60; id++)
+            {
+                written.add(entry.getValue().get());
+                execute("INSERT INTO %s (id, v) VALUES (?, ?)", id, written.get(id));
+            }
+            beforeAndAfterFlush(() -> {
+                ByteBuffer previous = null;
+                UntypedResultSet sorted = execute(select, "{\"sort\": {\"v\": 1}}");
+                assertThat(sorted.size()).isEqualTo(written.size());
+                for (UntypedResultSet.Row row : sorted)
+                {
+                    ByteBuffer value = written.get(row.getInt("id"));
+                    if (previous != null)
+                        assertThat(type.compare(previous, value)).as("%s: %s, %s", type, type.getString(previous), type.getString(value)).isNotPositive();
+                    previous = value;
+                }
+                for (ByteBuffer bound : written.subList(0, 10))
+                {
+                    Set<Integer> expected = new HashSet<>();
+                    for (int id = 0; id < written.size(); id++)
+                    {
+                        if (type.compare(written.get(id), bound) > 0)
+                            expected.add(id);
+                    }
+                    Set<Integer> found = new HashSet<>();
+                    for (UntypedResultSet.Row row : execute(select, "{\"filter\": {\"v\": {\"$gt\": " + literal(type, bound) + "}}}"))
+                        found.add(row.getInt("id"));
+                    assertThat(found).as("%s after %s", type, type.getString(bound)).isEqualTo(expected);
+                }
+            });
+        }
+    }
+
+    /**
+     * The forms of {@code uuid} and {@code timeuuid} are different for the same UUID.
+     */
+    @Test
+    public void testUuidsInContainers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, t tuple<timeuuid, int>, l list<frozen<map<text, timeuuid>>>, e list<frozen<tuple<timeuuid, uuid>>>, m tuple<timeuuid, uuid>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String[] ids = { "00000000-0000-1000-8080-808080808080", "00000000-0000-1000-0000-000000000000" };
+        for (int id = 0; id < ids.length; id++)
+        {
+            String uuid = ids[id];
+            execute("INSERT INTO %s (id, t, l, e, m) VALUES (" + id + ", (" + uuid + ", 5), [{'x': " + uuid + "}], [(" + uuid + ", " + uuid + ")], (" + uuid + ", " + uuid + "))");
+        }
+        // the type doesn't look at the fields of a tuple in bytes
+        execute("INSERT INTO %s (id, t) VALUES (2, 0x00000010000000000000400000000000000000000000000400000005)");
+        beforeAndAfterFlush(() -> {
+            for (int id = 0; id < ids.length; id++)
+            {
+                for (String uuid : new String[]{ "\"" + ids[id] + "\"", "{\"$uuid\": \"" + ids[id] + "\"}" })
+                {
+                    for (String filter : new String[]{ "\"t\": " + uuid, "\"t\": {\"$in\": [" + uuid + "]}", "\"t\": {\"$all\": [" + uuid + ", 5]}",
+                                                       "\"t\": {\"$elemMatch\": {\"$gte\": " + uuid + ", \"$lte\": " + uuid + "}}", "\"t.0\": " + uuid, "\"t\": [" + uuid + ", 5]",
+                                                       "\"l\": {\"$all\": [{\"x\": " + uuid + "}]}", "\"l\": [{\"x\": " + uuid + "}]",
+                                                       "\"e\": {\"$all\": [[" + uuid + ", " + uuid + "]]}", "\"e\": [[" + uuid + ", " + uuid + "]]", "\"m.1\": " + uuid })
+                        assertRows(search("{\"filter\": {" + filter + "}}"), row(id));
+                }
+            }
+            assertRowsIgnoringOrder(search("{\"filter\": {\"t.1\": 5}}"), row(0), row(1), row(2));
+        });
+        assertInvalidMessage("The value isn't the same in all fields", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"m\": \"" + ids[0] + "\"}}");
+    }
+
+    /**
+     * Some have the same time.
+     */
+    private static UUID uuid(Random random, int version)
+    {
+        return new UUID((long) random.nextInt(3) << 62 | (long) random.nextInt(3) << 16 | version << 12 | random.nextInt(3), random.nextLong());
+    }
+
+    private static String text(Random random, String characters)
+    {
+        int[] codePoints = characters.codePoints().toArray();
+        StringBuilder text = new StringBuilder();
+        for (int length = random.nextInt(6); length > 0; length--)
+            text.appendCodePoint(codePoints[random.nextInt(codePoints.length)]);
+        return text.toString();
+    }
+
+    private static String literal(AbstractType<?> type, ByteBuffer value)
+    {
+        if (type instanceof TimestampType)
+            return Long.toString(LongType.instance.compose(value));
+        if (type instanceof NumberType || type instanceof BooleanType)
+            return type.getString(value);
+        return (type instanceof BytesType ? "\"0x" : "\"") + type.getString(value) + '"';
     }
 
     @Test

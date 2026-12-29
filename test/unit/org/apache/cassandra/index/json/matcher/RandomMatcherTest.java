@@ -510,7 +510,7 @@ public class RandomMatcherTest
         else if (value instanceof Boolean && bound instanceof Boolean)
             order = ((Boolean) value).compareTo((Boolean) bound);
         else if (value instanceof UUID && bound instanceof UUID)
-            order = value.toString().compareTo(bound.toString());
+            order = UUIDType.instance.compare(UUIDType.instance.decompose((UUID) value), UUIDType.instance.decompose((UUID) bound));
         else if (value instanceof BigInteger && bound instanceof BigInteger)
             order = ((BigInteger) value).compareTo((BigInteger) bound);
         else if (value instanceof Date && bound instanceof Date)

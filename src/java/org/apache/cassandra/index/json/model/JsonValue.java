@@ -18,10 +18,17 @@ package org.apache.cassandra.index.json.model;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
 import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 /**
  * A value of a parsed document. An extended value is one scalar, not the object it is written as.
@@ -168,13 +175,28 @@ public abstract class JsonValue
         }
     }
 
+    /**
+     * Has the byte-comparable form of its type, so it is in the order of CQL. The type is {@code uuid} for one in a JSON document.
+     */
     public static final class UuidValue extends JsonValue
     {
-        private final UUID uuid;
+        private static final ByteComparable.Version VERSION = ByteComparable.Version.OSS50;
+
+        private final AbstractType<?> type;
+        private final byte[] comparableBytes;
 
         UuidValue(UUID uuid)
         {
-            this.uuid = uuid;
+            this(UUIDType.instance, UUIDType.instance.decompose(uuid));
+        }
+
+        /**
+         * @param value not empty
+         */
+        UuidValue(AbstractType<?> type, ByteBuffer value)
+        {
+            this.type = type;
+            this.comparableBytes = ByteSourceInverse.readBytes(type.asComparableBytes(value, VERSION));
         }
 
         @Override
@@ -183,9 +205,15 @@ public abstract class JsonValue
             return Kind.UUID;
         }
 
+        public byte[] comparableBytes()
+        {
+            return comparableBytes;
+        }
+
         public UUID uuid()
         {
-            return uuid;
+            ByteBuffer value = type.fromComparableBytes(ByteSource.peekable(ByteSource.preencoded(comparableBytes)), VERSION);
+            return new UUID(value.getLong(value.position()), value.getLong(value.position() + Long.BYTES));
         }
     }
 

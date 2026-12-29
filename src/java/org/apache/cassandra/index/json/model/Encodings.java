@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.json.model;
 
 import java.util.Arrays;
-import java.util.UUID;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
@@ -57,7 +56,7 @@ public final class Encodings
     /**
      * The key by which a value is sorted: missing, null, numbers, strings, objects, arrays, UUIDs, object ids,
      * booleans, dates. Numbers have the order of {@link Numbers#compare}, with the unrepresentable ones after all the others,
-     * and UUIDs and object ids that of their text.
+     * UUIDs that of their type in CQL, and object ids that of their text.
      *
      * @param value {@code null} when the path is missing
      * @param maxStringBytes the bytes of a string that are compared
@@ -82,9 +81,9 @@ public final class Encodings
             case ARRAY:
                 return new byte[]{ SORT_ARRAY };
             case UUID:
-                return uuidSortKey(((UuidValue) value).uuid());
+                return sortKeyOf(SORT_UUID, ((UuidValue) value).comparableBytes());
             case OBJECT_ID:
-                return objectIdSortKey(((ObjectIdValue) value).bytes());
+                return sortKeyOf(SORT_OBJECT_ID, ((ObjectIdValue) value).bytes());
             case BOOLEAN:
                 return booleanSortKey(((BooleanValue) value).value());
             case DATE:
@@ -140,23 +139,11 @@ public final class Encodings
         return key;
     }
 
-    /**
-     * The {@link #sortKey} of a UUID.
-     */
-    public static byte[] uuidSortKey(UUID uuid)
+    private static byte[] sortKeyOf(byte tag, byte[] bytes)
     {
-        byte[] key = new byte[1 + 2 * Long.BYTES];
-        key[0] = SORT_UUID;
-        ByteArrayUtil.putLong(key, 1, uuid.getMostSignificantBits());
-        ByteArrayUtil.putLong(key, 1 + Long.BYTES, uuid.getLeastSignificantBits());
-        return key;
-    }
-
-    private static byte[] objectIdSortKey(byte[] objectId)
-    {
-        byte[] key = new byte[1 + objectId.length];
-        key[0] = SORT_OBJECT_ID;
-        System.arraycopy(objectId, 0, key, 1, objectId.length);
+        byte[] key = new byte[1 + bytes.length];
+        key[0] = tag;
+        System.arraycopy(bytes, 0, key, 1, bytes.length);
         return key;
     }
 

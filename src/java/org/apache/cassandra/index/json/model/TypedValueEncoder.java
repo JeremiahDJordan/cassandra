@@ -18,7 +18,6 @@ package org.apache.cassandra.index.json.model;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.UUID;
 
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
@@ -213,9 +212,7 @@ public final class TypedValueEncoder
                 putLong(hasher.putByte(DATE), Encodings.sortable(((DateValue) value).millis()));
                 break;
             case UUID:
-                UUID uuid = ((UuidValue) value).uuid();
-                putLong(hasher.putByte(UUID_BYTES), uuid.getMostSignificantBits());
-                putLong(hasher, uuid.getLeastSignificantBits());
+                hasher.putByte(UUID_BYTES).putBytes(((UuidValue) value).comparableBytes());
                 break;
             case OBJECT_ID:
                 hasher.putByte(OBJECT_ID).putBytes(((ObjectIdValue) value).bytes());

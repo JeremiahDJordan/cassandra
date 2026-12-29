@@ -21,10 +21,10 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -65,6 +65,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.index.json.geo.PointArea;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
+import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
@@ -182,8 +183,11 @@ public final class ColumnValues
             BigDecimal number = DecimalType.instance.compose(value);
             return number(number.unscaledValue(), number);
         }
+        // a tuple can have one that its type refuses
+        if (type instanceof AbstractTimeUUIDType && (value.getLong(value.position()) >>> 12 & 0xF) != 1)
+            return null;
         if (isUuid(type))
-            return new UuidValue(new UUID(value.getLong(value.position()), value.getLong(value.position() + Long.BYTES)));
+            return new UuidValue(type, value);
         // the type accepts times that aren't in a day, which have no text
         if (type instanceof TimeType && (ByteBufferUtil.toLong(value) < 0 || ByteBufferUtil.toLong(value) >= NANOS_PER_DAY))
             return null;
@@ -415,15 +419,16 @@ public final class ColumnValues
             float rounded = Float.parseFloat(((NumberValue) literal).text());
             return Float.isInfinite(rounded) ? literal : number(rounded);
         }
-        if (literal.kind() != Kind.STRING)
+        boolean isUuid = literal.kind() == Kind.UUID && isUuid(type);
+        if (literal.kind() != Kind.STRING && !isUuid)
             return literal;
-        String text = ((TextValue) literal).text();
+        String text = isUuid ? ((UuidValue) literal).uuid().toString() : ((TextValue) literal).text();
         try
         {
             if (type instanceof TimestampType)
                 return new DateValue(millis(text));
             if (isUuid(type) && DocumentParser.isUuid(text))
-                return new UuidValue(UUID.fromString(text));
+                return of(type, type.fromString(text));
             // without a look-up of a name
             if (type instanceof InetAddressType)
                 return of(type, InetAddressType.instance.decompose(InetAddresses.forString(text)));
@@ -466,31 +471,113 @@ public final class ColumnValues
 
     private static JsonValue literalOfContainer(AbstractType<?> type, JsonValue literal)
     {
-        if (literal.kind() == Kind.ARRAY)
+        // a condition on an array is also one on its elements
+        if (type instanceof ListType || type instanceof SetType)
         {
-            List<JsonValue> elements = new ArrayList<>(literal.size());
-            for (int i = 0; i < literal.size(); i++)
-            {
-                AbstractType<?> member = memberType(type, Integer.toString(i));
-                JsonValue element = ((ArrayValue) literal).element(i);
-                elements.add(member == null ? element : literal(member, element));
-            }
-            return ArrayValue.of(elements);
+            AbstractType<?> elements = memberType(type, "0");
+            return literal.kind() != Kind.ARRAY || hasArrays(elements) && !hasArray(literal) ? literal(elements, literal) : literalOfElements(type, literal);
         }
-        if (literal.kind() == Kind.OBJECT)
+        if (type instanceof TupleType && !(type instanceof UserType))
+            return literal.kind() == Kind.ARRAY ? literalOfElements(type, literal) : literalOfAnyField((TupleType) type, literal);
+        if (literal.kind() != Kind.OBJECT)
+            return literal;
+        Map<String, JsonValue> members = new LinkedHashMap<>();
+        for (int i = 0; i < literal.size(); i++)
         {
-            Map<String, JsonValue> members = new LinkedHashMap<>();
-            for (int i = 0; i < literal.size(); i++)
-            {
-                String name = ((ObjectValue) literal).name(i);
-                AbstractType<?> member = type instanceof ListType || type instanceof SetType ? null : memberType(type, name);
-                JsonValue value = ((ObjectValue) literal).value(i);
-                members.put(name, member == null ? value : literal(member, value));
-            }
-            return ObjectValue.of(members);
+            String name = ((ObjectValue) literal).name(i);
+            AbstractType<?> member = memberType(type, name);
+            JsonValue value = ((ObjectValue) literal).value(i);
+            members.put(name, member == null ? value : literal(member, value));
         }
-        // a condition on a list is also one on its elements
-        return type instanceof ListType || type instanceof SetType ? literal(memberType(type, "0"), literal) : literal;
+        return ObjectValue.of(members);
+    }
+
+    private static JsonValue literalOfElements(AbstractType<?> type, JsonValue array)
+    {
+        List<JsonValue> elements = new ArrayList<>(array.size());
+        for (int i = 0; i < array.size(); i++)
+        {
+            AbstractType<?> member = memberType(type, Integer.toString(i));
+            JsonValue element = ((ArrayValue) array).element(i);
+            elements.add(member == null ? element : literal(member, element));
+        }
+        return ArrayValue.of(elements);
+    }
+
+    /**
+     * @throws MarshalException also if the literal stands for different values in two of the fields
+     */
+    private static JsonValue literalOfAnyField(TupleType type, JsonValue literal)
+    {
+        JsonValue found = null;
+        MarshalException refused = null;
+        for (int i = 0; i < type.size(); i++)
+        {
+            JsonValue ofField;
+            try
+            {
+                ofField = literal(type.type(i), literal);
+            }
+            catch (MarshalException e)
+            {
+                refused = e;
+                continue;
+            }
+            if (!canHave(type.type(i).unwrap(), ofField.kind()))
+                continue;
+            if (found != null && !isSame(found, ofField))
+                throw new MarshalException("The value isn't the same in all fields of the type " + type.asCQL3Type() + ". Name the position of one of them in the path");
+            found = ofField;
+        }
+        if (found == null && refused != null)
+            throw refused;
+        return found == null ? literal : found;
+    }
+
+    private static boolean isSame(JsonValue left, JsonValue right)
+    {
+        if (left.kind() != right.kind())
+            return false;
+        return left.isContainer() ? Arrays.equals(TypedValueEncoder.containerHash((ContainerValue) left), TypedValueEncoder.containerHash((ContainerValue) right))
+                                  : Arrays.equals(Encodings.sortKey(left, Integer.MAX_VALUE), Encodings.sortKey(right, Integer.MAX_VALUE));
+    }
+
+    private static boolean canHave(AbstractType<?> type, Kind kind)
+    {
+        switch (kind)
+        {
+            case STRING:
+                return isText(type) || isTextOfType(type);
+            case UUID:
+                return isUuid(type);
+            case DATE:
+                return type instanceof TimestampType;
+            case BOOLEAN:
+                return type instanceof BooleanType;
+            case NUMBER:
+                return isInteger(type) || type instanceof IntegerType || type instanceof DecimalType || type instanceof FloatType || type instanceof DoubleType;
+            case ARRAY:
+                return hasArrays(type);
+            case OBJECT:
+                return type instanceof MapType || type instanceof UserType || type instanceof PointType;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean hasArrays(AbstractType<?> type)
+    {
+        return type instanceof ListType || type instanceof SetType || type instanceof TupleType && !(type instanceof UserType);
+    }
+
+    private static boolean hasArray(JsonValue array)
+    {
+        for (int i = 0; i < array.size(); i++)
+        {
+            if (((ArrayValue) array).element(i).kind() == Kind.ARRAY)
+                return true;
+        }
+        return false;
     }
 
     /**

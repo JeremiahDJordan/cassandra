@@ -203,7 +203,7 @@ public class JsonMatcherTest
         rejects("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[" + UUID_LITERAL + "," + OBJECT_ID + "]}");
         String uuids = "{\"a\":{\"$elemMatch\":{\"$gte\":" + UUID_LITERAL + ",\"$lt\":{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}}}}";
         accepts(uuids, "{\"a\":[1," + UUID_LITERAL + "]}");
-        rejects(uuids, "{\"a\":[" + ID_STRING + "]}", "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}]}");
+        rejects(uuids, "{\"a\":[" + ID_STRING + "]}", "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[{\"$uuid\":\"01234567-89ab-4def-0123-456789abcdef\"}]}");
     }
 
     @Test
@@ -289,7 +289,9 @@ public class JsonMatcherTest
             // by UTF-8 bytes, not by char
             List.of("\"\"", "\"\\u0000\"", "\"a\"", "\"a\\u0000\"", "\"aa\"", "\"b\"", "\"\u20ac\"", "\"\ue000\"",
                     "\"\uffee\"", "\"\ud83d\ude00\"", "\"\ud83d\ude01\""),
-            List.of("{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
+            List.of("{\"$uuid\":\"f0554d6e-29bb-11e5-b345-feff819cdc9f\"}",
+                    "{\"$uuid\":\"00554d6e-29bc-11e5-b345-feff819cdc9f\"}",
+                    "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
                     "{\"$uuid\":\"01234567-89ab-cdef-8123-456789abcdef\"}",
                     "{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}",
                     "{\"$uuid\":\"81234567-89ab-cdef-8123-456789abcdef\"}"),

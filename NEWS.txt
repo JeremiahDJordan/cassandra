@@ -892,9 +892,9 @@ New features
       unusual, such as a common word in a title. The members of a path that ends with a wildcard are one path for this.
       A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
       isn't equal to them, and "$like" and "$fuzzy" don't find them. A UUID that a client writes as a plain string stays a
-      string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans
-      by their bytes, which is the order of their texts in lower case. UUIDs of version 1, as a timeuuid is, aren't in the
-      order of their times.
+      string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans.
+      UUIDs have the order of the CQL type uuid, by version first and those of version 1 by their times. Object ids are
+      in the order of their bytes.
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
       documents that it doesn't, also those without a text at the path.
       A range under them needs a value of its type at the path, as under "$not" before.

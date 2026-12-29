@@ -67,7 +67,8 @@ public class EncodingsTest
         assertHex(sortKey("{\"$binary\":\"QQ==\"}"), "30");
         assertHex(sortKey("[]"), "38");
         assertHex(sortKey("[1]"), "38");
-        assertHex(sortKey("{\"$uuid\":\"01234567-89AB-cdef-0123-456789abcdef\"}"), "3c0123456789abcdef0123456789abcdef");
+        assertHex(sortKey("{\"$uuid\":\"01234567-89AB-cdef-0123-456789abcdef\"}"), "3cc0123456789abdef0123456789abcdef");
+        assertHex(sortKey("{\"$uuid\":\"50554d6e-29bb-11e5-b345-feff819cdc9f\"}"), "3c11e529bb50554d6eb345feff819cdc9f");
         assertHex(sortKey("{\"$objectId\":\"8123456789ABCDEF01234567\"}"), "3e8123456789abcdef01234567");
         assertHex(sortKey("false"), "4000");
         assertHex(sortKey("true"), "4001");
@@ -99,6 +100,9 @@ public class EncodingsTest
                                { "\"a\\u0000\"" }, { "\"ab\"" },
                                { "\"\u00e9\"" }, { "\"\uffff\"" }, { "\"\ud83d\ude00\"" },
                                { "{}", "{\"a\":1}", "{\"$binary\":\"\"}" }, { "[]", "[1]" },
+                               { "{\"$uuid\":\"f0554d6e-29bb-11e5-b345-feff819cdc9f\"}" },
+                               { "{\"$uuid\":\"00554d6e-29bc-11e5-b345-feff819cdc9f\"}" },
+                               { "{\"$uuid\":\"00000000-0000-4000-8000-000000000000\"}" },
                                { "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
                                  "{\"$uuid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\"}" },
                                { "{\"$uuid\":\"01234567-89ab-cdef-8123-456789abcdef\"}" },
