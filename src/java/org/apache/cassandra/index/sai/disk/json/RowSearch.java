@@ -77,12 +77,19 @@ public final class RowSearch implements Closeable
         this.end = runs[runs.length - 1];
     }
 
+    public static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, boolean isExact, SearchLimit work)
+    throws IOException
+    {
+        return open(segment, tableRows, conditions, runs, isExact, SegmentMatches.ROWS_FOR_A_PAGE, work);
+    }
+
     /**
      * @param conditions at least one
      * @param runs for each run of wanted rows the first one and the one after the last, ascending and with rows between them
      * @param isExact whether every row has to match all conditions; otherwise others can be there, if it would cost less to read these
+     * @param rowsForPage how many rows are wanted, about
      */
-    public static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, boolean isExact, SearchLimit work)
+    public static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, boolean isExact, long rowsForPage, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
@@ -93,6 +100,7 @@ public final class RowSearch implements Closeable
             if (matches.get(0).isEmpty())
                 return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
             preferList(matches);
+            SegmentMatches.expectRows(matches, Math.max(rowsForPage, SegmentMatches.ROWS_FOR_A_PAGE));
             PostingList list = SegmentMatches.candidates(matches, false);
             PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
             return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);

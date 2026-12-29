@@ -583,9 +583,21 @@ final class JsonIndexSearcher implements Index.Searcher
                 isOver = runs.length == 0;
                 if (isOver)
                     return;
-                search = RowSearch.open(segment.reader, segment, conditions, runs, isCount, work);
+                search = isCount ? RowSearch.open(segment.reader, segment, conditions, runs, true, work)
+                                 : RowSearch.open(segment.reader, segment, conditions, runs, false, rowsForPage(), work);
                 if (view.isAsking())
                     search.askForRows(rows.length);
+            }
+
+            /**
+             * @return the part of the rows of the page that this segment has, as if they were spread evenly
+             */
+            private long rowsForPage()
+            {
+                long rows = 0;
+                for (JsonIndexView.Segment other : view.segments())
+                    rows += other.rowCount();
+                return (long) ((double) command.limits().count() * segment.rowCount() / Math.max(1, rows));
             }
 
             /**

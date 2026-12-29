@@ -59,7 +59,7 @@ final class SegmentMatches implements Closeable
     /** Of a path with more values the rows of each aren't compared with those of another path. */
     private static final int MAX_VALUES_COMPARED = 64;
     /** So many are looked for in one segment, about. */
-    private static final int ROWS_FOR_A_PAGE = 64;
+    static final int ROWS_FOR_A_PAGE = 64;
     /** So many keys can be looked up in the time that it takes to read a row and compare its document. */
     private static final int LOOKUPS_FOR_ONE_ROW = 16;
     /** More rows are never left to be read, as the number of those that match tells how to search for words. */
@@ -117,6 +117,8 @@ final class SegmentMatches implements Closeable
     private long testsInAnyOrder;
     /** How many rows a page tests until it is full, about and in ascending order, 0 if that isn't known. */
     private long testsForPage;
+    /** How many rows are read, about. */
+    private long rowsForPage = ROWS_FOR_A_PAGE;
     /** Of a condition with many lists: all rows, or those from the last one that was tested on. */
     @Nullable
     private RowsOfLists testedLists;
@@ -587,7 +589,7 @@ final class SegmentMatches implements Closeable
             share *= (double) member.count / Math.max(member.column.candidates(), members.get(0).column.candidates());
             rows += member.count;
         }
-        return ROWS_FOR_A_PAGE / share < rows;
+        return rowsForPage / share < rows;
     }
 
     /**
@@ -896,6 +898,15 @@ final class SegmentMatches implements Closeable
         {
             match.testsForPage = testsForPage;
             expectTests(match.members, testsForPage);
+        }
+    }
+
+    static void expectRows(List<SegmentMatches> matches, long rowsForPage)
+    {
+        for (SegmentMatches match : matches)
+        {
+            match.rowsForPage = rowsForPage;
+            expectRows(match.members, rowsForPage);
         }
     }
 

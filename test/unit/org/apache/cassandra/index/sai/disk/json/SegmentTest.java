@@ -3069,6 +3069,55 @@ public class SegmentTest
     }
 
     /**
+     * A search that reads all rows of two ranges collects them, and doesn't walk along the rows before that.
+     */
+    @Test
+    public void testAllRowsOfTwoRanges() throws Exception
+    {
+        String[] documents = new String[100_000];
+        Arrays.setAll(documents, row -> "{\"a\":" + row * 31L % 100_000 + ",\"b\":" + row * 7919L % 100_000 + '}');
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            long stepsOfFirst = stepsOfSearch(segment, 64, 16, false);
+            long stepsOfAll = stepsOfSearch(segment, documents.length, Integer.MAX_VALUE, true);
+            assertThat(stepsOfFirst).isLessThan(stepsOfAll);
+            // the walk goes as far as the first range has rows, 10,000
+            assertThat(stepsOfAll).isLessThan(stepsOfSearch(segment, 64, Integer.MAX_VALUE, true) - 9000);
+        }
+    }
+
+    /**
+     * @param rowsForPage how many rows the search expects to be read
+     * @param limit how many are read
+     */
+    private long stepsOfSearch(SegmentReader segment, long rowsForPage, int limit, boolean isCollected) throws IOException
+    {
+        AtomicLong steps = new AtomicLong();
+        Set<Object> collected = new HashSet<>();
+        SearchLimit work = holding(collected, steps);
+        SegmentCondition both = SegmentCondition.intersection(List.of(SegmentCondition.range("a", number(0), true, number(10_000), false, work),
+                                                                      SegmentCondition.range("b", number(0), true, number(10_000), false, work)), work);
+        int found = 0;
+        try (RowSearch search = RowSearch.open(segment, rows(segment.rowCount()), List.of(both), new int[]{ 0, segment.rowCount() }, false, rowsForPage, work))
+        {
+            int[] page = new int[16];
+            for (int size = 1; size > 0 && found < limit; found += size)
+            {
+                size = search.next(page);
+                for (int i = 0; i < size; i++)
+                {
+                    assertThat(page[i] * 31L % 100_000).isLessThan(10_000);
+                    assertThat(page[i] * 7919L % 100_000).isLessThan(10_000);
+                }
+            }
+        }
+        if (limit == Integer.MAX_VALUE)
+            assertEquals(IntStream.range(0, segment.rowCount()).filter(row -> row * 31L % 100_000 < 10_000 && row * 7919L % 100_000 < 10_000).count(), found);
+        assertThat(collected.isEmpty()).isEqualTo(!isCollected);
+        return steps.get();
+    }
+
+    /**
      * Two ranges with the same rows look as if they had few in common. A page is full after a short walk all the same, and doesn't need all rows of them.
      */
     @Test
