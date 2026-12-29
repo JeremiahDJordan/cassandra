@@ -110,7 +110,7 @@ public class FilterTree
             return false;
         for (Map.Entry<ColumnMetadata, Expression> entry : expressions.entries())
         {
-            if (!entry.getKey().equals(sortColumn) || entry.getValue().getOp() != Expression.Op.ORDER_BY)
+            if (entry.getKey().compareTo(sortColumn) != 0 || entry.getValue().getOp() != Expression.Op.ORDER_BY)
                 return false;
         }
         return true;

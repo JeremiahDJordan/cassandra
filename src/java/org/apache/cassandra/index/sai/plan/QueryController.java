@@ -1612,7 +1612,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         for (RowFilter.Expression expression : root.expressions())
         {
             Operator operator = expression.operator();
-            if (orderer.context.getDefinition().equals(expression.column())
+            if (orderer.context.getDefinition().compareTo(expression.column()) == 0
                 && !operator.isOrderBy() && !operator.selectsNulls())
                 return true;
         }

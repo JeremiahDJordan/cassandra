@@ -1704,7 +1704,7 @@ public class IndexContext implements ComponentsContext
         // Only iterate over the top level expressions because that is where the ANN and BM25 expressions are located.
         for (RowFilter.Expression expression : rowFilter.root.expressions())
         {
-            if (!expression.column().equals(column))
+            if (expression.column().compareTo(column) != 0)
                 continue;
 
             Operator operator = expression.operator();
@@ -1752,7 +1752,7 @@ public class IndexContext implements ComponentsContext
         for (RowFilter.Expression expression : element.expressions())
         {
             if (!expression.isUserDefined()
-                && expression.column().equals(column)
+                && expression.column().compareTo(column) == 0
                 && supports(expression.operator())
                 && hasEmptyValue(expression))
                 throw new InvalidRequestException(String.format(UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE, getIndexName(), column.name, ColumnIdentifier.maybeQuote(getIndexName())));

@@ -156,7 +156,7 @@ public final class FacetIndexCount extends StorageAttachedIndexQueryPlan.IndexCo
                 continue;
 
             IndexContext context = ((StorageAttachedIndex) index).getIndexContext();
-            if (context.getDefinition().equals(column) && V10OnDiskFormat.supportsCount(context))
+            if (context.getDefinition().compareTo(column) == 0 && V10OnDiskFormat.supportsCount(context))
                 return new Column(context);
         }
         return null;

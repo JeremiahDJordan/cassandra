@@ -70,6 +70,7 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1204,5 +1205,89 @@ public class TrieSaiReadTest extends SAITester
         {
             DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
         }
+    }
+
+    /// Ordinary, filtered SAI, and sorted SAI reads on trie SSTables after adding or dropping column masks.
+    @Test
+    public void testReadsAfterColumnMaskChanges() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        boolean previousMasking = DatabaseDescriptor.getDynamicDataMaskingEnabled();
+        try
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+
+            // Adding masks after index creation and flush
+            createTable("CREATE TABLE %s (pk int, ck int, price int, tag int, v vector<float, 2>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            String priceIdx = createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+            String tagIdx = createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+            for (int i = 0; i < 10; i++)
+                execute("INSERT INTO %s (pk, ck, price, tag, v) VALUES (?, ?, ?, ?, ?)", i % 2, i, (i * 7) % 10, i == 5 ? 99 : i % 3, vector(1.0f - i * 0.05f, i * 0.05f));
+            flush();
+
+            alterTable("ALTER TABLE %s ALTER price MASKED WITH DEFAULT");
+            alterTable("ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+            assertMaskedReadParity(priceIdx, tagIdx);
+
+            // Dropping masks that were present when the indexes were created
+            createTable("CREATE TABLE %s (pk int, ck int, price int MASKED WITH DEFAULT, tag int, v vector<float, 2> MASKED WITH DEFAULT, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            String priceIdx2 = createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+            String tagIdx2 = createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+            for (int i = 0; i < 10; i++)
+                execute("INSERT INTO %s (pk, ck, price, tag, v) VALUES (?, ?, ?, ?, ?)", i % 2, i, (i * 7) % 10, i == 5 ? 99 : i % 3, vector(1.0f - i * 0.05f, i * 0.05f));
+            flush();
+
+            alterTable("ALTER TABLE %s ALTER price DROP MASKED");
+            alterTable("ALTER TABLE %s ALTER v DROP MASKED");
+            assertMaskedReadParity(priceIdx2, tagIdx2);
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(previousMasking);
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    private void assertMaskedReadParity(String priceIdx, String tagIdx) throws Throwable
+    {
+        String[] queries = new String[] {
+            // ordinary reads (single-partition and range)
+            "SELECT pk, ck, price FROM %s WHERE pk = 0",
+            "SELECT pk, ck, price FROM %s",
+            // unsorted SAI searches
+            "SELECT pk, ck, price FROM %s WHERE price = 4",
+            "SELECT pk, ck, price FROM %s WHERE price >= 2 AND price <= 5",
+            "SELECT pk, ck, price FROM %s WHERE tag = 1",
+            // sorted SAI searches (scalar and ANN, with and without filter, with and without sort column projected)
+            "SELECT pk, ck, price FROM %s ORDER BY price ASC LIMIT 5",
+            "SELECT pk, ck FROM %s ORDER BY price ASC LIMIT 5",
+            "SELECT pk, ck, price FROM %s ORDER BY price DESC LIMIT 5",
+            "SELECT pk, ck, price FROM %s WHERE tag = 1 ORDER BY price ASC LIMIT 3",
+            "SELECT pk, ck, price FROM %s WHERE tag = 99 ORDER BY price ASC LIMIT 3",
+            "SELECT pk, ck FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 4",
+            "SELECT pk, ck, v FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 4"
+        };
+
+        for (String query : queries)
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+            List<com.datastax.driver.core.Row> expected = executeNet(query).all();
+            assertTrue("Expected rows for " + query, !expected.isEmpty());
+
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            List<com.datastax.driver.core.Row> actual = executeNet(query).all();
+            assertEquals("Row count mismatch for " + query, expected.size(), actual.size());
+            for (int i = 0; i < expected.size(); i++)
+                assertEquals("Row " + i + " mismatch for " + query, expected.get(i).toString(), actual.get(i).toString());
+        }
+
+        // SAI validations that compare RowFilter columns against IndexContext must still run after mask changes.
+        assertInvalidMessage("doesn't index empty values",
+                             "SELECT pk, ck FROM %s WHERE price = blobAsInt(0x)");
+        assertInvalidMessage(IndexContext.MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE,
+                             "SELECT pk, ck FROM %s WHERE tag = 1 ORDER BY price ASC LIMIT 3 WITH included_indexes = {" + priceIdx + ',' + tagIdx + '}');
     }
 }

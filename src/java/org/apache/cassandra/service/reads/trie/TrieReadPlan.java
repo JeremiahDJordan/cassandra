@@ -761,7 +761,7 @@ public final class TrieReadPlan
         if (orderer == null || (!orderer.isANN() && !orderer.isBM25()))
             return null;
         ColumnMetadata sortCol = orderer.context.getDefinition();
-        if (!sortCol.isRegular() || projectedColumns.contains(sortCol))
+        if (!sortCol.isRegular() || containsColumn(projectedColumns, sortCol))
             return null;
         ColumnFilter cf = cmd.columnFilter();
         if (!cf.fetches(sortCol) || !cf.fetchedColumnIsQueried(sortCol))
@@ -772,10 +772,20 @@ public final class TrieReadPlan
             qb.add(col);
         for (ColumnMetadata col : cf.queriedColumns().regulars)
         {
-            if (!col.equals(sortCol))
+            if (col.compareTo(sortCol) != 0)
                 qb.add(col);
         }
         return ColumnFilter.selection(cmd.metadata(), qb.build(), cf.fetchesAllColumns(true));
+    }
+
+    private static boolean containsColumn(List<ColumnMetadata> columns, ColumnMetadata target)
+    {
+        for (int i = 0; i < columns.size(); i++)
+        {
+            if (columns.get(i).compareTo(target) == 0)
+                return true;
+        }
+        return false;
     }
 
     private static SinglePartitionReadCommand trimUnprojectedScoredSortColumn(SinglePartitionReadCommand cmd,

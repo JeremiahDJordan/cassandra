@@ -136,7 +136,7 @@ final class TrieSaiLocalReadExecutor
             ColumnMetadata[] byIdx = column.isStatic() ? ctx.staticByIdx : ctx.regularByIdx;
             for (int i = 0; i < byIdx.length; i++)
             {
-                if (byIdx[i].equals(column))
+                if (byIdx[i].compareTo(column) == 0)
                     return i;
             }
             return -1;

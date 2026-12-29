@@ -365,7 +365,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         for (RowFilter.Expression predicate : predicates)
         {
             Operator op = predicate.operator();
-            if (!(predicate instanceof RowFilter.SimpleExpression) || !context.getDefinition().equals(predicate.column())
+            if (!(predicate instanceof RowFilter.SimpleExpression) || context.getDefinition().compareTo(predicate.column()) != 0
                 || predicate.analyzer() != null || (op != Operator.EQ && (!op.isSlice() || context.isLiteral()))
                 || !V10OnDiskFormat.hasExactOrder(context.getValidator(), predicate.getIndexValue()))
                 return null;

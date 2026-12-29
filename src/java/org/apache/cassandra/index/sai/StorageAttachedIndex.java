@@ -2054,7 +2054,7 @@ public class StorageAttachedIndex implements AttachedIndex
                 validateValueSize(MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE, "Map value", expression.column(),
                                   entry.getMapValue(), FBUtilities.MAX_UNSIGNED_SHORT);
 
-                if (entriesIndex && expression.column().equals(indexContext.getDefinition()))
+                if (entriesIndex && expression.column().compareTo(indexContext.getDefinition()) == 0)
                     validateValueSize(MAP_KEY_TOO_LARGE_FOR_ENTRIES_INDEX_ERROR_MESSAGE, "Map key", expression.column(),
                                       entry.getMapKey(), MAX_COMPOSITE_FIRST_COMPONENT_SIZE);
             }
