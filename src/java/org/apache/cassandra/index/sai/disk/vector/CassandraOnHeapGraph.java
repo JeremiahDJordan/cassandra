@@ -1004,13 +1004,33 @@ public class CassandraOnHeapGraph<T> implements Accountable
         return metadataMap;
     }
 
+    /**
+     * Encodes {@code vector} for the graph. NVQ divides by the range of the numbers in each sub-vector, which is zero if
+     * they are all the same after the mean is taken off. JVector then loses that number, so store it as the minimum of a
+     * range that isn't empty. With its midpoint on that number JVector decodes it without a rounding error.
+     */
+    static NVQuantization.QuantizedVector encodeNvq(NVQuantization nvq, VectorFloat<?> vector)
+    {
+        NVQuantization.QuantizedVector encoded = nvq.encode(vector);
+        for (NVQuantization.QuantizedSubVector subVector : encoded.subVectors)
+        {
+            if (subVector.minValue != subVector.maxValue)
+                continue;
+            subVector.maxValue = subVector.minValue + Math.max(Math.abs(subVector.minValue), Float.MIN_NORMAL);
+            subVector.growthRate = 1;
+            subVector.midpoint = subVector.minValue / (subVector.maxValue - subVector.minValue);
+            subVector.bytes.zero();
+        }
+        return encoded;
+    }
+
     private EnumMap<FeatureId, IntFunction<Feature.State>> suppliers(ImmutableGraphIndex.View view, VectorCompressor<?> compressor, NVQuantization nvq, boolean writeFusedPQ)
     {
         var features = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
 
         // We either write NVQ or inline (full precision) vectors in the graph. nvq is null when it is not enabled.
         if (nvq != null)
-            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(nvq.encode(vectorValues.getVector(nodeId))));
+            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(encodeNvq(nvq, vectorValues.getVector(nodeId))));
         else
             features.put(FeatureId.INLINE_VECTORS, nodeId -> new InlineVectors.State(vectorValues.getVector(nodeId)));
 
