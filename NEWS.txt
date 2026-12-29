@@ -93,6 +93,12 @@ HCD_1:
       Cassandra 4.x, which can't read the column. Nodes that already have it enabled, such as Cassandra 5.0.8 nodes
       being upgraded, keep it enabled (see the 5.0.8 upgrading notes).
 
+In CASSANDRA_4 and CASSANDRA_5, the transaction logs of sstables (files named *_txn_*.log in the data directories) are
+written so that Apache Cassandra can complete them after a crash. It can't complete those that an earlier release has
+left in CASSANDRA_4. It deletes the log and keeps replaced or incomplete sstables, or refuses to start. Before going
+back to Apache Cassandra with such logs, stop the node, run this release's
+`sstableutil --cleanup <keyspace> <table>` for each table that has them, and check that they are gone.
+
 UPGRADING FROM APACHE CASSANDRA 5.0: STORAGE COMPATIBILITY MODE CASSANDRA_5
 ===========================================================================
 
