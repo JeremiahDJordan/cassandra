@@ -149,6 +149,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.DiskErrorsHandlerService;
 import org.apache.cassandra.service.NodeToolServerExtensions;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.StorageServiceMBean;
 import org.apache.cassandra.service.accord.AccordService;
@@ -1142,6 +1143,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> ColumnFamilyStore.shutdownExecutorsAndWait(1L, MINUTES),
                                 () -> BufferPools.shutdownLocalCleaner(1L, MINUTES),
                                 () -> PaxosRepair.shutdownAndWait(1L, MINUTES),
+                                () -> StorageProxy.shutdownDenylistAndWait(1L, MINUTES),
                                 () -> Ref.shutdownReferenceReaper(1L, MINUTES),
                                 () -> UncommittedTableData.shutdownAndWait(1L, MINUTES),
                                 () -> AbstractAllocatorMemtable.MEMORY_POOL.shutdownAndWait(1L, MINUTES),

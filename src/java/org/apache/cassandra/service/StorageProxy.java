@@ -49,6 +49,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
@@ -3006,6 +3007,12 @@ public class StorageProxy implements StorageProxyMBean
         return consistencyLevel.isSerialConsistency()
              ? readWithConsensus(group, consistencyLevel, clientState, requestTime, readTracker)
              : dispatchReadWithRetryOnDifferentSystem(group, consistencyLevel, ReadCoordinator.DEFAULT, requestTime, readTracker);
+    }
+
+    @VisibleForTesting
+    public static void shutdownDenylistAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        partitionDenylist.shutdownAndWait(timeout, unit);
     }
 
     private static void checkReadDenylist(TableMetadata metadata, DecoratedKey key)
