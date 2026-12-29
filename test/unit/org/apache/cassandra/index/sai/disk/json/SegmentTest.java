@@ -3030,6 +3030,45 @@ public class SegmentTest
     }
 
     /**
+     * Of 65,536 rows each range has 5,160 or 5,161. The estimate for a page of 64 goes from just over the size of
+     * both ranges together to just under it. The two ranges have the same rows, so the page fills at once.
+     */
+    @Test
+    public void testStepsOfAPageOfTwoRanges() throws Exception
+    {
+        String[] documents = new String[65_536];
+        Arrays.setAll(documents, row -> "{\"a\":" + row + ",\"b\":" + row + '}');
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            assertThat(stepsOfPage(segment, 5160, 64)).isGreaterThanOrEqualTo(5160);
+            // Two passes over candidates and one over ranks. The last batch can go past the end of the page.
+            long perRow = 3L * SearchSteps.ENTRY_OF_SEVERAL;
+            assertThat(stepsOfPage(segment, 5161, 64)).isBetween(64 * perRow, 2 * 64 * perRow);
+            // The first range is still walked beyond an eighth of its rows.
+            assertThat(stepsOfPage(segment, 5161, 700)).isBetween(700 * perRow, 2 * 700 * perRow);
+        }
+    }
+
+    private long stepsOfPage(SegmentReader segment, int end, int size) throws IOException
+    {
+        AtomicLong steps = new AtomicLong();
+        Set<Object> collected = new HashSet<>();
+        SearchLimit work = holding(collected, steps);
+        SegmentCondition both = SegmentCondition.intersection(List.of(SegmentCondition.range("a", number(0), true, number(end), false, work),
+                                                                      SegmentCondition.range("b", number(0), true, number(end), false, work)), work);
+        try (RowSearch search = RowSearch.open(segment, rows(segment.rowCount()), List.of(both), new int[]{ 0, segment.rowCount() }, true, work))
+        {
+            steps.set(0);
+            int[] page = new int[size];
+            assertEquals(size, search.next(page));
+            assertArrayEquals(IntStream.range(0, size).toArray(), page);
+            if (size > end / 8)
+                assertThat(collected).isEmpty();
+            return steps.get();
+        }
+    }
+
+    /**
      * Two ranges with the same rows look as if they had few in common. A page is full after a short walk all the same, and doesn't need all rows of them.
      */
     @Test

@@ -1545,7 +1545,10 @@ final class SegmentMatches implements Closeable
         private int filterByRanksOfAll(int size) throws IOException
         {
             for (int i = 1; i < members.size() && size > 0; i++)
+            {
+                condition.work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
                 size = members.get(i).filterByRanks(rows, size);
+            }
             return size;
         }
 
