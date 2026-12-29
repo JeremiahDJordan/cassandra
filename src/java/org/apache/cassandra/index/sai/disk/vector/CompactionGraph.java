@@ -231,7 +231,7 @@ public class CompactionGraph implements Closeable, Accountable
                                         compactionSimdPool,
                                         compactionFjp);
 
-        termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+        termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).fileToWrite();
         termsOffset = (termsFile.exists() ? termsFile.length() : 0)
                       + SAICodecUtils.headerSize();
 
