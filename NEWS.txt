@@ -2209,9 +2209,19 @@ Upgrading
     - A node that started without data at the address of a node that had left the cluster, by nodetool decommission,
       removenode or assassinate, ran Accord with the id of the old node. Reads of tables that use Accord missed existing
       rows, and transactions with conditions on several rows could overwrite them. New nodes get their own id now. This
-      doesn't correct a node that has already run with the wrong id. Stop such a node and don't start it again. Rows that
-      were overwritten meanwhile can only be restored from a backup. A replacement at the same address with
-      cassandra.replace_address or cassandra.replace_address_first_boot isn't affected.
+      doesn't correct a node that has already run with the wrong id, not even after a restart. Rows that were overwritten
+      meanwhile can only be restored from a backup. To replace such a node, in this order:
+        1. Stop it, and don't start it again.
+        2. Run nodetool accord mark_stale <node id> on another node. nodetool cms dumpdirectory shows the node ids. This
+           is refused if too few other replicas remain, for example with a replication factor of 2.
+        3. Wait until system_views.accord_epochs has no epochs from before the mark any more on any node that is up. This
+           took 5 to 6 minutes in tests with the default accord.shard_durability_cycle of 5 minutes.
+        4. Run nodetool removenode <host id>.
+        5. Start a new node on this release, without data, metadata and Accord journal.
+      If nodetool removenode runs before the old epochs are gone, the remaining nodes can refuse transactions on the
+      ranges they get back, and the new node doesn't join. This also concerns the removal of a node that has died soon
+      after it had joined.
+      With Accord enabled, a replacement at the same address is refused, as before.
     - A transaction that is running while a node joins, leaves or moves only rarely fails because the cluster metadata
       has changed. The coordinator runs it again instead, up to three times in total and within its timeout. It only
       does so once no node runs an earlier release, as replicas could otherwise agree that a transaction is cancelled
