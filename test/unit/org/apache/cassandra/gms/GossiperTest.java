@@ -130,6 +130,31 @@ public class GossiperTest
         Gossiper.instance.stop();
     }
 
+    /**
+     * A peer asks for the states of a node above a version, and we learn that the node has restarted before we answer.
+     */
+    @Test
+    public void testAckOfNodeThatRestartedSinceTheDigest() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.251");
+        InetAddressAndPort restarted = InetAddressAndPort.getByName("127.0.0.252");
+        EndpointState state = new EndpointState(new HeartBeatState(2, 20));
+        state.addApplicationState(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue(UUID.randomUUID().toString(), 8));
+        state.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("12", 19));
+
+        Gossiper.instance.endpointStateMap.put(restarted, state);
+
+        List<GossipDigest> ofEarlierGeneration = Collections.singletonList(new GossipDigest(restarted, 1, 15));
+        EndpointState allStates = GossipDigestAckVerbHandler.requestedStates(ofEarlierGeneration, peer).get(restarted);
+        assertEquals(state.getApplicationState(ApplicationState.HOST_ID), allStates.getApplicationState(ApplicationState.HOST_ID));
+        assertEquals(state.getApplicationState(ApplicationState.NET_VERSION), allStates.getApplicationState(ApplicationState.NET_VERSION));
+
+        List<GossipDigest> ofSameGeneration = Collections.singletonList(new GossipDigest(restarted, 2, 15));
+        EndpointState laterStates = GossipDigestAckVerbHandler.requestedStates(ofSameGeneration, peer).get(restarted);
+        assertNull(laterStates.getApplicationState(ApplicationState.HOST_ID));
+        assertEquals(state.getApplicationState(ApplicationState.NET_VERSION), laterStates.getApplicationState(ApplicationState.NET_VERSION));
+    }
+
     @Test
     public void testPaddingIntact() throws Exception
     {
