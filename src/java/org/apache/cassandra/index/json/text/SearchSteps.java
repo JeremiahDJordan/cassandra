@@ -58,6 +58,8 @@ public final class SearchSteps
     public static final int PAGE_READ = 30_000;
     /** Of a word of such a row, if its texts are cut into words. */
     public static final int WORD_READ = 300;
+    /** Of a word of a row that a filter cuts the texts of. */
+    public static final int WORD_TESTED = 50;
 
     private SearchSteps()
     {
@@ -66,6 +68,11 @@ public final class SearchSteps
     public static int wordsRead(int words)
     {
         return (int) Math.min(Integer.MAX_VALUE, (long) WORD_READ * words);
+    }
+
+    public static int wordsTested(int words)
+    {
+        return (int) Math.min(Integer.MAX_VALUE, (long) WORD_TESTED * words);
     }
 
     /**

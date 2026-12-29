@@ -125,7 +125,7 @@ final class NamedKeys implements RowKey.Source
     {
         work.readRows(1);
         Row row = ReplicaSearch.read(ReplicaSearch.readByKey(command, key)).getRow(key.clustering(command.metadata().comparator));
-        return row != null && expression.isSatisfiedBy(command.metadata(), key.partitionKey, row, command.nowInSec());
+        return row != null && expression.isSatisfiedBy(key.partitionKey, row, command.nowInSec(), null, work);
     }
 
     @Override

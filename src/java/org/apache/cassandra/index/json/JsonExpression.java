@@ -356,10 +356,14 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Override
     public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
     {
-        return isSatisfiedBy(partitionKey, row, nowInSec, null);
+        return isSatisfiedBy(partitionKey, row, nowInSec, null, steps -> {});
     }
 
-    public boolean isSatisfiedBy(DecoratedKey partitionKey, Row row, long nowInSec, @Nullable Predicate<Cell<?>> indexed)
+    /**
+     * @param indexed tells of the document that an index has found it, and that it needn't be tested
+     * @param work gets the steps for the words of the document
+     */
+    public boolean isSatisfiedBy(DecoratedKey partitionKey, Row row, long nowInSec, @Nullable Predicate<Cell<?>> indexed, SearchLimit work)
     {
         Cell<?> document = row.getCell(column);
         if (document == null || !document.isLive(nowInSec))
@@ -370,7 +374,8 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (last != null && last.key == partitionKey && last.document == document)
             return last.matches;
 
-        boolean matches = indexed != null && indexed.test(document) || parsed().matcher.matches(partitionKey.getKey(), document.buffer());
+        boolean matches = indexed != null && indexed.test(document) ||
+                          parsed().matcher.matches(partitionKey.getKey(), document.buffer(), words -> work.spend(SearchSteps.wordsTested(words)));
         lastMatch = new Match(partitionKey, document, matches);
         return matches;
     }

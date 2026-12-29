@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.DocumentParser;
@@ -100,11 +101,23 @@ public final class JsonMatcher
      */
     public boolean matches(ByteBuffer key, @Nullable ByteBuffer document)
     {
+        return matches(key, document, words -> {});
+    }
+
+    /**
+     * @param onWords gets the number of words that the document was cut into, if there are any
+     */
+    public boolean matches(ByteBuffer key, @Nullable ByteBuffer document, IntConsumer onWords)
+    {
         if (document == null)
             return false;
         Row row = new Row(key, document, null, this);
         // a filter that did not look at the document says nothing of its validity
-        return filter.matches(row) && row.isValid();
+        boolean matches = filter.matches(row) && row.isValid();
+        int words = row.document == null ? 0 : row.document.analyzedWords();
+        if (words > 0)
+            onWords.accept(words);
+        return matches;
     }
 
     /**

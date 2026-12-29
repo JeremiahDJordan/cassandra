@@ -178,7 +178,7 @@ final class JsonIndexSearcher implements Index.Searcher
         @Override
         protected Row applyToRow(Row row)
         {
-            if (expression.isSatisfiedBy(partition, row, command.nowInSec(), rows.current().indexed))
+            if (expression.isSatisfiedBy(partition, row, command.nowInSec(), rows.current().indexed, rows.work))
                 rows.found++;
             return row;
         }
