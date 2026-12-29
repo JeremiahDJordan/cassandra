@@ -33,7 +33,7 @@ public class MessageParams
     {
     }
 
-    private static Map<ParamType, Object> get()
+    static Map<ParamType, Object> get()
     {
         Map<ParamType, Object> instance = local.get();
         if (instance == null)
@@ -58,6 +58,24 @@ public class MessageParams
     public static void remove(ParamType key)
     {
         get().remove(key);
+    }
+
+    /**
+     * @return the params of this thread, for an answer that another one sends
+     */
+    public static Map<ParamType, Object> copy()
+    {
+        Map<ParamType, Object> params = get();
+        return params.isEmpty() ? Map.of() : new EnumMap<>(params);
+    }
+
+    /**
+     * Adds the params of reads by other threads, of which each has a number. The largest one stays.
+     */
+    public static void addAll(Map<ParamType, Object> params)
+    {
+        for (Map.Entry<ParamType, Object> param : params.entrySet())
+            get().merge(param.getKey(), param.getValue(), (left, right) -> ((Number) left).longValue() >= ((Number) right).longValue() ? left : right);
     }
 
     public static void reset()
