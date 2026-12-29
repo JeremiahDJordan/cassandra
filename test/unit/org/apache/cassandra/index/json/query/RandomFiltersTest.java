@@ -80,8 +80,8 @@ public class RandomFiltersTest
             assertThat(again).as("seed %d", seed).isEqualTo(printed);
             kinds.add(parsed.kind());
         }
-        // $match needs an index with words
-        assertThat(kinds).isEqualTo(EnumSet.complementOf(EnumSet.of(Filter.Kind.TEXT)));
+        // $match and $phrase need an index with words
+        assertThat(kinds).isEqualTo(EnumSet.complementOf(EnumSet.of(Filter.Kind.TEXT, Filter.Kind.PHRASE)));
         assertThat(tooLarge).isPositive();
     }
 
