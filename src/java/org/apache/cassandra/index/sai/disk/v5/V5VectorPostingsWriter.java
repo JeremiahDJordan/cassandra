@@ -21,8 +21,8 @@ package org.apache.cassandra.index.sai.disk.v5;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
-import java.util.function.IntUnaryOperator;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 
@@ -32,7 +32,6 @@ import com.google.common.collect.HashBiMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
 import io.github.jbellis.jvector.util.FixedBitSet;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -46,7 +45,6 @@ import org.apache.cassandra.index.sai.disk.vector.VectorPostings;
 import org.apache.cassandra.io.util.SequentialWriter;
 
 import static java.lang.Math.max;
-import static java.lang.Math.min;
 
 public class V5VectorPostingsWriter<T>
 {
@@ -66,6 +64,8 @@ public class V5VectorPostingsWriter<T>
     public static double GLOBAL_HOLES_ALLOWED = CassandraRelevantProperties.SAI_VECTOR_ORDINAL_HOLE_DENSITY_LIMIT.getDouble();
 
     public static int MAGIC = 0x90571265; // POSTINGS
+
+    static final int DENSE_ORDINALS_MAGIC = 0x90571266;
 
     public enum Structure
     {
@@ -98,13 +98,12 @@ public class V5VectorPostingsWriter<T>
 
     private final RemappedPostings remappedPostings;
 
-    /**
-     * If Structure is ONE_TO_MANY then extraPostings should be the rowid -> ordinal map for the "extra" rows
-     * as determined by CassandraOnHeapGraph::buildOrdinalMap; otherwise it should be null
-     */
-    public V5VectorPostingsWriter(RemappedPostings remappedPostings)
+    private final boolean denseOrdinals;
+
+    public V5VectorPostingsWriter(RemappedPostings remappedPostings, Version version)
     {
         this.remappedPostings = remappedPostings;
+        this.denseOrdinals = remappedPostings.structure == Structure.ZERO_OR_ONE_TO_MANY && version.onOrAfter(Version.JA);
     }
 
     /**
@@ -147,18 +146,22 @@ public class V5VectorPostingsWriter<T>
         }
 
         assert structure == Structure.ZERO_OR_ONE_TO_MANY : structure;
-        return V5OnDiskFormat.writeV5VectorPostings(version) && maxOrdinal + 1 > graphSize
-               ? createGenericRenumberedMapping(postingsMap, maxRowId, maxOrdinal)
-               : createGenericIdentityMapping(postingsMap, maxRowId, maxOrdinal);
+        if (!V5OnDiskFormat.writeV5VectorPostings(version))
+            return createGenericIdentityMapping(postingsMap, maxRowId, maxOrdinal);
+
+        int[] postingCounts = new int[maxOrdinal + 1];
+        postingsMap.forEachEntry(entry -> VectorPostings.Marshaller.recordPostingCount(entry, postingCounts));
+        OrdinalMapper mapper = postingCounts.length > graphSize
+                               ? new RenumberingMapper(i -> postingCounts[i] > 0, maxOrdinal)
+                               : new OrdinalMapper.IdentityMapper(maxOrdinal);
+        return new RemappedPostings(maxRowId, mapper, postingCounts);
     }
 
-    public long writePostings(SequentialWriter writer,
-                              RandomAccessVectorValues vectorValues,
-                              Map<? extends VectorFloat<?>, ? extends VectorPostings<T>> postingsMap) throws IOException
+    public long writePostings(SequentialWriter writer, IntFunction<? extends VectorPostings<T>> postingsByOrdinal) throws IOException
     {
-        var structure = remappedPostings.structure;
+        Structure structure = remappedPostings.structure;
 
-        writer.writeInt(MAGIC);
+        writer.writeInt(denseOrdinals ? DENSE_ORDINALS_MAGIC : MAGIC);
         writer.writeInt(structure.ordinal());
         writer.writeInt(remappedPostings.maxNewOrdinal);
         writer.writeInt(remappedPostings.maxRowId);
@@ -175,8 +178,8 @@ public class V5VectorPostingsWriter<T>
         else
         {
             assert structure == Structure.ZERO_OR_ONE_TO_MANY;
-            writeGenericOrdinalToRowIdMapping(writer, vectorValues, postingsMap);
-            writeGenericRowIdMapping(writer, vectorValues, postingsMap);
+            Int2IntHashMap rowIdToOrdinal = writeGenericOrdinalToRowIdMapping(writer, postingsByOrdinal);
+            writeGenericRowIdMapping(writer, rowIdToOrdinal);
         }
 
         return writer.position();
@@ -255,87 +258,45 @@ public class V5VectorPostingsWriter<T>
         writer.writeLong(startOffset);
     }
 
-    // VSTODO add missing row information to remapping so we don't have to go through the vectorValues again
-    public void writeGenericOrdinalToRowIdMapping(SequentialWriter writer,
-                                                  RandomAccessVectorValues vectorValues,
-                                                  Map<? extends VectorFloat<?>, ? extends VectorPostings<T>> postingsMap) throws IOException
+    private Int2IntHashMap writeGenericOrdinalToRowIdMapping(SequentialWriter writer,
+                                                            IntFunction<? extends VectorPostings<T>> postingsByOrdinal) throws IOException
     {
-        long ordToRowOffset = writer.getOnDiskFilePointer();
-
-        var newToOldMapper = (IntUnaryOperator) remappedPostings.ordinalMapper::newToOld;
-        int ordinalCount = remappedPostings.maxNewOrdinal + 1; // may include unmapped ordinals
-        // Write the offsets of the postings for each ordinal
-        var offsetsStartAt = ordToRowOffset + 8L * ordinalCount;
-        var nextOffset = offsetsStartAt;
-        for (var i = 0; i < ordinalCount; i++) {
-            // (ordinal is implied; don't need to write it)
+        int ordinalCount = remappedPostings.maxNewOrdinal + 1;
+        long nextOffset = writer.position() + (long) Long.BYTES * ordinalCount;
+        for (int ordinal = 0; ordinal < ordinalCount; ordinal++)
+        {
             writer.writeLong(nextOffset);
-            int originalOrdinal = newToOldMapper.applyAsInt(i);
-            int postingListSize;
-            if (originalOrdinal == OrdinalMapper.OMITTED)
-            {
-                assert remappedPostings.structure == Structure.ZERO_OR_ONE_TO_MANY;
-                postingListSize = 0;
-            }
-            else
-            {
-                var rowIds = postingsMap.get(vectorValues.getVector(originalOrdinal)).getRowIds();
-                postingListSize = rowIds.size();
-            }
-            nextOffset += 4 + (postingListSize * 4L); // 4 bytes for size and 4 bytes for each integer in the list
+            int originalOrdinal = remappedPostings.ordinalMapper.newToOld(ordinal);
+            nextOffset += (1L + remappedPostings.postingCounts[originalOrdinal]) * Integer.BYTES;
         }
-        assert writer.position() == offsetsStartAt : "writer.position()=" + writer.position() + " offsetsStartAt=" + offsetsStartAt;
 
-        // Write postings lists
-        for (var i = 0; i < ordinalCount; i++) {
-            int originalOrdinal = newToOldMapper.applyAsInt(i);
-            if (originalOrdinal == OrdinalMapper.OMITTED)
-            {
-                assert remappedPostings.structure == Structure.ZERO_OR_ONE_TO_MANY;
-                writer.writeInt(0);
-                continue;
-            }
-            var rowIds = postingsMap.get(vectorValues.getVector(originalOrdinal)).getRowIds();
+        Int2IntHashMap rowIdToOrdinal = new Int2IntHashMap(ordinalCount, 0.65f, -1);
+        for (int ordinal = 0; ordinal < ordinalCount; ordinal++)
+        {
+            int originalOrdinal = remappedPostings.ordinalMapper.newToOld(ordinal);
+            IntArrayList rowIds = postingsByOrdinal.apply(originalOrdinal).getRowIds();
+            assert rowIds.size() == remappedPostings.postingCounts[originalOrdinal];
             writer.writeInt(rowIds.size());
             for (int r = 0; r < rowIds.size(); r++)
-                writer.writeInt(rowIds.getInt(r));
-        }
-        assert writer.position() == nextOffset;
-    }
-
-    public void writeGenericRowIdMapping(SequentialWriter writer,
-                                         RandomAccessVectorValues vectorValues,
-                                         Map<? extends VectorFloat<?>, ? extends VectorPostings<T>> postingsMap) throws IOException
-    {
-        long startOffset = writer.position();
-
-        // Create a Map of rowId -> ordinal
-        int maxRowId = -1;
-        var rowIdToOrdinalMap = new Int2IntHashMap(remappedPostings.maxNewOrdinal, 0.65f, OrdinalMapper.OMITTED);
-        for (int i = 0; i <= remappedPostings.maxNewOrdinal; i++) {
-            int ord = remappedPostings.ordinalMapper.newToOld(i);
-            if (ord == OrdinalMapper.OMITTED)
-                continue;
-
-            var rowIds = postingsMap.get(vectorValues.getVector(ord)).getRowIds();
-            for (int r = 0; r < rowIds.size(); r++)
             {
-                var rowId = rowIds.getInt(r);
-                rowIdToOrdinalMap.put(rowId, i);
-                maxRowId = max(maxRowId, rowId);
+                int rowId = rowIds.getInt(r);
+                writer.writeInt(rowId);
+                rowIdToOrdinal.put(rowId, ordinal);
             }
         }
+        assert writer.position() == nextOffset;
+        return rowIdToOrdinal;
+    }
 
-        // Write rowId -> ordinal mappings, filling in missing rowIds with -1
-        for (int currentRowId = 0; currentRowId <= maxRowId; currentRowId++) {
-            writer.writeInt(currentRowId);
-            if (rowIdToOrdinalMap.containsKey(currentRowId))
-                writer.writeInt(rowIdToOrdinalMap.get(currentRowId));
-            else
-                writer.writeInt(-1); // no corresponding ordinal
+    private void writeGenericRowIdMapping(SequentialWriter writer, Int2IntHashMap rowIdToOrdinal) throws IOException
+    {
+        long startOffset = writer.position();
+        for (int rowId = 0; rowId <= remappedPostings.maxRowId; rowId++)
+        {
+            if (!denseOrdinals)
+                writer.writeInt(rowId);
+            writer.writeInt(rowIdToOrdinal.get(rowId));
         }
-
-        // write the position of the beginning of rowid -> ordinals mappings to the end
         writer.writeLong(startOffset);
     }
 
@@ -363,12 +324,26 @@ public class V5VectorPostingsWriter<T>
         /** map from rowId to [original] vector ordinal */
         @Nullable
         private final Int2IntHashMap extraPostings;
-        /** public api */
+        /** Number of live rows per original ordinal for generic V5 postings. */
+        @Nullable
+        private final int[] postingCounts;
         public final OrdinalMapper ordinalMapper;
 
         /** visible for V2VectorPostingsWriter.remapForMemtable, everyone else should use factory methods */
         public RemappedPostings(Structure structure, int maxNewOrdinal, int maxRowId, Int2IntHashMap extraPostings, OrdinalMapper ordinalMapper)
         {
+            this(structure, maxNewOrdinal, maxRowId, extraPostings, ordinalMapper, null);
+        }
+
+        private RemappedPostings(int maxRowId, OrdinalMapper ordinalMapper, int[] postingCounts)
+        {
+            this(Structure.ZERO_OR_ONE_TO_MANY, ordinalMapper.maxOrdinal(), maxRowId, null, ordinalMapper, postingCounts);
+        }
+
+        private RemappedPostings(Structure structure, int maxNewOrdinal, int maxRowId, Int2IntHashMap extraPostings,
+                                 OrdinalMapper ordinalMapper, int[] postingCounts)
+        {
+            this.postingCounts = postingCounts;
             this.structure = structure;
             this.maxNewOrdinal = maxNewOrdinal;
             this.maxRowId = maxRowId;
@@ -380,66 +355,50 @@ public class V5VectorPostingsWriter<T>
     /**
      * @see RemappedPostings
      */
-    public static <T> RemappedPostings remapForMemtable(Map<VectorFloat<?>, ? extends VectorPostings<T>> postingsMap, Version version)
+    public static <T> RemappedPostings remapForMemtable(Map<VectorFloat<?>, ? extends VectorPostings<T>> postingsMap,
+                                                        int ordinalCount, Version version)
     {
         assert V5OnDiskFormat.writeV5VectorPostings(version);
 
-        BiMap<Integer, Integer> ordinalMap = HashBiMap.create();
-        Int2IntHashMap extraPostings = new Int2IntHashMap(Integer.MIN_VALUE);
-        int minRow = Integer.MAX_VALUE;
-        int maxRow = Integer.MIN_VALUE;
-        int maxNewOrdinal = Integer.MIN_VALUE;
-        int maxOldOrdinal = Integer.MIN_VALUE;
+        int[] postingCounts = new int[ordinalCount];
+        int maxRow = -1;
         int totalRowsAssigned = 0;
-
-        // build the ordinalMap and extraPostings
-        for (var vectorPostings : postingsMap.values())
+        for (VectorPostings<T> postings : postingsMap.values())
         {
-            assert !vectorPostings.isEmpty(); // deleted vectors should be cleaned out before remapping
-            var a = vectorPostings.getRowIds().toIntArray();
-            Arrays.sort(a);
-            int rowId = a[0];
-            int oldOrdinal = vectorPostings.getOrdinal();
-            maxOldOrdinal = max(maxOldOrdinal, oldOrdinal);
-            minRow = min(minRow, rowId);
-            maxRow = max(maxRow, a[a.length - 1]);
-            assert !ordinalMap.containsKey(oldOrdinal); // vector <-> ordinal should be unique
-            ordinalMap.put(oldOrdinal, rowId);
-            maxNewOrdinal = max(maxNewOrdinal, rowId);
-            totalRowsAssigned += a.length; // all row ids should also be unique, but we can't easily check that
-            if (a.length > 1)
-            {
-                for (int i = 1; i < a.length; i++)
-                    extraPostings.put(a[i], oldOrdinal);
-            }
+            IntArrayList rowIds = postings.getRowIds();
+            assert !rowIds.isEmpty();
+            postingCounts[postings.getOrdinal()] = rowIds.size();
+            totalRowsAssigned += rowIds.size();
+            for (int i = 0; i < rowIds.size(); i++)
+                maxRow = max(maxRow, rowIds.getInt(i));
         }
-        assert totalRowsAssigned == 0 || totalRowsAssigned <= maxRow + 1: "rowids are not unique -- " + totalRowsAssigned + " >= " + maxRow;
+        assert totalRowsAssigned <= maxRow + 1L : "rowids are not unique -- " + totalRowsAssigned + " > " + maxRow;
 
-        // derive the correct structure
-        Structure structure;
-        if (totalRowsAssigned > 0 && (minRow != 0 || totalRowsAssigned < maxRow + 1))
+        int vectorCount = postingsMap.size();
+        boolean sharedVectors = totalRowsAssigned > vectorCount;
+        if (totalRowsAssigned < maxRow + 1L || (sharedVectors && cannotMapOneToMany(vectorCount, totalRowsAssigned, version)))
         {
-            logger.debug("Not all rows are assigned vectors, cannot remap one-to-many");
-            structure = Structure.ZERO_OR_ONE_TO_MANY;
-        }
-        else
-        {
-            structure = extraPostings.isEmpty()
-                      ? Structure.ONE_TO_ONE
-                      : Structure.ONE_TO_MANY;
-            // override one-to-many to generic if there are too many holes, or if the JVector file format cannot
-            // store them
-            if (structure == Structure.ONE_TO_MANY && cannotMapOneToMany(postingsMap.size(), totalRowsAssigned, version))
-                structure = Structure.ZERO_OR_ONE_TO_MANY;
-            logger.debug("Remapped postings include {} unique vectors and {} 'extra' rows sharing them. Structure is {}",
-                         ordinalMap.size(), extraPostings.size(), structure);
+            OrdinalMapper mapper = new RenumberingMapper(i -> postingCounts[i] > 0, ordinalCount - 1);
+            return new RemappedPostings(maxRow, mapper, postingCounts);
         }
 
-        // create the mapping
-        if (structure == Structure.ZERO_OR_ONE_TO_MANY)
-            return createGenericRenumberedMapping(ordinalMap::containsKey, maxRow, maxOldOrdinal);
-        var ordinalMapper = new BiMapMapper(maxNewOrdinal, ordinalMap);
-        return new RemappedPostings(structure, maxNewOrdinal, maxRow, extraPostings, ordinalMapper);
+        BiMap<Integer, Integer> ordinalMap = HashBiMap.create(vectorCount);
+        Int2IntHashMap extraPostings = new Int2IntHashMap(Integer.MIN_VALUE);
+        int maxNewOrdinal = -1;
+        for (VectorPostings<T> postings : postingsMap.values())
+        {
+            int[] rowIds = postings.getRowIds().toIntArray();
+            Arrays.sort(rowIds);
+            int oldOrdinal = postings.getOrdinal();
+            ordinalMap.put(oldOrdinal, rowIds[0]);
+            maxNewOrdinal = max(maxNewOrdinal, rowIds[0]);
+            for (int i = 1; i < rowIds.length; i++)
+                extraPostings.put(rowIds[i], oldOrdinal);
+        }
+        Structure structure = sharedVectors ? Structure.ONE_TO_MANY : Structure.ONE_TO_ONE;
+        logger.debug("Remapped postings include {} unique vectors and {} 'extra' rows sharing them. Structure is {}",
+                     vectorCount, extraPostings.size(), structure);
+        return new RemappedPostings(structure, maxNewOrdinal, maxRow, extraPostings, new BiMapMapper(maxNewOrdinal, ordinalMap));
     }
 
     /** Whether a one-to-many mapping is ruled out: too many holes, or a file format that cannot store them. */
@@ -466,37 +425,6 @@ public class V5VectorPostingsWriter<T>
     public static boolean tooManyOrdinalMappingHoles(int totalVectorsIndexed, int totalRowsIndexed)
     {
         return totalRowsIndexed - totalVectorsIndexed > GLOBAL_HOLES_ALLOWED * totalRowsIndexed;
-    }
-
-    /**
-     * return an exhaustive zero-to-many mapping with the live ordinals renumbered sequentially
-     */
-    private static RemappedPostings createGenericRenumberedMapping(ChronicleMap<VectorFloat<?>, VectorPostings.CompactionVectorPostings> postingsMap, int maxRowId, int maxOldOrdinal)
-    {
-        // Use Chronicle-specific forEachEntry instead of iterating the map with a for loop to avoid costly deserialization.
-        // Collect into a FixedBitSet so that the subsequent scan over 0..maxOldOrdinal is deterministic
-        // (ascending old-ordinal order), regardless of ChronicleMap iteration order.
-        var liveOrdinals = new FixedBitSet(maxOldOrdinal + 1);
-        postingsMap.forEachEntry(entry ->
-            liveOrdinals.set(VectorPostings.CompactionVectorPostings.Marshaller.extractOrdinal(entry))
-        );
-        return createGenericRenumberedMapping(liveOrdinals::get, maxRowId, maxOldOrdinal);
-    }
-
-    /**
-     * return an exhaustive zero-to-many mapping with the live ordinals renumbered sequentially
-     *
-     * @param isLive predicate that returns {@code true} for each old ordinal that has at least one live row;
-     *               ordinals for which this returns {@code false} are omitted from the new numbering
-     */
-    private static RemappedPostings createGenericRenumberedMapping(IntPredicate isLive, int maxRow, int maxOldOrdinal)
-    {
-        var mapper = new RenumberingMapper(isLive, maxOldOrdinal);
-        return new RemappedPostings(Structure.ZERO_OR_ONE_TO_MANY,
-                                    mapper.maxOrdinal(),
-                                    maxRow,
-                                    null,
-                                    mapper);
     }
 
     /**

@@ -56,6 +56,7 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
     private final int maxOrdinal;
     private final int maxRowId;
     private final long rowToOrdinalOffset;
+    private final int rowToOrdinalEntrySize;
     @VisibleForTesting
     final V5VectorPostingsWriter.Structure structure;
 
@@ -74,24 +75,35 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
         this.fh = fh;
         try (var reader = fh.createReader())
         {
+            if (segmentLength < 4 * Integer.BYTES || segmentEnd > reader.length())
+                throw new IOException("Truncated vector postings segment");
             reader.seek(segmentOffset);
             int magic = reader.readInt();
-            if (magic != V5VectorPostingsWriter.MAGIC)
-            {
-                throw new RuntimeException("Invalid magic number in V5OnDiskOrdinalsMap");
-            }
+            if (magic == V5VectorPostingsWriter.DENSE_ORDINALS_MAGIC)
+                this.rowToOrdinalEntrySize = Integer.BYTES;
+            else if (magic == V5VectorPostingsWriter.MAGIC)
+                this.rowToOrdinalEntrySize = 2 * Integer.BYTES;
+            else
+                throw new IOException("Invalid vector postings magic " + magic);
             this.structure = V5VectorPostingsWriter.Structure.values()[reader.readInt()];
             this.maxOrdinal = reader.readInt();
             this.maxRowId = reader.readInt();
             this.ordToRowOffset = reader.getFilePointer();
-            if (structure == V5VectorPostingsWriter.Structure.ONE_TO_ONE)
+            if (maxOrdinal < 0 || structure == V5VectorPostingsWriter.Structure.ONE_TO_ONE)
             {
                 this.rowToOrdinalOffset = segmentEnd;
             }
             else
             {
-                reader.seek(segmentEnd - 8);
+                long trailer = segmentEnd - Long.BYTES;
+                if (trailer < ordToRowOffset)
+                    throw new IOException("Missing vector postings trailer");
+                reader.seek(trailer);
                 this.rowToOrdinalOffset = reader.readLong();
+                if (rowToOrdinalOffset < ordToRowOffset || rowToOrdinalOffset > trailer)
+                    throw new IOException("Invalid row to ordinal offset " + rowToOrdinalOffset);
+                if (magic == V5VectorPostingsWriter.DENSE_ORDINALS_MAGIC && trailer - rowToOrdinalOffset != (maxRowId + 1L) * Integer.BYTES)
+                    throw new IOException("Invalid dense row to ordinal table length");
             }
 
             if (maxOrdinal < 0)
@@ -116,12 +128,10 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
                 this.rowIdsViewSupplier = GenericRowIdsView::new;
                 this.ordinalsViewSupplier = GenericOrdinalsView::new;
             }
-
-            assert rowToOrdinalOffset <= segmentEnd : "rowOrdinalOffset " + rowToOrdinalOffset + " is not less than or equal to segmentEnd " + segmentEnd;
         }
         catch (Exception e)
         {
-            throw new RuntimeException("Error initializing OnDiskOrdinalsMap at segment " + segmentOffset, e);
+            throw new RuntimeException("Error initializing OnDiskOrdinalsMap in " + fh.path() + " at segment " + segmentOffset, e);
         }
     }
 
@@ -234,43 +244,42 @@ public class V5OnDiskOrdinalsMap implements OnDiskOrdinalsMap
     {
         RandomAccessReader reader = fh.createReader();
 
-        /**
-         * @return ordinal if given row id is found; otherwise return -1
-         * rowId must increase
-         */
         @Override
         public int getOrdinalForRowId(int rowId) throws IOException
         {
-            long offset = rowToOrdinalOffset + (long) rowId * 8;
-            if (offset >= segmentEnd - 8)
+            long offset = rowToOrdinalOffset + (long) rowId * rowToOrdinalEntrySize;
+            if (rowId < 0 || offset >= segmentEnd - Long.BYTES)
                 return -1;
 
             reader.seek(offset);
-            int foundRowId = reader.readInt();
-            assert foundRowId == rowId : "foundRowId=" + foundRowId + " instead of rowId=" + rowId;
+            return readOrdinal(rowId);
+        }
 
+        private int readOrdinal(int rowId) throws IOException
+        {
+            if (rowToOrdinalEntrySize == 2 * Integer.BYTES)
+            {
+                int foundRowId = reader.readInt();
+                assert foundRowId == rowId : "foundRowId=" + foundRowId + " instead of rowId=" + rowId;
+            }
             return reader.readInt();
         }
 
         @Override
         public void forEachOrdinalInRange(int startRowId, int endRowId, OrdinalConsumer consumer) throws IOException
         {
-            long startOffset = max(rowToOrdinalOffset, rowToOrdinalOffset + (long) startRowId * 8);
-            if (startOffset >= segmentEnd - 8)
-                return;  // start rowid is larger than any rowId that has an associated vector ordinal
+            int rowId = max(0, startRowId);
+            long startOffset = rowToOrdinalOffset + (long) rowId * rowToOrdinalEntrySize;
+            if (rowId > endRowId || startOffset >= segmentEnd - Long.BYTES)
+                return;
 
             reader.seek(startOffset);
-
-            while (reader.getFilePointer() < segmentEnd - 8)
+            while (rowId <= endRowId && reader.getFilePointer() < segmentEnd - Long.BYTES)
             {
-                int rowId = reader.readInt();
-                int ordinal = reader.readInt();
-
-                if (rowId > endRowId)
-                    break;
-
+                int ordinal = readOrdinal(rowId);
                 if (ordinal != -1)
                     consumer.accept(rowId, ordinal);
+                rowId++;
             }
         }
 

@@ -39,6 +39,7 @@ import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.cql.VectorTester;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -54,6 +55,8 @@ import org.apache.cassandra.io.util.SequentialWriterOption;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 
 public class V5OnDiskOrdinalsMapTest extends VectorTester
@@ -193,6 +196,70 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
     }
 
     @Test
+    public void testDenseOrdinalTableBoundaries() throws IOException
+    {
+        for (int count : new int[]{ 0, 1 })
+        {
+            File file = createTempFile("ordinals");
+            try (var writer = new SequentialWriter(file, SequentialWriterOption.newBuilder().finishOnClose(true).build()))
+            {
+                writer.writeInt(V5VectorPostingsWriter.DENSE_ORDINALS_MAGIC);
+                writer.writeInt(Structure.ZERO_OR_ONE_TO_MANY.ordinal());
+                writer.writeInt(0);
+                writer.writeInt(count - 1);
+                writer.writeLong(24);
+                writer.writeInt(count);
+                if (count == 1)
+                    writer.writeInt(0);
+                long start = writer.position();
+                if (count == 1)
+                    writer.writeInt(0);
+                writer.writeLong(start);
+            }
+
+            var handle = new FileHandle.Builder(file).mmapped(false).withChunkCache(ChunkCache.instance).complete();
+            try (var map = new V5OnDiskOrdinalsMap(handle, 0, file.length());
+                 var view = map.getOrdinalsView())
+            {
+                assertEquals(count - 1, view.getOrdinalForRowId(0));
+                assertEquals(-1, view.getOrdinalForRowId(1));
+                var rows = new IntArrayList();
+                view.forEachOrdinalInRange(-1, Integer.MAX_VALUE, (row, ordinal) -> {
+                    assertEquals(0, ordinal);
+                    rows.addInt(row);
+                });
+                assertArrayEquals(count == 0 ? new int[0] : new int[]{ 0 }, rows.toIntArray());
+            }
+        }
+    }
+
+    @Test
+    public void testTruncatedDenseOrdinalTable() throws IOException
+    {
+        File file = createTempFile("truncated");
+        try (var writer = new SequentialWriter(file, SequentialWriterOption.newBuilder().finishOnClose(true).build()))
+        {
+            writer.writeInt(V5VectorPostingsWriter.DENSE_ORDINALS_MAGIC);
+            writer.writeInt(Structure.ZERO_OR_ONE_TO_MANY.ordinal());
+            writer.writeInt(0);
+            writer.writeInt(1);
+            writer.writeLong(24);
+            writer.writeInt(1);
+            writer.writeInt(1);
+            long start = writer.position();
+            writer.writeInt(-1);
+            // The ordinal for row 1 is missing.
+            writer.writeLong(start);
+        }
+        try (var handle = new FileHandle.Builder(file).mmapped(false).withChunkCache(ChunkCache.instance).complete())
+        {
+            var error = assertThrows(RuntimeException.class, () -> new V5OnDiskOrdinalsMap(handle, 0, file.length()));
+            assertTrue(error.getMessage().contains(handle.path()));
+            assertTrue(error.getCause() instanceof IOException);
+        }
+    }
+
+    @Test
     public void testTooManyOrdinalMappingHoles_WithZeroHolesAllowed()
     {
         double originalValue = V5VectorPostingsWriter.GLOBAL_HOLES_ALLOWED;
@@ -295,7 +362,7 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
     private <T> void validate(Structure structure, Map<VectorFloat<?>, VectorPostings<T>> postingsMap, RamAwareVectorValues vectorValues) throws IOException
     {
         // build the remapping and write the postings
-        var remapped = V5VectorPostingsWriter.remapForMemtable(postingsMap, Version.current(KEYSPACE));
+        var remapped = V5VectorPostingsWriter.remapForMemtable(postingsMap, vectorValues.size(), Version.current(KEYSPACE));
         assert remapped.structure == structure : remapped.structure + " != " + structure;
         File tempFile = createTempFile("testfile");
         PostingsMetadata postingsMd = writePostings(tempFile, vectorValues, postingsMap, remapped);
@@ -373,8 +440,8 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
                                                        SequentialWriterOption.newBuilder().finishOnClose(true).build());
 
         long postingsOffset = writer.position();
-        long postingsPosition = new V5VectorPostingsWriter<T>(remapped)
-                                    .writePostings(writer, vectorValues, postingsMap);
+        long postingsPosition = new V5VectorPostingsWriter<T>(remapped, Version.current(KEYSPACE))
+                                .writePostings(writer, ordinal -> postingsMap.get(vectorValues.getVector(ordinal)));
         long postingsLength = postingsPosition - postingsOffset;
 
         writer.close();

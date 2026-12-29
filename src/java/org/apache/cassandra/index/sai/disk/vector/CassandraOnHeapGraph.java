@@ -818,7 +818,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             deletedOrdinals.stream().parallel().forEach(builder::markNodeDeleted);
             deletedOrdinals.clear();
             builder.cleanup();
-            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, perIndexComponents.version());
+            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, vectorValues.size(), perIndexComponents.version());
         }
         else
         {
@@ -855,8 +855,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
             if (V5OnDiskFormat.writeV5VectorPostings(perIndexComponents.version()))
             {
                 assert deletedOrdinals.isEmpty(); // V5 format does not support recording deleted ordinals
-                postingsPosition = new V5VectorPostingsWriter<T>(remappedPostings)
-                                   .writePostings(postingsOutput.asSequentialWriter(), vectorValues, postingsMap);
+                postingsPosition = new V5VectorPostingsWriter<T>(remappedPostings, perIndexComponents.version())
+                                   .writePostings(postingsOutput.asSequentialWriter(), postingsByOrdinal::get);
             }
             else
             {

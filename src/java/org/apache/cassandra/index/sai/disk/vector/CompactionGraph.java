@@ -620,7 +620,8 @@ public class CompactionGraph implements Closeable, Accountable
     {
         if (V5OnDiskFormat.writeV5VectorPostings(version))
         {
-            return new V5VectorPostingsWriter<Integer>(rp).writePostings(postingsOutput.asSequentialWriter(), vectorValues, postingsMap);
+            return new V5VectorPostingsWriter<Integer>(rp, version)
+                   .writePostings(postingsOutput.asSequentialWriter(), ordinal -> postingsMap.get(vectorValues.getVector(ordinal)));
         }
         else
         {

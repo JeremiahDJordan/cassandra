@@ -271,6 +271,11 @@ public class VectorPostings<T>
             return entry.value().bytes().readInt(offset);
         }
 
+        public static void recordPostingCount(MapEntry<?, CompactionVectorPostings> entry, int[] postingCounts)
+        {
+            postingCounts[extractOrdinal(entry)] = entry.value().bytes().readInt(entry.value().offset() + Integer.BYTES);
+        }
+
         /**
          * Optimized method to extract the ordinal and row ids from the posting list, then insert the extras into
          * the provided extraOrdinals map. The first row id must be the same as the ordinal. Avoids unnecessary
