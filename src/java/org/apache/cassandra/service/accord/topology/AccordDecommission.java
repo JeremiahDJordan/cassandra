@@ -26,9 +26,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
 
 import javax.annotation.Nullable;
 
@@ -101,6 +101,9 @@ public class AccordDecommission
 
     private static final String RESUME_MOVE = "Use nodetool move --resume to resume the move, or nodetool abortmove to abort it";
 
+    private static final String SKIP_REMOVE = "Use nodetool removenode --skip-accord-wait to remove the node anyway, after which Accord " +
+                                              "transactions can fail, and nodes that take over ranges or join may not get ready";
+
     private static final String ALTER_ANYWAY = "To make the change without waiting, after which Accord transactions can fail until all replicas of Accord tables " +
                                                "have responded, restart this node with -D" + ALLOW_ALTER_RF_DURING_RANGE_MOVEMENT.getKey() + "=true";
 
@@ -114,9 +117,9 @@ public class AccordDecommission
     private static final long MAX_NOTIFY_NANOS = TimeUnit.SECONDS.toNanos(2);
 
     /**
-     * The decommission or move of this node that waits for Accord at the moment, if any
+     * The decommission or move of this node, and the removals by it, that wait for Accord at the moment
      */
-    public static final AtomicReference<MultiStepOperation<?>> waiting = new AtomicReference<>();
+    public static final Set<MultiStepOperation<?>> waiting = new CopyOnWriteArraySet<>();
 
     private AccordDecommission() {}
 
@@ -158,7 +161,7 @@ public class AccordDecommission
         List<Shard> shards = keptShards(whileLeaving);
         SortedArrayList<Node.Id> unable = unableToRespond(metadata, shards);
         if (!unable.isEmpty())
-            throw new IllegalStateException("Can't decommission. " + describe(metadata, shards, unable, wayOut()));
+            throw new IllegalStateException("Can't decommission. " + describe(metadata, shards, unable, SKIP));
     }
 
     private static void checkCanBeMarked(ClusterMetadata metadata, Topology whileLeaving, NodeId leaving)
@@ -172,6 +175,123 @@ public class AccordDecommission
                                                               "Increase the replication factor or let stale replicas rejoin. " +
                                                               "Use nodetool decommission --skip-accord-wait to leave anyway.", shard.range));
         }
+    }
+
+    /**
+     * Fails if the given node, which is down, can't be marked stale before it is removed, or if another node that has to
+     * respond before it is removed is not able to. Only the ranges that it replicates matter, unless ranges are returned.
+     *
+     * @return whether the node replicates tables that use Accord
+     */
+    public static boolean checkCanRemove(ClusterMetadata metadata, NodeId toRemove)
+    {
+        return checkCanRemove(metadata, toRemove, "Nothing has been changed", SKIP_REMOVE);
+    }
+
+    private static boolean checkCanRemove(ClusterMetadata metadata, NodeId toRemove, String state, String wayOut)
+    {
+        if (!isRequired(metadata))
+            return false;
+
+        Topology current = AccordTopology.createAccordTopology(metadata);
+        Ranges ranges = current.rangesForNode(AccordTopology.tcmIdToAccord(toRemove));
+        if (ranges.isEmpty())
+            return false;
+
+        SortedArrayList<Node.Id> ineligible = ineligible(metadata);
+        checkEnoughReplicas(current, ranges, ineligible, toRemove, state);
+
+        DataPlacements placements = placementsWhileLeaving(metadata, toRemove);
+        // another operation has locked the ranges, for which the removal is rejected
+        if (placements == null)
+            return true;
+
+        Topology whileLeaving = AccordTopology.createAccordTopology(metadata.transformer().with(placements).build().metadata);
+        boolean regains = !returnedRanges(current, whileLeaving).isEmpty();
+        String notMarked = regains ? whyNotMarked(metadata, toRemove) : null;
+        if (notMarked != null)
+            throw new IllegalStateException(String.format("Can't remove node %d, as it has to be marked stale for Accord first. %s. %s %s.", toRemove.id(), state, notMarked, wayOut));
+
+        // a node that takes over ranges can be marked as well
+        checkEnoughReplicas(whileLeaving, ranges, ineligible, toRemove, state);
+        ineligible = ineligible.with(SortedArrayList.ofSorted(AccordTopology.tcmIdToAccord(toRemove)));
+        List<Shard> shards = regains ? keptShards(whileLeaving) : openShards(whileLeaving, ranges);
+        SortedArrayList<Node.Id> unable = unableToRespond(metadata, shards, ineligible);
+        // the nodes that take over ranges only need a quorum, but all replicas have to respond before a range is returned
+        if (!regains)
+            unable = withoutQuorum(shards, ineligible, unable);
+        if (!unable.isEmpty())
+            throw new IllegalStateException(String.format("Can't remove node %d. %s. %s", toRemove.id(), state, describe(metadata, shards, unable, ineligible, wayOut)));
+        return true;
+    }
+
+    private static void checkEnoughReplicas(Topology topology, Ranges ranges, SortedArrayList<Node.Id> ineligible, NodeId toRemove, String state)
+    {
+        for (Shard shard : topology.shards())
+        {
+            if (ranges.intersects(shard.range) && !toleratesMark(shard, ineligible, toRemove))
+                throw new IllegalStateException(String.format("Can't remove node %d. %s. %s", toRemove.id(), state, describeTooFewReplicas(shard, ineligible, toRemove)));
+        }
+    }
+
+    private static String describeTooFewReplicas(Shard shard, SortedArrayList<Node.Id> ineligible, NodeId toRemove)
+    {
+        if (shard.nodes.size() == 1)
+            return String.format("It is the only replica of range %s. Start the node again. If this is not possible, use nodetool removenode --skip-accord-wait, " +
+                                 "after which the data of the range is lost and Accord transactions on it can fail for good.", shard.range);
+
+        SortedArrayList<Node.Id> others = ineligible.intersecting(shard.nodes).without(AccordTopology.tcmIdToAccord(toRemove)::equals);
+        if (!others.isEmpty())
+            return String.format("Nodes %s of the replicas %s of range %s are marked stale, so too few would remain. " +
+                                 "Let them rejoin with nodetool accord mark_rejoining first.", others, shard.nodes, shard.range);
+
+        return String.format("With %d replicas of range %s, it can't be marked stale. If the node will never start again, replace it with a new node, or run " +
+                             "nodetool removenode --skip-accord-wait and then nodetool accord mark_hard_removed %d. The latter doesn't help if the node " +
+                             "had joined shortly before. The mark can't be undone, and transactions that only this node knows are lost.",
+                             shard.nodes.size(), shard.range, toRemove.id());
+    }
+
+    private static SortedArrayList<Node.Id> withoutQuorum(List<Shard> shards, SortedArrayList<Node.Id> ineligible, SortedArrayList<Node.Id> unable)
+    {
+        SortedArrayList<Node.Id> all = ineligible.with(unable);
+        SortedArrayList<Node.Id> result = SortedArrayList.ofSorted();
+        for (Shard shard : shards)
+        {
+            if (!tolerates(shard, all))
+                result = result.with(unable.intersecting(shard.nodes));
+        }
+        return result;
+    }
+
+    /**
+     * {@link AccordMarkStale} also refuses a node because of keyspaces without Accord tables, but doesn't check earlier epochs
+     *
+     * @return null if the node can be marked stale or is marked already
+     */
+    @Nullable
+    private static String whyNotMarked(ClusterMetadata metadata, NodeId id)
+    {
+        if (isMarked(metadata, id))
+            return null;
+
+        AccordMarkStale mark = new AccordMarkStale(Collections.singleton(id));
+        if (!mark.eligibleToCommit(metadata))
+            return "Nodes of an earlier version don't support this.";
+
+        SortedArrayList<Node.Id> ineligible = ineligible(metadata);
+        for (Shard shard : keptShards(AccordTopology.createAccordTopology(metadata)))
+        {
+            if (!toleratesMark(shard, ineligible, id))
+                return String.format("Too few of the replicas %s of range %s would remain in an earlier epoch that Accord still keeps. Try again once system_views.accord_epochs no longer has it.", shard.nodes, shard.range);
+        }
+
+        Transformation.Result marked = mark.execute(metadata);
+        return marked.isRejected() ? marked.rejected().reason + " Replace the node with a new one, or increase the replication factor of this keyspace first." : null;
+    }
+
+    private static boolean isMarked(ClusterMetadata metadata, NodeId id)
+    {
+        return metadata.accordNodeInfos.stale().with(metadata.accordNodeInfos.hardRemoved()).contains(AccordTopology.tcmIdToAccord(id));
     }
 
     /**
@@ -205,18 +325,64 @@ public class AccordDecommission
             return;
 
         TopologyManager topology = AccordService.instance().topology();
-        awaitEpoch(topology, metadata.epoch.getEpoch());
+        awaitEpoch(topology, metadata.epoch.getEpoch(), operation);
         Ranges returned = returnedRanges(AccordTopology.createAccordTopology(metadata),
                                          AccordTopology.createAccordTopology(operation.applyTo(metadata).success().metadata));
         if (returned.isEmpty())
         {
             // the epochs can be retired here, but not yet on the nodes whose requests would be refused
-            notifyRetired();
+            notifyRetired(operation);
             return;
         }
 
         logger.info(RANGES_GO_BACK, returned);
-        retireEarlierEpochs(metadata);
+        retireEarlierEpochs(metadata, operation);
+    }
+
+    /**
+     * To be called before the first step of the removal of a node that is down. Does the same as {@link #prepareToMoveRanges}.
+     * This node can't respond, so it is marked stale first.
+     */
+    public static void prepareToRemove(MultiStepOperation<?> operation, NodeId toRemove)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        // the caller checks whether it was cancelled
+        if (!isRequired(metadata) || !operation.equals(metadata.inProgressSequences.get(toRemove)))
+            return;
+
+        // replicas or the replication can have changed since the first check
+        if (!checkCanRemove(metadata, toRemove, String.format("Run nodetool abortremovenode --node %d first", toRemove.id()), wayOut(operation)))
+            return;
+
+        String notMarked = whyNotMarked(metadata, toRemove);
+        if (notMarked != null)
+            logger.warn("Node {} is not marked stale for Accord before it is removed. {}", toRemove.id(), notMarked);
+        else if (!isMarked(metadata, toRemove))
+            metadata = commitStale(toRemove);
+        if (operation.isSuperseded())
+            return;
+
+        TopologyManager topology = AccordService.instance().topology();
+        awaitEpoch(topology, metadata.epoch.getEpoch(), operation);
+        Ranges returned = returnedRanges(AccordTopology.createAccordTopology(metadata),
+                                         AccordTopology.createAccordTopology(operation.applyTo(metadata).success().metadata));
+        if (returned.isEmpty())
+        {
+            // a node that doesn't confirm learns of it later
+            notifyRetired(nanoTime() + MAX_NOTIFY_NANOS, new HashSet<>());
+        }
+        else
+        {
+            logger.info(RANGES_GO_BACK, returned);
+            retireEarlierEpochs(metadata, operation);
+        }
+
+        InetAddressAndPort endpoint = metadata.directory.endpoint(toRemove);
+        if (FailureDetector.instance.isAlive(endpoint))
+            throw new IllegalStateException(String.format("Node %1$d (%2$s) is up again, so it is not removed. To remove it, stop it, run nodetool abortremovenode --node %1$d, and remove it again. " +
+                                                          "To keep it, run nodetool abortremovenode --node %1$d on node %1$d itself. If nodetool accord describe shows it as stale, " +
+                                                          "stop it then, and run nodetool accord mark_rejoining %1$d on another node.",
+                                                          toRemove.id(), endpoint));
     }
 
     /**
@@ -299,10 +465,10 @@ public class AccordDecommission
     /**
      * To be called before the last step of the decommission. Can be repeated if it fails.
      */
-    public static void prepareToLeave()
+    public static void prepareToLeave(MultiStepOperation<?> operation)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        if (!isRequired(metadata) || !retireEarlierEpochs(metadata))
+        if (!isRequired(metadata) || !retireEarlierEpochs(metadata, operation))
             return;
 
         // another replica can have been marked stale meanwhile
@@ -310,17 +476,17 @@ public class AccordDecommission
         checkCanBeMarked(metadata, AccordTopology.createAccordTopology(metadata), metadata.myNodeId());
     }
 
-    private static boolean retireEarlierEpochs(ClusterMetadata metadata)
+    private static boolean retireEarlierEpochs(ClusterMetadata metadata, MultiStepOperation<?> operation)
     {
         long startedAt = nanoTime();
         logger.info("Waiting for Accord to retire the epochs before {}", metadata.epoch);
-        DurabilityResults applied = awaitApplied(metadata.epoch.getEpoch());
+        DurabilityResults applied = awaitApplied(metadata.epoch.getEpoch(), operation);
         // there are no ranges any more
         if (applied == null)
             return false;
 
         markRetired(applied);
-        Set<InetAddressAndPort> down = notifyRetired();
+        Set<InetAddressAndPort> down = notifyRetired(operation);
         logger.info("Retired the Accord epochs before {} on all nodes that are up. Nodes that are down: {}. Took {}s", metadata.epoch, down, NANOSECONDS.toSeconds(nanoTime() - startedAt));
         return true;
     }
@@ -340,11 +506,11 @@ public class AccordDecommission
         return nanoTime() + AccordService.instance().agent().expireEpochWait(NANOSECONDS);
     }
 
-    private static void awaitEpoch(TopologyManager topology, long epoch)
+    private static void awaitEpoch(TopologyManager topology, long epoch, MultiStepOperation<?> operation)
     {
         String behind = awaitEpoch(topology, epoch, epochDeadline());
         if (behind != null)
-            throw new IllegalStateException(behind + " Resume when it has. " + wayOut() + '.');
+            throw new IllegalStateException(behind + " Try again when it has. " + wayOut(operation) + '.');
     }
 
     /**
@@ -360,10 +526,10 @@ public class AccordDecommission
         return null;
     }
 
-    private static DurabilityResults awaitApplied(long epoch)
+    private static DurabilityResults awaitApplied(long epoch, MultiStepOperation<?> operation)
     {
         TopologyManager topology = AccordService.instance().topology();
-        awaitEpoch(topology, epoch);
+        awaitEpoch(topology, epoch, operation);
         SortedArrayList<Node.Id> unable = unableToRespond(ClusterMetadata.current(), keptShards(topology.current()));
         SortedArrayList<Node.Id> stale = null;
         Future<DurabilityResults> applied = null;
@@ -390,14 +556,18 @@ public class AccordDecommission
                 applied = null;
             }
 
+            if (operation.isSuperseded())
+                throw new IllegalStateException("The operation was cancelled");
+
             ClusterMetadata metadata = ClusterMetadata.current();
             List<Shard> shards = keptShards(topology.current());
             SortedArrayList<Node.Id> stillUnable = unableToRespond(metadata, shards);
             unable = unable.intersecting(stillUnable);
             if (!unable.isEmpty())
-                throw new IllegalStateException(String.format("Accord replicas have not applied all transactions from before epoch %d. %s", epoch, describe(metadata, shards, unable, wayOut())));
+                throw new IllegalStateException(String.format("Accord replicas have not applied all transactions from before epoch %d. %s", epoch, describe(metadata, shards, unable, wayOut(operation))));
             logger.info("Accord replicas have not applied all transactions from before epoch {} yet, still waiting. Nodes that are down or have left: {}. " +
-                        "To stop waiting restart this node, then resume or abort the operation.", epoch, stillUnable);
+                        "To stop waiting {}.", epoch, stillUnable,
+                        operation.kind() == MultiStepOperation.Kind.REMOVE ? "run nodetool abortremovenode with --node and the id of the removed node" : "restart this node, then resume or abort the operation");
             unable = stillUnable;
         }
     }
@@ -408,12 +578,12 @@ public class AccordDecommission
                                                                                         null, null, NoLocal, All, UnknownReadable, timeout, units));
     }
 
-    private static Set<InetAddressAndPort> notifyRetired()
+    private static Set<InetAddressAndPort> notifyRetired(MultiStepOperation<?> operation)
     {
         Set<InetAddressAndPort> down = new HashSet<>();
         Set<InetAddressAndPort> unconfirmed = notifyRetired(nanoTime() + DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos(), down);
         if (!unconfirmed.isEmpty())
-            throw new IllegalStateException(String.format("%s did not confirm that they have retired earlier Accord epochs. Resume when they respond. %s.", unconfirmed, wayOut()));
+            throw new IllegalStateException(String.format("%s did not confirm that they have retired earlier Accord epochs. Try again when they respond. %s.", unconfirmed, wayOut(operation)));
         return down;
     }
 
@@ -492,10 +662,7 @@ public class AccordDecommission
                 }
             }
 
-            ClusterMetadataService.instance().commit(new AccordMarkStale(Collections.singleton(left)),
-                                                     success -> success,
-                                                     (code, message) -> { throw new IllegalStateException(message); },
-                                                     nanoTime() + DatabaseDescriptor.getRpcTimeout(NANOSECONDS));
+            commitStale(left);
         }
         catch (Throwable t)
         {
@@ -503,6 +670,14 @@ public class AccordDecommission
             logger.warn("Could not mark node {} stale for Accord. Run nodetool accord mark_stale {} on another node, " +
                         "or later decommissions will wait for it", left.id(), left.id(), t);
         }
+    }
+
+    private static ClusterMetadata commitStale(NodeId id)
+    {
+        return ClusterMetadataService.instance().commit(new AccordMarkStale(Collections.singleton(id)),
+                                                        success -> success,
+                                                        (code, message) -> { throw new IllegalStateException(message); },
+                                                        nanoTime() + DatabaseDescriptor.getRpcTimeout(NANOSECONDS));
     }
 
     /**
@@ -533,13 +708,23 @@ public class AccordDecommission
      */
     public static List<Shard> openShards(Topology current)
     {
-        List<Shard> shards = new ArrayList<>(current.shards());
+        return openShards(current, current.ranges());
+    }
+
+    private static List<Shard> openShards(Topology current, Ranges ranges)
+    {
+        List<Shard> shards = new ArrayList<>();
+        for (Shard shard : current.shards())
+        {
+            if (ranges.intersects(shard.range))
+                shards.add(shard);
+        }
         for (ActiveEpoch epoch : AccordService.unsafeInstance().topology().active())
         {
             Ranges retired = epoch.retired();
             for (Shard shard : epoch.all().shards())
             {
-                if (!retired.containsAll(Ranges.of(shard.range)))
+                if (!retired.containsAll(ranges.slice(Ranges.of(shard.range), Minimal)))
                     shards.add(shard);
             }
         }
@@ -570,7 +755,11 @@ public class AccordDecommission
      */
     private static SortedArrayList<Node.Id> unableToRespond(ClusterMetadata metadata, List<Shard> shards)
     {
-        SortedArrayList<Node.Id> ineligible = ineligible(metadata);
+        return unableToRespond(metadata, shards, ineligible(metadata));
+    }
+
+    private static SortedArrayList<Node.Id> unableToRespond(ClusterMetadata metadata, List<Shard> shards, SortedArrayList<Node.Id> ineligible)
+    {
         SortedArrayList<Node.Id> unable = SortedArrayList.ofSorted();
         for (Shard shard : shards)
         {
@@ -595,6 +784,11 @@ public class AccordDecommission
 
     private static String describe(ClusterMetadata metadata, List<Shard> shards, SortedArrayList<Node.Id> unable, String wayOut)
     {
+        return describe(metadata, shards, unable, ineligible(metadata), wayOut);
+    }
+
+    private static String describe(ClusterMetadata metadata, List<Shard> shards, SortedArrayList<Node.Id> unable, SortedArrayList<Node.Id> ineligible, String wayOut)
+    {
         List<String> nodes = new ArrayList<>();
         for (Node.Id id : unable)
         {
@@ -602,11 +796,11 @@ public class AccordDecommission
             nodes.add(id.id + " (" + (endpoint == null ? "replaced or unregistered" : endpoint) + ')');
         }
 
-        SortedArrayList<Node.Id> ineligible = ineligible(metadata).with(unable);
+        SortedArrayList<Node.Id> all = ineligible.with(unable);
         String remedy = "Restart those that are down, or run nodetool accord mark_stale with the ids of those that will not return";
         for (Shard shard : shards)
         {
-            if (!tolerates(shard, ineligible))
+            if (!tolerates(shard, all))
                 remedy = "Restart those that are down. They can't be marked stale, as too few replicas would be left for range " + shard.range +
                          ". Mark those that have left and will never start again with nodetool accord mark_hard_removed, " +
                          "and try again once the newest epochs are ready in system_views.accord_epochs on every node. " +
@@ -615,10 +809,17 @@ public class AccordDecommission
         return String.format("Accord needs a response from nodes %s, which are down, have left or are marked stale. %s. %s.", nodes, remedy, wayOut);
     }
 
-    private static String wayOut()
+    private static String wayOut(MultiStepOperation<?> operation)
     {
-        MultiStepOperation<?> operation = waiting.get();
-        return operation != null && operation.kind() == MultiStepOperation.Kind.MOVE ? RESUME_MOVE : SKIP;
+        switch (operation.kind())
+        {
+            case MOVE:
+                return RESUME_MOVE;
+            case REMOVE:
+                return String.format("Abort with nodetool abortremovenode --node %d, then remove the node again", ((UnbootstrapAndLeave) operation).startLeave.nodeId().id());
+            default:
+                return SKIP;
+        }
     }
 
     private static InetAddressAndPort self()

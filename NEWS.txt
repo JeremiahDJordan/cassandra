@@ -600,7 +600,7 @@ Upgrading
       before, for example because the replication factor was decreased or a decommission was aborted. Until then the
       node is reported as normal, and changes of a replication factor are refused. Both waits fail if Accord has not
       caught up with the cluster metadata within accord.expire_epoch_wait (10 seconds by default). A replica marked
-      with nodetool accord mark_stale is not waited for. A node that left through removenode, assassinate or
+      with nodetool accord mark_stale is not waited for. A node that left through assassinate or
       --skip-accord-wait has to be marked as well before the next decommission. With a replication factor of 2 this is
       not possible, and transactions on its ranges time out. Mark the node with nodetool accord mark_hard_removed
       instead if it never starts again, and wait with the next decommission until the other nodes have taken over its
@@ -615,6 +615,27 @@ Upgrading
       caught up with the cluster metadata within accord.expire_epoch_wait, or if a node that is up doesn't confirm which
       epochs are retired. It can then be resumed with nodetool move --resume or aborted with nodetool abortmove. A
       replica that will not return can be marked with nodetool accord mark_stale, but not with a replication factor of 2.
+    - nodetool removenode marks the removed node stale if it replicates tables that use Accord transactions. If the removal
+      returns a range to a node that lost it shortly before, for example because the removed node had just joined, it
+      then waits before its first step until all other replicas of such tables have retired the earlier epochs.
+      Before, transactions on these ranges could time out, and nodes that joined afterwards didn't get ready.
+      nodetool removenode status on the node that runs the command says if it waits, and system_views.accord_epochs shows
+      the epochs. The removal can fail before its first step, for example if a replica goes down during the wait or if
+      Accord doesn't catch up with the cluster metadata within accord.expire_epoch_wait. If it does, or if the node that
+      runs the command is restarted, run nodetool abortremovenode --node <node id> and remove the node again. The node stays
+      marked after an abort. If it is started again before the first step, it is not removed. The error says what to do.
+      The removal is refused before anything is changed if
+        - too few other replicas would remain, which is always the case with a replication factor of 1 or 2, and with 3 if
+          another replica is marked stale. With 2, if the node will never start again, replace it with a new node as
+          documented, or use the new option --skip-accord-wait and then nodetool accord mark_hard_removed. The latter
+          doesn't help if the node had joined shortly before. With 1, only this node has the data of its ranges, and
+          Accord transactions on them can fail for good if it is removed with --skip-accord-wait.
+        - so many other replicas are down that a range of the node has no quorum, or, if a range is returned, any other
+          replica of a table that uses Accord transactions, also one that doesn't replicate this range.
+        - a range is returned, and the node can't be marked because of another keyspace with a replication factor of 1 or 2,
+          because too few replicas would remain in an earlier epoch that Accord still keeps, or because the cluster has
+          nodes of a version before 6.0-alpha3. The node can still be replaced with a new one in the first case.
+      With --skip-accord-wait the node is removed as before, without a mark, a wait and these checks.
     - ALTER KEYSPACE waits in the same way if it returns ranges of tables that use Accord transactions to nodes that
       lost them, for example if the replication factor is decreased and soon increased again, and Accord still keeps an
       epoch from before they lost them. It waits up to accord.expire_epoch_wait (10 seconds by default), and is refused
@@ -2215,15 +2236,8 @@ Upgrading
       doesn't correct a node that has already run with the wrong id, not even after a restart. Rows that were overwritten
       meanwhile can only be restored from a backup. To replace such a node, in this order:
         1. Stop it, and don't start it again.
-        2. Run nodetool accord mark_stale <node id> on another node. nodetool cms dumpdirectory shows the node ids. This
-           is refused if too few other replicas remain, for example with a replication factor of 2.
-        3. Wait until system_views.accord_epochs has no epochs from before the mark any more on any node that is up. This
-           took 5 to 6 minutes in tests with the default accord.shard_durability_cycle of 5 minutes.
-        4. Run nodetool removenode <host id>.
-        5. Start a new node on this release, without data, metadata and Accord journal.
-      If nodetool removenode runs before the old epochs are gone, the remaining nodes can refuse transactions on the
-      ranges they get back, and the new node doesn't join. This also concerns the removal of a node that has died soon
-      after it had joined.
+        2. Run nodetool removenode <host id> on another node. It can wait for Accord, see above.
+        3. Start a new node on this release, without data, metadata and Accord journal.
       With Accord enabled, a replacement at the same address is refused, as before.
     - A transaction that is running while a node joins, leaves or moves only rarely fails because the cluster metadata
       has changed. The coordinator runs it again instead, up to three times in total and within its timeout. It only

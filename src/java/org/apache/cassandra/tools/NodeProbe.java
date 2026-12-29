@@ -1159,6 +1159,11 @@ public class NodeProbe implements AutoCloseable
         ssProxy.removeNode(token, force);
     }
 
+    public void removeNode(String token, boolean force, boolean skipAccordWait)
+    {
+        ssProxy.removeNode(token, force, skipAccordWait);
+    }
+
     public void abortRemoveNode(String nodeId)
     {
         ssProxy.abortRemoveNode(nodeId);
