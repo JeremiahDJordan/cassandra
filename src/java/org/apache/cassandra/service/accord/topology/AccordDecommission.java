@@ -34,6 +34,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.agrona.collections.Long2LongHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +55,7 @@ import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaTransformation;
@@ -692,6 +694,108 @@ public class AccordDecommission
                                                         success -> success,
                                                         (code, message) -> { throw new IllegalStateException(message); },
                                                         nanoTime() + DatabaseDescriptor.getRpcTimeout(NANOSECONDS));
+    }
+
+    /**
+     * To be called after the last step of the decommission. Until the other nodes know that enough replicas are ready for
+     * the last epoch, their requests also need the epoch in which this node was a replica. If another node went down
+     * meanwhile, some ranges would have no quorum in that epoch. In a large cluster it takes minutes until they have all
+     * learned of it from each other, so this node asks and tells them. It has left by then, so this only warns.
+     */
+    public static void notifyReady()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (!isRequired(metadata))
+            return;
+
+        try
+        {
+            Topology topology = AccordTopology.createAccordTopology(metadata);
+            logger.info("Waiting until enough replicas are ready for Accord epoch {} and all nodes know it", topology.epoch());
+            Set<InetAddressAndPort> unconfirmed = notifyReady(metadata, topology, nanoTime() + DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos());
+            if (!unconfirmed.isEmpty())
+                logger.warn("{} aren't ready for Accord epoch {} yet, or don't know that enough replicas are. If another node goes down before they do, " +
+                            "Accord transactions can time out", unconfirmed, topology.epoch());
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn("Could not tell the other nodes which replicas are ready for the last Accord epoch. If another node goes down " +
+                        "in the next minutes, Accord transactions can time out", t);
+        }
+    }
+
+    /**
+     * @return the nodes that are up and are not ready or did not confirm in time
+     */
+    private static Set<InetAddressAndPort> notifyReady(ClusterMetadata metadata, Topology topology, long deadline)
+    {
+        Set<InetAddressAndPort> unconfirmed = new HashSet<>(metadata.directory.allJoinedEndpoints());
+        unconfirmed.remove(self());
+        // a node can confirm the notification before it uses the last epoch, so each has to be ready itself as well
+        Set<InetAddressAndPort> notReady = new HashSet<>(unconfirmed);
+        Set<Node.Id> ready = new HashSet<>();
+        while (true)
+        {
+            Map<InetAddressAndPort, Future<Long2LongHashMap>> syncedByPeer = new HashMap<>();
+            for (InetAddressAndPort peer : notReady)
+            {
+                if (FailureDetector.instance.isAlive(peer))
+                    syncedByPeer.put(peer, MessagingService.instance().<NoPayload, WatermarkCollector.Snapshot>sendWithResult(Message.out(Verb.ACCORD_FETCH_WATERMARKS_REQ, NoPayload.noPayload), peer)
+                                                              .map(response -> response.payload.synced));
+            }
+            for (Map.Entry<InetAddressAndPort, Future<Long2LongHashMap>> e : syncedByPeer.entrySet())
+            {
+                if (!e.getValue().awaitUntilThrowUncheckedOnInterrupt(deadline) || !e.getValue().isSuccess())
+                    continue;
+                Long2LongHashMap synced = e.getValue().getNow();
+                for (Node.Id id : topology.nodes())
+                {
+                    if (synced.get(id.id) >= topology.epoch() && !topology.hardRemovedIds().contains(id))
+                        ready.add(id);
+                }
+                if (synced.get(metadata.directory.peerId(e.getKey()).id()) >= topology.epoch())
+                    notReady.remove(e.getKey());
+            }
+
+            if (isReady(topology, ready))
+            {
+                Map<InetAddressAndPort, Future<?>> notified = new HashMap<>();
+                AccordSyncPropagator.Notification notification = new AccordSyncPropagator.Notification(topology.epoch(), ready, Ranges.EMPTY, Ranges.EMPTY);
+                for (InetAddressAndPort peer : unconfirmed)
+                {
+                    if (!notReady.contains(peer) && FailureDetector.instance.isAlive(peer))
+                        notified.put(peer, MessagingService.instance().sendWithResult(Message.out(Verb.ACCORD_SYNC_NOTIFY_REQ, notification), peer));
+                }
+                for (Map.Entry<InetAddressAndPort, Future<?>> e : notified.entrySet())
+                {
+                    if (e.getValue().awaitUntilThrowUncheckedOnInterrupt(deadline) && e.getValue().isSuccess())
+                        unconfirmed.remove(e.getKey());
+                }
+            }
+
+            Set<InetAddressAndPort> remaining = new HashSet<>(unconfirmed);
+            remaining.removeIf(peer -> !FailureDetector.instance.isAlive(peer));
+            if (remaining.isEmpty() || nanoTime() >= deadline)
+                return remaining;
+            Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+        }
+    }
+
+    private static boolean isReady(Topology topology, Set<Node.Id> ready)
+    {
+        for (Shard shard : topology.shards())
+        {
+            int count = 0;
+            for (Node.Id id : shard.nodes)
+            {
+                if (ready.contains(id))
+                    ++count;
+            }
+            if (count < shard.slowQuorumSize)
+                return false;
+        }
+        return true;
     }
 
     /**
