@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -51,6 +52,7 @@ import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -67,6 +69,12 @@ import static org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat.JVECTOR_USE_
 public class Orderer
 {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+
+    // Descending score order, breaking equal-score ties by primary key ascending to match TopKProcessor
+    private static final Comparator<PrimaryKeyWithSortKey> BM25_COMPARATOR = (a, b) -> {
+        int cmp = Float.compare(((PrimaryKeyWithScore) b).indexScore, ((PrimaryKeyWithScore) a).indexScore);
+        return cmp != 0 ? cmp : a.primaryKey().compareTo(b.primaryKey());
+    };
 
     public final IndexContext context;
     public final Operator operator;
@@ -186,8 +194,10 @@ public class Orderer
                                                                                ((PrimaryKeyWithByteComparable) b).term());
             return (isAscending() ? byValue : byValue.reversed()).thenComparing(PrimaryKeyWithSortKey::primaryKey);
         }
-        // ANN/BM25's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
-        return (isAscending() || isANN() || isBM25()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
+        if (isBM25())
+            return BM25_COMPARATOR;
+        // ANN's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
+        return (isAscending() || isANN()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
     }
 
     /**
@@ -413,8 +423,8 @@ public class Orderer
             return queryTerms;
 
         var queryAnalyzer = context.getQueryAnalyzerFactory().create();
-        // Split query into terms
-        var uniqueTerms = new HashSet<ByteBuffer>();
+        // Split query into unique terms in query order
+        Set<ByteBuffer> uniqueTerms = new LinkedHashSet<>();
         queryAnalyzer.reset(term);
         try
         {

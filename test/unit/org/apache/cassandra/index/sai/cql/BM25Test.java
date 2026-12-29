@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -46,6 +47,7 @@ import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -1670,6 +1672,70 @@ public class BM25Test extends SAITester
             assertEquals("Unexpected count for term " + terms[i], expected[i], actual);
             assertEquals("Count mismatch vs search for term " + terms[i], fromSearch, actual);
         }
+    }
+
+    @Test
+    public void testDeterministicScoreTieBreaking() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, category int, body text, PRIMARY KEY (pk, ck))");
+        createAnalyzedIndex("body", true);
+        createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();
+        List<Integer> orderedPks = new ArrayList<>();
+        for (int pk = 0; pk < 12; pk++)
+            orderedPks.add(pk);
+        orderedPks.sort(Comparator.comparing((Integer pk) -> partitioner.decorateKey(Int32Type.instance.decompose(pk))));
+
+        // Spread identical-score rows across three flushed SSTables and the live memtable so that ties
+        // span both partitions and clusterings across every source.
+        for (int bucket = 0; bucket < 4; bucket++)
+        {
+            for (int i = 0; i < orderedPks.size(); i++)
+            {
+                int pk = orderedPks.get(i);
+                int category = i % 2;
+                for (int ck = 0; ck < 3; ck++)
+                {
+                    if ((i + ck) % 4 == bucket)
+                        execute("INSERT INTO %s (pk, ck, category, body) VALUES (?, ?, ?, ?)", pk, ck, category, "alpha beta");
+                }
+            }
+            if (bucket < 3)
+                flush();
+        }
+
+        List<Object[]> allExpected = new ArrayList<>();
+        List<Object[]> categoryZeroExpected = new ArrayList<>();
+        List<Object[]> perPartitionExpected = new ArrayList<>();
+        for (int i = 0; i < orderedPks.size(); i++)
+        {
+            int pk = orderedPks.get(i);
+            perPartitionExpected.add(row(pk, 0));
+            for (int ck = 0; ck < 3; ck++)
+            {
+                allExpected.add(row(pk, ck));
+                if (i % 2 == 0)
+                    categoryZeroExpected.add(row(pk, ck));
+            }
+        }
+
+        runThenFlushThenCompact(() -> {
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 5"),
+                       allExpected.subList(0, 5).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 10"),
+                       allExpected.subList(0, 10).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha beta' LIMIT 7"),
+                       allExpected.subList(0, 7).toArray(new Object[0][]));
+            for (String plan : new String[]{ "", FILTER_THEN_SORT, SORT_THEN_FILTER })
+            {
+                assertRows(execute("SELECT pk, ck FROM %s WHERE category = 0 ORDER BY body BM25 OF 'alpha' LIMIT 5" + plan),
+                           categoryZeroExpected.subList(0, 5).toArray(new Object[0][]));
+            }
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' PER PARTITION LIMIT 1 LIMIT 5"),
+                       perPartitionExpected.subList(0, 5).toArray(new Object[0][]));
+        });
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)
