@@ -338,6 +338,7 @@ final class WindowScorer
     @Nullable
     private RowIterator allowed;
     private int nextAllowed = -1;
+    private boolean hasRows;
     private final TextReader reader;
     private final int window;
     private final int wordsOfBits;
@@ -547,7 +548,8 @@ final class WindowScorer
 
     private void searchWindow(int from, int end, int leading) throws IOException
     {
-        if (allowed != null && !allow(from, end))
+        hasRows = allowed == null || allow(from, end);
+        if (!hasRows)
             return;
         int size = addLeading(from, end, leading);
         for (int i = leading - 1; i >= 0 && size > 0; i--)
@@ -591,11 +593,11 @@ final class WindowScorer
      */
     private boolean allow(int from, int end) throws IOException
     {
-        Arrays.fill(inFilter, 0, wordsOfBits, 0);
         if (nextAllowed < from)
             nextAllowed = allowed.advance(from);
         if (nextAllowed >= end)
             return false;
+        Arrays.fill(inFilter, 0, wordsOfBits, 0);
         nextAllowed = allowed.mark(inFilter, from, end, nextAllowed);
         reader.step(wordsOfBits * SearchSteps.ENTRY);
         long any = 0;
@@ -604,12 +606,14 @@ final class WindowScorer
         return any != 0;
     }
 
-    private void askFilter(int from, int end) throws IOException
+    private boolean askFilter(int from, int end) throws IOException
     {
-        if (!asksFirst || allowed != null)
-            return;
-        allowed = filter.rows();
-        allow(from, end);
+        if (asksFirst && allowed == null)
+        {
+            allowed = filter.rows();
+            hasRows = allow(from, end);
+        }
+        return hasRows;
     }
 
     private boolean isAllowed(int place)
@@ -658,9 +662,8 @@ final class WindowScorer
     {
         int first = from >> lists.shift;
         int last = end - 1 >> lists.shift;
-        if (lists.limit(from, end - 1) <= needed)
+        if (lists.limit(from, end - 1) <= needed || !askFilter(from, end))
             return;
-        askFilter(from, end);
         for (int i = lists.starts[first]; i < lists.starts[last + 1]; i++)
         {
             int place = lists.rows[i] - from;
@@ -693,7 +696,8 @@ final class WindowScorer
                 next = last + 1;
                 continue;
             }
-            askFilter(from, end);
+            if (!askFilter(from, end))
+                break;
             int row = term.row < next ? entries.advance(next) : term.row;
             while (row <= last)
             {

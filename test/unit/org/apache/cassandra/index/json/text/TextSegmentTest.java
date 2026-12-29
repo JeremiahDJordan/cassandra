@@ -1334,6 +1334,29 @@ public class TextSegmentTest
     }
 
     /**
+     * The filter keeps only the last few rows, after an empty first window.
+     */
+    @Test
+    public void testFirstWindowWithoutRowsOfTheFilter() throws Exception
+    {
+        int rows = 4200;
+        int[] kept = IntStream.range(4096, rows).toArray();
+        try (TextSegment segment = segment(Collections.nCopies(rows, "x y").stream()))
+        {
+            for (String text : List.of("x", "x y"))
+            {
+                RankedText ranked = ranked(query(text, false, false), false, segment);
+                long[] spent = new long[1];
+                Filter filter = new Filter(0, rows, kept);
+                assertThat(hits(segment.ranked(ranked, null, arrays).best(1, filter, null, new WorstScore(), steps -> spent[0] += steps)))
+                          .extracting(hit -> hit.row).containsExactly(kept[0]);
+                int words = text.equals("x") ? 1 : 2;
+                assertThat(spent[0]).as(text).isLessThan(words * 4096 * SearchSteps.ENTRY);
+            }
+        }
+    }
+
+    /**
      * The rows of a filter aren't asked for when no row of the segment is good enough.
      */
     @Test
