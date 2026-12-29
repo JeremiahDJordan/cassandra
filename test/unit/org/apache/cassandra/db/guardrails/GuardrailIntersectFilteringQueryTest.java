@@ -36,7 +36,7 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
     {
         // the reads need reconciliation only with several replicas
         schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '2'}");
-        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, PRIMARY KEY (k, c))");
+        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, m map<text, int>, PRIMARY KEY (k, c))");
     }
 
     @After
@@ -67,6 +67,13 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
         // the branches of a disjunction aren't intersected
         assertValid(() -> select("a = 1 OR b = 2"));
         assertValid(() -> select("st = 1 OR a = 2"));
+    }
+
+    @Test
+    public void testMapEntryBounds() throws Throwable
+    {
+        assertValid(() -> select("m['a'] > 1 AND m['a'] < 5"));
+        assertWarns(() -> select("m['a'] > 1 AND m['b'] < 5"), WARNING);
     }
 
     private void select(String where)

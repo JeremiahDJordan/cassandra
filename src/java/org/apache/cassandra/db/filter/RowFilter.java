@@ -483,14 +483,23 @@ public class RowFilter
      */
     public boolean isMutableIntersection()
     {
-        return isMutableIntersection(root);
+        return isMutableIntersection(root, false);
     }
 
-    private static boolean isMutableIntersection(FilterElement element)
+    /**
+     * Like {@link #isMutableIntersection()}, but several comparisons of one map entry count as one, as they are on a
+     * single cell. Replicas don't make this difference when they relax a filter (see {@link #isStrict()}).
+     */
+    public boolean isMutableCellIntersection()
+    {
+        return isMutableIntersection(root, true);
+    }
+
+    private static boolean isMutableIntersection(FilterElement element, boolean groupMapEntries)
     {
         for (FilterElement child : element.children())
         {
-            if (isMutableIntersection(child))
+            if (isMutableIntersection(child, groupMapEntries))
                 return true;
         }
         if (element.isDisjunction())
@@ -503,7 +512,7 @@ public class RowFilter
         for (FilterElement child : element.children())
             parts.add(child.traversedExpressions());
 
-        Set<ColumnMetadata> columns = new HashSet<>();
+        Set<Object> cells = new HashSet<>();
         int mutableParts = 0;
         for (List<Expression> part : parts)
         {
@@ -516,8 +525,10 @@ public class RowFilter
 
                 if (!e.column.isPrimaryKeyColumn())
                 {
+                    if (groupMapEntries && e.column.type.isMultiCell() && e instanceof MapComparisonExpression)
+                        cells.add(Pair.create(e.column, ((MapComparisonExpression) e).key));
                     // A frozen collection is a single cell, so this doesn't apply to it.
-                    if (partColumns.add(e.column) && !columns.add(e.column) && e.column.type.isMultiCell())
+                    else if (partColumns.add(e.column) && !cells.add(e.column) && e.column.type.isMultiCell())
                         return true;
                     mutable = true;
                 }
@@ -525,7 +536,7 @@ public class RowFilter
             if (mutable)
                 mutableParts++;
         }
-        return mutableParts > 1 && columns.size() > 1;
+        return mutableParts > 1 && cells.size() > 1;
     }
 
     /**
