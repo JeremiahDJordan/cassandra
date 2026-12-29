@@ -1723,6 +1723,105 @@ public class SegmentTest
     }
 
     /**
+     * The first segment has the whole page, so the keys of a long list need only be looked up there.
+     */
+    @Test
+    public void testSortedPageWithManyKeysInDisjointSegments() throws Exception
+    {
+        assumeTrue(!isCached);
+        List<SortedSearch.Input> inputs = new ArrayList<>();
+        try
+        {
+            for (int input = 0; input < 10; input++)
+            {
+                String[] documents = new String[1000];
+                for (int row = 0; row < documents.length; row++)
+                    documents[row] = "{\"a\":" + (input * documents.length + row) + ",\"b\":" + row + '}';
+                inputs.add(new SortedSearch.Input(segment(documents), rows(documents.length), 0));
+            }
+            SegmentCondition condition = SegmentCondition.anyOf("b", IntStream.range(0, 200).mapToObj(i -> number(i * 5)).toArray(JsonValue[]::new));
+            AtomicLong steps = new AtomicLong();
+            List<SortedSearch.Hit> page = new SortedSearch(inputs, "a", false, List.of(condition), null, 10, steps::addAndGet).search();
+            assertThat(page).allMatch(hit -> hit.input == 0);
+            assertEquals(IntStream.range(0, 10).map(i -> i * 5).boxed().collect(Collectors.toList()), rowsOf(page));
+            assertThat(steps.get()).isLessThan(2L * SearchSteps.lookedUp(condition.lookups()));
+        }
+        finally
+        {
+            for (SortedSearch.Input input : inputs)
+                input.segment().close();
+        }
+    }
+
+    /**
+     * The values of all segments alternate. A page needs about 170 tests if the matches are spread out,
+     * and collecting the 400 matches of each segment costs about 25 tests per segment.
+     */
+    @Test
+    public void testSortedPageInOverlappingSegments() throws Exception
+    {
+        int segments = 10;
+        int rows = 6800;
+        int limit = 10;
+        int[] group = new int[rows * segments];
+        int[] band = new int[rows * segments];
+        List<SortedSearch.Input> inputs = new ArrayList<>();
+        try
+        {
+            for (int input = 0; input < segments; input++)
+            {
+                String[] documents = new String[rows];
+                for (int row = 0; row < rows; row++)
+                {
+                    int value = row * segments + input;
+                    group[value] = value % 17;
+                    band[value] = value / 4000;
+                    documents[row] = "{\"a\":" + value + ",\"group\":" + group[value] + ",\"band\":" + band[value] + '}';
+                }
+                inputs.add(new SortedSearch.Input(segment(documents), rows(rows), 0));
+            }
+            for (boolean isDescending : new boolean[]{ false, true })
+            {
+                for (boolean matchesLast : new boolean[]{ false, true })
+                {
+                    int[] values = matchesLast ? band : group;
+                    int wanted = matchesLast && !isDescending ? 16 : 0;
+                    SegmentCondition condition = SegmentCondition.anyOf(matchesLast ? "band" : "group", number(wanted));
+                    List<Integer> matching = IntStream.range(0, values.length).filter(i -> values[i] == wanted).boxed()
+                                                      .sorted(isDescending ? Comparator.reverseOrder() : Comparator.naturalOrder()).collect(Collectors.toList());
+                    SortedSearch search = new SortedSearch(inputs, "a", isDescending, List.of(condition), null, limit);
+                    assertThat(search.search()).extracting(hit -> hit.row * segments + hit.input).isEqualTo(matching.subList(0, limit));
+                    if (matchesLast)
+                    {
+                        assertThat(search.collected()).isPositive();
+                        assertThat(search.tested()).isPositive().isLessThanOrEqualTo(250);
+                    }
+                    else
+                    {
+                        assertThat(search.collected()).isZero();
+                        SegmentCondition range = SegmentCondition.range("group", null, false, number(1), false);
+                        SegmentCondition union = SegmentCondition.union(List.of(range, SegmentCondition.anyOf("group", number(17))));
+                        SegmentCondition not = SegmentCondition.not(SegmentCondition.range("group", number(1), true, null, false));
+                        List<Long> collected = new ArrayList<>();
+                        for (SegmentCondition filter : List.of(range, union, not))
+                        {
+                            SortedSearch byRange = new SortedSearch(inputs, "a", isDescending, List.of(filter), null, limit);
+                            assertThat(byRange.search()).extracting(hit -> hit.row * segments + hit.input).isEqualTo(matching.subList(0, limit));
+                            collected.add(byRange.collected());
+                        }
+                        assertThat(collected).doesNotContain(0L);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            for (SortedSearch.Input input : inputs)
+                input.segment().close();
+        }
+    }
+
+    /**
      * How many rows match is estimated as if the conditions had nothing to do with each other or with the order.
      */
     @Test
@@ -1756,6 +1855,125 @@ public class SegmentTest
         {
             for (SortedSearch.Input input : inputs)
                 input.segment().close();
+        }
+    }
+
+    /**
+     * A range and a list match the rows at one end of the order. From the other end the walk has to give up.
+     */
+    @Test
+    public void testSortedPagesWithMatchesAtOneEnd() throws Exception
+    {
+        int limit = 50;
+        String[] documents = new String[240_000];
+        int[] values = new int[documents.length];
+        for (int row = 0; row < documents.length; row++)
+        {
+            int value = row * 7919 % documents.length;
+            values[row] = value;
+            documents[row] = "{\"a\":" + value + ",\"score\":" + value / 20 + ",\"group\":" + value / 1000 % 8 + '}';
+        }
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            Comparator<Integer> byValue = Comparator.comparingInt(row -> values[row]);
+            for (boolean matchesFirst : new boolean[]{ false, true })
+            {
+                for (boolean isDescending : new boolean[]{ false, true })
+                {
+                    // From the far end only 80 rows match before a gap, so the next page crosses it.
+                    boolean high = isDescending == matchesFirst;
+                    int from = high ? 12_000 - 804 : 0;
+                    int group = high ? 7 : 0;
+                    List<SegmentCondition> conditions = List.of(SegmentCondition.range("score", number(from), true, number(from + 804), false),
+                                                                SegmentCondition.anyOf("group", number(group)));
+                    List<Integer> matching = IntStream.range(0, documents.length)
+                                                      .filter(row -> values[row] / 20 >= from && values[row] / 20 < from + 804 && values[row] / 1000 % 8 == group)
+                                                      .boxed().sorted(isDescending ? byValue.reversed() : byValue).collect(Collectors.toList());
+                    SortedSearch.Start start = null;
+                    for (int first = 0; first < 2 * limit; first += limit)
+                    {
+                        AtomicLong collected = new AtomicLong();
+                        new SortedSearch(inputs, "a", isDescending, conditions, start, limit, SortedSearch.Way.COLUMN, collected::addAndGet).search();
+                        AtomicLong steps = new AtomicLong();
+                        SortedSearch search = new SortedSearch(inputs, "a", isDescending, conditions, start, limit, steps::addAndGet);
+                        List<SortedSearch.Hit> page = search.search();
+                        assertEquals(matching.subList(first, first + limit), rowsOf(page));
+                        if (matchesFirst)
+                            assertThat(steps.get()).isLessThan(collected.get() / 4);
+                        else
+                        {
+                            assertThat(search.tested()).isPositive();
+                            assertThat(search.collected()).isPositive();
+                            assertThat(steps.get()).isLessThanOrEqualTo(collected.get() * 3 / 2);
+                        }
+                        SortedSearch.Hit last = page.get(limit - 1);
+                        start = SortedSearch.Start.after(last.value, last.row, ByteBufferUtil.bytes(last.row), null);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * All rows have the same value. Of the 32 rows the walk can test, the first 20 give no matches and the last 12 give the whole page.
+     */
+    @Test
+    public void testSortedPageInLastBatchOfOneValue() throws Exception
+    {
+        int limit = 8;
+        String[] documents = new String[1024];
+        List<Integer> matching = new ArrayList<>();
+        for (int row = 0; row < documents.length; row++)
+        {
+            boolean matches = row >= 24 && row < 24 + documents.length / 2;
+            documents[row] = "{\"a\":1,\"b\":" + matches + '}';
+            if (matches)
+                matching.add(row);
+        }
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            List<SegmentCondition> conditions = List.of(SegmentCondition.anyOf("b", value("true")));
+            SortedSearch search = new SortedSearch(inputs, "a", false, conditions, null, limit);
+            assertEquals(matching.subList(0, limit), rowsOf(search.search()));
+            assertThat(search.collected()).isZero();
+        }
+    }
+
+    /**
+     * Only rows of the last value match. The walk gives up early even when a page starts among rows of that value.
+     */
+    @Test
+    public void testSortedPagesWithManyRowsOfOneValue() throws Exception
+    {
+        int limit = 10;
+        String[] documents = new String[32_000];
+        for (int row = 0; row < documents.length; row++)
+        {
+            int value = row / 8000;
+            documents[row] = "{\"a\":" + value + ",\"b\":" + (row % 4 == 3 ? value : -1) + '}';
+        }
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            for (boolean isDescending : new boolean[]{ false, true })
+            {
+                int lastValue = isDescending ? 0 : 3;
+                List<SegmentCondition> conditions = List.of(SegmentCondition.anyOf("b", number(lastValue)));
+                List<Integer> expected = IntStream.range(0, documents.length).filter(row -> row / 8000 == lastValue && row % 4 == 3).boxed().collect(Collectors.toList());
+                SortedSearch.Start start = null;
+                for (int first = 0; first < 2 * limit; first += limit)
+                {
+                    SortedSearch search = new SortedSearch(inputs, "a", isDescending, conditions, start, limit);
+                    List<SortedSearch.Hit> page = search.search();
+                    assertEquals(expected.subList(first, first + limit), rowsOf(page));
+                    assertThat(search.tested()).isPositive();
+                    assertThat(search.tested()).isLessThanOrEqualTo((int) (search.collected() / 64));
+                    SortedSearch.Hit last = page.get(limit - 1);
+                    start = SortedSearch.Start.after(last.value, last.row, ByteBufferUtil.bytes(last.row), null);
+                }
+            }
         }
     }
 

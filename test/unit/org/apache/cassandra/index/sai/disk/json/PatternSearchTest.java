@@ -346,7 +346,7 @@ public class PatternSearchTest
             @Override
             public int firstRowAfter(long token, ByteBuffer key)
             {
-                return (int) Math.min(rows, token + 1);
+                return token < rows ? (int) token + 1 : rows;
             }
         };
     }

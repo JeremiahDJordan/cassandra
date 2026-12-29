@@ -252,6 +252,10 @@ public final class SortedSearch
     /** What it costs to collect in the segments that are needed for the first row, in tests of the walk. */
     private double costOfCollecting;
     private int tested;
+    /** After so many tests the walk is given up, unless {@link #isGivenUp} finds that collecting costs more. */
+    private long budgetOfWalk = Long.MAX_VALUE;
+    /** The tests that the walk needs, about, as if the conditions and the order had nothing to do with each other. */
+    private double testsOfAll;
     private long collected;
     private final LSBRadixSorter sorter = new LSBRadixSorter();
 
@@ -346,18 +350,25 @@ public final class SortedSearch
             if (searched.isEmpty())
                 return hits;
             double expected = limit * walked / matchingWalked;
+            testsOfAll = expected;
             maxTestsAtOnce = (int) Math.min(MAX_BATCH, 1.25 * expected);
             testsOfSegment = (long) expected / searched.size();
             expectedTests = (int) Math.min(MAX_BATCH, 1.25 * limit * walked / mostMatching);
             if (isWalk)
-                walk(expectedTests, Long.MAX_VALUE);
+                walk(expectedTests);
             else
             {
                 openCollectedAgain();
                 // when the walk needs many more tests than expected, the filter and the order are linked, as in a queue
                 double budget = Math.max(MIN_TIMES_EXPECTED * expected, Math.min(MAX_TIMES_EXPECTED * expected, costOfCollecting));
+                // when it is expected to cost more than collecting, it only gets the tests that show whether they are linked the other way, as the views and the score of a post
+                if (expected >= costOfCollecting)
+                    budget = 0;
                 long tests = isLimited ? testsOfWalk : (long) Math.max(budget, costOfCollecting / MAX_TIMES_EXPECTED);
-                if (!walk((int) Math.max(1, Math.min(expectedTests, tests)), tests))
+                // the first tests show whether the page is full sooner, before the ranks of all rows are read
+                int batch = expectedTests > ROWS_COLLECTED_AT_ONCE && testsRanges() ? expectedTests / MAX_TIMES_EXPECTED : expectedTests;
+                budgetOfWalk = tests;
+                if (!walk(batch))
                     collect(false);
             }
             return hits;
@@ -487,40 +498,71 @@ public final class SortedSearch
         startAsked();
     }
 
+    private boolean testsRanges()
+    {
+        for (Searched segment : searched)
+        {
+            for (SegmentMatches match : segment.tests)
+            {
+                if (match.condition().hasRange())
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * @return whether the page was done within the budget of tests
      */
-    private boolean walk(int batch, long budget) throws IOException
+    private boolean walk(int batch) throws IOException
     {
-        if (!isDescending && (start == null || startsAtMissing()) && !walkMissing(budget))
+        if (!isDescending && (start == null || startsAtMissing()) && !walkMissing())
             return false;
-        if (hits.size() < limit && !(isDescending && startsAtMissing()) && !walkValues(batch, budget))
+        if (hits.size() < limit && !(isDescending && startsAtMissing()) && !walkValues(batch))
             return false;
-        if (hits.size() >= limit || !isDescending || walkMissing(budget))
+        if (hits.size() >= limit || !isDescending || walkMissing())
             return true;
         if (!startsAtMissing())
             start = Start.at(null);
         return false;
     }
 
-    private boolean walkMissing(long budget) throws IOException
+    /**
+     * The price of collecting was that of the segments with the first row. If others have rows between those, the page needs them as well. With a range nearly each test reads a
+     * page, and the walk doesn't get more of them.
+     */
+    private boolean isGivenUp()
+    {
+        if (tested < budgetOfWalk || testsOfWalk >= 0 || testsRanges())
+            return tested >= budgetOfWalk;
+        double cost = 0;
+        for (Searched segment : searched)
+        {
+            if (segment.isWalked)
+                cost += segment.costOfCollecting();
+        }
+        budgetOfWalk = Math.max(budgetOfWalk, (long) (testsOfAll < cost ? Math.min(MAX_TIMES_EXPECTED * testsOfAll, cost) : cost / MAX_TIMES_EXPECTED));
+        return tested >= budgetOfWalk;
+    }
+
+    private boolean walkMissing() throws IOException
     {
         for (SegmentCondition condition : conditions)
         {
             if (condition.needsPath(prefix))
                 return true;
         }
-        return walkGroup(searched, null, startsAtMissing(), budget);
+        return walkGroup(searched, null, startsAtMissing());
     }
 
-    private boolean walkValues(int batch, long budget) throws IOException
+    private boolean walkValues(int batch) throws IOException
     {
         PriorityQueue<Searched> queue = new PriorityQueue<>(searched.size(), this::compareCurrentValues);
         for (Searched segment : searched)
         {
             if (!segment.startWalk())
                 continue;
-            segment.expectTests(Math.min(testsOfSegment, budget));
+            segment.expectTests(Math.min(testsOfSegment, budgetOfWalk));
             queue.add(segment);
         }
 
@@ -530,7 +572,7 @@ public final class SortedSearch
         WalkedRows last = null;
         while (!queue.isEmpty() && hits.size() < limit)
         {
-            if (tested > budget)
+            if (isGivenUp())
             {
                 goOnAfter(last);
                 return false;
@@ -547,14 +589,15 @@ public final class SortedSearch
 
             // of many rows with one value the page may need only the first ones
             boolean isStart = start != null && group.get(0).isAt(start.value);
-            if (isStart || groupSize > Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch))
+            batch = (int) Math.min(batch, budgetOfWalk - tested);
+            if (isStart || groupSize > Math.min(Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch), budgetOfWalk - tested - size))
             {
                 if (!walked.isEmpty())
                     last = finishBatch(walked);
                 if (hits.size() >= limit)
                     return true;
                 size = 0;
-                if (!walkGroup(group, group.get(0).currentValue(), isStart, budget))
+                if (!walkGroup(group, group.get(0).currentValue(), isStart))
                 {
                     goOnAfter(last);
                     return false;
@@ -711,7 +754,7 @@ public final class SortedSearch
     /**
      * Adds the rows that match of one value which has many, or of the documents that lack the path, in the order of tokens.
      */
-    private boolean walkGroup(List<Searched> group, @Nullable byte[] value, boolean isStart, long budget) throws IOException
+    private boolean walkGroup(List<Searched> group, @Nullable byte[] value, boolean isStart) throws IOException
     {
         int before = hits.size();
         List<GroupRows> streams = new ArrayList<>(group.size());
@@ -729,16 +772,19 @@ public final class SortedSearch
             queue.addAll(streams);
             while (!queue.isEmpty() && hits.size() < limit)
             {
-                if (tested > budget)
+                GroupRows stream = queue.poll();
+                boolean isAtMatch = stream.isAtMatch;
+                if (isAtMatch)
+                    hits.add(new Hit(stream.segment.position, stream.matches[stream.next++], value));
+                if (hits.size() == limit)
+                    break;
+                if (stream.needsTests() && isGivenUp())
                 {
                     // the other way finds them again
                     hits.subList(before, hits.size()).clear();
                     return false;
                 }
-                GroupRows stream = queue.poll();
-                if (stream.isAtMatch)
-                    hits.add(new Hit(stream.segment.position, stream.matches[stream.next++], value));
-                else if (isAsking())
+                if (!isAtMatch && isAsking())
                     findFirstMatches(stream, queue);
                 if (stream.findMatch())
                     queue.add(stream);
@@ -824,6 +870,7 @@ public final class SortedSearch
         List<Searched> collecting = new ArrayList<>(together.size());
         for (Searched segment : together)
         {
+            SegmentMatches.expectTests(segment.tests, 0);
             if (segment.startCollecting())
                 collecting.add(segment);
             else
@@ -864,7 +911,7 @@ public final class SortedSearch
     /**
      * Collects only in the segments that can have a row of the page, those with the best values first.
      *
-     * @param canWalk whether to change to the walk if it costs less than collecting for the first row
+     * @param canWalk whether to change to the walk if it doesn't cost much more than collecting for the first row
      * @return whether the page was done
      */
     private boolean collect(boolean canWalk) throws IOException
@@ -895,7 +942,8 @@ public final class SortedSearch
                 if (canWalk && hits.isEmpty())
                 {
                     costOfCollecting = costOfNeeded(waiting, next, queue.peek());
-                    if (limit * walked / matchingWalked < costOfCollecting)
+                    // the walk looks up the conditions in all segments, and to look for words in rows that come in no order takes long
+                    if (limit * walked / matchingWalked < (areLookupsLate || hasWords() ? 1 : MAX_TIMES_EXPECTED) * costOfCollecting)
                         return false;
                 }
                 next += together.size();
@@ -1200,6 +1248,11 @@ public final class SortedSearch
             return following >= 0;
         }
 
+        private boolean needsTests()
+        {
+            return !hasFirst && next == found && following != PostingList.END_OF_STREAM;
+        }
+
         /**
          * Asks for the part of the list that has the first rows, as if they were spread evenly.
          */
@@ -1208,7 +1261,7 @@ public final class SortedSearch
             if (list == null)
                 return;
             int first = isAfterStart ? rowOfStart() : segment.runs == null ? 0 : segment.runs.first();
-            list.askForRows(new int[]{ first, segment.reader.rowCount() }, batch);
+            list.askForRows(new int[]{ first, segment.reader.rowCount() }, nextSize());
         }
 
         /**
@@ -1227,11 +1280,12 @@ public final class SortedSearch
         {
             if (following < 0)
                 following = firstRow();
-            if (matches.length < batch)
-                matches = new int[batch];
+            int most = nextSize();
+            if (matches.length < most)
+                matches = new int[most];
             batch = Math.min(MAX_BATCH, 2 * batch);
             int size = 0;
-            while (size < matches.length && following != PostingList.END_OF_STREAM)
+            while (size < most && following != PostingList.END_OF_STREAM)
             {
                 matches[size++] = following;
                 following = rows.nextPosting();
@@ -1239,7 +1293,16 @@ public final class SortedSearch
             next = 0;
             found = 0;
             read = size;
+            segment.expectTestsForPage(size);
             return segment.toTest(matches, size, true);
+        }
+
+        /**
+         * @return as many as the budget allows if all segments test so many
+         */
+        private int nextSize()
+        {
+            return (int) Math.max(1, Math.min(batch, (budgetOfWalk - tested) / searched.size()));
         }
 
         private int rowOfStart() throws IOException
@@ -1323,6 +1386,8 @@ public final class SortedSearch
         private SegmentReader.RankColumn column;
         private List<Hit> bestWithoutColumn;
         private boolean isCollected;
+        /** Whether rows of it were tested. */
+        private boolean isWalked;
         /** No row that matches has a better value, {@code null} for the documents without the path. */
         @Nullable
         private byte[] bound;
@@ -1407,6 +1472,7 @@ public final class SortedSearch
 
         private TestedRows toTest(int[] rows, int size, boolean inRuns) throws IOException
         {
+            isWalked = true;
             tested += size;
             work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
             if (!inRuns && runs != null)
@@ -1465,6 +1531,19 @@ public final class SortedSearch
             for (SegmentMatches match : tests)
             {
                 match.expectTestsInAnyOrder((long) rows);
+                rows *= Math.min(1, (double) match.count() / Math.max(1, reader.documents()));
+            }
+        }
+
+        /**
+         * @param size how many rows are tested next
+         */
+        private void expectTestsForPage(int size)
+        {
+            double rows = Math.max(size, (double) tested * (limit - hits.size()) / (hits.size() + 1) / searched.size());
+            for (SegmentMatches match : tests)
+            {
+                SegmentMatches.expectTests(List.of(match), (long) Math.ceil(rows));
                 rows *= Math.min(1, (double) match.count() / Math.max(1, reader.documents()));
             }
         }
@@ -1543,6 +1622,7 @@ public final class SortedSearch
             System.arraycopy(batchRows, 0, testedRows, 0, batchSize);
             // a row has one value, so it is in the batch once
             sorter.sort(Integer.SIZE - Integer.numberOfLeadingZeros(reader.rowCount()), testedRows, batchSize);
+            expectTestsForPage(batchSize);
             return toTest(testedRows, batchSize, false);
         }
 

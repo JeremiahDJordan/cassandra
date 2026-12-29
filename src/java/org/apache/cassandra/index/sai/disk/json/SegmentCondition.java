@@ -498,6 +498,16 @@ public final class SegmentCondition
         return kind == Kind.TEXT;
     }
 
+    boolean hasRange()
+    {
+        for (SegmentCondition member : members)
+        {
+            if (member.hasRange())
+                return true;
+        }
+        return kind == Kind.RANGE;
+    }
+
     /**
      * The strings of the path that begin with the {@link #prefix} of a pattern, whatever the elements of an array are.
      */

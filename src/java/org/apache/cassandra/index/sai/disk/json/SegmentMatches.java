@@ -47,7 +47,7 @@ final class SegmentMatches implements Closeable
     /** The same if the rows are asked for one after the other, so that many of them are in a page of the column that was read already. */
     private static final int ROWS_COLLECTED_FOR_ONE_IN_ORDER = 32;
     /** The same if the rows are those of many lists, which are marked in a set of bits. */
-    private static final int ROWS_MARKED_FOR_ONE_TESTED = 32;
+    private static final int ROWS_MARKED_FOR_ONE_TESTED = 128;
     /** So many are marked in the time that a search for words needs for one that it finds and that doesn't match. */
     private static final int ROWS_MARKED_FOR_ONE_DROPPED = 2;
     /** A search that goes on for longer than a page needs collects the rows of a range after all, which costs as much for each as a step of the walk. */
@@ -1246,7 +1246,10 @@ final class SegmentMatches implements Closeable
      */
     private boolean isCollectingCheaper(long candidates)
     {
-        if (collected == null && testsForPage > 0)
+        if (collected != null)
+            return true;
+        boolean isCheaper = count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < Math.min(testsThatRead(candidates), Math.max(tested, segment.rowCount() / count));
+        if (isCheaper && testsForPage > 0)
         {
             // the tests go on through the ranks, and each value with some rows can have a list in a page of its own
             double rowsLeft = Math.min(1, (double) testsForPage / candidates) * segment.rowCount();
@@ -1254,7 +1257,7 @@ final class SegmentMatches implements Closeable
             long lists = Math.min(lastRank - firstRank + 1, count / SegmentWriter.MAX_ROWS_IN_BLOCK);
             return testsForPage * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ > count + (double) lists * SearchSteps.PAGE_READ;
         }
-        return collected != null || count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < Math.min(testsThatRead(candidates), Math.max(tested, segment.rowCount() / count));
+        return isCheaper;
     }
 
     /**
