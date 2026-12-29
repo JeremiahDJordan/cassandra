@@ -366,7 +366,7 @@ public class TrieMemoryIndexTest
     public void testReportedOnHeapMemoryMatchesMeasuredNumericIndex()
     {
         TrieMemoryIndex index = newTrieMemoryIndex(Int32Type.instance, Int32Type.instance);
-        long deepSizeBefore = METER.measureDeep(index);
+        long deepSizeBefore = measuredUsedOnHeap(index);
         AtomicLong reportedOnHeap = new AtomicLong();
 
         int numRows = 10_000;
@@ -376,7 +376,7 @@ public class TrieMemoryIndexTest
             index.add(pk, Clustering.EMPTY, Int32Type.instance.decompose(i), reportedOnHeap::addAndGet, offHeap -> {});
         }
 
-        long actualOnHeap = METER.measureDeep(index) - deepSizeBefore;
+        long actualOnHeap = measuredUsedOnHeap(index) - deepSizeBefore;
         assertHeapWithinTolerance("numeric index (10k distinct values)", reportedOnHeap.get(), actualOnHeap, 0.15);
     }
 
@@ -385,7 +385,7 @@ public class TrieMemoryIndexTest
     {
         // Non-analyzed text with 10,000 distinct values
         TrieMemoryIndex literalIndex = newTrieMemoryIndex(Int32Type.instance, UTF8Type.instance);
-        long literalBefore = METER.measureDeep(literalIndex);
+        long literalBefore = measuredUsedOnHeap(literalIndex);
         AtomicLong literalReported = new AtomicLong();
 
         int numRows = 10_000;
@@ -395,14 +395,14 @@ public class TrieMemoryIndexTest
             literalIndex.add(pk, Clustering.EMPTY, UTF8Type.instance.decompose("value_" + i), literalReported::addAndGet, offHeap -> {});
         }
 
-        long literalActual = METER.measureDeep(literalIndex) - literalBefore;
+        long literalActual = measuredUsedOnHeap(literalIndex) - literalBefore;
         assertHeapWithinTolerance("literal text index (10k distinct values)", literalReported.get(), literalActual, 0.15);
 
         // Analyzed text with 10,000 distinct terms across 100 documents (100 terms per doc)
         IndexContext analyzedContext = newIndexContext(Int32Type.instance, null, UTF8Type.instance, Map.of("index_analyzer", "standard"));
         warmUpAnalyzer(analyzedContext);
         TrieMemoryIndex analyzedIndex = new TrieMemoryIndex(analyzedContext);
-        long analyzedBefore = METER.measureDeep(analyzedIndex);
+        long analyzedBefore = measuredUsedOnHeap(analyzedIndex);
         AtomicLong analyzedReported = new AtomicLong();
 
         int docs = 100;
@@ -420,7 +420,7 @@ public class TrieMemoryIndexTest
             analyzedIndex.add(pk, Clustering.EMPTY, UTF8Type.instance.decompose(sb.toString()), analyzedReported::addAndGet, offHeap -> {});
         }
 
-        long analyzedActual = METER.measureDeep(analyzedIndex) - analyzedBefore;
+        long analyzedActual = measuredUsedOnHeap(analyzedIndex) - analyzedBefore;
         assertHeapWithinTolerance("analyzed text index (10k distinct terms)", analyzedReported.get(), analyzedActual, 0.15);
     }
 
@@ -430,7 +430,7 @@ public class TrieMemoryIndexTest
         IndexContext context = newIndexContext(Int32Type.instance, null, UTF8Type.instance, Map.of("index_analyzer", "standard"));
         warmUpAnalyzer(context);
         TrieMemoryIndex index = new TrieMemoryIndex(context);
-        long deepSizeBefore = METER.measureDeep(index);
+        long deepSizeBefore = measuredUsedOnHeap(index);
         AtomicLong reportedOnHeap = new AtomicLong();
 
         // Build a term repeated 150 times so frequency exceeds the Integer cache, plus distinct terms
@@ -449,7 +449,7 @@ public class TrieMemoryIndexTest
         }
 
         long afterAddsReported = reportedOnHeap.get();
-        long afterAddsActual = METER.measureDeep(index) - deepSizeBefore;
+        long afterAddsActual = measuredUsedOnHeap(index) - deepSizeBefore;
         assertHeapWithinTolerance("after initial adds", afterAddsReported, afterAddsActual, 0.15);
 
         // Update each row to replace old term with new term and reduce hot frequency back to 1
@@ -461,7 +461,7 @@ public class TrieMemoryIndexTest
         }
 
         long afterUpdatesReported = reportedOnHeap.get();
-        long afterUpdatesActual = METER.measureDeep(index) - deepSizeBefore;
+        long afterUpdatesActual = measuredUsedOnHeap(index) - deepSizeBefore;
         assertHeapWithinTolerance("after updates", afterUpdatesReported, afterUpdatesActual, 0.15);
 
         // Repeat update with the same value twice to verify updates do not leak docLengths accounting
@@ -487,7 +487,7 @@ public class TrieMemoryIndexTest
         }
 
         long afterRemovalsReported = reportedOnHeap.get();
-        long afterRemovalsActual = METER.measureDeep(index) - deepSizeBefore;
+        long afterRemovalsActual = measuredUsedOnHeap(index) - deepSizeBefore;
         assertTrue("Reported heap must not drift negative: " + afterRemovalsReported, afterRemovalsReported > 0);
         assertHeapWithinTolerance("after removals", afterRemovalsReported, afterRemovalsActual, 0.15);
     }
@@ -498,7 +498,7 @@ public class TrieMemoryIndexTest
         // Case A: many distinct partitions with non-empty text clustering columns
         IndexContext distinctContext = newIndexContext(Int32Type.instance, UTF8Type.instance, Int32Type.instance, Map.of());
         TrieMemoryIndex distinctIndex = new TrieMemoryIndex(distinctContext);
-        long distinctBefore = METER.measureDeep(distinctIndex);
+        long distinctBefore = measuredUsedOnHeap(distinctIndex);
         AtomicLong distinctReported = new AtomicLong();
 
         String clusteringPadding = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -510,13 +510,13 @@ public class TrieMemoryIndexTest
             distinctIndex.add(pk, ck, Int32Type.instance.decompose(i), distinctReported::addAndGet, offHeap -> {});
         }
 
-        long distinctActual = METER.measureDeep(distinctIndex) - distinctBefore;
+        long distinctActual = measuredUsedOnHeap(distinctIndex) - distinctBefore;
         assertHeapWithinTolerance("clustered table (5k distinct partitions)", distinctReported.get(), distinctActual, 0.15);
 
         // Case B: wide partitions with many clustering rows sharing one 1 KiB DecoratedKey
         IndexContext wideContext = newIndexContext(UTF8Type.instance, Int32Type.instance, Int32Type.instance, Map.of());
         TrieMemoryIndex wideIndex = new TrieMemoryIndex(wideContext);
-        long wideBefore = METER.measureDeep(wideIndex);
+        long wideBefore = measuredUsedOnHeap(wideIndex);
         AtomicLong wideReported = new AtomicLong();
 
         StringBuilder keyPad = new StringBuilder(1024);
@@ -536,8 +536,13 @@ public class TrieMemoryIndexTest
             }
         }
 
-        long wideActual = METER.measureDeep(wideIndex) - wideBefore;
+        long wideActual = measuredUsedOnHeap(wideIndex) - wideBefore;
         assertHeapWithinTolerance("wide partitions (shared 1 KiB DecoratedKey)", wideReported.get(), wideActual, 0.15);
+    }
+
+    private static long measuredUsedOnHeap(TrieMemoryIndex index)
+    {
+        return METER.measureDeep(index) - index.unusedReservedOnHeapMemory();
     }
 
     private static void warmUpAnalyzer(IndexContext context)
