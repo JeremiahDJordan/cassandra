@@ -42,6 +42,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.action.GossipHelper;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
@@ -220,6 +221,37 @@ public class GossipModeClusterTest extends TestBaseImpl
             joiner.startup(cluster);
             for (int node = 1; node <= 2; node++)
                 assertEquals(NodeState.JOINED.name(), cluster.get(node).callOnInstance(() -> peerState("127.0.0.3")));
+        }
+    }
+
+    @Test
+    public void testReplacementInAnotherRackRefused() throws Throwable
+    {
+        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(3);
+        try (Cluster cluster = Cluster.build()
+                                      .withRacks(1, 3, 1)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                        .set("storage_compatibility_mode", "HCD_2")
+                                                        .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                      .withTokenSupplier(node -> even.token(node == 4 ? 3 : node))
+                                      .start())
+        {
+            init(cluster);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+            IInvokableInstance replaced = cluster.get(3);
+            ClusterUtils.stopUnchecked(replaced);
+
+            IInvokableInstance replacement = ClusterUtils.addInstance(cluster, cluster.get(2).config(), c -> c.set("auto_bootstrap", true));
+            assertThatThrownBy(() -> ClusterUtils.startHostReplacement(replaced, replacement))
+                .hasMessageContaining("rack rack3 with a node in datacenter datacenter1 and rack rack2");
+
+            ClusterUtils.stopUnchecked(replacement);
+            IInstanceConfig config = replacement.config();
+            config.networkTopology().put(config.broadcastAddress(), NetworkTopology.dcAndRack(config.localDatacenter(), replaced.config().localRack()));
+            ClusterUtils.startHostReplacement(replaced, replacement);
+            ClusterUtils.awaitRingJoin(cluster.get(1), replacement);
+            assertRows(replacement.executeInternal(withKeyspace("SELECT k, v FROM %s.tbl")), row(1, 1));
         }
     }
 
