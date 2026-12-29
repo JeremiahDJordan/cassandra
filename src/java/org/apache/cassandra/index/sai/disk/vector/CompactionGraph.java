@@ -556,7 +556,7 @@ public class CompactionGraph implements Closeable, Accountable
             // Null if we not using nvq
             NVQuantization nvq = createNVQ();
             // registered only now, so that an index whose vectors are all invalid has no graph component
-            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).fileToWrite();
             long termsOffset = (termsFile.exists() ? termsFile.length() : 0) + SAICodecUtils.headerSize();
             long termsLength;
             try(var writer = createTermsWriter(termsFile, termsOffset, ordinalMapper.get(), nvq))
