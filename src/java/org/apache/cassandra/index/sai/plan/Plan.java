@@ -1401,21 +1401,15 @@ abstract public class Plan
             return subplansSupplier.get().get(0).ordering();
         }
 
+        List<KeysIteration> subplansList()
+        {
+            return subplansSupplier.get();
+        }
+
         @Override
         protected KeyRangeIterator execute(Executor executor)
         {
-            KeyRangeIterator.Builder builder = KeyRangeUnionIterator.builder();
-            try
-            {
-                for (KeysIteration plan : subplansSupplier.get())
-                    builder.add((KeyRangeIterator) plan.execute(executor));
-                return builder.build();
-            }
-            catch (Throwable t)
-            {
-                FileUtils.closeQuietly(builder.ranges());
-                throw t;
-            }
+            return executor.executeUnion(subplansSupplier.get());
         }
 
         @Override
@@ -2590,6 +2584,22 @@ abstract public class Plan
         }
         Iterator<? extends PrimaryKey> getTopKRows(Expression predicate, int softLimit);
         Iterator<? extends PrimaryKey> getTopKRows(KeyRangeIterator keys, int softLimit);
+
+        default KeyRangeIterator executeUnion(List<KeysIteration> subplans)
+        {
+            KeyRangeIterator.Builder builder = KeyRangeUnionIterator.builder();
+            try
+            {
+                for (KeysIteration plan : subplans)
+                    builder.add((KeyRangeIterator) plan.execute(this));
+                return builder.build();
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(builder.ranges());
+                throw t;
+            }
+        }
     }
 
     /**

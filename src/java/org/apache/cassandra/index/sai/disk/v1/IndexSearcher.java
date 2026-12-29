@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Runnables;
 
@@ -94,6 +95,24 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
      * @return {@link KeyRangeIterator} that matches given expression
      */
     public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer) throws IOException;
+
+    /**
+     * @return {@code true} if {@link #searchSegmentPosting} is supported on this searcher for segment-level union
+     */
+    public boolean supportsPostingSearch()
+    {
+        return false;
+    }
+
+    /**
+     * Searches this segment and returns the matching {@link PostingList}, or {@code null} when unsupported or
+     * when no rows match. Callers must check {@link #supportsPostingSearch()} first.
+     */
+    @Nullable
+    public PostingList searchSegmentPosting(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        return null;
+    }
 
     public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
     {
@@ -249,7 +268,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
         }
     }
 
-    protected KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
+    public KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
     {
         if (postingList == null || postingList.size() == 0)
         {

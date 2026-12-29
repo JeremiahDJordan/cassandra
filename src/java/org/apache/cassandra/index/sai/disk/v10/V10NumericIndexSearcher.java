@@ -122,6 +122,12 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     }
 
     @Override
+    public boolean supportsPostingSearch()
+    {
+        return true;
+    }
+
+    @Override
     @SuppressWarnings("resource")
     public KeyRangeIterator search(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context, boolean defer) throws IOException
     {
@@ -150,6 +156,12 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         AbstractType<?> type = indexContext.getValidator();
         reader.visitTerms((term, postings) -> visitor.visit(TypeUtil.fromComparableBytes(ByteSource.preencoded(term), type, encodingVersion),
                                                             postings), context);
+    }
+
+    @Override
+    public PostingList searchSegmentPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        return searchPosting(exp, keyRange, context);
     }
 
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException

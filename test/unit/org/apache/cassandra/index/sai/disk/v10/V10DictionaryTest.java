@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,6 +77,7 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.io.util.PrefetchPoolUsage;
@@ -2095,6 +2097,90 @@ public class V10DictionaryTest
         assertThat(actualTerms).hasSameSizeAs(expectedTerms);
         for (int i = 0; i < expectedTerms.size(); i++)
             assertThat(actualTerms.get(i)).isEqualTo(expectedTerms.get(i));
+    }
+
+    @Test
+    public void testBatchedExactMatchAndCountMany() throws IOException
+    {
+        CompressionParams[] modes = new CompressionParams[]{ null, CompressionParams.zstd(4096) };
+        for (int modeIdx = 0; modeIdx < modes.length; modeIdx++)
+        {
+            CompressionParams comp = modes[modeIdx];
+            IndexContext ctx = SAITester.createIndexContext("batch_idx_" + modeIdx, UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+            SegmentMetadata.ComponentMetadataMap metas;
+            int totalTerms = 600;
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, comp, Integer.MAX_VALUE, totalTerms))
+            {
+                for (int i = 0; i < totalTerms; i++)
+                {
+                    byte[] k = String.format("term_%04d", i).getBytes(StandardCharsets.UTF_8);
+                    int count = (i % 5) + 1;
+                    int[] rows = new int[count];
+                    for (int r = 0; r < count; r++)
+                        rows[r] = i * 10 + r;
+                    writer.addRaw(k, 0, k.length, rows, null, count);
+                }
+                metas = writer.complete();
+                outputs.finish();
+            }
+
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+            {
+                assertThat(reader.meta().numBlocks).isGreaterThan(1);
+                assertThat(reader.exactMatchMany(Collections.emptyList(), queryContext(), null)).isEmpty();
+                assertThat(reader.exactCountMany(Collections.emptyList(), queryContext())).isEmpty();
+
+                // Mix hits across multiple blocks, duplicate terms, and misses
+                List<byte[]> probeTerms = new ArrayList<>();
+                Set<Integer> expectedRows = new TreeSet<>();
+                List<Long> expectedCounts = new ArrayList<>();
+                for (int i = 0; i < totalTerms; i += 3)
+                {
+                    byte[] hit = String.format("term_%04d", i).getBytes(StandardCharsets.UTF_8);
+                    long cnt = (i % 5) + 1;
+                    probeTerms.add(hit);
+                    expectedCounts.add(cnt);
+                    if (i % 9 == 0)
+                    {
+                        probeTerms.add(hit);
+                        expectedCounts.add(cnt);
+                    }
+                    for (int r = 0; r < cnt; r++)
+                        expectedRows.add(i * 10 + r);
+
+                    byte[] miss = String.format("term_%04d_miss", i).getBytes(StandardCharsets.UTF_8);
+                    probeTerms.add(miss);
+                    expectedCounts.add(0L);
+                }
+
+                long[] counts = reader.exactCountMany(probeTerms, queryContext());
+                assertThat(counts).hasSize(expectedCounts.size());
+                for (int i = 0; i < counts.length; i++)
+                    assertThat(counts[i]).isEqualTo(expectedCounts.get(i));
+
+                List<PostingList> postings = reader.exactMatchMany(probeTerms, queryContext(), null);
+                Set<Integer> actualRows = new TreeSet<>();
+                try
+                {
+                    for (PostingList pl : postings)
+                        actualRows.addAll(drain(pl));
+                }
+                finally
+                {
+                    FileUtils.closeQuietly(postings);
+                }
+                assertThat(actualRows).isEqualTo(expectedRows);
+
+                // All misses
+                List<byte[]> misses = Arrays.asList("zzz_1".getBytes(StandardCharsets.UTF_8),
+                                                    "zzz_2".getBytes(StandardCharsets.UTF_8));
+                assertThat(reader.exactMatchMany(misses, queryContext(), null)).isEmpty();
+                assertThat(reader.exactCountMany(misses, queryContext())).containsExactly(0L, 0L);
+            }
+            ChunksInUse.assertNone();
+        }
     }
 
     private static List<Integer> drainOrdered(CloseableIterator<RowIdWithByteComparable> it)

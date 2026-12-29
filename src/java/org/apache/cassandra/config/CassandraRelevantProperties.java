@@ -1067,6 +1067,12 @@ public enum CassandraRelevantProperties
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
+     * Whether format JA combines OR and IN posting lists within each SSTable segment on row IDs before materializing
+     * primary keys, using batched sorted-term dictionary lookups and exact counts.
+     */
+    SAI_SEGMENT_LOCAL_FILTER_COMBINATION("cassandra.sai.segment_local_filter_combination", "true"),
+
+    /**
      * Whether to enable SAI table state metrics such as disk usage, queryable index count, and index build progress.
      * These metrics include gauges for table-level SAI state information.
      */

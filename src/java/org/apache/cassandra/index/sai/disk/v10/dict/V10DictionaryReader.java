@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntPredicate;
@@ -336,6 +337,230 @@ public final class V10DictionaryReader implements Closeable
                 return 1L;
             state.secBCursor.readEntry(entryIdx, state.entry);
             return state.entry.docFreq();
+        }
+        finally
+        {
+            state.entry.clear();
+            state.secBCursor.clear();
+            view.clearBuffers();
+            view.releaseDirectDecomp();
+            view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
+            source.detach();
+        }
+    }
+
+    private static final class BatchPlan
+    {
+        final int[] survivorIdx;
+        final long[] blockStarts;
+        final int survivorCount;
+
+        BatchPlan(int[] survivorIdx, long[] blockStarts, int survivorCount)
+        {
+            this.survivorIdx = survivorIdx;
+            this.blockStarts = blockStarts;
+            this.survivorCount = survivorCount;
+        }
+    }
+
+    @Nullable
+    private BatchPlan prepareBatchBlocks(V10PageCursor cursor,
+                                         List<byte[]> sortedTerms,
+                                         V10UpperTrie.BlockLocation loc,
+                                         @Nullable QueryContext context) throws IOException
+    {
+        int termCount = sortedTerms.size();
+        boolean checkFilter = meta.hasFilter();
+        long[] hashes = null;
+        if (checkFilter)
+        {
+            hashes = new long[termCount];
+            for (int i = 0; i < termCount; i++)
+            {
+                byte[] term = sortedTerms.get(i);
+                hashes[i] = V10SegmentFilter.hash64(term, 0, term.length);
+            }
+        }
+
+        int[] survivorIdx = new int[termCount];
+        int survivorCount = 0;
+        byte[] prev = null;
+        for (int i = 0; i < termCount; i++)
+        {
+            byte[] term = sortedTerms.get(i);
+            if (prev != null && Arrays.equals(term, prev))
+                continue;
+            prev = term;
+            if (context != null)
+            {
+                if (checkFilter)
+                    context.checkpoint();
+                else
+                    context.checkpointPeriodically(i);
+            }
+            if (checkFilter && !V10SegmentFilter.mightContain(cursor, meta.filterStart, meta.filterBlockCount, hashes[i]))
+                continue;
+            survivorIdx[survivorCount++] = i;
+        }
+        if (survivorCount == 0)
+            return null;
+
+        long[] blockStarts = new long[survivorCount];
+        if (meta.numBlocks == 1)
+        {
+            Arrays.fill(blockStarts, meta.blocksStart);
+        }
+        else
+        {
+            for (int s = 0; s < survivorCount; s++)
+            {
+                if (context != null)
+                    context.checkpoint();
+                byte[] term = sortedTerms.get(survivorIdx[s]);
+                floorBlock(cursor, term, 0, term.length, loc);
+                blockStarts[s] = meta.blocksStart + loc.relOffset;
+            }
+        }
+        return new BatchPlan(survivorIdx, blockStarts, survivorCount);
+    }
+
+    /**
+     * Batched exact point lookup for literal terms sorted in unsigned byte order.
+     */
+    public List<PostingList> exactMatchMany(List<byte[]> sortedTerms,
+                                            @Nullable QueryContext context,
+                                            @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        if (meta.isNumeric)
+            throw new UnsupportedOperationException("Batched exact match is only supported on literal dictionaries");
+        if (sortedTerms.isEmpty())
+            return Collections.emptyList();
+
+        List<PostingList> results = new ArrayList<>();
+        ExactMatchState state = EXACT_MATCH_STATE.get();
+        V10RebuffererPageSource source = state.source;
+        V10BlockCodec.BlockView view = state.view;
+        source.attach(termsFile);
+        try
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            BatchPlan plan = prepareBatchBlocks(cursor, sortedTerms, state.loc, context);
+            if (plan == null)
+                return Collections.emptyList();
+
+            long loadedBlockStart = -1L;
+            for (int s = 0; s < plan.survivorCount; s++)
+            {
+                if (context != null)
+                    context.checkpointPeriodically(s);
+                byte[] term = sortedTerms.get(plan.survivorIdx[s]);
+                long bStart = plan.blockStarts[s];
+                if (bStart != loadedBlockStart)
+                {
+                    if (context != null)
+                        context.checkpoint();
+                    V10BlockCodec.readBlock(cursor, bStart, meta.blocksEnd, meta.compression, view);
+                    loadedBlockStart = bStart;
+                }
+                int entryIdx = V10StringLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                            term, 0, term.length, termsPath);
+                if (entryIdx < 0)
+                    continue;
+
+                PostingList postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                                 entryIdx, false, false, postingsFile, listener, termsPath);
+                if (postings != null && !postings.isEmpty())
+                {
+                    if (listener != null && !(postings instanceof V10PostingList))
+                        listener.postingDecoded(postings.size());
+                    results.add(postings);
+                }
+                else
+                {
+                    FileUtils.closeQuietly(postings);
+                }
+            }
+            return results;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(results);
+            throw t;
+        }
+        finally
+        {
+            view.clearBuffers();
+            view.releaseDirectDecomp();
+            view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
+            source.detach();
+        }
+    }
+
+    /**
+     * Batched exact document-frequency lookup for literal terms sorted in unsigned byte order.
+     */
+    public long[] exactCountMany(List<byte[]> sortedTerms, @Nullable QueryContext context) throws IOException
+    {
+        if (meta.isNumeric)
+            throw new UnsupportedOperationException("Batched exact count is only supported on literal dictionaries");
+        int termCount = sortedTerms.size();
+        long[] counts = new long[termCount];
+        if (termCount == 0)
+            return counts;
+
+        ExactMatchState state = EXACT_MATCH_STATE.get();
+        V10RebuffererPageSource source = state.source;
+        V10BlockCodec.BlockView view = state.view;
+        source.attach(termsFile);
+        try
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            BatchPlan plan = prepareBatchBlocks(cursor, sortedTerms, state.loc, context);
+            if (plan == null)
+                return counts;
+
+            long loadedBlockStart = -1L;
+            boolean secBReady = false;
+            for (int s = 0; s < plan.survivorCount; s++)
+            {
+                if (context != null)
+                    context.checkpointPeriodically(s);
+                int idx = plan.survivorIdx[s];
+                byte[] term = sortedTerms.get(idx);
+                long bStart = plan.blockStarts[s];
+                if (bStart != loadedBlockStart)
+                {
+                    if (context != null)
+                        context.checkpoint();
+                    V10BlockCodec.readBlock(cursor, bStart, meta.blocksEnd, meta.compression, view);
+                    loadedBlockStart = bStart;
+                    secBReady = false;
+                }
+                int entryIdx = V10StringLeafBlock.findExact(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                            term, 0, term.length, termsPath);
+                if (entryIdx < 0)
+                    continue;
+
+                if ((view.flags & V10BlockCodec.FLAG_ALL_SINGLETONS) != 0)
+                {
+                    counts[idx] = 1L;
+                    continue;
+                }
+                if (!secBReady)
+                {
+                    state.secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                    secBReady = true;
+                }
+                state.secBCursor.readEntry(entryIdx, state.entry);
+                counts[idx] = state.entry.docFreq();
+            }
+
+            for (int i = 1; i < termCount; i++)
+            {
+                if (Arrays.equals(sortedTerms.get(i), sortedTerms.get(i - 1)))
+                    counts[i] = counts[i - 1];
+            }
+            return counts;
         }
         finally
         {

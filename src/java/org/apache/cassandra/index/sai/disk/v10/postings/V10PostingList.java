@@ -25,6 +25,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
@@ -450,6 +451,66 @@ public final class V10PostingList implements PostingList
             return END_OF_STREAM;
         }
         return jumpViaDirectory(currentBlockIdx + 1, targetRowID);
+    }
+
+    @Override
+    public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext) throws IOException
+    {
+        if (firstRow >= endRow)
+            return firstRow;
+        int bit = firstRow - bitBase;
+        bits[bit >>> 6] |= 1L << bit;
+
+        while (true)
+        {
+            int[] blockRows = this.rows;
+            int pos = this.rowPos;
+            int lim = this.rowLimit;
+            if (pos < lim)
+            {
+                if (blockRows[lim - 1] < endRow)
+                {
+                    for (int i = pos; i < lim; i++)
+                    {
+                        int b = blockRows[i] - bitBase;
+                        bits[b >>> 6] |= 1L << b;
+                    }
+                    this.rowPos = lim;
+                }
+                else
+                {
+                    for (int i = pos; i < lim; i++)
+                    {
+                        int r = blockRows[i];
+                        if (r >= endRow)
+                        {
+                            this.rowPos = i + 1;
+                            return r;
+                        }
+                        int b = r - bitBase;
+                        bits[b >>> 6] |= 1L << b;
+                    }
+                    this.rowPos = lim;
+                }
+            }
+            if (exhausted)
+                return END_OF_STREAM;
+            int nextBlock = currentBlockIdx + 1;
+            if (nextBlock >= blockCount)
+            {
+                exhausted = true;
+                return END_OF_STREAM;
+            }
+            if (queryContext != null)
+                queryContext.checkpoint();
+            int prevMax = nextBlock == 0 ? 0 : blockRows[lim - 1];
+            loadBlockAt(nextBlock, nextBlock == 0 ? blocksStart : nextBlockPos, prevMax);
+            if (rowPos >= rowLimit)
+            {
+                exhausted = true;
+                return END_OF_STREAM;
+            }
+        }
     }
 
     private int advanceInLoadedBlock(int targetRowID)
@@ -1522,6 +1583,17 @@ public final class V10PostingList implements PostingList
         }
 
         @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext)
+        {
+            if (firstRow >= endRow)
+                return firstRow;
+            int bit = firstRow - bitBase;
+            bits[bit >>> 6] |= 1L << bit;
+            rowId = END_OF_STREAM;
+            return END_OF_STREAM;
+        }
+
+        @Override
         public int frequency()
         {
             return freq;
@@ -1623,6 +1695,30 @@ public final class V10PostingList implements PostingList
             }
             pos = lo + 1;
             return rows[lo];
+        }
+
+        @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext)
+        {
+            if (firstRow >= endRow)
+                return firstRow;
+            int bit = firstRow - bitBase;
+            bits[bit >>> 6] |= 1L << bit;
+            int[] r = this.rows;
+            int lim = this.count;
+            for (int i = this.pos; i < lim; i++)
+            {
+                int row = r[i];
+                if (row >= endRow)
+                {
+                    this.pos = i + 1;
+                    return row;
+                }
+                int b = row - bitBase;
+                bits[b >>> 6] |= 1L << b;
+            }
+            this.pos = lim;
+            return END_OF_STREAM;
         }
 
         @Override

@@ -924,7 +924,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Builds the plan of an index scan for the given predicate, which can be a NOT CONTAINS or NOT CONTAINS KEY but
      * not a != (see #buildInequalityPlan).
      */
-    private Plan.KeysIteration buildIndexScanPlan(Expression predicate, Plan.DataScope scope)
+    Plan.KeysIteration buildIndexScanPlan(Expression predicate, Plan.DataScope scope)
     {
         assert predicate.getOp() != Expression.Op.NOT_EQ : "inequalities are planned by buildInequalityPlan";
         if (predicate.getOp().isNullPredicate() || predicate.getOp() == Expression.Op.NOT_MATCH)
@@ -966,7 +966,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * @param predicate Inequality expression with indexContext
      * @return A plan on the index, which can also result false positives.
      */
-    private Plan.KeysIteration buildInequalityPlan(Expression predicate, Plan.DataScope scope)
+    Plan.KeysIteration buildInequalityPlan(Expression predicate, Plan.DataScope scope)
     {
         assert predicate.getOp()== Expression.Op.NOT_EQ : "Only inequality predicate is expected";
 
@@ -1155,6 +1155,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private void addIndexScans(Plan.Builder builder, Collection<Expression> expressions, Plan.DataScope scope)
     {
+        if (CassandraRelevantProperties.SAI_SEGMENT_LOCAL_FILTER_COMBINATION.getBoolean()
+            && builder.type == Operation.OperationType.OR
+            && !(indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
+            && !expressions.isEmpty())
+        {
+            SegmentLocalUnionHelper.addBatchedOrIndexScans(this, builder, expressions, scope);
+            return;
+        }
+
         for (Expression expression : expressions)
         {
             if (expression.getOp() == Expression.Op.NOT_EQ)
@@ -1162,6 +1171,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             else
                 builder.add(buildIndexScanPlan(expression, scope));
         }
+    }
+
+    AbstractBounds<PartitionPosition> mergeRange()
+    {
+        return mergeRange;
+    }
+
+    boolean hasCachedKeyIterator(Expression predicate, Plan.DataScope scope)
+    {
+        return !keyIterators.get(keyIteratorsKey(predicate, scope)).isEmpty();
     }
 
     private boolean hasRepairedSSTableIndexes(Collection<Expression> expressions)
@@ -1266,6 +1285,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
 
         return buildIterator(predicate, scope);
+    }
+
+    @Override
+    public KeyRangeIterator executeUnion(List<Plan.KeysIteration> subplans)
+    {
+        if (!CassandraRelevantProperties.SAI_SEGMENT_LOCAL_FILTER_COMBINATION.getBoolean())
+            return Plan.Executor.super.executeUnion(subplans);
+        KeyRangeIterator combined = SegmentLocalUnionHelper.executeUnion(this, subplans);
+        return combined != null ? combined : Plan.Executor.super.executeUnion(subplans);
     }
 
     /**

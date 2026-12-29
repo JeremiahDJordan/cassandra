@@ -21,6 +21,8 @@ import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -192,11 +194,96 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     }
 
     @Override
+    public boolean supportsPostingSearch()
+    {
+        return true;
+    }
+
+    @Override
     @SuppressWarnings("resource")
     public KeyRangeIterator search(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context, boolean defer) throws IOException
     {
         PostingList postingList = searchPosting(exp, keyRange, context);
         return toPrimaryKeyIterator(postingList, context);
+    }
+
+    public static boolean isBatchablePointExpression(Expression exp)
+    {
+        return exp.phrase() == null
+               && exp.lower != null
+               && (exp.getOp().isEquality() || exp.getOp() == Expression.Op.MATCH);
+    }
+
+    /**
+     * Batched point-predicate lookup returning all non-empty segment {@link PostingList}s.
+     */
+    public List<PostingList> searchPostingsBatch(List<Expression> expressions, QueryContext context) throws IOException
+    {
+        if (expressions.isEmpty())
+            return Collections.emptyList();
+
+        List<byte[]> terms = new ArrayList<>(expressions.size());
+        for (int i = 0; i < expressions.size(); i++)
+            terms.add(encodeTermBytes(expressions.get(i)));
+        terms.sort(Arrays::compareUnsigned);
+
+        QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
+        listener.onSegmentHit();
+        long startNanos = Clock.Global.nanoTime();
+        List<PostingList> result = reader.exactMatchMany(terms, context, listener.postingListEventListener());
+        listener.onTraversalComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        return result;
+    }
+
+    /**
+     * Batched point-predicate document frequency lookup returning counts aligned with {@code expressions}.
+     */
+    public long[] countBatch(List<Expression> expressions, QueryContext context) throws IOException
+    {
+        int count = expressions.size();
+        if (count == 0)
+            return new long[0];
+
+        IndexedTerm[] indexed = new IndexedTerm[count];
+        for (int i = 0; i < count; i++)
+            indexed[i] = new IndexedTerm(i, encodeTermBytes(expressions.get(i)));
+        Arrays.sort(indexed, Comparator.comparing(t -> t.bytes, Arrays::compareUnsigned));
+
+        List<byte[]> sortedTerms = new ArrayList<>(count);
+        for (int i = 0; i < count; i++)
+            sortedTerms.add(indexed[i].bytes);
+
+        QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
+        listener.onSegmentHit();
+        long startNanos = Clock.Global.nanoTime();
+        long[] sortedCounts = reader.exactCountMany(sortedTerms, context);
+        listener.onTraversalComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+
+        long[] result = new long[count];
+        for (int i = 0; i < count; i++)
+            result[indexed[i].index] = sortedCounts[i];
+        return result;
+    }
+
+    private byte[] encodeTermBytes(Expression exp)
+    {
+        ByteBuffer encoded = exp.lower.value.encoded;
+        if (isRawLiteral)
+            return ByteBufferUtil.getArray(encoded);
+        ByteComparable bc = version.onDiskFormat().encodeForTrie(encoded, indexContext.getValidator());
+        return ByteSourceInverse.readBytes(bc.asComparableBytes(encodingVersion));
+    }
+
+    private static final class IndexedTerm
+    {
+        final int index;
+        final byte[] bytes;
+
+        IndexedTerm(int index, byte[] bytes)
+        {
+            this.index = index;
+            this.bytes = bytes;
+        }
     }
 
     @Override
@@ -262,6 +349,12 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         // the terms of the types that support counts are the values
         reader.visitTerms((term, postings) -> visitor.visit(ByteBuffer.wrap(term), postings), context);
+    }
+
+    @Override
+    public PostingList searchSegmentPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        return searchPosting(exp, keyRange, context);
     }
 
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException

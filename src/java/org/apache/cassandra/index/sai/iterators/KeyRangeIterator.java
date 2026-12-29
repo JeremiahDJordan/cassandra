@@ -337,7 +337,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
                b.hasNext() && min.compareTo(b.getMaximum()) <= 0 && b.peek().compareTo(max) <= 0;
     }
 
-    private static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
+    public static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
@@ -348,7 +348,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         return cmp > 0 ? b : a;
     }
 
-    private static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
+    public static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;

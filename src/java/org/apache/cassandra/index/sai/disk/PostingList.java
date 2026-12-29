@@ -19,7 +19,10 @@ package org.apache.cassandra.index.sai.disk;
 
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
+
+import org.apache.cassandra.index.sai.QueryContext;
 
 /**
  * Interface for advancing on and consuming a posting list.
@@ -80,6 +83,28 @@ public interface PostingList extends Closeable
      */
     int advance(int targetRowID) throws IOException;
 
+    /**
+     * Marks rows from this posting list in {@code [firstRow, endRow)} into {@code bits}, where bit
+     * {@code row - bitBase} represents {@code row}. {@code firstRow} is the current unconsumed row already
+     * returned by {@link #advance(int)} or a previous {@code markInto} call.
+     *
+     * @return the first segment row ID {@code >= endRow}, or {@link #END_OF_STREAM} if exhausted
+     */
+    default int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext) throws IOException
+    {
+        int row = firstRow;
+        int marked = 0;
+        while (row < endRow)
+        {
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(marked++);
+            int bit = row - bitBase;
+            bits[bit >>> 6] |= 1L << bit;
+            row = nextPosting();
+        }
+        return row;
+    }
+
     class EmptyPostingList implements PostingList
     {
         @Override
@@ -96,6 +121,12 @@ public interface PostingList extends Closeable
 
         @Override
         public int advance(int targetRowID) throws IOException
+        {
+            return END_OF_STREAM;
+        }
+
+        @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext)
         {
             return END_OF_STREAM;
         }
@@ -146,6 +177,12 @@ public interface PostingList extends Closeable
         public int nextPosting() throws IOException
         {
             return delegate.nextPosting();
+        }
+
+        @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext) throws IOException
+        {
+            return delegate.markInto(firstRow, endRow, bits, bitBase, queryContext);
         }
 
         @Override
