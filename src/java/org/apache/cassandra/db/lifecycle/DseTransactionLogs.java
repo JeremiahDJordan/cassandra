@@ -29,6 +29,7 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 /**
@@ -95,23 +96,28 @@ final class DseTransactionLogs
         return false;
     }
 
+    static boolean writesForApache()
+    {
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+        return mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5;
+    }
+
     /**
-     * The name a record gives an sstable of URI {@code uri}: in a DSE mode its absolute path, as DSE writes it (DSE
-     * finds no file by a URI, so a start after a rollback would delete the log of an unfinished transaction and keep
-     * its partial sstables): with the trailing separator in the DSE 6 modes, without it in {@code DSE_5_1}; otherwise
-     * the URI. The name still prefixes the files of that sstable only.
+     * Apache Cassandra and DSE find no files by URI and would delete only the log on rollback. Both read the
+     * absolute path with the trailing component separator, except DSE 5.1 which reads it without the separator. Apache
+     * Cassandra writes it without symbolic links, so that it finds the files also if a link is gone.
      */
     static String recordPath(String uri)
     {
-        if (!DseCompat.writesForDse() || !uri.startsWith("file:"))
+        if (!uri.startsWith("file:") || !(DseCompat.writesForDse() || writesForApache()))
             return uri;
-        String path = PathUtils.getPath(uri).toString();
+        String path = (writesForApache() ? PathUtils.toCanonicalPath(PathUtils.getPath(uri)) : PathUtils.getPath(uri)).toString();
         if (DseCompat.writesForDse51() && path.endsWith(String.valueOf(Component.SEPARATOR)))
             return path.substring(0, path.length() - 1);
         return path;
     }
 
-    /** Whether a record names its sstable by a path, as DSE and the DSE modes write it ({@link #recordPath}). */
+    /** Whether a record names its sstable by a path, as DSE and Apache Cassandra do ({@link #recordPath}). */
     static boolean isPathRecord(String path)
     {
         return !path.isEmpty() && !path.startsWith("file:");
