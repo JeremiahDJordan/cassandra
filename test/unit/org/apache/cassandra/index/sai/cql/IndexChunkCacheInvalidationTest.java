@@ -16,11 +16,22 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
 import org.junit.runners.model.RunnerBuilder;
@@ -33,6 +44,7 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.FileUtils;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -75,6 +87,9 @@ public class IndexChunkCacheInvalidationTest
 
     public static class WithChunkCache extends SAITester
     {
+        @Rule
+        public final TemporaryFolder tempFolder = new TemporaryFolder();
+
         @Before
         public void checkProvider()
         {
@@ -193,6 +208,242 @@ public class IndexChunkCacheInvalidationTest
             assertThat(filesOfIndexes()).anyMatch(file -> file.name().contains("SAI+aa+skinny_n"));
             dropIndex("DROP INDEX %s.skinny_n");
             waitForAssert(() -> assertThat(filesOfIndexes()).noneMatch(file -> file.name().contains("SAI+aa+skinny_n")));
+        }
+
+        /**
+         * Importing twice from the same directory with same-named sstables of different content accepts the second
+         * sstable and returns its rows from index queries.
+         */
+        @Test
+        public void testImportSameNamedSSTables() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+            disableCompaction();
+            createNamedIndex("a");
+
+            execute("INSERT INTO %s (k, a) VALUES (0, 10)");
+            flush();
+            File firstStaged = new File(tempFolder.newFolder("first"));
+            String prefix = stageSingleSSTable(firstStaged, null);
+            truncate(false);
+
+            for (int k = 1; k <= 20; k++)
+                execute("INSERT INTO %s (k, a) VALUES (?, ?)", k, (k + 1) * 10);
+            flush();
+            File secondStaged = new File(tempFolder.newFolder("second"));
+            stageSingleSSTable(secondStaged, prefix);
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            assertEmpty(execute("SELECT k FROM %s"));
+
+            File importDir = newImportDir("import-move");
+            replaceDirectoryContents(firstStaged, importDir);
+            assertThat(importSSTables(importDir, true, false, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 10"), row(0));
+
+            replaceDirectoryContents(secondStaged, importDir);
+            assertThat(importSSTables(importDir, true, false, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 10"), row(0));
+            assertRows(execute("SELECT k FROM %s WHERE a = 160"), row(15));
+            assertRows(execute("SELECT k FROM %s WHERE a = 210"), row(20));
+
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            File copyImportDir = newImportDir("import-copy");
+            replaceDirectoryContents(firstStaged, copyImportDir);
+            assertThat(importSSTables(copyImportDir, true, true, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 10"), row(0));
+
+            replaceDirectoryContents(secondStaged, copyImportDir);
+            assertThat(importSSTables(copyImportDir, true, true, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 10"), row(0));
+            assertRows(execute("SELECT k FROM %s WHERE a = 160"), row(15));
+            assertRows(execute("SELECT k FROM %s WHERE a = 210"), row(20));
+        }
+
+        /**
+         * A damaged index file of the same name and length as a previously imported one is refused during verification.
+         */
+        @Test
+        public void testImportDamagedIndexOfSameLength() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+            disableCompaction();
+            createNamedIndex("a");
+
+            for (int k = 0; k < 20; k++)
+                execute("INSERT INTO %s (k, a) VALUES (?, ?)", k, k * 10);
+            flush();
+            File staged = new File(tempFolder.newFolder("staged"));
+            stageSingleSSTable(staged, null);
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            File importDir = newImportDir("import-damaged");
+            replaceDirectoryContents(staged, importDir);
+            assertThat(importSSTables(importDir, true, false, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 50"), row(5));
+            int liveAfterFirst = getCurrentColumnFamilyStore().getLiveSSTables().size();
+
+            // Same-named files of the same length, with a corrupted byte in the payload of an index file
+            replaceDirectoryContents(staged, importDir);
+            corruptLargestIndexFile(importDir);
+            assertThat(importSSTables(importDir, true, false, false)).containsExactly(importDir.path());
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(liveAfterFirst);
+            assertThat(filesIn(importDir)).isEmpty();
+        }
+
+        /**
+         * Failing the missing-index check doesn't stop a later import of good same-named sstables from the same
+         * directory, and leaves no source files in the cache.
+         */
+        @Test
+        public void testImportAfterFailedMissingIndexCheck() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+            disableCompaction();
+
+            execute("INSERT INTO %s (k, a) VALUES (0, 10)");
+            flush();
+            File withoutIndexes = new File(tempFolder.newFolder("without-indexes"));
+            String prefix = stageSingleSSTable(withoutIndexes, null);
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            createNamedIndex("a");
+            for (int k = 1; k <= 20; k++)
+                execute("INSERT INTO %s (k, a) VALUES (?, ?)", k, k * 10);
+            flush();
+            File withIndexes = new File(tempFolder.newFolder("with-indexes"));
+            stageSingleSSTable(withIndexes, prefix);
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            File importDir = newImportDir("import-missing-index");
+            replaceDirectoryContents(withoutIndexes, importDir);
+            assertThat(importSSTables(importDir, true, false, true, true)).containsExactly(importDir.path());
+
+            replaceDirectoryContents(withIndexes, importDir);
+            assertThat(importSSTables(importDir, true, false, true, true)).isEmpty();
+            assertRows(execute("SELECT k FROM %s WHERE a = 150"), row(15));
+            assertThat(filesIn(importDir)).isEmpty();
+
+            File failedDir = newImportDir("import-missing-index-failed");
+            replaceDirectoryContents(withoutIndexes, failedDir);
+            assertThat(importSSTables(failedDir, true, false, true, true)).containsExactly(failedDir.path());
+            assertThat(filesIn(failedDir)).isEmpty();
+        }
+
+        /**
+         * The cache knows no file of the source directory after an import.
+         */
+        @Test
+        public void testFilesOfImportedSSTables() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+            disableCompaction();
+            createNamedIndex("a");
+
+            for (int k = 0; k < 20; k++)
+                execute("INSERT INTO %s (k, a) VALUES (?, ?)", k, k * 10);
+            flush();
+            File staged = new File(tempFolder.newFolder("staged"));
+            stageSingleSSTable(staged, null);
+            truncate(false);
+            LifecycleTransaction.waitForDeletions();
+
+            File moveDir = newImportDir("import-move");
+            replaceDirectoryContents(staged, moveDir);
+            assertThat(importSSTables(moveDir, true, false, true)).isEmpty();
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
+            assertThat(filesIn(moveDir)).isEmpty();
+
+            File copyDir = newImportDir("import-copy");
+            replaceDirectoryContents(staged, copyDir);
+            assertThat(importSSTables(copyDir, true, true, true)).isEmpty();
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(2);
+            assertThat(filesIn(copyDir)).isEmpty();
+
+            File noVerifyDir = newImportDir("import-noverify");
+            replaceDirectoryContents(staged, noVerifyDir);
+            assertThat(importSSTables(noVerifyDir, false, false, true)).isEmpty();
+            assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(3);
+            assertThat(filesIn(noVerifyDir)).isEmpty();
+        }
+
+        private File newImportDir(String name) throws IOException
+        {
+            File tableDir = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+            return new File(tempFolder.newFolder(name, tableDir.parent().name(), tableDir.name()));
+        }
+
+        private String stageSingleSSTable(File destination, String targetPrefix) throws IOException
+        {
+            Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+            assertThat(sstables).hasSize(1);
+            SSTableReader sstable = sstables.iterator().next();
+            String sourcePrefix = sstable.descriptor.filenamePart();
+            String prefix = targetPrefix == null ? sourcePrefix : targetPrefix;
+            for (File file : sstable.descriptor.directory.tryList())
+            {
+                if (file.name().startsWith(sourcePrefix + '-'))
+                {
+                    String targetName = prefix + file.name().substring(sourcePrefix.length());
+                    Files.copy(file.toPath(), destination.toPath().resolve(targetName), StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            return prefix;
+        }
+
+        private static void replaceDirectoryContents(File source, File destination) throws IOException
+        {
+            for (File file : destination.tryList())
+                file.deleteIfExists();
+            for (File file : source.tryList())
+                Files.copy(file.toPath(), destination.toPath().resolve(file.name()), StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        private static void corruptLargestIndexFile(File directory) throws IOException
+        {
+            File target = null;
+            for (File file : directory.tryList())
+            {
+                if (file.name().contains("SAI") && (target == null || file.length() > target.length()))
+                    target = file;
+            }
+            assertNotNull(target);
+            assertThat(target.length()).isGreaterThan(32L);
+            try (FileChannel channel = FileChannel.open(target.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE))
+            {
+                long offset = target.length() / 2;
+                ByteBuffer buf = ByteBuffer.allocate(1);
+                assertThat(channel.read(buf, offset)).isEqualTo(1);
+                buf.put(0, (byte) (buf.get(0) ^ 0xFF));
+                buf.flip();
+                assertThat(channel.write(buf, offset)).isEqualTo(1);
+            }
+        }
+
+        private List<String> importSSTables(File importDir, boolean verifySSTables, boolean copyData, boolean validateIndexChecksum)
+        {
+            return importSSTables(importDir, verifySSTables, copyData, false, validateIndexChecksum);
+        }
+
+        private List<String> importSSTables(File importDir, boolean verifySSTables, boolean copyData, boolean failOnMissingIndex, boolean validateIndexChecksum)
+        {
+            return getCurrentColumnFamilyStore().importNewSSTables(Collections.singleton(importDir.path()),
+                                                                   false, false, verifySSTables, false,
+                                                                   true, false, copyData, failOnMissingIndex, validateIndexChecksum);
+        }
+
+        private static Set<File> filesIn(File directory)
+        {
+            Path dir = directory.toPath().toAbsolutePath().normalize();
+            return ChunkCache.instance.files().stream()
+                                      .filter(file -> file.toPath().toAbsolutePath().normalize().startsWith(dir))
+                                      .collect(Collectors.toSet());
         }
 
         private Set<File> filesOfIndexes()
