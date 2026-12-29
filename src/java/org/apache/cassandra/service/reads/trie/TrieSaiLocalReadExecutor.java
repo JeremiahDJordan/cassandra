@@ -47,6 +47,7 @@ import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -94,8 +95,10 @@ final class TrieSaiLocalReadExecutor
         {
             this.command = command;
             this.metadata = cfs.metadata();
-            // The sstables are sorted when a partition is read, which must not change the list of the index query.
-            this.view = new ColumnFamilyStore.ViewFragment(new ArrayList<>(view.sstables), view.memtables);
+            List<SSTableReader> sstables = new ArrayList<>(view.sstables);
+            if (sstables.size() > 1)
+                sstables.sort(SSTableReader.maxTimestampDescending);
+            this.view = new ColumnFamilyStore.ViewFragment(sstables, view.memtables);
             this.recordsSourceIds = recordsSourceIds;
             boolean singlePartition = command instanceof SinglePartitionReadCommand;
             DecoratedKey key = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey() : null;
@@ -161,7 +164,7 @@ final class TrieSaiLocalReadExecutor
                 rowPaths = requestedRows == null ? new byte[0][] : requestedRows.paths();
             }
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
-                output.key, slices, columnFilter, command, requestedRows, view, metadata, true, recordsSourceIds);
+                output.key, slices, columnFilter, command, requestedRows, view, metadata, true, recordsSourceIds, true);
             ctx.cfs.metric.updateSSTableIterated(TrieSourceCollector.countSSTables(sources), 0, 0L);
             return new CandidatePartition(this, output, slices, rowPaths, sources);
         }

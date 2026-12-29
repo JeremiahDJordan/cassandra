@@ -107,6 +107,21 @@ final class TrieSourceCollector
                                                          boolean zeroCopySlices,
                                                          boolean recordSourceIds)
     {
+        return collectPartitionSources(key, slices, columnFilter, commandForIntersection, requestedRows,
+                                       view, currentMeta, zeroCopySlices, recordSourceIds, false);
+    }
+
+    static List<PartitionSource> collectPartitionSources(DecoratedKey key,
+                                                         Slices slices,
+                                                         ColumnFilter columnFilter,
+                                                         @Nullable ReadCommand commandForIntersection,
+                                                         @Nullable RequestedRows requestedRows,
+                                                         ColumnFamilyStore.ViewFragment view,
+                                                         TableMetadata currentMeta,
+                                                         boolean zeroCopySlices,
+                                                         boolean recordSourceIds,
+                                                         boolean sstablesSorted)
+    {
         List<PartitionSource> sources = new ArrayList<>();
         try
         {
@@ -136,7 +151,7 @@ final class TrieSourceCollector
             if (commandForIntersection != null)
             {
                 newer = new NewerSources(sources, requestedRows);
-                if (view.sstables.size() > 1)
+                if (!sstablesSorted && view.sstables.size() > 1)
                     view.sstables.sort(SSTableReader.maxTimestampDescending);
             }
             for (SSTableReader sstable : view.sstables)
