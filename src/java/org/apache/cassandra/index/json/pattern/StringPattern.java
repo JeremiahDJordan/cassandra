@@ -20,14 +20,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 
 import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.disk.json.words.V10UpperTrie.DfaLiveTable;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
@@ -135,13 +138,37 @@ public final class StringPattern
      */
     public static StringPattern like(String pattern, @Nullable String escape)
     {
+        return like(checkedForm(pattern, escape));
+    }
+
+    /**
+     * @param normalizer of the parts between the wildcards
+     * @throws IllegalArgumentException as {@link #like(String, String)}
+     */
+    public static StringPattern like(String pattern, @Nullable String escape, UnaryOperator<String> normalizer)
+    {
+        String internal = UTF8Type.instance.compose(LikePatterns.normalize(ByteBufferUtil.bytes(checkedForm(pattern, escape)), normalizer));
+        if (CharMatcher.is('%').matchesAllOf(internal))
+            throw new IllegalArgumentException("The analyzer leaves no letter of the pattern");
+        return like(internal);
+    }
+
+    private static String checkedForm(String pattern, @Nullable String escape)
+    {
         if (pattern.codePointCount(0, pattern.length()) > MAX_CHARACTERS)
             throw new IllegalArgumentException("The pattern has more than " + MAX_CHARACTERS + " characters");
         if (escape != null && escape.codePointCount(0, escape.length()) != 1)
             throw new IllegalArgumentException("The escape must be one character");
         if (pattern.isEmpty() || !"%".equals(escape) && CharMatcher.is('%').matchesAllOf(pattern))
             throw new IllegalArgumentException("The pattern must have a character other than %");
-        String internal = internalForm(pattern, escape == null ? -1 : escape.codePointAt(0));
+        return internalForm(pattern, escape == null ? -1 : escape.codePointAt(0));
+    }
+
+    /**
+     * @param internal in the form of {@link LikePatterns}
+     */
+    private static StringPattern like(String internal)
+    {
         boolean leading = internal.startsWith("%");
         // A long part after a % can reach the determinization limit. Keep the same check for those patterns.
         if (!leading || internal.length() <= MAX_WORD_CHARACTERS)

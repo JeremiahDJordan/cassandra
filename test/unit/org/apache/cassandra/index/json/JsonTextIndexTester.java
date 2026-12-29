@@ -95,7 +95,7 @@ public abstract class JsonTextIndexTester extends JsonCQLTester
 
     protected String select(String expression, int limit)
     {
-        return "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '" + expression + "')" + (limit == 0 ? "" : " LIMIT " + limit);
+        return "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')" + (limit == 0 ? "" : " LIMIT " + limit);
     }
 
     protected List<Row> page(String query, int pageSize, @Nullable byte[] state)

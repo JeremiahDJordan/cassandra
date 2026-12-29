@@ -18,7 +18,6 @@ package org.apache.cassandra.index.sai.json;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 
@@ -43,7 +42,7 @@ final class FilterConditions
     FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work)
     {
         add(filter, patternPaths, work, conditions);
-        conditions.sort(Comparator.comparing(SegmentCondition::isPattern));
+        conditions.sort(SegmentCondition.CHEAPEST_FIRST);
     }
 
     boolean isExact()

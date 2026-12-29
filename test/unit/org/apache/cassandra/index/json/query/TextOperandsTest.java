@@ -90,6 +90,24 @@ public class TextOperandsTest
     }
 
     @Test
+    public void testPatternOfAWord() throws Exception
+    {
+        TextQuery query = match("{\"title, a.b\": {\"$match\": {\"like\": \"%DATA_!%\", \"escape\": \"!\"}}}");
+        assertThat(query.pathCount()).isEqualTo(2);
+        assertThat(query.words()).hasSize(1);
+        assertThat(query.words().get(0).pattern().matches("metadata1%")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("data12")).isFalse();
+
+        for (String pattern : List.of("\"\"", "\"%%\""))
+            assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": " + pattern + "}}}}", "a character other than %");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": 1}}}}", "Not a string");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"a\", \"escape\": \"\"}}}}", "one character");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"a\", \"query\": \"a\"}}}}", "Not beside like");
+        assertInvalid("{\"filter\": {\"other\": {\"$match\": {\"like\": \"a\"}}}}", "'other'");
+        assertInvalid("{\"sort\": {\"$search\": {\"like\": \"a%\", \"path\": \"title\"}}}", "Not an object with a query");
+    }
+
+    @Test
     public void testInvalidMatch()
     {
         for (String operand : List.of("null", "1", "true", "[]", "{}", "[\"red\"]", "{\"matchCriteria\": \"any\"}", "{\"$date\": 1}"))

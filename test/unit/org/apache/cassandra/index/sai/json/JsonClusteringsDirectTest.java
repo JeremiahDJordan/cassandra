@@ -349,6 +349,25 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
     }
 
     /**
+     * The few rows of the partition are compared with the pattern, and not all words of the memtable.
+     */
+    @Test
+    public void testPatternOfAWordInAPartitionInMemory()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 2000; i++)
+            execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?)", i % 100, i, "{\"title\": \"" + (i % 200 == 7 ? "database" : "table") + i + "\", \"n\": " + i + ", \"sizes\": [" + i % 200 + "]}");
+        for (String condition : new String[]{ "\"title\": {\"$match\": {\"like\": \"%%base%%\"}}", "\"sizes\": {\"$elemMatch\": {\"$gte\": 5, \"$lt\": 9}}" })
+        {
+            String query = "SELECT c FROM %s WHERE k = 7 AND expr(" + index + ", '{\"filter\": {" + condition + '}';
+            assertRowsNet(executeNet(query + ", \"sort\": {\"n\": -1}}') LIMIT 3"), row(1807), row(1607), row(1407));
+            assertThat(executeNet(query + "}')").all()).hasSize(10);
+        }
+    }
+
+    /**
      * @return how many chunks the cache has of the files with this end of their names
      */
     private static int chunksInCache(ColumnFamilyStore table, String name)

@@ -105,7 +105,9 @@ public final class TextQuery
 
     private enum Kind
     {
-        EXACT, FUZZY, PREFIX
+        EXACT, FUZZY, PREFIX,
+        /** Only in a filter. The term is the pattern as the client has written it. */
+        LIKE
     }
 
     /**
@@ -158,7 +160,9 @@ public final class TextQuery
 
         Word asAlternative()
         {
-            return new Word(terms, kind, maxEdits, prefixLength, places, true);
+            Word word = new Word(terms, kind, maxEdits, prefixLength, places, true);
+            word.pattern = pattern;
+            return word;
         }
 
         /**
@@ -214,6 +218,16 @@ public final class TextQuery
         }
 
         /**
+         * Any word that matches the pattern.
+         */
+        static Word like(String written, StringPattern pattern, long places)
+        {
+            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), Kind.LIKE, 0, 0, places, false);
+            word.pattern = pattern;
+            return word;
+        }
+
+        /**
          * @param before the terms of the word before it, in all forms
          */
         static boolean isLetterAfter(List<byte[]> terms, List<byte[]> before)
@@ -244,6 +258,14 @@ public final class TextQuery
                     }
                     return true;
             }
+        }
+
+        /**
+         * @return whether the pattern is one of the client
+         */
+        public boolean isLike()
+        {
+            return kind == Kind.LIKE;
         }
 
         /**
@@ -312,7 +334,7 @@ public final class TextQuery
         static Word deserialize(DataInputPlus in) throws IOException
         {
             int ordinal = in.readUnsignedByte();
-            check(ordinal < Kind.values().length);
+            check(ordinal < Kind.LIKE.ordinal());
             Kind kind = Kind.values()[ordinal];
             boolean isAlternative = in.readBoolean();
             long places = in.readUnsignedVInt();
@@ -333,9 +355,9 @@ public final class TextQuery
 
         private boolean isIn(TextDocument.Text text)
         {
-            for (byte[] term : terms)
+            for (int i = 0; !isLike() && i < terms.size(); i++)
             {
-                if (text.frequency(term) > 0)
+                if (text.frequency(terms.get(i)) > 0)
                     return true;
             }
             StringPattern pattern = pattern();
@@ -533,6 +555,19 @@ public final class TextQuery
         for (Word word : words)
         {
             if (word.pattern() != null)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @return whether a pattern has to be compared with all words
+     */
+    public boolean isLongWalk()
+    {
+        for (Word word : words)
+        {
+            if (word.isLike() && word.pattern().prefix().length == 0)
                 return true;
         }
         return false;

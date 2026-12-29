@@ -64,7 +64,7 @@ final class SegmentMatches implements Closeable
     private static final int LOOKUPS_FOR_ONE_ROW = 16;
     /** More rows are never left to be read, as the number of those that match tells how to search for words. */
     private static final int MAX_ROWS_LEFT = 1000;
-    /** To read so many rows and compare their documents costs less than to go through the keys of a pattern or of a range of elements. */
+    /** To read so many rows and compare their documents costs less than to go through the keys or words of a pattern or of a range of elements. */
     static final int MAX_ROWS_WITHOUT_WALK = 64;
     /** So many rows are tested at once by the members of an intersection. */
     private static final int MAX_BATCH = 1024;
@@ -260,8 +260,7 @@ final class SegmentMatches implements Closeable
     static List<SegmentCondition> cheapestFirst(List<SegmentCondition> conditions)
     {
         List<SegmentCondition> cheapestFirst = new ArrayList<>(conditions);
-        // a pattern walks fewer keys the fewer rows the others leave, and all rows with an element in a range are collected
-        cheapestFirst.sort(Comparator.comparing(SegmentCondition::isPattern).thenComparing(SegmentCondition::hasElementRange).thenComparingInt(SegmentCondition::lookups));
+        cheapestFirst.sort(SegmentCondition.CHEAPEST_FIRST);
         return cheapestFirst;
     }
 
@@ -271,7 +270,7 @@ final class SegmentMatches implements Closeable
      */
     static boolean isLeftToRows(SegmentCondition condition, long rowsLeft)
     {
-        return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.hasElementRange();
+        return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
     }
 
     /**
@@ -1131,7 +1130,8 @@ final class SegmentMatches implements Closeable
      */
     private boolean hasText(int row) throws IOException
     {
-        if (collected == null && !areTooMany && row < textTarget && fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_TESTED < tested)
+        // to open the rows again would be another walk through the words
+        if (collected == null && !areTooMany && row < textTarget && (condition.isLongWalk() || fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_TESTED < tested))
             collectLists();
         if (collected != null)
             return collected.contains(row);

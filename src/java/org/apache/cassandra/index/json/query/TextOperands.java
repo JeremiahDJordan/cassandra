@@ -57,6 +57,9 @@ final class TextOperands
     private static final String MAX_EXPANSIONS = "maxExpansions";
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
+    private static final String LIKE = "like";
+    private static final String ESCAPE = "escape";
+    private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
     private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH);
@@ -84,6 +87,9 @@ final class TextOperands
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
             return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, null, position), isNegated);
+
+        if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
+            return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
         return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
@@ -247,6 +253,25 @@ final class TextOperands
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
                                new TextQuery.Options(isAll, maxEdits, prefixLength, hasPrefix, maxExpansions));
+        }
+        catch (InvalidTextQueryException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    private TextQuery wordLike(ObjectValue members, Set<String> names, ValuePath position) throws InvalidExpressionException
+    {
+        for (int i = 0; i < members.size(); i++)
+        {
+            if (!LIKE_KEYS.contains(members.name(i)))
+                throw InvalidExpressionException.at(position.member(members.name(i)), "Not beside " + LIKE);
+        }
+        String pattern = text(members.get(LIKE), position.member(LIKE));
+        String escape = members.get(ESCAPE) == null ? null : text(members.get(ESCAPE), position.member(ESCAPE));
+        try
+        {
+            return paths.wordLike(pattern, escape, names);
         }
         catch (InvalidTextQueryException e)
         {

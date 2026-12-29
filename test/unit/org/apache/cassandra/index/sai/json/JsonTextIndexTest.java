@@ -705,6 +705,73 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     }
 
     @Test
+    public void testPatternsOfWords() throws Throwable
+    {
+        createTableWithIndex(MIXED_ANALYZERS);
+        createRows(Map.of("base", "{\"title\": \"Databases\", \"body\": \"red\", \"n\": 1}",
+                          "data", "{\"title\": \"red\", \"body\": \"a DATABASE of data\", \"n\": 2}",
+                          "case", "{\"tags\": \"DataBase 50%\", \"n\": 3}",
+                          "list", "{\"body\": [\"blue\", 7, \"rebased\"], \"n\": 4}",
+                          "two", "{\"body\": \"data base\", \"n\": 5}",
+                          "none", "{\"n\": 6}"));
+
+        String match = "{\"$match\": {\"like\": ";
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"filter\": {\"body\": " + match + "\"%base%\"}}}}", 0)).containsExactlyInAnyOrder("data", "list", "two");
+            assertThat(ids("{\"filter\": {\"body\": " + match + "\"%Tabase\"}}}}", 0)).containsExactly("data");
+            // the ending is off, and one path has its words as they are written
+            assertThat(ids("{\"filter\": {\"title\": " + match + "\"d%bases\"}}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"title, body, tags\": " + match + "\"Datab%\"}}}}", 0)).containsExactlyInAnyOrder("base", "data");
+            assertThat(ids("{\"filter\": {\"title, body, tags\": " + match + "\"Data%as%\"}}}}", 0)).containsExactlyInAnyOrder("base", "data", "case");
+            assertThat(ids("{\"filter\": {\"tags\": " + match + "\"%!%\", \"escape\": \"!\"}}}}", 0)).containsExactly("case");
+            assertThat(ids("{\"filter\": {\"body\": " + match + "\"base\"}}}}", 0)).containsExactly("two");
+            assertThat(ids("{\"filter\": {\"body\": " + match + "\"%x%\"}}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"n\": 5, \"body\": " + match + "\"%base%\"}}}}", 0)).containsExactly("two");
+            assertThat(ids("{\"filter\": {\"n\": 5, \"$not\": {\"body\": " + match + "\"%base%\"}}}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"$or\": [{\"n\": 9, \"body\": " + match + "\"%base%\"}}}, {\"n\": 1}]}}", 0)).containsExactly("base");
+            assertThat(ids("{\"filter\": {\"$not\": {\"body\": " + match + "\"%base%\"}}}}}", 0)).containsExactlyInAnyOrder("base", "case", "none");
+            assertThat(ids("{\"filter\": {\"n\": {\"$gt\": 2}, \"body\": " + match + "\"%base%\"}}}, \"sort\": {\"n\": -1}}", 0)).containsExactly("two", "list");
+            assertThat(ids("{\"filter\": {\"body\": " + match + "\"%base%\"}}}, \"sort\": {\"$search\": {\"query\": \"blue\", \"path\": \"body\"}}}", 5)).containsExactly("list");
+        });
+    }
+
+    @Test
+    public void testLettersOfPatterns() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, body, whole', 'index_analyzer.title': 'whitespace', 'index_analyzer.whole': '{\"tokenizer\": {\"name\": \"keyword\"}}', " +
+                             "'index_analyzer.body': '{\"tokenizer\": {\"name\": \"standard\"}, \"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"asciifolding\"}]}'}");
+        createRows(Map.of("wide", "{\"title\": \"\uD83D\uDE00x \u00E9\", \"n\": 1}",
+                          "street", "{\"body\": \"Hauptstra\u00DFe\", \"n\": 2}",
+                          "long", "{\"whole\": \"" + "x".repeat(1100) + "\", \"n\": 3}"));
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": {\"like\": \"_x\"}}}}", 0)).containsExactly("wide");
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": {\"like\": \"_\"}}}}", 0)).containsExactly("wide");
+            // it is too long for the index
+            assertThat(ids("{\"filter\": {\"whole\": {\"$match\": {\"like\": \"x%\"}}}}", 0)).isEmpty();
+            // the pattern has one letter where the word has two
+            assertThat(ids("{\"filter\": {\"body\": {\"$match\": {\"like\": \"%STRA\u00DF_\"}}}}", 0)).containsExactly("street");
+        });
+    }
+
+    /**
+     * The words are compared once, although the order comes to the rows in any order.
+     */
+    @Test
+    public void testPatternBesideAnOrder() throws Exception
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        int rows = 20_000;
+        // nearly all rows with one of the conditions don't have the other
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + (i % 2 == 0 || i % 1000 == 1 ? "even" : "odd") + i % 200 + "\", \"odd\": " + i % 2 + ", \"n\": " + i * 7919 % rows + '}');
+        flush();
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 750_000))
+        {
+            assertThat(page(select("{\"filter\": {\"odd\": 1, \"title\": {\"$match\": {\"like\": \"%e%\"}}}, \"sort\": {\"n\": -1}}", 0), 20, null)).hasSize(20);
+        }
+    }
+
+    @Test
     public void testMostWordsWithDifferentAnalyzers()
     {
         createTableWithIndex(MIXED_ANALYZERS);

@@ -164,16 +164,19 @@ public final class MemorySearch
                     condition.wasSkipped = true;
                     continue;
                 }
-                boolean isWalk = condition.kind == SegmentCondition.Kind.PATTERN && condition.grams.isEmpty();
+                boolean isWalk = condition.kind == SegmentCondition.Kind.PATTERN && condition.grams.isEmpty() || condition.isLongWalk();
                 if (isWalk && areFewWanted && !isWantedListed && fewest > SegmentMatches.MAX_ROWS_WITHOUT_WALK)
                 {
                     isWantedListed = true;
                     sets.add(wanted());
                     fewest = Math.min(fewest, sets.get(sets.size() - 1).size());
                 }
-                // a walk over the strings costs more than a look at the documents
+                // a walk over the strings or words costs more than a look at the documents
                 if (!isExact && isWalk && fewest <= SegmentMatches.MAX_ROWS_WITHOUT_WALK)
+                {
+                    condition.wasSkipped = true;
                     continue;
+                }
                 RowSet rows = null;
                 if (tested != null && condition.kind == SegmentCondition.Kind.RANGE)
                 {

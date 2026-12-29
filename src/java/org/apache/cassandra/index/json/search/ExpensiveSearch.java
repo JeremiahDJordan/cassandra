@@ -263,7 +263,9 @@ public final class ExpensiveSearch extends InvalidRequestException
             if (word.isAlternative())
                 continue;
             String place = text + " at " + EscapedPaths.quote(paths);
-            if (word.pattern().isPrefix())
+            if (word.isLike())
+                causes.add("a pattern of a word", "The words like " + place + " may be too many. Give more letters, best at the beginning");
+            else if (word.pattern().isPrefix())
                 causes.add("the start of a word", "The words that begin with " + place + " may be too many. Give more letters");
             else
                 causes.add("a fuzzy word", "The words near to " + place + " may be too many. Allow fewer edits, or give a longer prefixLength");

@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.json;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +61,10 @@ public final class SegmentCondition
         /** The documents in some {@link #runs}. */
         ROWS
     }
+
+    /** A pattern walks fewer keys the fewer rows the others leave, and a long walk costs the same for any number of rows. */
+    public static final Comparator<SegmentCondition> CHEAPEST_FIRST = Comparator.comparing(SegmentCondition::isPattern).thenComparing(SegmentCondition::isLongWalk)
+                                                                                .thenComparingInt(SegmentCondition::lookups);
 
     /** How many members of an object or an array are looked for. */
     private static final int MAX_MEMBERS = 8;
@@ -520,14 +525,17 @@ public final class SegmentCondition
         return kind == Kind.TEXT;
     }
 
-    boolean hasElementRange()
+    /**
+     * @return whether a search goes through all elements of a range or all words of a path
+     */
+    boolean isLongWalk()
     {
         for (SegmentCondition member : members)
         {
-            if (member.hasElementRange())
+            if (member.isLongWalk())
                 return true;
         }
-        return kind == Kind.ELEMENT_IN_RANGE;
+        return kind == Kind.ELEMENT_IN_RANGE || kind == Kind.TEXT && text.isLongWalk();
     }
 
     boolean hasRange()

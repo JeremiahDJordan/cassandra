@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,6 +40,7 @@ import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.PathLookup;
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.sai.analyzer.JSONAnalyzerParser;
@@ -441,19 +443,14 @@ public final class TextPaths implements AutoCloseable
      */
     public TextQuery query(String text, Map<String, Float> weights, TextQuery.Options options) throws InvalidTextQueryException
     {
-        if (weights.isEmpty() || weights.size() > TextQuery.MAX_PATHS)
-            throw new InvalidTextQueryException("A text search needs 1 to " + TextQuery.MAX_PATHS + " paths, but has " +
-                                                weights.size());
-
+        checkCount(weights.size());
         int[] places = new int[TextQuery.MAX_FIELDS];
         float[] weightOf = new float[places.length];
         int size = 0;
         for (Map.Entry<String, Float> entry : weights.entrySet())
         {
             String quoted = EscapedPaths.quote(entry.getKey());
-            int place = indexOf(entry.getKey());
-            if (place < 0)
-                throw new InvalidTextQueryException("No index analyzes the path " + quoted);
+            int place = placeOf(entry.getKey());
             float weight = entry.getValue();
             if (!(weight >= TextQuery.MIN_WEIGHT && weight <= TextQuery.MAX_WEIGHT))
                 throw new InvalidTextQueryException("The weight of the path " + quoted + " must be from " + TextQuery.MIN_WEIGHT +
@@ -498,9 +495,7 @@ public final class TextPaths implements AutoCloseable
     @Nullable
     public TextPhrase phrase(String text, String path, int slop) throws InvalidTextQueryException
     {
-        int place = indexOf(path);
-        if (place < 0)
-            throw new InvalidTextQueryException("No index analyzes the path " + EscapedPaths.quote(path));
+        int place = placeOf(path);
         if (slop < 0 || slop > TextPhrase.MAX_SLOP)
             throw new InvalidTextQueryException("The slop of a phrase must be from 0 to " + TextPhrase.MAX_SLOP);
 
@@ -593,6 +588,59 @@ public final class TextPaths implements AutoCloseable
             // the text is in memory
             throw new AssertionError(e);
         }
+    }
+
+    /**
+     * The analyzer of each path normalizes the letters of the pattern, but doesn't cut it or take its ending off.
+     *
+     * @param pattern of the client for one word, as of {@code LIKE}
+     * @param escape {@code null} for none
+     * @param names of the paths, one of which has to have a word that matches
+     */
+    public TextQuery wordLike(String pattern, @Nullable String escape, Collection<String> names) throws InvalidTextQueryException
+    {
+        checkCount(names.size());
+        int[] places = new int[names.size()];
+        float[] weights = new float[places.length];
+        Arrays.fill(weights, 1);
+        Map<StringPattern, Long> forms = new LinkedHashMap<>();
+        int i = 0;
+        for (String name : names)
+        {
+            places[i] = placeOf(name);
+            Analyzer analyzer = fields.get(places[i]).queryAnalyzer;
+            StringPattern normalized;
+            try
+            {
+                normalized = StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString());
+            }
+            catch (IllegalArgumentException e)
+            {
+                throw new InvalidTextQueryException(e.getMessage());
+            }
+            forms.merge(normalized, 1L << i++, (some, other) -> some | other);
+        }
+        List<TextQuery.Word> words = new ArrayList<>(forms.size());
+        for (Map.Entry<StringPattern, Long> form : forms.entrySet())
+        {
+            TextQuery.Word word = TextQuery.Word.like(pattern, form.getKey(), form.getValue());
+            words.add(words.isEmpty() ? word : word.asAlternative());
+        }
+        return new TextQuery(places, weights, words, true, 0);
+    }
+
+    private static void checkCount(int paths) throws InvalidTextQueryException
+    {
+        if (paths == 0 || paths > TextQuery.MAX_PATHS)
+            throw new InvalidTextQueryException("A text search needs 1 to " + TextQuery.MAX_PATHS + " paths, but has " + paths);
+    }
+
+    private int placeOf(String path) throws InvalidTextQueryException
+    {
+        int place = indexOf(path);
+        if (place < 0)
+            throw new InvalidTextQueryException("No index analyzes the path " + EscapedPaths.quote(path));
+        return place;
     }
 
     /**
