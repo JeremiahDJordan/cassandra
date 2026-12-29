@@ -397,6 +397,39 @@ public class ImportTest extends CQLTester
     }
 
     @Test
+    public void testImportAgainAfterMissingIndexFile() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (id, d) VALUES (?, ?)", i, i);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        File dataDir = cfs.getLiveSSTables().iterator().next().descriptor.directory;
+        Path backupDir = createDirectories(Files.createTempDirectory("importtest").toString(), dataDir.parent().name(), dataDir.name());
+        Path indexFile = null;
+        for (File file : dataDir.tryList())
+        {
+            if (!file.isFile())
+                continue;
+            Path copy = Files.copy(file.toPath(), backupDir.resolve(file.name()));
+            if (file.name().contains("SAI") && file.name().endsWith("Meta.db") && !file.name().contains("Group"))
+                indexFile = copy;
+        }
+        cfs.truncateBlocking();
+
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).copyData(true).verifySSTables(true).build();
+        Path elsewhere = Files.createTempDirectory("importtest").resolve("index");
+        Files.move(indexFile, elsewhere);
+        assertEquals(Collections.singletonList(backupDir.toString()), new SSTableImporter(cfs).importNewSSTables(options));
+
+        Files.move(elsewhere, indexFile);
+        assertTrue(new SSTableImporter(cfs).importNewSSTables(options).isEmpty());
+        assertRows(execute("SELECT id FROM %s WHERE d = 5"), row(5));
+    }
+
+    @Test
     public void testImportOutOfRange() throws Throwable
     {
         createTable("create table %s (id int primary key, d int)");
