@@ -444,15 +444,27 @@ public class TrieTableWriter extends SSTableWriter
             @Override
             protected void onRow(byte[] path, int rowStart, int rowEnd)
             {
-                notifyObserversOfPrimaryKey(key, TrieBackedPartition.clusteringFromPath(sourceMetadata.comparator, path, rowStart, rowEnd));
+                notifyObserversOfPrimaryKey(key, sourceMetadata.comparator, path, rowStart, rowEnd - rowStart);
             }
         }.walk(partitionTrie);
     }
 
-    private void notifyObserversOfPrimaryKey(DecoratedKey key, Clustering<?> clustering)
+    private void notifyObserversOfPrimaryKey(DecoratedKey key, ClusteringComparator comparator, byte[] path, int offset, int length)
     {
+        Clustering<?> decoded = null;
         for (SSTableFlushObserver observer : observers)
-            observer.addPrimaryKey(key, clustering);
+        {
+            if (observer.acceptsEncodedClusteringPath())
+            {
+                observer.addPrimaryKey(key, path, offset, length);
+            }
+            else
+            {
+                if (decoded == null)
+                    decoded = TrieBackedPartition.clusteringFromPath(comparator, path, offset, offset + length);
+                observer.addPrimaryKey(key, decoded);
+            }
+        }
     }
 
     /// Gives a row found by [TrieBackedPartition.RowWalker] to an observer. Every such row is given, even one that has
@@ -647,7 +659,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             add(path, length, liveness, writeMetadata.comparator);
             if (keyToNotify != null)
-                notifyObserversOfPrimaryKey(keyToNotify, TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, 0, length));
+                notifyObserversOfPrimaryKey(keyToNotify, writeMetadata.comparator, path, 0, length);
         }
 
         @Override
@@ -1626,7 +1638,10 @@ public class TrieTableWriter extends SSTableWriter
                 protected void onRow(byte[] path, int rowStart, int rowEnd)
                 {
                     Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, rowStart, rowEnd);
-                    notifyObservers(TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null));
+                    Row row = TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null);
+                    int length = rowEnd - rowStart;
+                    for (SSTableFlushObserver observer : observers)
+                        observer.nextRow(row, path, rowStart, length);
                 }
             }.walk(partitionTrie);
         }

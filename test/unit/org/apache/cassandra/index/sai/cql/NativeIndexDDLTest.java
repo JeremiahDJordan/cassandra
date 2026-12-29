@@ -1495,9 +1495,10 @@ public class NativeIndexDDLTest extends SAITester
         if (component == IndexComponentType.PRIMARY_KEY_TRIE || component == IndexComponentType.PRIMARY_KEY_BLOCKS || component == IndexComponentType.PRIMARY_KEY_BLOCK_OFFSETS)
             return;
 
-        // Skip per SSTables components for v9 primary key maps
+        // Skip per SSTables components for v9 and v10 primary key maps
         if (component == IndexComponentType.ROW_TO_TOKEN || component == IndexComponentType.ROW_TO_PARTITION ||
-            component == IndexComponentType.PARTITION_TO_SIZE || component == IndexComponentType.PARTITION_KEY_BLOCKS ||
+            component == IndexComponentType.PARTITION_TO_SIZE || component == IndexComponentType.PARTITION_TO_TOKEN ||
+            component == IndexComponentType.PARTITION_TO_START_ROW || component == IndexComponentType.PARTITION_KEY_BLOCKS ||
             component == IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS || component == IndexComponentType.CLUSTERING_KEY_BLOCKS ||
             component == IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS)
             return;

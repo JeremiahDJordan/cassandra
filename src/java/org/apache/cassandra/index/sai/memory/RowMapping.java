@@ -22,16 +22,22 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.tries.InMemoryTrie;
-import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.index.sai.disk.v9.V9RowAwarePrimaryKeyFactory;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /**
  * In memory representation of {@link PrimaryKey} to row ID mappings which only contains
@@ -54,6 +60,9 @@ public class RowMapping
         public void add(PrimaryKey key, long sstableRowId) {}
 
         @Override
+        public void add(DecoratedKey partitionKey, byte[] clusteringPath, int offset, int length, long sstableRowId) {}
+
+        @Override
         public int get(PrimaryKey key)
         {
             return -1;
@@ -73,6 +82,10 @@ public class RowMapping
 
     public PrimaryKey minKey;
     public PrimaryKey maxKey;
+
+    private DecoratedKey pendingMaxPartitionKey;
+    private byte[] pendingMaxClusteringPath;
+    private int pendingMaxClusteringLength;
 
     public int maxSegmentRowId = -1;
 
@@ -163,6 +176,13 @@ public class RowMapping
     public void complete()
     {
         assert !complete : "RowMapping can only be built once.";
+        if (pendingMaxPartitionKey != null)
+        {
+            maxKey = createPrimaryKeyFromPath(pendingMaxPartitionKey, pendingMaxClusteringPath, 0, pendingMaxClusteringLength);
+            pendingMaxPartitionKey = null;
+            pendingMaxClusteringPath = null;
+            pendingMaxClusteringLength = 0;
+        }
         this.complete = true;
     }
 
@@ -189,7 +209,51 @@ public class RowMapping
         if (minKey == null)
             minKey = key;
         maxKey = key;
+        pendingMaxPartitionKey = null;
         count++;
+    }
+
+    /**
+     * Include a row identified by its partition key and pre-encoded OSS50 clustering byte path.
+     * Copies any bytes retained for min/max key tracking because the caller may reuse {@code clusteringPath}.
+     */
+    public void add(DecoratedKey partitionKey, byte[] clusteringPath, int offset, int length, long sstableRowId) throws TrieSpaceExhaustedException
+    {
+        assert !complete : "Cannot modify built RowMapping.";
+        assert keyFactory instanceof V9RowAwarePrimaryKeyFactory : "Encoded clustering path requires V9 primary key encoding";
+
+        if (sstableRowId > Integer.MAX_VALUE)
+            throw new IllegalArgumentException("RowId must be less than or equal to Integer.MAX_VALUE");
+
+        int segmentRowId = (int) sstableRowId;
+        boolean hasClusteringBytes = length > 0 && !TrieBackedPartition.isExactStaticClusteringPath(clusteringPath, offset, length);
+        ByteComparable byteComparable = v -> {
+            ByteSource[] sources = new ByteSource[2];
+            sources[0] = ByteSource.of(partitionKey.getKey(), v);
+            sources[1] = hasClusteringBytes ? ByteSource.preencoded(clusteringPath, offset, length) : null;
+            return ByteSource.withTerminator(v, ByteSource.TERMINATOR, sources);
+        };
+        rowMapping.putSingleton(byteComparable, segmentRowId, (ex, ne) -> ne);
+
+        maxSegmentRowId = Math.max(maxSegmentRowId, segmentRowId);
+
+        if (minKey == null)
+            minKey = createPrimaryKeyFromPath(partitionKey, clusteringPath, offset, length);
+
+        pendingMaxPartitionKey = partitionKey;
+        if (pendingMaxClusteringPath == null || pendingMaxClusteringPath.length < length)
+            pendingMaxClusteringPath = new byte[Math.max(length, 32)];
+        if (length > 0)
+            System.arraycopy(clusteringPath, offset, pendingMaxClusteringPath, 0, length);
+        pendingMaxClusteringLength = length;
+        count++;
+    }
+
+    private PrimaryKey createPrimaryKeyFromPath(DecoratedKey partitionKey, byte[] clusteringPath, int offset, int length)
+    {
+        ClusteringComparator comparator = ((V9RowAwarePrimaryKeyFactory) keyFactory).clusteringComparator();
+        Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(comparator, clusteringPath, offset, offset + length);
+        return keyFactory.create(partitionKey, clustering);
     }
 
     public int get(PrimaryKey key)
@@ -202,7 +266,7 @@ public class RowMapping
     // was created) can be encoded differently: re-create them with the factory of the flush.
     private PrimaryKey withOwnEncoding(PrimaryKey key)
     {
-        if (minKey == null || key.getClass() == minKey.getClass())
+        if (keyFactory == null || keyFactory.hasCompatibleEncoding(key))
             return key;
         return keyFactory.create(key.partitionKey(), key.clustering());
     }

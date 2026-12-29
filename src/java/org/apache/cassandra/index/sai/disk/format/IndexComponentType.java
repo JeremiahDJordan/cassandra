@@ -154,6 +154,20 @@ public enum IndexComponentType
     PARTITION_TO_SIZE("PartitionToSize"),
 
     /**
+     * An on-disk block packed index mapping partitionIds to token values.
+     * <p>
+     * V10
+     */
+    PARTITION_TO_TOKEN("PartitionToToken"),
+
+    /**
+     * An on-disk monotonic block packed index mapping partitionIds to their first rowId.
+     * <p>
+     * V10
+     */
+    PARTITION_TO_START_ROW("PartitionToStartRow"),
+
+    /**
      * Prefix-compressed blocks of partition keys used for rowId to partition key lookups
      * <p>
      * V9

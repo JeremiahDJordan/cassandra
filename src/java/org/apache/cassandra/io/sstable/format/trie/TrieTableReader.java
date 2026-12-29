@@ -1263,6 +1263,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
         default void partitionLevelDeletion(DeletionTime deletionTime) {}
 
         void row(Row row);
+
+        /// Called with the row and its pre-encoded OSS50 clustering byte path.
+        /// The byte array may be reused by the caller after this method returns.
+        default void row(Row row, byte[] clusteringPath, int offset, int length)
+        {
+            row(row);
+        }
     }
 
     /// Gives every partition of this sstable and the rows [TrieBackedPartition.RowWalker] finds in it, in the order
@@ -1310,7 +1317,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
                             normalized == partition
                             ? rowTrie()
                             : normalized.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, rowStart, rowEnd - rowStart), false);
-                        consumer.row(rowTrie != null ? TrieBackedRow.create(targetMetadata, clustering, rowTrie) : BTreeRow.emptyRow(clustering));
+                        consumer.row(rowTrie != null ? TrieBackedRow.create(targetMetadata, clustering, rowTrie) : BTreeRow.emptyRow(clustering),
+                                     path, rowStart, rowEnd - rowStart);
                     }
                 }.walk(partition);
             }

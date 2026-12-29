@@ -50,6 +50,17 @@ public class V2RowAwarePrimaryKeyFactory implements PrimaryKey.Factory
         this.hasClustering = clusteringComparator.size() > 0;
     }
 
+    public ClusteringComparator clusteringComparator()
+    {
+        return clusteringComparator;
+    }
+
+    @Override
+    public boolean hasCompatibleEncoding(PrimaryKey key)
+    {
+        return key.getClass() == V2RowAwarePrimaryKeyFactory.RowAwarePrimaryKey.class;
+    }
+
     @Override
     public PrimaryKey createDeferred(Token token, Supplier<PrimaryKey> primaryKeySupplier)
     {

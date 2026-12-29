@@ -29,7 +29,31 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
  */
 public interface PerSSTableWriter
 {
-    public static final PerSSTableWriter NONE = (key) -> {};
+    public static final PerSSTableWriter NONE = new PerSSTableWriter()
+    {
+        @Override
+        public void nextRow(PrimaryKey primaryKey)
+        {
+        }
+
+        @Override
+        public void nextRow(DecoratedKey partitionKey, byte[] clusteringPath, int offset, int length)
+        {
+        }
+
+        @Override
+        public void nextRow(PrimaryKey primaryKey, byte[] clusteringPath, int offset, int length)
+        {
+        }
+    };
+
+    /**
+     * Whether this writer accepts pre-encoded OSS50 clustering byte paths directly.
+     */
+    default boolean supportsEncodedClusteringPath()
+    {
+        return false;
+    }
 
     /**
      * Allows implementations to perform any necessary setup for a new partition.
@@ -41,6 +65,22 @@ public interface PerSSTableWriter
     {}
 
     void nextRow(PrimaryKey primaryKey) throws IOException;
+
+    /**
+     * Records a row using its pre-encoded OSS50 clustering byte path instead of a decoded {@link PrimaryKey}.
+     */
+    default void nextRow(DecoratedKey partitionKey, byte[] clusteringPath, int offset, int length) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Records a row that already has a decoded {@link PrimaryKey} along with its pre-encoded OSS50 clustering byte path.
+     */
+    default void nextRow(PrimaryKey primaryKey, byte[] clusteringPath, int offset, int length) throws IOException
+    {
+        nextRow(primaryKey);
+    }
 
     default void complete(Stopwatch stopwatch) throws IOException
     {}

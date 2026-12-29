@@ -41,6 +41,12 @@ public class V9RowAwarePrimaryKeyFactory extends V2RowAwarePrimaryKeyFactory
     }
 
     @Override
+    public boolean hasCompatibleEncoding(PrimaryKey key)
+    {
+        return key instanceof V9RowAwarePrimaryKeyFactory.RowAwarePrimaryKey;
+    }
+
+    @Override
     protected V2RowAwarePrimaryKeyFactory.RowAwarePrimaryKey newPrimaryKey(Token token, DecoratedKey partitionKey, Clustering<?> clustering, Supplier<PrimaryKey> primaryKeySupplier)
     {
         return new RowAwarePrimaryKey(token, partitionKey, clustering, primaryKeySupplier);

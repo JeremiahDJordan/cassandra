@@ -103,6 +103,37 @@ public interface SSTableFlushObserver
     }
 
     /**
+     * Whether this observer can receive the pre-encoded OSS50 clustering byte path directly through
+     * {@link #addPrimaryKey(DecoratedKey, byte[], int, int)} when {@link #acceptsPrimaryKeyOnlyNotifications()} is true.
+     */
+    default boolean acceptsEncodedClusteringPath()
+    {
+        return false;
+    }
+
+    /**
+     * Called instead of {@link #addPrimaryKey(DecoratedKey, Clustering)} when both
+     * {@link #acceptsPrimaryKeyOnlyNotifications()} and {@link #acceptsEncodedClusteringPath()} are true.
+     * The byte array may be reused by the caller after this method returns.
+     */
+    default void addPrimaryKey(DecoratedKey key, byte[] clusteringPath, int offset, int length)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Called with the row and its pre-encoded OSS50 clustering byte path when available.
+     * The byte array may be reused by the caller after this method returns.
+     */
+    default void nextRow(Row row, byte[] clusteringPath, int offset, int length)
+    {
+        if (row.isStatic() && !row.isEmpty())
+            staticRow(row);
+        else
+            nextUnfilteredCluster(row);
+    }
+
+    /**
      * Called when all data is written to the file and it's ready to be finished up.
      */
     void complete(SSTable ssTable);

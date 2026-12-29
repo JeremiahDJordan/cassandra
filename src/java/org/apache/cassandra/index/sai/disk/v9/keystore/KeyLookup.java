@@ -19,6 +19,8 @@
 package org.apache.cassandra.index.sai.disk.v9.keystore;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import javax.annotation.Nonnull;
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -156,6 +158,26 @@ public class KeyLookup
         @Nonnull
         ByteComparable seekToPointId(long target);
 
+        /**
+         * Positions the cursor on the target point id and returns a copy of the raw unescaped key bytes.
+         *
+         * @param target point id to lookup
+         * @return a newly allocated {@link ByteBuffer} containing the raw key bytes
+         * @throws IndexOutOfBoundsException if the target point id is less than 0 or greater than or equal to the number of keys
+         */
+        @Nonnull
+        ByteBuffer seekToRawPointId(long target);
+
+        /**
+         * Positions the cursor on the target point id and compares the raw key bytes unsigned against {@code other}.
+         *
+         * @param target point id to lookup
+         * @param other  raw bytes to compare against
+         * @return unsigned lexicographical comparison result
+         * @throws IndexOutOfBoundsException if the target point id is less than 0 or greater than or equal to the number of keys
+         */
+        int compareRawPointId(long target, ByteBuffer other);
+
         void close() throws IOException;
     }
 
@@ -177,6 +199,17 @@ public class KeyLookup
             throw new IndexOutOfBoundsException(String.format(INDEX_OUT_OF_BOUNDS, target, 0));
         }
 
+        @Override
+        public @Nonnull ByteBuffer seekToRawPointId(long target)
+        {
+            throw new IndexOutOfBoundsException(String.format(INDEX_OUT_OF_BOUNDS, target, 0));
+        }
+
+        @Override
+        public int compareRawPointId(long target, ByteBuffer other)
+        {
+            throw new IndexOutOfBoundsException(String.format(INDEX_OUT_OF_BOUNDS, target, 0));
+        }
 
         @Override
         public void close()
@@ -375,35 +408,37 @@ public class KeyLookup
         {
             try
             {
-                int prefixLength;
-                int suffixLength;
                 if ((pointId & blockMask) == 0L)
                 {
-                    prefixLength = 0;
-                    suffixLength = keysInput.readVInt();
+                    int length = keysInput.readVInt();
+                    assert length <= keyLookupMeta.maxKeyLength;
+                    key.length = length;
+                    if (length > 0)
+                        keysInput.readBytes(key.bytes, 0, length);
                 }
                 else
                 {
                     // Read the prefix and suffix lengths following the compression mechanism described
-                    // in the KeyStoreWriterWriter. If the lengths contained in the starting byte are less
+                    // in KeyStoreWriter. If the lengths contained in the starting byte are less
                     // than the 4-bit maximum, then nothing further is read. Otherwise, the lengths in the
                     // following vints are added.
                     int compressedLengths = Byte.toUnsignedInt(keysInput.readByte());
-                    prefixLength = compressedLengths & 0x0F;
-                    suffixLength = compressedLengths >>> 4;
+                    int prefixLength = compressedLengths & 0x0F;
+                    int suffixLength = compressedLengths >>> 4;
                     if (prefixLength == 15)
                         prefixLength += keysInput.readVInt();
                     if (suffixLength == 15)
                         suffixLength += keysInput.readVInt();
-                }
 
-                assert prefixLength + suffixLength <= keyLookupMeta.maxKeyLength;
-                if (prefixLength + suffixLength > 0)
-                {
-                    key.length = prefixLength + suffixLength;
-                    // The currentKey is appended to as the suffix for the current key is
-                    // added to the existing prefix.
-                    keysInput.readBytes(key.bytes, prefixLength, suffixLength);
+                    assert prefixLength + suffixLength <= keyLookupMeta.maxKeyLength;
+                    if (prefixLength + suffixLength > 0)
+                    {
+                        key.length = prefixLength + suffixLength;
+                        // The currentKey is appended to as the suffix for the current key is
+                        // added to the existing prefix.
+                        if (suffixLength > 0)
+                            keysInput.readBytes(key.bytes, prefixLength, suffixLength);
+                    }
                 }
             }
             catch (IOException e)
@@ -429,18 +464,7 @@ public class KeyLookup
             return searchKeyBuilder.get();
         }
 
-        /**
-         * Positions the cursor on the target point id and reads the key at the target to the current key buffer.
-         * <p>
-         * It is allowed to position the cursor before the first item or after the last item;
-         * in these cases the internal buffer is cleared.
-         *
-         * @param target point id to lookup
-         * @return The {@link ByteComparable} containing the key
-         * @throws IndexOutOfBoundsException if the target point id is less than -1 or greater than the number of keys
-         */
-        @Override
-        public @Nonnull ByteComparable seekToPointId(long target)
+        private void seekInternal(long target)
         {
             if (target <= -1 || target >= keyLookupMeta.keyCount)
                 throw new IndexOutOfBoundsException(String.format(INDEX_OUT_OF_BOUNDS, target, keyLookupMeta.keyCount));
@@ -461,8 +485,37 @@ public class KeyLookup
                 while (currentPointId < target)
                     advanceToNextKey();
             }
+        }
 
+        /**
+         * Positions the cursor on the target point id and reads the key at the target to the current key buffer.
+         * <p>
+         * It is allowed to position the cursor before the first item or after the last item;
+         * in these cases the internal buffer is cleared.
+         *
+         * @param target point id to lookup
+         * @return The {@link ByteComparable} containing the key
+         * @throws IndexOutOfBoundsException if the target point id is less than -1 or greater than the number of keys
+         */
+        @Override
+        public @Nonnull ByteComparable seekToPointId(long target)
+        {
+            seekInternal(target);
             return ByteComparable.preencoded(byteComparableVersion, currentKey.bytes, currentKey.offset, currentKey.length);
+        }
+
+        @Override
+        public @Nonnull ByteBuffer seekToRawPointId(long target)
+        {
+            seekInternal(target);
+            return ByteBuffer.wrap(Arrays.copyOfRange(currentKey.bytes, currentKey.offset, currentKey.offset + currentKey.length));
+        }
+
+        @Override
+        public int compareRawPointId(long target, ByteBuffer other)
+        {
+            seekInternal(target);
+            return FastByteOperations.compareUnsigned(currentKey.bytes, currentKey.offset, currentKey.length, other);
         }
 
         @Override

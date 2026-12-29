@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,9 +39,12 @@ import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
+import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
@@ -49,9 +54,12 @@ import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v9.V9RowAwarePrimaryKeyFactory;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageCheck;
@@ -72,6 +80,24 @@ import org.apache.lucene.index.CorruptIndexException;
 public class V10OnDiskFormat extends V9OnDiskFormat
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+
+    @VisibleForTesting
+    protected static final Set<IndexComponentType> SKINNY_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponentType.GROUP_COMPLETION_MARKER,
+                                                                                              IndexComponentType.GROUP_META,
+                                                                                              IndexComponentType.ROW_TO_TOKEN,
+                                                                                              IndexComponentType.PARTITION_KEY_BLOCKS,
+                                                                                              IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS);
+
+    @VisibleForTesting
+    protected static final Set<IndexComponentType> WIDE_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponentType.GROUP_COMPLETION_MARKER,
+                                                                                            IndexComponentType.GROUP_META,
+                                                                                            IndexComponentType.PARTITION_TO_TOKEN,
+                                                                                            IndexComponentType.ROW_TO_PARTITION,
+                                                                                            IndexComponentType.PARTITION_TO_START_ROW,
+                                                                                            IndexComponentType.PARTITION_KEY_BLOCKS,
+                                                                                            IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS,
+                                                                                            IndexComponentType.CLUSTERING_KEY_BLOCKS,
+                                                                                            IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS);
 
     private static final Set<IndexComponentType> CORE_COMPONENTS = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER,
                                                                               IndexComponentType.META,
@@ -147,8 +173,39 @@ public class V10OnDiskFormat extends V9OnDiskFormat
     }
 
     @Override
+    public PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexComponents.ForRead perSSTableComponents,
+                                                         PrimaryKey.Factory primaryKeyFactory,
+                                                         SSTableReader sstable)
+    {
+        Preconditions.checkArgument(primaryKeyFactory instanceof V9RowAwarePrimaryKeyFactory);
+        V9RowAwarePrimaryKeyFactory rowAwareFactory = (V9RowAwarePrimaryKeyFactory) primaryKeyFactory;
+        return rowAwareFactory.hasClustering ? new V10WidePrimaryKeyMap.Factory(perSSTableComponents, rowAwareFactory, sstable)
+                                             : new V10SkinnyPrimaryKeyMap.Factory(perSSTableComponents, rowAwareFactory, sstable);
+    }
+
+    @Override
+    public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor) throws IOException
+    {
+        return new V10SSTableComponentsWriter(indexDescriptor.newPerSSTableComponentsForWrite());
+    }
+
+    @Override
+    public Set<IndexComponentType> perSSTableComponentTypes(boolean hasClustering)
+    {
+        return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS : SKINNY_PER_SSTABLE_COMPONENTS;
+    }
+
+    @Override
+    public int openFilesPerSSTable(boolean hasClustering)
+    {
+        return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS.size() - 2 : SKINNY_PER_SSTABLE_COMPONENTS.size() - 2;
+    }
+
+    @Override
     public ByteOrder byteOrderFor(IndexComponentType indexComponentType, IndexContext context)
     {
+        if (indexComponentType == IndexComponentType.PARTITION_TO_TOKEN || indexComponentType == IndexComponentType.PARTITION_TO_START_ROW)
+            return ByteOrder.LITTLE_ENDIAN;
         if (context == null || !context.isVector())
         {
             if (indexComponentType == IndexComponentType.TERMS_DATA || indexComponentType == IndexComponentType.POSTING_LISTS)

@@ -34,9 +34,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
@@ -83,11 +85,16 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     // Apache Cassandra's row ids leave out rows without live data
     private final boolean skipRowsWithoutLiveData;
     private final boolean hasClustering;
+    private final ClusteringComparator comparator;
+    private final ByteComparable.Version rowMappingVersion;
     @Nullable
     private final PrimaryKeyMap existingRowIds;
     private final long nowInSeconds = FBUtilities.nowInSeconds();
 
     private DecoratedKey currentKey;
+    private byte[] pendingClusteringPath;
+    private int pendingClusteringOffset;
+    private int pendingClusteringLength;
     private boolean tokenOffsetWriterCompleted = false;
     private boolean aborted = false;
 
@@ -140,12 +147,13 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         OnDiskFormat onDiskFormat = version.onDiskFormat();
         this.skipRowsWithoutLiveData = version.isApache();
         this.hasClustering = tableMetadata.hasClustering();
+        this.comparator = tableMetadata.comparator;
         this.indexDescriptor = indexDescriptor;
         this.primaryKeyFactory = onDiskFormat.newPrimaryKeyFactory(tableMetadata.comparator);
         this.indices = indices;
         this.opType = lifecycleNewTracker.opType();
-        ByteComparable.Version rowMappingVersion = version.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS,
-                                                                                    indexDescriptor.descriptor.version);
+        this.rowMappingVersion = version.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS,
+                                                                  indexDescriptor.descriptor.version);
         this.rowMapping = RowMapping.create(opType, primaryKeyFactory, rowMappingVersion);
         this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
                                                                                         indexDescriptor,
@@ -253,6 +261,13 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     }
 
     @Override
+    public boolean acceptsEncodedClusteringPath()
+    {
+        return rowMappingVersion == TrieBackedPartition.BYTE_COMPARABLE_VERSION
+               && perSSTableWriter.supportsEncodedClusteringPath();
+    }
+
+    @Override
     public void addPrimaryKey(DecoratedKey key, Clustering<?> clustering)
     {
         if (aborted) return;
@@ -271,6 +286,67 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
             abort(t, true);
             // fail compaction task or index build task if SAI failed
             throw Throwables.unchecked(t);
+        }
+    }
+
+    @Override
+    public void addPrimaryKey(DecoratedKey key, byte[] clusteringPath, int offset, int length)
+    {
+        if (aborted) return;
+
+        if (!hasClustering)
+        {
+            addPrimaryKey(key, Clustering.EMPTY);
+            return;
+        }
+        if (!acceptsEncodedClusteringPath())
+        {
+            addPrimaryKey(key, TrieBackedPartition.clusteringFromPath(comparator, clusteringPath, offset, offset + length));
+            return;
+        }
+
+        try
+        {
+            long now = Clock.Global.nanoTime();
+            perSSTableWriter.nextRow(key, clusteringPath, offset, length);
+            rowMapping.add(key, clusteringPath, offset, length, sstableRowId++);
+            totalTimeSpent += (Clock.Global.nanoTime() - now);
+        }
+        catch (Throwable t)
+        {
+            logger.error(indexDescriptor.logMessage("Failed to record a primary key during an index build"), t);
+            abort(t, true);
+            // fail compaction task or index build task if SAI failed
+            throw Throwables.unchecked(t);
+        }
+    }
+
+    @Override
+    public void nextRow(Row row, byte[] clusteringPath, int offset, int length)
+    {
+        if (hasClustering && acceptsEncodedClusteringPath())
+        {
+            pendingClusteringPath = clusteringPath;
+            pendingClusteringOffset = offset;
+            pendingClusteringLength = length;
+            try
+            {
+                if (row.isStatic() && !row.isEmpty())
+                    staticRow(row);
+                else
+                    nextUnfilteredCluster(row);
+            }
+            finally
+            {
+                pendingClusteringPath = null;
+            }
+        }
+        else
+        {
+            if (row.isStatic() && !row.isEmpty())
+                staticRow(row);
+            else
+                nextUnfilteredCluster(row);
         }
     }
 
@@ -500,7 +576,10 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                                                                          indexDescriptor.descriptor, primaryKey,
                                                                                          StorageAttachedIndexBuilder.REBUILD_ALL_INDEXES)));
         }
-        perSSTableWriter.nextRow(primaryKey);
+        if (pendingClusteringPath != null)
+            perSSTableWriter.nextRow(primaryKey, pendingClusteringPath, pendingClusteringOffset, pendingClusteringLength);
+        else
+            perSSTableWriter.nextRow(primaryKey);
         rowMapping.add(primaryKey, rowId);
 
         for (PerIndexWriter w : perIndexWriters)

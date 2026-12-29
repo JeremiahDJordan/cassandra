@@ -1210,6 +1210,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             {
                 TrieTableWriter.notifyRow(indexWriter, row);
             }
+
+            @Override
+            public void row(Row row, byte[] clusteringPath, int offset, int length)
+            {
+                indexWriter.nextRow(row, clusteringPath, offset, length);
+            }
         });
         bytesProcessed = bytesBefore + sstable.uncompressedLength();
     }
