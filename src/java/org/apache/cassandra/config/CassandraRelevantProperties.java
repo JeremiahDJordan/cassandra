@@ -653,12 +653,6 @@ public enum CassandraRelevantProperties
      * part of the replicas has found, before it reads the range from another replica, and then fails.
      */
     JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
-    /**
-     * The threads that a ranked search on a JSON index can use at the same time, with its own. By default a quarter of the places for
-     * ranked searches, at least 2. It never has more than half of the places beside its own, and only those that are free when it begins.
-     * With 1 each search has one thread.
-     */
-    JSON_INDEX_MAX_THREADS_OF_A_SEARCH("cassandra.index.json.max_threads_of_a_search"),
     /** Whether a query on a JSON index can name its partitions, and its table can have clustering columns. */
     JSON_INDEX_NAMED_PARTITIONS("cassandra.index.json.named_partitions", "false"),
     /**
@@ -671,8 +665,6 @@ public enum CassandraRelevantProperties
     JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
     /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
     JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
-    /** Whether a search for the nearest vectors with a JSON index is one of the vector index, with the filter in its plan. */
-    JSON_INDEX_VECTORS_BY_SAI("cassandra.index.json.vectors_by_sai", "false"),
     /** startup checks properties */
     LIBJEMALLOC("cassandra.libjemalloc"),
     /** Line separator ("\n" on UNIX). */

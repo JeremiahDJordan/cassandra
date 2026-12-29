@@ -60,6 +60,11 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         return ((Number) getMetricValue(objectName(name, KEYSPACE, currentTable(), index, "TableQueryMetrics"))).longValue();
     }
 
+    private long tableTotal(String name)
+    {
+        return ((Number) getMetricValue(objectNameNoIndex(name, KEYSPACE, currentTable(), "TableQueryMetrics"))).longValue();
+    }
+
     private Map<String, Long> totals()
     {
         Map<String, Long> totals = new LinkedHashMap<>();
@@ -159,11 +164,15 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         for (String expression : new String[]{ "{}", "{\"filter\": {\"kind\": 1}}" })
         {
             Map<String, Long> before = totals();
+            long queries = tableTotal("TotalQueriesCompleted");
+            long returned = tableTotal("TotalRowsReturned");
+            long fetched = tableTotal("TotalRowsFetched");
             assertThat(executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') ORDER BY v ANN OF [1, 1] LIMIT 5").all()).hasSize(5);
-            assertThat(total("TotalQueriesCompleted") - before.get("TotalQueriesCompleted")).as(expression).isEqualTo(1);
-            assertThat(total("TotalRowsReturned") - before.get("TotalRowsReturned")).as(expression).isEqualTo(5);
-            assertThat(total("TotalRowsFetched") - before.get("TotalRowsFetched")).as(expression).isGreaterThanOrEqualTo(5);
-            assertThat(getMBeanAttribute(objectName("SSTableIndexesHit", KEYSPACE, currentTable(), index, "PerQuery"), "Min")).as(expression).isEqualTo(2L);
+            assertCounted(before, 0, 0, 0);
+            assertThat(tableTotal("TotalQueriesCompleted") - queries).as(expression).isEqualTo(1);
+            assertThat(tableTotal("TotalRowsReturned") - returned).as(expression).isEqualTo(5);
+            assertThat(tableTotal("TotalRowsFetched") - fetched).as(expression).isGreaterThanOrEqualTo(5);
+            assertThat(getMBeanAttribute(objectNameNoIndex("SSTableIndexesHit", KEYSPACE, currentTable(), "PerQuery"), "Min")).as(expression).isEqualTo(2L);
         }
     }
 

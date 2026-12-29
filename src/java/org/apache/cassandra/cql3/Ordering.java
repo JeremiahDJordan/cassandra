@@ -199,11 +199,6 @@ public class Ordering
             return new SingleColumnRestriction.AnnRestriction(column, vectorValue);
         }
 
-        public Term getVectorValue()
-        {
-            return vectorValue;
-        }
-
         @Override
         public ColumnMetadata getColumn()
         {

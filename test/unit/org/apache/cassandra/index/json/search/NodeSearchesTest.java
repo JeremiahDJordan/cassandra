@@ -45,7 +45,6 @@ import org.apache.cassandra.utils.concurrent.Future;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class NodeSearchesTest extends JsonCQLTester
 {
@@ -408,65 +407,6 @@ public class NodeSearchesTest extends JsonCQLTester
         // twice as many as the nodes have counted, or if that isn't known all that the search can look up
         String chosen = "\"query\": \"zor\", \"prefix\": true, \"maxExpansions\": 2, \"path\": \"many\"";
         assertThat(placesOfOtherWords(chosen, 1200)).isEqualTo(3);
-    }
-
-    /**
-     * A thread that helps a search leaves its place when it has nothing left to do, while the search still runs.
-     */
-    @Test
-    public void testPlaceOfAThreadThatHasHelped() throws Exception
-    {
-        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 2);
-        try
-        {
-            NodeSearches searches = new NodeSearches(executor);
-            Thread own = Thread.currentThread();
-            CountDownLatch hasHelped = new CountDownLatch(1);
-            searches.runWithHelp(1, () -> {
-                if (Thread.currentThread() != own)
-                {
-                    hasHelped.countDown();
-                    return;
-                }
-                await(hasHelped);
-                Future<String> other = submit(searches, 1, 2, () -> "found");
-                assertThat(other.awaitUninterruptibly(1, TimeUnit.MINUTES)).isTrue();
-                assertThat(other.getNow()).isEqualTo("found");
-            }, () -> {});
-        }
-        finally
-        {
-            executor.shutdownNow();
-        }
-    }
-
-    /**
-     * The search gives back what its helpers use, so it can't end before them.
-     */
-    @Test
-    public void testSearchThatFailsWhileOthersHelp()
-    {
-        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 2);
-        try
-        {
-            Thread own = Thread.currentThread();
-            CountDownLatch isFailing = new CountDownLatch(1);
-            CountDownLatch hasHelped = new CountDownLatch(1);
-            assertThatThrownBy(() -> new NodeSearches(executor).runWithHelp(1, () -> {
-                if (Thread.currentThread() == own)
-                {
-                    isFailing.countDown();
-                    throw new IllegalStateException("failed");
-                }
-                await(isFailing);
-                hasHelped.countDown();
-            }, () -> await(hasHelped))).hasMessage("failed");
-            assertThat(hasHelped.getCount()).isZero();
-        }
-        finally
-        {
-            executor.shutdownNow();
-        }
     }
 
     @Test

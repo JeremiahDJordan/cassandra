@@ -26,7 +26,6 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import io.github.jbellis.jvector.util.Bits;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.index.sai.disk.vector.RerankFloor;
@@ -311,16 +310,6 @@ public class QueryContext
     {
         checkThreadOwnership();
         bkdPostingsDecodes += val;
-    }
-
-    /**
-     * Lets a query count the nodes of a vector graph that are compared, and stop the search by an exception.
-     *
-     * @return the nodes that are accepted, which are asked for each one that is compared
-     */
-    public Bits limitAnnSearch(Bits acceptBits)
-    {
-        return acceptBits;
     }
 
     public void addAnnGraphSearchLatency(long val)

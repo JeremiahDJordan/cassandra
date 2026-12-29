@@ -94,7 +94,7 @@ public class VectorReadsOnRemoteStorageTest
             {
                 for (int j = 0; j < values.length; j++)
                     values[j] = random.nextFloat();
-                execute("INSERT INTO %s (id, tenant, doc, embedding) VALUES (?, ?, ?, ?)", i, i % 2, "{\"tenant\":" + i % 2 + "}", vector(values));
+                execute("INSERT INTO %s (id, tenant, doc, embedding) VALUES (?, ?, ?, ?)", i, i % 2, "{\"tenant\":" + i % 20 + "}", vector(values));
             }
             query = Arrays.toString(values);
             flush();
@@ -103,7 +103,8 @@ public class VectorReadsOnRemoteStorageTest
         private String json(boolean listed)
         {
             String filter = listed ? "\"filter\":{\"tenant\":1}," : "";
-            return "SELECT id FROM %s WHERE expr(" + index + ", '{" + filter + "\"sort\":{\"$vector\":" + query + "}}') LIMIT 10";
+            return "SELECT id FROM %s WHERE expr(" + index + ", '{" + filter + "\"sort\":{\"$vector\":" + query + "}}') LIMIT 10" +
+                   (listed ? " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}" : "");
         }
 
         @Test
@@ -125,7 +126,7 @@ public class VectorReadsOnRemoteStorageTest
         {
             createVectors(2200);
             checkReads(json(true), true);
-            assertThat(metrics.bruteForceNodesReranked.getCount()).isLessThan(1100);
+            assertThat(metrics.bruteForceNodesReranked.getCount()).isLessThan(110);
         }
 
         @Test

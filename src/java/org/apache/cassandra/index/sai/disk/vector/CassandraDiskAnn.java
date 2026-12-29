@@ -287,7 +287,7 @@ public class CassandraDiskAnn
                                 ? context.getAnnRerankFloor(compression, approximateSimilarityFunction() != similarityFunction)
                                 : null;
             long start = nanoTime();
-            SearchResult result = searcher.search(ssp, limit, rerankK, threshold, floor, context, context.limitAnnSearch(ordinalsMap.ignoringDeleted(acceptBits)));
+            SearchResult result = searcher.search(ssp, limit, rerankK, threshold, floor, context, ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);

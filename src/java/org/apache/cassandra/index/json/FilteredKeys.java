@@ -26,11 +26,6 @@ import java.util.List;
 public interface FilteredKeys extends RowKey.Source
 {
     /**
-     * @return how many documents there are, counted in the same way
-     */
-    long documents() throws IOException;
-
-    /**
      * Doesn't change what {@link #next} gives.
      *
      * @param keys ascending. Those of one call can be before those of the call before it

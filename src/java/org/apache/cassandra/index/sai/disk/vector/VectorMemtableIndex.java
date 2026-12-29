@@ -123,11 +123,6 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         return memtable;
     }
 
-    public boolean containsUnitVectors()
-    {
-        return graph.containsUnitVectors();
-    }
-
     @VisibleForTesting
     public CassandraOnHeapGraph<PrimaryKey> getGraph()
     {

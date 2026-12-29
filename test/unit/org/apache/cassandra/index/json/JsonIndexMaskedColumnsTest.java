@@ -24,6 +24,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,7 +61,7 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
     {
         useSuperUser();
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
         executeNet("INSERT INTO %s (id, doc) VALUES ('k', '" + DOC + "')");
         executeNet(format("CREATE USER IF NOT EXISTS %s WITH PASSWORD '%s'", USER, PASSWORD));
         executeNet(format("GRANT SELECT ON ALL KEYSPACES TO %s", USER));
@@ -223,7 +224,7 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         for (String column : new String[]{ "embedding", "other" })
         {
             dropIndex("DROP INDEX %s." + index);
-            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title', 'vector_column': '" + column + "'}");
+            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title', 'vector_column': '" + column + "'}");
             String query = "SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"$vector\": [1, 2]}}') LIMIT 5";
             String ofStatement = "SELECT id FROM %s WHERE expr(" + index + ", '{}') ORDER BY embedding ANN OF [1, 2] LIMIT 5";
             assertRefusedToUser("cannot query masked columns [embedding]", ofStatement);

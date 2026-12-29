@@ -145,13 +145,16 @@ A JSON index has these metrics of its own, with the names of the per query and t
 * `QueryLatency`, `RowsFetched`, `RowsReturned` and `SSTableIndexesHit` in the scope `PerQuery`.
 * `TotalQueriesCompleted`, `TotalQueryTimeouts`, `TotalRowsFetched` and `TotalRowsReturned` in the scope `TableQueryMetrics`.
 
+Vector searches with a JSON filter count in the SAI query metrics of the table, even when the expression specifies the vector with `$vector`.
+They do not count in the query metrics of the JSON index.
+
 A sorted query counts once for each search on a node, so a page can count several times.
 Searches that fail or time out count as well, but not the requests for the rows of a page or for the statistics of words.
 The latency doesn't include the time for which a ranked search waits for its turn, and one that times out while it waits doesn't count.
 One that is refused because too many others are waiting counts only in the metric `TurnedAway` of the type `JsonSearch`.
 
 The rows fetched are all rows that a search has read from the table, also those that were deleted since they were indexed.
-A row that is read twice counts twice, which can happen in a search for vectors.
+A row that is read twice counts twice.
 The rows returned are those that match, before the `LIMIT` of the query.
 For a sorted search they are the hits in the answer of the node.
 If the rows fetched are many more than the rows returned, another condition can help the index to leave rows out.

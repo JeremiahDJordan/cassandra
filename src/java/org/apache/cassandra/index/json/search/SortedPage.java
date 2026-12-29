@@ -501,7 +501,7 @@ final class SortedPage
     {
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         long now = approxTime.now();
-        return request.isRanked() ? ReplicaSearch.searchRanked(request, self, now, deadline) : read(() -> ReplicaSearch.searchByPath(request, self, now, deadline));
+        return request.rankedText != null ? ReplicaSearch.searchRanked(request, self, now, deadline) : read(() -> ReplicaSearch.searchByPath(request, self, now, deadline));
     }
 
     private static <T> Future<T> read(Supplier<T> local)

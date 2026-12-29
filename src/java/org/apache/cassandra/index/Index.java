@@ -51,7 +51,6 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteOrigin;
-import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -553,18 +552,6 @@ public interface Index
     }
 
     /**
-     * Returns whether a custom expression on this index can take the order of its query, which can only be one with ANN.
-     * The query is then one on this index alone, which returns the rows in this order.
-     *
-     * @param ordering of the query, by a column that isn't a clustering one
-     * @throws InvalidRequestException if a query on this index can't have such an order
-     */
-    default boolean supportsOrderingInExpression(Ordering.Expression ordering)
-    {
-        return false;
-    }
-
-    /**
      * Returns whether a custom expression on this index can be a filter in the plan of a query that another index orders.
      *
      * @param ordering of the query, by a column that isn't a clustering one
@@ -572,18 +559,6 @@ public interface Index
     default boolean isFilterOfOrdering(Ordering.Expression ordering)
     {
         return false;
-    }
-
-    /**
-     * Returns a custom expression that gives the order of the query as well, by the similarity to a vector.
-     *
-     * @param value the custom expression value
-     * @param column with vectors, for which {@link #supportsOrderingInExpression} is true
-     * @param vector whose nearest ones come first
-     */
-    default RowFilter.CustomExpression customExpressionFor(TableMetadata metadata, ByteBuffer value, ColumnMetadata column, ByteBuffer vector, ANNOptions annOptions)
-    {
-        throw new InvalidRequestException("The index " + getIndexMetadata().name + " doesn't support ORDER BY in a query with an expression");
     }
 
     /**

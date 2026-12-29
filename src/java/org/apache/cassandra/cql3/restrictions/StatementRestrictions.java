@@ -462,9 +462,8 @@ public class StatementRestrictions
             // ORDER BY clause. We add it first because orderings are not really restrictions
             // and by adding first, we ensure that merging restrictions works as expected.
             // The long term solution will break ordering out into its own abstraction.
-            Ordering.Ann orderingOfExpression = null;
             if (nestingLevel == 0)
-                orderingOfExpression = addOrderingRestrictions(orderings, element, indexRegistry, nonPrimaryKeyRestrictionSet);
+                addOrderingRestrictions(orderings, indexRegistry, nonPrimaryKeyRestrictionSet);
 
             /*
              * WHERE clause. For a given entity, rules are:
@@ -622,7 +621,6 @@ public class StatementRestrictions
                 if (element.containsCustomExpressions())
                 {
                     CustomIndexExpression customExpression = prepareCustomIndexExpression(element.expressions(),
-                                                                                          orderingOfExpression,
                                                                                           boundNames,
                                                                                           indexRegistry);
                     filterRestrictionsBuilder.add(customExpression);
@@ -765,8 +763,8 @@ public class StatementRestrictions
             boolean isOrderedByAnn = false;
             for (Ordering ordering : orderings)
             {
-                hasNonClusteredOrdering |= orderingOfExpression == null && ordering.expression.hasNonClusteredOrdering();
-                isOrderedByAnn |= orderingOfExpression == null && ordering.expression instanceof Ordering.Ann;
+                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
+                isOrderedByAnn |= ordering.expression instanceof Ordering.Ann;
             }
             if (hasNonClusteredOrdering)
                 usesSecondaryIndexing = true;
@@ -933,13 +931,10 @@ public class StatementRestrictions
          * so they end up in the row filter.
          *
          * @param orderings orderings from the select statement
-         * @param element the top level of the WHERE clause
          * @param indexRegistry used to check if the ordering is supported by an index
          * @param receiver target restriction builder to receive the additional restrictions
-         * @return the ordering if a custom expression takes it instead, otherwise {@code null}
          */
-        @Nullable
-        private Ordering.Ann addOrderingRestrictions(List<Ordering> orderings, WhereClause.ExpressionElement element, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
+        private void addOrderingRestrictions(List<Ordering> orderings, IndexRegistry indexRegistry, RestrictionSet.Builder receiver)
         {
             boolean hasNonClusteredOrdering = false;
             for (Ordering ordering : orderings)
@@ -964,7 +959,6 @@ public class StatementRestrictions
                 if (!ENABLE_SAI_GENERAL_ORDER_BY && ordering.expression instanceof Ordering.SingleColumn)
                     throw new InvalidRequestException("SAI based ORDER BY on non-vector column is not supported");
 
-                boolean isOfExpression = isOrderingOfExpression(ordering.expression, element, indexRegistry);
                 SingleRestriction restriction = tieBreakers.isEmpty()
                                                 ? ordering.expression.toRestriction()
                                                 : ((Ordering.SingleColumn) ordering.expression).toRestriction(tieBreakers);
@@ -993,18 +987,8 @@ public class StatementRestrictions
 
                 if (restriction instanceof SingleColumnRestriction.OrderRestriction)
                     validateTieBreakers(((SingleColumnRestriction.OrderRestriction) restriction).getTieBreakers(), indexRegistry);
-                if (isOfExpression)
-                    return (Ordering.Ann) ordering.expression;
                 receiver.addRestriction(restriction, false);
             }
-            return null;
-        }
-
-        private boolean isOrderingOfExpression(Ordering.Expression ordering, WhereClause.ExpressionElement element, IndexRegistry indexRegistry)
-        {
-            if (!allowUseOfSecondaryIndices || element.isDisjunction() || element.expressions().size() != 1)
-                return false;
-            return customIndex(element.expressions().get(0), indexRegistry).supportsOrderingInExpression(ordering);
         }
 
         /**
@@ -1023,7 +1007,6 @@ public class StatementRestrictions
         }
 
         private CustomIndexExpression prepareCustomIndexExpression(List<CustomIndexExpression> expressions,
-                                                                   @Nullable Ordering.Ann ordering,
                                                                    VariableSpecifications boundNames,
                                                                    IndexRegistry indexRegistry)
         {
@@ -1031,9 +1014,9 @@ public class StatementRestrictions
                 throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
 
             Index index = customIndex(expressions.get(0), indexRegistry);
-            boolean isFilterOfOrdering = ordering == null && !orderings.isEmpty() && index.isFilterOfOrdering(orderings.get(0).expression);
+            boolean isFilterOfOrdering = !orderings.isEmpty() && index.isFilterOfOrdering(orderings.get(0).expression);
             // the parsed statement can be prepared again
-            CustomIndexExpression expression = new CustomIndexExpression(expressions.get(0).targetIndex, expressions.get(0).valueRaw, ordering, isFilterOfOrdering);
+            CustomIndexExpression expression = new CustomIndexExpression(expressions.get(0).targetIndex, expressions.get(0).valueRaw, isFilterOfOrdering);
 
             AbstractType<?> expressionType = index.customExpressionValueType();
             if (expressionType == null)
@@ -1104,26 +1087,10 @@ public class StatementRestrictions
 
     private boolean hasAnnOrdering()
     {
-        return isOrderedByCustomExpression() || nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(r -> r instanceof SingleColumnRestriction.AnnRestriction);
-    }
-
-    /**
-     * @return whether a custom expression has the order of the query, whose rows come in it from the index
-     */
-    public boolean isOrderedByCustomExpression()
-    {
-        for (ExternalRestriction restriction : filterRestrictions.getExternalExpressions())
-        {
-            if (orderingOf(restriction) != null)
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+            if (restriction instanceof SingleColumnRestriction.AnnRestriction)
                 return true;
-        }
         return false;
-    }
-
-    @Nullable
-    private static Ordering.Ann orderingOf(ExternalRestriction restriction)
-    {
-        return restriction instanceof CustomIndexExpression ? ((CustomIndexExpression) restriction).ordering() : null;
     }
 
     private boolean hasBm25Ordering()
@@ -1182,13 +1149,6 @@ public class StatementRestrictions
         nonPrimaryKeyRestrictions.addFunctionsTo(functions);
         for (ExternalRestriction expression : filterRestrictions.getExternalExpressions())
             expression.addFunctionsTo(functions);
-
-        for (ExternalRestriction restriction : filterRestrictions.getExternalExpressions())
-        {
-            Ordering.Ann ordering = orderingOf(restriction);
-            if (ordering != null)
-                ordering.getVectorValue().addFunctionsTo(functions);
-        }
 
         for (StatementRestrictions child : children)
             child.addFunctionsTo(functions);
@@ -1261,9 +1221,6 @@ public class StatementRestrictions
 
     private boolean dependsOn(ExternalRestriction restriction, ColumnMetadata column)
     {
-        Ordering.Ann ordering = orderingOf(restriction);
-        if (ordering != null && ordering.getColumn().equals(column))
-            return true;
         Index index = targetIndex(restriction);
         return index != null && index.dependsOn(column);
     }

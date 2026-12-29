@@ -72,11 +72,6 @@ public final class QueryExpression
         return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
     }
 
-    public QueryExpression withSort(SortOrder sort)
-    {
-        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
-    }
-
     public Filter filter()
     {
         return filter;

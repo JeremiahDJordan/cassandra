@@ -22,8 +22,8 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 
 /**
- * The order of a sorted query: the sort key of the value at a path, or the score of the texts or the similarity to a vector from the best to the worst.
- * Then the token and the partition key, which are ascending in both directions.
+ * The order of a sorted query by a path, the score of a text search or the similarity to a vector.
+ * For a path or a text search, ties are broken by the token and the primary key.
  */
 public final class SortOrder
 {
@@ -59,7 +59,7 @@ public final class SortOrder
      *
      * @param candidates see {@link #candidates}
      */
-    public SortOrder(float[] vector, int candidates)
+    SortOrder(float[] vector, int candidates)
     {
         this(null, false, null, vector, candidates);
     }
@@ -100,8 +100,7 @@ public final class SortOrder
     }
 
     /**
-     * How many of the nearest rows that the filter keeps a node looks for in its index of the vectors, in all segments together. The more they are, the fewer of the nearest rows are
-     * missed and the longer the search takes. Partitions that are searched one by one share them, but each has at least the LIMIT. They change nothing where all vectors are compared.
+     * The rerank_k option of the ANN search.
      *
      * @return 0 if the query leaves it to the node
      */

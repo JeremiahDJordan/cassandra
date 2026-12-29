@@ -33,7 +33,6 @@ public final class RowTests implements Closeable
     private final TableRows tableRows;
     /** Those that keep the fewest rows come first. */
     private final List<SegmentMatches> matches;
-    private final int documents;
     private final SearchLimit work;
 
     /**
@@ -45,7 +44,6 @@ public final class RowTests implements Closeable
         this.segment = segment;
         this.tableRows = tableRows;
         this.work = work;
-        this.documents = segment.documents();
         try (SegmentCursor cursor = segment.cursor())
         {
             this.matches = SegmentMatches.of(segment, conditions, cursor, RowRuns.of(runs, segment.rowCount()), false, work);
@@ -63,11 +61,6 @@ public final class RowTests implements Closeable
     public double count()
     {
         return SegmentMatches.countInRuns(matches);
-    }
-
-    public int documents()
-    {
-        return documents;
     }
 
     /**

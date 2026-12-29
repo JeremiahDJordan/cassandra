@@ -1196,7 +1196,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private void checkIndexOfOrderedExpression(RowFilter rowFilter, ReadQuery query)
     {
         RowFilter.CustomExpression expression = rowFilter.customExpression;
-        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && expression.isOrdered())
+        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && (expression.isOrdered() || rowFilter.hasANN()))
             throw IndexRestrictions.indexNotFound(expression.getTargetIndex().name, table);
     }
 
@@ -2522,14 +2522,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             StatementRestrictions restrictions = prepareRestrictions(
                     state, table, bindVariables, orderings, indexHints, containsOnlyStaticColumns, forView);
 
-            Parameters parameters = this.parameters;
-            if (restrictions.isOrderedByCustomExpression())
-            {
-                // the index returns the rows in this order, so there is nothing to sort by
-                orderings = Collections.emptyList();
-                parameters = parameters.withoutOrderings();
-            }
-
             // If we order post-query, the sorted column needs to be in the ResultSet for sorting,
             // even if we don't ultimately ship them to the client (CASSANDRA-4911).
             Map<ColumnMetadata, Ordering> orderingColumns = getOrderingColumns(orderings);
@@ -3147,11 +3139,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             this.isDistinct = isDistinct;
             this.allowFiltering = allowFiltering;
             this.isJson = isJson;
-        }
-
-        private Parameters withoutOrderings()
-        {
-            return new Parameters(Collections.emptyList(), groups, isDistinct, allowFiltering, isJson);
         }
     }
 

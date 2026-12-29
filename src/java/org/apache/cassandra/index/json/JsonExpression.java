@@ -22,18 +22,14 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
-import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -81,23 +77,17 @@ public final class JsonExpression extends RowFilter.CustomExpression
     {
         private final IdConditions conditions;
         private final JsonMatcher matcher;
-        private final double vectorSquares;
         /** Of a sort by a path. */
         @Nullable
         private final PathLookup sortPath;
-        /** Of the vectors in an ORDER BY of the statement, {@code null} for any other expression. */
-        @Nullable
-        private final String orderedColumn;
         @Nullable
         private volatile byte[] filterKey;
 
-        private Parsed(IdConditions conditions, TextPaths textPaths, @Nullable String orderedColumn)
+        private Parsed(IdConditions conditions, TextPaths textPaths)
         {
             this.conditions = conditions;
-            this.orderedColumn = orderedColumn;
             this.matcher = new JsonMatcher(conditions, textPaths.forQuery(conditions.expression()));
             SortOrder sort = conditions.expression().sort();
-            this.vectorSquares = sort == null || sort.vector() == null ? 0 : VectorColumn.squares(sort.vector());
             this.sortPath = sort == null || !sort.isByPath() ? null : new PathLookup(EscapedPaths.split(sort.path()));
         }
 
@@ -134,8 +124,6 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Nullable
     private final IdType idType;
     private final TextPaths textPaths;
-    /** Of the index, which may get the column later. The name is that of the ORDER BY, or {@code null}. */
-    private final Function<String, VectorColumn> vectorColumn;
     @Nullable
     private final RankedText rankedText;
     @Nullable
@@ -151,15 +139,13 @@ public final class JsonExpression extends RowFilter.CustomExpression
      * @param idType of the partition key, {@code null} when it has several columns
      * @param textPaths of the index
      */
-    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, ColumnMetadata column, @Nullable IdType idType, TextPaths textPaths,
-                   Function<String, VectorColumn> vectorColumn)
+    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, ColumnMetadata column, @Nullable IdType idType, TextPaths textPaths)
     {
         super(table, index, value);
         this.table = table;
         this.column = column;
         this.idType = idType;
         this.textPaths = textPaths;
-        this.vectorColumn = vectorColumn;
         this.rankedText = null;
         this.scorer = null;
     }
@@ -171,7 +157,6 @@ public final class JsonExpression extends RowFilter.CustomExpression
         this.column = other.column;
         this.idType = other.idType;
         this.textPaths = other.textPaths;
-        this.vectorColumn = other.vectorColumn;
         this.parsed = parsed;
         this.rankedText = rankedText;
         this.scorer = rankedText == null ? null : new TextScorer(rankedText);
@@ -218,15 +203,8 @@ public final class JsonExpression extends RowFilter.CustomExpression
             return current;
         try
         {
-            OrderedValue ordered = OrderedValue.isOrdered(getValue()) ? OrderedValue.deserialize(getValue()) : null;
-            QueryExpression query = QueryExpressionParser.parseStatement(ordered == null ? getValue() : ordered.text, AbstractJsonIndex.LIMITS.maxNumberLength, textPaths);
-            if (ordered != null)
-            {
-                if (query.sort() != null)
-                    throw new InvalidRequestException(TWO_ORDERS);
-                query = query.withSort(ordered.order);
-            }
-            current = new Parsed(new IdConditions(query, idType), textPaths, ordered == null ? null : ordered.column);
+            QueryExpression query = QueryExpressionParser.parseStatement(getValue(), AbstractJsonIndex.LIMITS.maxNumberLength, textPaths);
+            current = new Parsed(new IdConditions(query, idType), textPaths);
         }
         catch (InvalidExpressionException e)
         {
@@ -296,7 +274,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (!isOrdered())
             return this;
         ByteBuffer filter = DocumentParser.filterOfExpression(getValue());
-        return new JsonExpression(table, getTargetIndex(), filter, column, idType, textPaths, vectorColumn);
+        return new JsonExpression(table, getTargetIndex(), filter, column, idType, textPaths);
     }
 
     @Override
@@ -306,8 +284,10 @@ public final class JsonExpression extends RowFilter.CustomExpression
         SortOrder sort = query().sort();
         if (sort == null || sort.isByPath())
             return null;
+        if (sort.vector() != null)
+            return orderColumn();
         isScoreSelected = true;
-        return sort.vector() == null ? column : orderColumn();
+        return column;
     }
 
     /**
@@ -319,51 +299,26 @@ public final class JsonExpression extends RowFilter.CustomExpression
     }
 
     /**
-     * @return the column in the ORDER BY of the statement, or the one that {@code $vector} means
+     * @return the column that {@code $vector} means
      * @throws InvalidRequestException if the table has no such column, or several
      */
-    ColumnMetadata orderColumn()
+    private ColumnMetadata orderColumn()
     {
-        String name = parsed().orderedColumn;
-        return VectorColumn.target(table, name != null ? name : getTargetIndex().options.get(AbstractJsonIndex.VECTOR_COLUMN_OPTION));
+        return VectorColumn.target(table, getTargetIndex().options.get(AbstractJsonIndex.VECTOR_COLUMN_OPTION));
     }
 
     @Override
     protected void addOrdering(RowFilter.Builder filter)
     {
         SortOrder sort = query().sort();
-        if (sort == null || sort.vector() == null || !CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean())
+        if (sort == null || sort.vector() == null)
             return;
         ColumnMetadata vectors = orderColumn();
-        if (vectorColumn.apply(parsed().orderedColumn) == null)
-            throw new InvalidRequestException(AbstractJsonIndex.needsVectorIndex("A sort by $vector", vectors));
+        VectorType<?> type = (VectorType<?>) vectors.type;
+        if (sort.vector().length != type.dimension)
+            throw new InvalidRequestException("$vector has " + sort.vector().length + " numbers, but the vectors in column " + vectors.name + " have " + type.dimension);
         ANNOptions options = sort.candidates() == 0 ? ANNOptions.NONE : ANNOptions.create(sort.candidates(), null);
-        filter.addANNExpression(vectors, ((VectorType<?>) vectors.type).decomposeAsFloat(sort.vector()), options);
-    }
-
-    @Override
-    public ANNOptions annOptions()
-    {
-        if (!OrderedValue.isOrdered(getValue()))
-            return ANNOptions.NONE;
-        int candidates = OrderedValue.deserialize(getValue()).order.candidates();
-        return ANNOptions.create(candidates == 0 ? null : candidates, null);
-    }
-
-    @Override
-    public String toCQLString(Redaction redaction)
-    {
-        if (!OrderedValue.isOrdered(getValue()))
-            return super.toCQLString(redaction);
-        return String.format("expr(%s, ?) ORDER BY %s ANN OF ?", ColumnIdentifier.maybeQuote(getTargetIndex().name), ColumnIdentifier.maybeQuote(OrderedValue.deserialize(getValue()).column));
-    }
-
-    /**
-     * @return whether the statement has an ORDER BY with the vector, and not the text of the expression
-     */
-    boolean isOrderedByStatement()
-    {
-        return OrderedValue.isOrdered(getValue());
+        filter.addANNExpression(vectors, type.decomposeAsFloat(sort.vector()), options);
     }
 
     /**
@@ -387,7 +342,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public JsonExpression withoutNamedKeys(Set<ByteBuffer> named)
     {
         IdConditions rest = conditions().withoutNamedKeys(named);
-        return rest == conditions() ? this : new JsonExpression(this, new Parsed(rest, textPaths, parsed().orderedColumn), rankedText);
+        return rest == conditions() ? this : new JsonExpression(this, new Parsed(rest, textPaths), rankedText);
     }
 
     /**
@@ -395,7 +350,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
      */
     public JsonExpression withoutFilter()
     {
-        return new JsonExpression(this, new Parsed(conditions().withoutFilter(), textPaths, parsed().orderedColumn), rankedText);
+        return new JsonExpression(this, new Parsed(conditions().withoutFilter(), textPaths), rankedText);
     }
 
     @Override
@@ -474,43 +429,9 @@ public final class JsonExpression extends RowFilter.CustomExpression
         MatchedDocument document = cell == null || !cell.isLive(nowInSec) ? null : parsed().matcher.parse(cell.buffer());
         if (document == null)
             return null;
-        byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document, row, nowInSec) : null;
+        byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document) : null;
         work.spend(SearchSteps.wordsRead(document.analyzedWords()));
         return sortKey == null ? null : new SortedPlace(sortKey, key);
-    }
-
-    @Nullable
-    private byte[] sortKey(MatchedDocument document, Row row, long nowInSec)
-    {
-        float[] vector = query().sort().vector();
-        if (vector == null)
-            return sortKey(document);
-        Float score = vectors().score(row, vector, parsed().vectorSquares, nowInSec);
-        return score == null ? null : SortedPlace.scoreKey(score);
-    }
-
-    /**
-     * @return the column whose vectors are compared for the order
-     */
-    public ColumnMetadata vectorColumn()
-    {
-        return vectors().column;
-    }
-
-    VectorColumn vectors()
-    {
-        return vectorColumn.apply(parsed().orderedColumn);
-    }
-
-    /**
-     * @param row of which only the vector was read
-     * @return where the row is in the order by the similarity to a vector if its document matches, {@code null} if it has no vector
-     */
-    @Nullable
-    public SortedPlace placeOfVector(RowKey key, Row row, long nowInSec)
-    {
-        Float score = vectors().score(row, query().sort().vector(), parsed().vectorSquares, nowInSec);
-        return score == null ? null : new SortedPlace(SortedPlace.scoreKey(score), key);
     }
 
     /**

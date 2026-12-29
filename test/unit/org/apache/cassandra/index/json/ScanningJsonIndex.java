@@ -30,7 +30,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -286,11 +285,9 @@ public class ScanningJsonIndex extends AbstractJsonIndex
     public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
     {
         List<RowKey> keys = new ArrayList<>();
-        AtomicLong documents = new AtomicLong();
         forEachRow((key, row) -> {
             if (ranges.stream().noneMatch(range -> range.contains(key)))
                 return;
-            documents.incrementAndGet();
             if (expression.isSatisfiedBy(baseCfs.metadata(), key, row, FBUtilities.nowInSeconds()))
                 keys.add(rowKey(copy(key), row));
         });
@@ -305,12 +302,6 @@ public class ScanningJsonIndex extends AbstractJsonIndex
                 areCounted = true;
                 countedFilters.incrementAndGet();
                 return keys.size();
-            }
-
-            @Override
-            public long documents()
-            {
-                return documents.get();
             }
 
             @Override

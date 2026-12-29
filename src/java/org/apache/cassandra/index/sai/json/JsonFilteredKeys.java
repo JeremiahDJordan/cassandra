@@ -23,7 +23,6 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -80,8 +79,8 @@ final class JsonFilteredKeys implements FilteredKeys
     @Nullable
     private JsonIndexSearcher.Hits hits;
     /**
-     * The only keys in the ranges that the filter accepts, ascending, or {@code null} if it doesn't name them. A search for the nearest vectors compares only
-     * these. There are none for {@link org.apache.cassandra.index.json.query.Filter.Kind#NOTHING}, whose conditions would let all documents through.
+     * The only keys in the ranges that the filter accepts, ascending, or {@code null} if it doesn't name them.
+     * There are none for {@link org.apache.cassandra.index.json.query.Filter.Kind#NOTHING}, whose conditions would let all documents through.
      */
     @Nullable
     private final List<RowKey> named;
@@ -179,7 +178,7 @@ final class JsonFilteredKeys implements FilteredKeys
                 if (position++ % step == 0)
                     compared.addInt(row);
             }
-            expected += matching.size() * partInRanges(view.shards().get(i), compared.size(), compared::getInt);
+            expected += matching.size() * partInRanges(view.shards().get(i), compared);
         }
         return expected;
     }
@@ -207,41 +206,18 @@ final class JsonFilteredKeys implements FilteredKeys
         return counted;
     }
 
-    @Override
-    public long documents() throws IOException
+    private double partInRanges(JsonIndexView.Shard shard, IntArrayList rows)
     {
-        double documents = 0;
-        for (JsonIndexView.Shard shard : view.shards())
-            documents += shard.documents.rowCount() * partInRanges(shard, shard.documents.rowCount(), row -> row);
-        for (int i = 0; i < tests().size(); i++)
-            documents += tests().get(i).documents() * partInRanges(view.segments().get(i));
-        return (long) Math.ceil(documents);
-    }
-
-    /**
-     * @param row by its position, below the count
-     */
-    private double partInRanges(JsonIndexView.Shard shard, int count, IntUnaryOperator row)
-    {
-        int step = 1 + count / MAX_ROWS_COMPARED;
+        int step = 1 + rows.size() / MAX_ROWS_COMPARED;
         int compared = 0;
         int inRanges = 0;
-        for (int position = 0; position < count; position += step)
+        for (int position = 0; position < rows.size(); position += step)
         {
             compared++;
-            if (JsonIndexView.isIn(ranges, shard.documents.key(row.applyAsInt(position))))
+            if (JsonIndexView.isIn(ranges, shard.documents.key(rows.getInt(position))))
                 inRanges++;
         }
-        return count == 0 ? 0 : (double) inRanges / compared;
-    }
-
-    private double partInRanges(JsonIndexView.Segment segment) throws IOException
-    {
-        long rows = 0;
-        int[] runs = segment.rowsIn(cfs, work);
-        for (int i = 0; i < runs.length; i += 2)
-            rows += runs[i + 1] - runs[i];
-        return segment.rowCount() == 0 ? 0 : (double) rows / segment.rowCount();
+        return compared == 0 ? 0 : (double) inRanges / compared;
     }
 
     @Override

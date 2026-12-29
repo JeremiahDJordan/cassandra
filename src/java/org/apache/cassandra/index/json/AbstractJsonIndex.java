@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -40,10 +39,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.filter.ANNOptions;
-import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -58,7 +54,6 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.SingletonIndexQueryPlan;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.json.model.DocumentLimits;
@@ -80,8 +75,8 @@ import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.json.vector.VectorColumn;
-import org.apache.cassandra.index.json.vector.VectorEntries;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -133,8 +128,6 @@ public abstract class AbstractJsonIndex implements Index
     /** A shorter document isn't analyzed before its write. */
     private final int minBytesToCount;
     private final IndexMetadata metadata;
-    /** By the name in an ORDER BY, or an empty one for the column that {@code $vector} means. They don't change once they are there. */
-    private final Map<String, VectorColumn> vectorColumns = new ConcurrentHashMap<>();
     @Nullable
     private final IdType idType;
 
@@ -297,47 +290,6 @@ public abstract class AbstractJsonIndex implements Index
     public abstract FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work);
 
     /**
-     * @param command sorted by the similarity to a vector, which {@link #validate} has accepted
-     * @param ranges sorted and without overlaps
-     * @param after the place after which the entries go on, {@code null} for the first ones
-     * @param work of the page on this node
-     * @return the entries of this replica
-     */
-    public final SortedEntries vectorEntries(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after,
-                                             SearchLimit work)
-    {
-        return vectorEntries(command, ranges, after, 1, work);
-    }
-
-    /**
-     * @param searches of the query on this node, which share the candidates that it sets
-     */
-    public final SortedEntries vectorEntries(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after,
-                                             int searches, SearchLimit work)
-    {
-        VectorColumn vectors = expression(command).vectors();
-        vectors.checkQueryable(baseCfs.indexManager);
-        return new VectorEntries(baseCfs, this, expression(command), vectors, command.columnFilter(), ranges, after, searches, command.limits().count(), command.nowInSec(), work);
-    }
-
-    /**
-     * @param name in the ORDER BY of the statement, {@code null} for the column that {@code $vector} means
-     * @throws IndexNotAvailableException if the column has no index
-     */
-    private VectorColumn vectorColumn(@Nullable String name)
-    {
-        String key = name == null ? "" : name;
-        VectorColumn current = vectorColumns.get(key);
-        if (current != null && !current.isDropped())
-            return current;
-        current = VectorColumn.of(baseCfs.metadata(), name == null ? metadata.options.get(VECTOR_COLUMN_OPTION) : name, baseCfs.indexManager);
-        if (current == null)
-            throw new IndexNotAvailableException(baseCfs.metadata());
-        vectorColumns.put(key, current);
-        return current;
-    }
-
-    /**
      * @param ranked from a paging state, with the hashes of the words that were chosen for a pattern
      * @param partitions as for {@link #statistics}
      * @return the words of this replica that have them, whatever its token ranges are
@@ -390,36 +342,18 @@ public abstract class AbstractJsonIndex implements Index
     @Override
     public JsonExpression customExpressionFor(TableMetadata table, ByteBuffer value)
     {
-        return new JsonExpression(table, metadata, value, column, idType, textPaths, this::vectorColumn);
-    }
-
-    @Override
-    public boolean supportsOrderingInExpression(Ordering.Expression ordering)
-    {
-        if (!(ordering instanceof Ordering.Ann))
-            throw new InvalidRequestException("A query on a JSON index can only have ORDER BY with ANN OF a vector. For another order use \"sort\" in the expression");
-        VectorColumn.column(baseCfs.metadata(), ordering.getColumn().name.toString());
-        return !CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean();
+        return new JsonExpression(table, metadata, value, column, idType, textPaths);
     }
 
     @Override
     public boolean isFilterOfOrdering(Ordering.Expression ordering)
     {
-        return ordering instanceof Ordering.Ann && CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean();
-    }
-
-    /**
-     * All candidates are compared with their full vectors, so there is no search without that.
-     */
-    @Override
-    public JsonExpression customExpressionFor(TableMetadata table, ByteBuffer value, ColumnMetadata vectors, ByteBuffer vector, ANNOptions annOptions)
-    {
-        if (annOptions.usePruning != null)
-            throw new InvalidRequestException("A query on a JSON index doesn't support the ANN option " + ANNOptions.USE_PRUNING_OPTION_NAME);
-        int candidates = annOptions.rerankK == null ? 0 : annOptions.rerankK;
-        if (annOptions.rerankK != null && (candidates < 1 || candidates > SortOrder.MAX_CANDIDATES))
-            throw new InvalidRequestException("The ANN option " + ANNOptions.RERANK_K_OPTION_NAME + " of a query on a JSON index must be from 1 to " + SortOrder.MAX_CANDIDATES + ", not " + candidates);
-        return customExpressionFor(table, OrderedValue.serialize(value, vectors, vector, candidates));
+        if (!ordering.hasNonClusteredOrdering())
+            return false;
+        if (!(ordering instanceof Ordering.Ann))
+            throw new InvalidRequestException("A query on a JSON index can only have ORDER BY with ANN OF a vector. For another order use \"sort\" in the expression");
+        VectorColumn.column(baseCfs.metadata(), ordering.getColumn().name.toString());
+        return true;
     }
 
     @Override
@@ -432,7 +366,7 @@ public abstract class AbstractJsonIndex implements Index
             throw new InvalidRequestException(JsonExpression.TWO_ORDERS);
         validateRestrictions(command);
         if (sort != null && sort.vector() != null)
-            validateVector(expression, sort, command.limits());
+            validateVector(sort, command.limits());
     }
 
     private static int annExpressions(RowFilter filter)
@@ -446,20 +380,10 @@ public abstract class AbstractJsonIndex implements Index
         return count;
     }
 
-    static String needsVectorIndex(String order, ColumnMetadata vectors)
+    private static void validateVector(SortOrder sort, DataLimits limits)
     {
-        return order + " needs a StorageAttachedIndex on the column " + vectors.name;
-    }
-
-    private void validateVector(JsonExpression expression, SortOrder sort, DataLimits limits)
-    {
-        String order = expression.isOrderedByStatement() ? "An ORDER BY with ANN OF" : "A sort by $vector";
-        VectorColumn target = VectorColumn.of(baseCfs.metadata(), expression.orderColumn().name.toString(), baseCfs.indexManager);
-        if (target == null)
-            throw new InvalidRequestException(needsVectorIndex(order, expression.orderColumn()));
-        target.validate(sort.vector());
         if (limits.count() > MAX_VECTOR_LIMIT)
-            throw new InvalidRequestException(order + " needs a LIMIT of at most " + MAX_VECTOR_LIMIT);
+            throw new InvalidRequestException("A sort by $vector needs a LIMIT of at most " + MAX_VECTOR_LIMIT);
         if (sort.candidates() > 0 && sort.candidates() < limits.count())
             throw new InvalidRequestException("The query has a LIMIT of " + limits.count() + " and needs at least as many candidates, not " + sort.candidates());
     }
@@ -595,7 +519,22 @@ public abstract class AbstractJsonIndex implements Index
     @Nullable
     public QueryPlan queryPlanFor(RowFilter filter)
     {
-        return supportsExpression(filter.customExpression) ? new JsonQueryPlan(filter) : null;
+        if (!supportsExpression(filter.customExpression))
+            return null;
+        for (RowFilter.Expression expression : filter.root().expressions())
+        {
+            if (expression.operator() != Operator.ANN)
+                continue;
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (group == null || !baseCfs.indexManager.isSaiIndexed(expression, filter.indexHints))
+            {
+                // that of an ORDER BY was there when the statement was prepared
+                String order = ((JsonExpression) filter.customExpression).isOrdered() ? "A sort by $vector" : "An ORDER BY with ANN OF";
+                throw new InvalidRequestException(order + " needs a StorageAttachedIndex on the column " + expression.column().name + " that the query can use");
+            }
+            return group.queryPlanFor(filter);
+        }
+        return new JsonQueryPlan(filter);
     }
 
     private final class JsonQueryPlan extends SingletonIndexQueryPlan
@@ -635,29 +574,13 @@ public abstract class AbstractJsonIndex implements Index
         @Override
         public QueryPager pagerFor(PartitionRangeReadCommand command, @Nullable PagingState state)
         {
-            return expression(command).query().sort() == null ? null : new SortedQueryPager(withVectors(command), state);
-        }
-
-        /**
-         * @return a command that also reads the vectors if the query sorts by them, which the coordinator needs for the order of the rows
-         */
-        private PartitionRangeReadCommand withVectors(PartitionRangeReadCommand command)
-        {
-            if (expression(command).query().sort().vector() == null)
-                return command;
-            ColumnFilter columns = command.columnFilter();
-            ColumnMetadata vectors = expression(command).vectorColumn();
-            if (columns.fetches(vectors) && columns.fetchedColumnIsQueried(vectors))
-                return command;
-            columns = ColumnFilter.selection(command.metadata(), columns.queriedColumns().mergeTo(RegularAndStaticColumns.of(vectors)), false);
-            return PartitionRangeReadCommand.create(command.metadata(), command.nowInSec(), columns, command.rowFilter(), command.limits(), command.dataRange(),
-                                                    command.indexQueryPlan(), command.isTrackingWarnings());
+            return expression(command).query().sort() == null ? null : new SortedQueryPager(command, state);
         }
 
         @Override
         public QueryPager pagerFor(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
         {
-            return expression(group.queries.get(0)).query().sort() == null ? null : new SortedQueryPager(group, this::withVectors, state);
+            return expression(group.queries.get(0)).query().sort() == null ? null : new SortedQueryPager(group, state);
         }
 
         @Override

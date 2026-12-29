@@ -80,7 +80,6 @@ import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.json.text.WordsAhead;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
@@ -818,8 +817,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     @Nullable
     public Index.QueryPlan queryPlanFor(RowFilter rowFilter)
     {
-        // the vector index has the order, and this one is a filter in its plan
-        return rowFilter.hasANN() ? StorageAttachedIndexGroup.getIndexGroup(cfs).queryPlanFor(rowFilter) : index.queryPlanFor(rowFilter);
+        return index.queryPlanFor(rowFilter);
     }
 
     JsonIndexView view(AbstractBounds<PartitionPosition> range)

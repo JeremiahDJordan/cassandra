@@ -892,14 +892,16 @@ New features
       be negated. Any JSON index serves it, without an option. A large area can be too expensive, as the index also
       goes through the points at the same latitudes and longitudes. Documents with an array at the path are read for
       any area, so with many of them another condition is needed.
-    - The vector for the sort of a query on a JSON index can also be in the statement, where it can be a bound value:
-      SELECT id FROM books WHERE expr(books_by_doc, ?) ORDER BY embedding ANN OF ? LIMIT 10. The expression then has
-      only a filter, or is '{}' for all rows, and the result is that of a sort by "$vector". The column needs a
-      storage-attached index. The query needs a LIMIT of at most 1000 and returns all rows on one page, whatever the
-      page size is. WITH ann_options = {'rerank_k': n} sets the number of candidates whose vectors are compared, from
-      the LIMIT to 1000. The option use_pruning isn't supported.
+    - A vector search with a JSON filter uses the storage-attached index on a regular vector<float, n> column.
+      The query can give the vector in "sort" with "$vector", or in the statement, as in
+      SELECT id FROM books WHERE expr(books_by_doc, ?) ORDER BY embedding ANN OF ? LIMIT 10.
+      With ORDER BY the expression has only a filter, or is '{}' for all documents, and the usual ANN options
+      rerank_k and use_pruning apply. With "$vector", "candidates" sets rerank_k from the LIMIT to 1000.
+      Both forms need a LIMIT (at most 1000 by default) and return one page. Rows with equal scores can come
+      in any order. The query reads one replica per range or partition, without reconciliation. It rejects
+      SERIAL and LOCAL_SERIAL and warns when it lowers the consistency level to ONE or LOCAL_ONE.
     - `score()` in the `SELECT` of a query on a JSON index returns the score by which a sort by the words of a text or by the
-      similarity to a vector orders each row. It is the same on all pages of a query. If the rows with the best words for a
+      similarity to a vector orders each row. That of a text is the same on all pages of a query. If the rows with the best words for a
       prefix or a word with typing errors are followed by rows with other words, these have scores and an order of their own.
     - A page of a sorted query on a JSON index stops when its rows pass page_weight_fail_threshold, as in other queries,
       and the next page goes on from there. A query without pages, with a LIMIT below the page size or by the similarity
@@ -919,7 +921,8 @@ New features
       number of SSTables without a usable index. It can be above 0 for a moment after a flush or a compaction, so an
       alert should only tell when it stays. The metrics QueryLatency, RowsFetched, RowsReturned, SSTableIndexesHit,
       TotalRowsFetched, TotalRowsReturned, TotalQueriesCompleted and TotalQueryTimeouts of a JSON index tell what its
-      searches do on a node, and the slow query log has the rows of a sorted search.
+      searches do on a node, and the slow query log has the rows of a sorted search. Vector searches with a JSON
+      filter count in the table's storage-attached index metrics.
 
 Upgrading
 ---------

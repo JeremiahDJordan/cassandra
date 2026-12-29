@@ -29,7 +29,6 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
-import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -140,8 +139,6 @@ public final class SortedQueryPager implements QueryPager
     /** {@code null} for another sort. */
     @Nullable
     private final TextQuery search;
-    /** For a search that can miss rows: it may find one later that belongs before the end of a page, so all rows are on one page. */
-    private final boolean hasOnePage;
     /** {@code null} if the query doesn't select the score. */
     @Nullable
     private final ColumnMetadata scoreColumn;
@@ -162,17 +159,14 @@ public final class SortedQueryPager implements QueryPager
         this(command, null, null, state);
     }
 
-    /**
-     * @param withColumns gives a command that also reads what the coordinator needs for the order of the rows
-     */
-    public SortedQueryPager(SinglePartitionReadCommand.Group group, UnaryOperator<PartitionRangeReadCommand> withColumns, @Nullable PagingState state)
+    public SortedQueryPager(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
     {
-        this(group, NamedPartitions.of(group), withColumns, state);
+        this(group, NamedPartitions.of(group), state);
     }
 
-    private SortedQueryPager(SinglePartitionReadCommand.Group group, NamedPartitions partitions, UnaryOperator<PartitionRangeReadCommand> withColumns, @Nullable PagingState state)
+    private SortedQueryPager(SinglePartitionReadCommand.Group group, NamedPartitions partitions, @Nullable PagingState state)
     {
-        this(withColumns.apply(partitions.command(group)), group, partitions, state);
+        this(partitions.command(group), group, partitions, state);
     }
 
     private SortedQueryPager(PartitionRangeReadCommand command, @Nullable SinglePartitionReadCommand.Group group, @Nullable NamedPartitions partitions, @Nullable PagingState state)
@@ -185,8 +179,6 @@ public final class SortedQueryPager implements QueryPager
                                               "another aggregate, which reads all rows whatever the LIMIT of the query is");
         if (search != null && command.limits().count() > MAX_RANKED_ROWS)
             throw new InvalidRequestException("A sort by the score of a text needs a LIMIT of at most " + MAX_RANKED_ROWS + " rows");
-        if (state != null && hasOnePage)
-            throw new InvalidRequestException("A search for the nearest vectors has all its rows on one page and can't go on from a paging state");
         if (state != null)
         {
             restore(state);
@@ -201,7 +193,6 @@ public final class SortedQueryPager implements QueryPager
         this.partitions = partitions;
         this.expression = expression;
         this.search = expression.query().sort().search();
-        this.hasOnePage = expression.query().sort().vector() != null;
         this.scoreColumn = expression.isScoreSelected() ? ColumnMetadata.syntheticScoreColumn(command.metadata(), FloatType.instance) : null;
         this.remaining = command.limits().count();
     }
@@ -385,7 +376,7 @@ public final class SortedQueryPager implements QueryPager
             return PartitionIterators.concat(Collections.emptyList());
 
         int limit = Math.min(remaining, command.limits().count());
-        if (pageSize.isDefined() && !hasOnePage)
+        if (pageSize.isDefined())
             limit = Math.min(limit, pageSize.getUnit() == PageSize.PageUnit.ROWS ? pageSize.rows() : ROWS_READ_AT_ONCE);
         PageReader reader = new PageReader(consistency, plans, requests, requestTime, isLocal);
         reader.bytes = command.limits().bytes();
@@ -394,7 +385,7 @@ public final class SortedQueryPager implements QueryPager
         if (limit > (hasByteLimit ? ROWS_READ_AT_ONCE : MAX_ROWS_IN_MEMORY))
             return new LargePage(reader, limit);
 
-        if (!hasOnePage && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
+        if (pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             reader.bytes = Math.min(reader.bytes, pageSize.bytes());
         if (otherWords != OtherWords.SEARCHED)
             reader.read(limit);
@@ -405,7 +396,7 @@ public final class SortedQueryPager implements QueryPager
 
         int fitting = reader.fitting;
         // a full page can be the end of the rows of the best words
-        isExhausted = hasOnePage || reader.rows.size() < limit && fitting == reader.rows.size() && (!isFull || otherWords == OtherWords.NONE);
+        isExhausted = reader.rows.size() < limit && fitting == reader.rows.size() && (!isFull || otherWords == OtherWords.NONE);
         if (fitting > 0)
             last = reader.places.get(fitting - 1);
         if (fitting > rowsOfBest && otherWords == OtherWords.LATER)

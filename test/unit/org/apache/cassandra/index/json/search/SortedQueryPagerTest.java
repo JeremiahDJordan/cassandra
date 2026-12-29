@@ -23,7 +23,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -663,10 +662,10 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 execute("INSERT INTO %s (id, c, d, doc) VALUES ('k', " + i + ", 'd', '{\"n\": 1}')");
             SinglePartitionReadCommand command = (SinglePartitionReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", "").replace(" WHERE ", " WHERE id = 'k' AND "));
             SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.one(command);
-            SortedQueryPager pager = new SortedQueryPager(group, UnaryOperator.identity(), null);
+            SortedQueryPager pager = new SortedQueryPager(group, null);
             assertThat(page(pager, command)).hasSize(2);
             PagingState state = pager.state();
-            assertThat(page(new SortedQueryPager(group, UnaryOperator.identity(), state), command)).containsExactly("2", "3");
+            assertThat(page(new SortedQueryPager(group, state), command)).containsExactly("2", "3");
 
             Random random = new Random(1);
             int accepted = 0;
@@ -679,7 +678,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
                     changed = CheckedMemory.withNumber(changed, SortedQueryPager.STATE_HEADER_BYTES + random.nextInt(changed.length - SortedQueryPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
                 try
                 {
-                    assertThat(page(new SortedQueryPager(group, UnaryOperator.identity(), withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
+                    assertThat(page(new SortedQueryPager(group, withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
                     accepted++;
                 }
                 catch (InvalidRequestException e)
@@ -695,7 +694,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
             byte[] bytes = ByteBufferUtil.getArray(state.partitionKey);
             byte[] invalid = bytes.clone();
             invalid[invalid.length - 1] = (byte) 0xFF;
-            assertThatThrownBy(() -> new SortedQueryPager(group, UnaryOperator.identity(), withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("The paging state is not of this query");
+            assertThatThrownBy(() -> new SortedQueryPager(group, withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("The paging state is not of this query");
 
             // decimals of any exponent are values of the table
             int exponent = Bytes.lastIndexOf(bytes, (byte) 5) + 1;
@@ -703,7 +702,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
             {
                 byte[] changed = bytes.clone();
                 changed[exponent] = first;
-                List<String> next = page(new SortedQueryPager(group, UnaryOperator.identity(), withHash(pager, changed)), command);
+                List<String> next = page(new SortedQueryPager(group, withHash(pager, changed)), command);
                 if (first < 0)
                     assertThat(next).isEmpty();
                 else

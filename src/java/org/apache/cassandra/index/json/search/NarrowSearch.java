@@ -28,27 +28,13 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.db.Clustering;
-import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
-import org.apache.cassandra.db.RegularAndStaticColumns;
-import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.db.filter.ClusteringIndexFilter;
-import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
-import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
-import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.filter.DataLimits;
-import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.CheckedInput;
@@ -65,7 +51,6 @@ import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.tracing.Tracing;
-import org.apache.cassandra.utils.btree.BTreeSet;
 
 /**
  * A ranked search for fuzzy words or the beginning of one that too many words of the index match, and whose filter lets
@@ -87,12 +72,6 @@ final class NarrowSearch
      * were written since, or the paging state carries another number.
      */
     private static final int MAX_READ_ROWS = MAX_ROWS;
-    /** For each of the nearest vectors that are wanted, so many rows of named partitions are compared, if those are more than {@link #MAX_ROWS_OF_NODE}. */
-    private static final int ROWS_FOR_ONE_NEAREST = 10;
-    /** The vectors of so many rows of a partition are read at once. */
-    private static final int VECTORS_OF_A_READ = 32;
-    /** A slice that has as many rows has others between those that are wanted, which are read by their names then. */
-    private static final int MAX_ROWS_OF_A_SLICE = 2 * VECTORS_OF_A_READ;
     /** How many words to look at before reading the rows. */
     @VisibleForTesting
     static volatile int maxWords = Integer.MAX_VALUE;
@@ -327,114 +306,6 @@ final class NarrowSearch
                 entries = null;
             }
         };
-    }
-
-    /**
-     * The nearest vectors in named partitions. If few rows are left there by the filter, all of them are read and compared, so that none of the nearest is missed. The index of
-     * the vectors isn't asked then.
-     *
-     * @param limit the rows that are wanted
-     * @return {@code null} if there are more rows, or no partitions are named
-     */
-    @Nullable
-    SortedEntries nearestOfFewRows(List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit) throws IOException
-    {
-        if (!NamedPartitions.areNamed(ranges) || expression.query().filter().kind() == Filter.Kind.NOTHING)
-            return null;
-        int maxRows = Math.max(MAX_ROWS_OF_NODE, ROWS_FOR_ONE_NEAREST * limit);
-        List<RowKey> few = new ArrayList<>();
-        try (FilteredKeys keys = index.filteredKeys(expression, ranges, work))
-        {
-            if (keys.expected() > MAX_ROWS)
-                return null;
-            for (RowKey key = keys.next(); key != null; key = keys.next())
-            {
-                if (few.size() == maxRows)
-                    return null;
-                few.add(key);
-            }
-        }
-        Tracing.trace("Comparing the vectors of {} rows", few.size());
-        return SortedEntries.of(placesOfVectors(few, after).iterator());
-    }
-
-    /**
-     * Reads the vectors only. The documents of the best rows are read before these are given to the client, and those that don't match are left out then.
-     *
-     * @param keys sorted
-     */
-    private List<SortedPlace> placesOfVectors(List<RowKey> keys, @Nullable SortedPlace after) throws IOException
-    {
-        ClusteringComparator clusterings = command.metadata().comparator;
-        Comparator<SortedPlace> order = SortedPlace.comparator(false);
-        // a slice is cheaper to read than the names of its rows
-        boolean isSliced = clusterings.size() > 0 && expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT;
-        List<SortedPlace> places = new ArrayList<>(keys.size());
-        Queue<List<RowKey>> asked = new ArrayDeque<>();
-        int[] read = { 0 };
-        RowReads.Source source = () -> {
-            int from = read[0];
-            if (from == keys.size())
-                return null;
-            int to = from + 1;
-            while (to < keys.size() && to < from + VECTORS_OF_A_READ && keys.get(to).partitionKey.equals(keys.get(from).partitionKey))
-                to++;
-            read[0] = to;
-            work.spend(SearchSteps.ROW_READ * (to - from));
-            List<RowKey> next = keys.subList(from, to);
-            asked.add(next);
-            return isSliced ? readSlice(next, clusterings) : readNames(next, clusterings);
-        };
-        try (RowReads.Rows rows = RowReads.instance.rows(command.metadata().id, source, ReplicaSearch::read, work::isOver))
-        {
-            for (ImmutableBTreePartition partition = rows.next(MAX_READ_ROWS); partition != null; partition = rows.next(MAX_READ_ROWS))
-            {
-                List<RowKey> wanted = asked.remove();
-                // a slice has other rows as well
-                work.countRowsRead(isSliced ? partition.rowCount() : wanted.size());
-                if (isSliced && partition.rowCount() >= MAX_ROWS_OF_A_SLICE)
-                {
-                    work.countRowsRead(wanted.size());
-                    partition = ReplicaSearch.read(readNames(wanted, clusterings));
-                }
-                try (UnfilteredRowIterator all = partition.unfilteredIterator())
-                {
-                    while (all.hasNext())
-                    {
-                        Unfiltered next = all.next();
-                        if (!next.isRow())
-                            continue;
-                        SortedPlace place = expression.placeOfVector(RowKey.of(partition.partitionKey(), ((Row) next).clustering(), clusterings), (Row) next, command.nowInSec());
-                        if (place != null && (after == null || order.compare(place, after) > 0))
-                            places.add(place);
-                    }
-                }
-            }
-        }
-        places.sort(order);
-        return places;
-    }
-
-    private SinglePartitionReadCommand readSlice(List<RowKey> keys, ClusteringComparator clusterings)
-    {
-        Slice slice = Slice.make(keys.get(0).clustering(clusterings), keys.get(keys.size() - 1).clustering(clusterings));
-        return readVectors(keys, DataLimits.cqlLimits(MAX_ROWS_OF_A_SLICE), new ClusteringIndexSliceFilter(Slices.with(clusterings, slice), false));
-    }
-
-    private SinglePartitionReadCommand readNames(List<RowKey> keys, ClusteringComparator clusterings)
-    {
-        if (clusterings.size() == 0)
-            return readVectors(keys, DataLimits.NONE, keys.get(0).filter(clusterings));
-        BTreeSet.Builder<Clustering<?>> names = BTreeSet.builder(clusterings);
-        for (RowKey key : keys)
-            names.add(key.clustering(clusterings));
-        return readVectors(keys, DataLimits.NONE, new ClusteringIndexNamesFilter(names.build(), false));
-    }
-
-    private SinglePartitionReadCommand readVectors(List<RowKey> keys, DataLimits limits, ClusteringIndexFilter filter)
-    {
-        ColumnFilter vectors = ColumnFilter.selection(RegularAndStaticColumns.of(expression.vectorColumn()));
-        return SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), vectors, RowFilter.none(), limits, keys.get(0).partitionKey, filter);
     }
 
     /**

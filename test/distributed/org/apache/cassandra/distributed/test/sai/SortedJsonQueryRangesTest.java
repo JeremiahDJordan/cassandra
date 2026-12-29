@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
@@ -43,6 +44,7 @@ import org.apache.cassandra.index.json.RandomJsonTable;
 import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -272,20 +274,21 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
         for (int i = 0; i < 1500; i++)
         {
             String document = "{\"acl\": \"" + (i % 3 == 0 ? "b" : "a") + "\", \"tenant\": " + i % 30 + '}';
-            cluster.get(1 + i % NODES).coordinator().execute(insert + vector(0.1 * i) + ')', ConsistencyLevel.QUORUM, "k" + i, document);
+            cluster.get(1 + i % NODES).coordinator().execute(insert + vector(0.1 * i) + ')', ConsistencyLevel.ALL, "k" + i, document);
             if (i == 1000)
                 cluster.forEach(node -> node.flush(KEYSPACE));
         }
 
         List<Integer> searches = new CopyOnWriteArrayList<>();
-        count(cluster, Verb.JSON_SEARCH_REQ, searches);
+        count(cluster, Verb.RANGE_REQ, searches);
+        count(cluster, Verb.TRIE_RANGE_REQ, searches);
         for (int coordinator = 1; coordinator <= NODES; coordinator++)
         {
-            for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ConsistencyLevel.ALL })
+            for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.QUORUM, ConsistencyLevel.ALL })
             {
                 searches.clear();
                 assertThat(ids(cluster, coordinator, "{\"tenant\": 7}", consistency)).containsExactly("k7", "k37", "k67", "k97", "k127");
-                assertThat(searches).doesNotHaveDuplicates().hasSizeBetween(1, 3);
+                assertThat(searches).doesNotHaveDuplicates().hasSizeBetween(1, NODES);
                 assertThat(ids(cluster, coordinator, "{\"acl\": \"a\"}", consistency)).containsExactly("k1", "k2", "k4", "k5", "k7");
                 assertThat(ids(cluster, coordinator, "{}", consistency)).containsExactly("k0", "k1", "k2", "k3", "k4");
             }
@@ -296,7 +299,10 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
     {
         String query = query("{\"filter\": " + filter + ", \"sort\": {\"$vector\": [1, 0]}}").replace("id, doc, note", "id") + " LIMIT 5";
         List<String> ids = new ArrayList<>();
-        for (Object[] row : cluster.get(coordinator).coordinator().execute(query, consistency))
+        SimpleQueryResult result = cluster.get(coordinator).coordinator().executeWithResult(query, consistency);
+        String level = consistency == ConsistencyLevel.LOCAL_QUORUM ? "LOCAL_ONE" : "ONE";
+        assertThat(result.warnings()).singleElement().asString().contains("Downgrading the consistency level to " + level + ".");
+        for (Object[] row : result.toObjectArrays())
             ids.add((String) row[0]);
         return ids;
     }
@@ -305,7 +311,8 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
     {
         cluster.filters().outbound().verbs(verb.id).messagesMatching((from, to, message) -> {
             // nodes also read their own tables, in the background
-            if (verb != Verb.READ_REQ || cluster.get(from).callsOnInstance((IIsolatedExecutor.SerializableCallable<Boolean>) () -> isOfTest(Instance.deserializeMessage(message))).call())
+            boolean read = verb == Verb.READ_REQ || verb == Verb.RANGE_REQ || verb == Verb.TRIE_RANGE_REQ;
+            if (!read || cluster.get(from).callsOnInstance((IIsolatedExecutor.SerializableCallable<Boolean>) () -> isOfTest(Instance.deserializeMessage(message))).call())
                 nodes.add(to);
             return false;
         }).drop();
@@ -313,6 +320,7 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
 
     private static boolean isOfTest(Message<?> read)
     {
-        return ((ReadCommand) read.payload).metadata().keyspace.equals(KEYSPACE);
+        ReadCommand command = read.payload instanceof TrieReadCommand ? ((TrieReadCommand) read.payload).command : (ReadCommand) read.payload;
+        return command.metadata().keyspace.equals(KEYSPACE);
     }
 }

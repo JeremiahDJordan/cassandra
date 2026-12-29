@@ -52,7 +52,6 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
-import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
@@ -637,7 +636,7 @@ public class RowFilter
     {
         for (Expression expression : root.expressions()) // ANN expressions are always on the first tree level
         {
-            if (expression.operator == Operator.ANN || expression.isCustom() && expression.annOptions() != ANNOptions.NONE)
+            if (expression.operator == Operator.ANN)
                 return expression.annOptions();
         }
         return ANNOptions.NONE;
@@ -1360,7 +1359,7 @@ public class RowFilter
                 restrictionSet.addToRowFilter(this, indexRegistry, options, annOptions, indexHints);
 
             for (ExternalRestriction expression : restrictions.filterRestrictions().getExternalExpressions())
-                addAllAsConjunction(b -> expression.addToRowFilter(b, table, options, annOptions));
+                addAllAsConjunction(b -> expression.addToRowFilter(b, table, options));
 
             // Add children, optimizing out any conjunctions/disjunctions with always-true or always-false restrictions.
             // Optimizing is not needed for correctness.
@@ -1660,21 +1659,6 @@ public class RowFilter
             CustomExpression expression = CustomExpression.build(metadata, targetIndex, value);
             add(expression);
             expression.addOrdering(this);
-        }
-
-        /**
-         * Adds a custom index expression that also gives the order of the query, by the similarity to a vector.
-         */
-        public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value, ColumnMetadata column, ByteBuffer vector, ANNOptions annOptions)
-        {
-            Index index = indexRegistry.getIndex(targetIndex);
-            if (index == null)
-                throw IndexRestrictions.indexNotFound(targetIndex.name, metadata);
-            checkNotNull(value, "Unsupported null value for index %s", targetIndex.name);
-            checkBindValueSet(value, "Unsupported unset value for index %s", targetIndex.name);
-            checkNotNull(vector, "Unsupported null value for column %s", column.name);
-            checkBindValueSet(vector, "Unsupported unset value for column %s", column.name);
-            add(index.customExpressionFor(metadata, value, column, vector, annOptions));
         }
 
         public Builder add(Expression expression)
@@ -4042,12 +4026,6 @@ public class RowFilter
         public ColumnMetadata selectScore()
         {
             return null;
-        }
-
-        @Override
-        public ANNOptions annOptions()
-        {
-            return ANNOptions.NONE;
         }
 
         @Override

@@ -16,16 +16,6 @@
 
 package org.apache.cassandra.index.json.search;
 
-import java.io.IOException;
-import java.util.List;
-import javax.annotation.Nullable;
-
-import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.PartitionRangeReadCommand;
-import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.index.json.AbstractJsonIndex;
-import org.apache.cassandra.index.json.SortedEntries;
-
 /**
  * Sets how a node searches in few rows.
  */
@@ -51,14 +41,5 @@ public final class NarrowSearches
     public static void reset()
     {
         NarrowSearch.maxWords = Integer.MAX_VALUE;
-    }
-
-    /**
-     * @return the rows nearest to a vector if few are left in the partitions by the filter, else {@code null}
-     */
-    @Nullable
-    public static SortedEntries nearestOfFewRows(AbstractJsonIndex index, PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> partitions) throws IOException
-    {
-        return new NarrowSearch(index, command, AbstractJsonIndex.expression(command), new PageLimit(Long.MAX_VALUE, 0)).nearestOfFewRows(partitions, null, command.limits().count());
     }
 }

@@ -507,13 +507,11 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
 
     private static class Chunk
     {
-        final int bucket;
         final Row row;
         final List<Float> vector;
 
-        Chunk(int bucket, String id, String body, List<Float> vector)
+        Chunk(String id, String body, List<Float> vector)
         {
-            this.bucket = bucket;
             this.row = new Row(id, body, vector.toString());
             this.vector = vector;
         }
@@ -560,15 +558,16 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE, name + "_vectors");
 
         int wideLimit = 424;
+        int missedWideWrites = 0;
         for (int round = 0; round < 6; round++)
         {
-            // Any two replicas must include one with both the latest document and the latest vector.
             vectorMissing = round % 2 == 0 ? 1 + vectorRandom.nextInt(NODES) : 0;
             IMessageFilters.Filter filter = vectorMissing == 0 ? null : cluster.filters().outbound().verbs(Verb.MUTATION_REQ.id).to(vectorMissing).drop();
             try
             {
                 if (round == 4)
                 {
+                    missedWideWrites = vectorMissing;
                     for (int bucket = 0; bucket < 4; bucket++)
                         for (int i = 64; i < wideLimit; i++)
                             writeVector(TENANT, bucket, i, 0);
@@ -591,9 +590,9 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
                 {
                     for (boolean filtered : BOOLEANS)
                     {
-                        searchVector(message, buckets, filtered, ConsistencyLevel.ONE, false);
+                        searchVector(message, buckets, filtered, ConsistencyLevel.ONE, 0);
                         for (ConsistencyLevel level : VECTOR_LEVELS)
-                            searchVector(message, buckets, filtered, level, false);
+                            searchVector(message, buckets, filtered, level, 0);
                     }
                 }
             }
@@ -601,7 +600,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
 
         int hits = 0;
         for (int i = 0; i < 20; i++)
-            hits += searchVector("seed " + seed, 4, true, VECTOR_LEVELS[i % VECTOR_LEVELS.length], true);
+            hits += searchVector("seed " + seed, 4, true, VECTOR_LEVELS[i % VECTOR_LEVELS.length], missedWideWrites);
         assertThat(hits).as("seed %s, %s", seed, manyQueries).isGreaterThanOrEqualTo(180);
     }
 
@@ -632,7 +631,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
             boolean bodyOnly = vectorRandom.nextBoolean();
             String body = bodyOnly ? (GRANTED.equals(old.row.doc) ? "{\"acl\":\"b\"}" : GRANTED) : old.row.doc;
             List<Float> vector = bodyOnly ? old.vector : randomVector();
-            vectorModel.put(id, new Chunk(bucket, id, body, vector));
+            vectorModel.put(id, new Chunk(id, body, vector));
             cql = "UPDATE " + table + using + " SET " + (bodyOnly ? "body = '" + body + '\'' : "embedding = " + vector) + key;
             cluster.get(1 + vectorRandom.nextInt(NODES)).coordinator().execute(cql, ConsistencyLevel.ALL);
             return;
@@ -657,7 +656,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         {
             String body = vectorRandom.nextInt(10) == 0 ? "{\"acl\":\"b\"}" : GRANTED;
             List<Float> vector = randomVector();
-            vectorModel.put(id, new Chunk(bucket, id, body, vector));
+            vectorModel.put(id, new Chunk(id, body, vector));
             cql = "UPDATE " + table + using + " SET body = '" + body + "', embedding = " + vector + key;
         }
         cluster.get(1 + (vectorMissing + vectorRandom.nextInt(NODES - 1)) % NODES).coordinator().execute(cql, ConsistencyLevel.QUORUM);
@@ -668,8 +667,10 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         return new Row(columns[0] + "/" + columns[1] + "/" + columns[2] + "/" + columns[3], (String) columns[4], String.valueOf(columns[5]));
     }
 
-    private int searchVector(String message, int buckets, boolean filtered, ConsistencyLevel level, boolean many)
+    @SuppressWarnings("unchecked")
+    private int searchVector(String message, int buckets, boolean filtered, ConsistencyLevel level, int missedWideWrites)
     {
+        boolean many = missedWideWrites != 0;
         List<Float> vector = randomVector();
         boolean isOfStatement = vectorRandom.nextBoolean();
         String filter = filtered ? "\"filter\": " + GRANTED : "";
@@ -678,29 +679,25 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         String cql = query(expression).replace("id, doc, note", VECTOR_COLUMNS).replace(" WHERE ", restriction + " AND ") + (isOfStatement ? " ORDER BY embedding ANN OF " + vector : "") +
                      " LIMIT 10" + (isOfStatement && many ? " WITH ann_options = {'rerank_k': 1000}" : "");
         int coordinator = 1 + vectorRandom.nextInt(NODES);
+        // Each rack has one replica per bucket. For recall, use a rack that received the large batch.
+        if (many && (coordinator - 1) / 2 == (missedWideWrites - 1) / 2)
+            coordinator = 1 + (coordinator + 1) % NODES;
         message += ", " + level + " at node " + coordinator + ", " + cql;
         if (many)
             manyQueries.add(message);
 
-        Set<Row> versions = new HashSet<>();
-        if (level == ConsistencyLevel.ONE)
+        Map<String, Chunk> local = new HashMap<>();
+        String select = "SELECT " + VECTOR_COLUMNS + " FROM " + table + restriction;
+        for (Object[] columns : cluster.get(coordinator).coordinator().execute(select, ConsistencyLevel.ONE))
         {
-            for (int node = 1; node <= NODES; node++)
-                for (Object[] columns : cluster.get(node).executeInternal("SELECT " + VECTOR_COLUMNS + " FROM " + table + restriction))
-                    if (columns[4] != null && columns[5] != null && (!filtered || GRANTED.equals(columns[4])))
-                        versions.add(vectorRow(columns));
+            Row row = vectorRow(columns);
+            if (columns[4] != null && columns[5] != null && (!filtered || GRANTED.equals(row.doc)))
+                local.put(row.id, new Chunk(row.id, row.doc, (List<Float>) columns[5]));
         }
         List<Row> found = Arrays.stream(cluster.get(coordinator).coordinator().execute(cql, level)).map(JsonMissedWritesDistributedTest::vectorRow).collect(Collectors.toList());
         assertThat(found.stream().map(row -> row.id)).as(message).doesNotHaveDuplicates();
-        if (level == ConsistencyLevel.ONE)
-        {
-            assertThat(found).as(message).isSubsetOf(versions);
-            return 0;
-        }
-
-        List<Row> expected = vectorModel.values().stream().filter(chunk -> chunk.row.id.startsWith(TENANT + "/") && chunk.bucket < buckets && (!filtered || GRANTED.equals(chunk.row.doc)))
-                                        .sorted(Comparator.comparingInt(chunk -> chunk.distance(vector))).map(chunk -> chunk.row).collect(Collectors.toList());
-        assertThat(expected.stream().limit(11).map(row -> vectorModel.get(row.id).distance(vector))).as(message).doesNotHaveDuplicates();
+        List<Row> expected = local.values().stream().sorted(Comparator.comparingInt(chunk -> chunk.distance(vector))).map(chunk -> chunk.row).collect(Collectors.toList());
+        assertThat(expected.stream().limit(11).map(row -> local.get(row.id).distance(vector))).as(message).doesNotHaveDuplicates();
         List<Row> nearest = expected.subList(0, Math.min(10, expected.size()));
         if (!many)
         {
@@ -709,7 +706,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         }
         assertThat(expected.size()).as(message).isGreaterThan(1000);
         assertThat(found).as(message).hasSize(10).isSubsetOf(expected);
-        assertThat(found.stream().map(row -> vectorModel.get(row.id).distance(vector))).as(message).isSorted();
+        assertThat(found.stream().map(row -> local.get(row.id).distance(vector))).as(message).isSorted();
         return (int) found.stream().filter(nearest::contains).count();
     }
 }

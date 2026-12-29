@@ -28,7 +28,6 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicaRead;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
@@ -55,7 +54,7 @@ public final class SearchRequest
         if (message.trackWarnings())
             command.trackWarnings();
 
-        if (message.payload.isRanked())
+        if (message.payload.rankedText != null)
         {
             NodeSearches.respond(message, read, ReplicaSearch.searchRanked(message.payload, message.from(), message.createdAtNanos(), message.expiresAtNanos()));
             return;
@@ -117,14 +116,6 @@ public final class SearchRequest
             return false;
         int range = RowKey.rangeOf(ranges, key.partitionKey);
         return range >= 0 && rangesWithRows.get(range);
-    }
-
-    /**
-     * @return whether the order is that of a score, which can take a long search
-     */
-    boolean isRanked()
-    {
-        return !AbstractJsonIndex.expression(command).query().sort().isByPath();
     }
 
     private static final class Serializer implements IVersionedSerializer<SearchRequest>

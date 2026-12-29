@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -34,13 +33,11 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import javax.annotation.Nullable;
 
 import com.datastax.driver.core.BoundStatement;
 import com.datastax.driver.core.ResultSet;
@@ -48,15 +45,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.filter.RowFilter;
-import org.apache.cassandra.db.marshal.DecimalType;
-import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -68,9 +60,6 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedEntries;
-import org.apache.cassandra.index.json.search.NarrowSearches;
-import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -116,7 +105,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
     private final Map<String, Chunk> model = new TreeMap<>();
     private String index;
     private String vectorIndex;
-private void createTableWithIndexes(String similarity)
+
+    private void createTableWithIndexes(String similarity)
     {
         createTableWithIndexes(similarity, "");
     }
@@ -380,7 +370,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * Most rows match, but none of those that are near to the query.
+     * Most rows match, but none of those that are near to the query. As many of the nearest matching rows are found as with a filter on a column with a storage-attached index.
      */
     @Test
     public void testFilterThatRefusesTheNearest()
@@ -394,12 +384,27 @@ private void createTableWithIndexes(String similarity)
             if (i == 6000)
                 flush();
         }
+        for (Map.Entry<String, Chunk> row : model.entrySet())
+            execute("UPDATE %s SET note = ? WHERE id = ?", "t" + row.getValue().tenant, row.getKey());
         flush();
+        createIndex("CREATE CUSTOM INDEX ON %s (note) USING 'StorageAttachedIndex'");
         List<float[]> queries = new ArrayList<>();
         for (int i = 0; i < 40; i++)
             queries.add(near(center, 0.1, random));
-        assertThat(recall("{\"tenant\": \"t0\"}", chunk -> chunk.tenant == 0, queries, 10)).isGreaterThanOrEqualTo(0.95);
-        assertThat(recall("{\"tenant\": \"t1\"}", chunk -> chunk.tenant == 1, queries, 10)).isGreaterThanOrEqualTo(0.95);
+        for (int tenant = 0; tenant < 2; tenant++)
+        {
+            int wanted = tenant;
+            int found = 0;
+            for (float[] query : queries)
+            {
+                Set<String> nearest = new HashSet<>(nearest(chunk -> chunk.tenant == wanted, query, 10));
+                for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE note = ? ORDER BY embedding ANN OF ? LIMIT 10", "t" + tenant, cqlVector(query)))
+                    found += nearest.contains(row.getString("id")) ? 1 : 0;
+            }
+            double ofColumn = found / 400.0;
+            assertThat(recall("{\"tenant\": \"t" + tenant + "\"}", chunk -> chunk.tenant == wanted, queries, 10)).as("tenant %s, with the column %s", tenant, ofColumn)
+                                                                                                          .isGreaterThanOrEqualTo(Math.max(0.9, ofColumn - 0.02));
+        }
     }
 
     /**
@@ -659,9 +664,6 @@ private void createTableWithIndexes(String similarity)
         }
     }
 
-    /**
-     * If few rows match, those with the same vector are in the order of their tokens. If many do, some of them are found.
-     */
     @Test
     public void testManyRowsWithTheSameVector()
     {
@@ -669,18 +671,17 @@ private void createTableWithIndexes(String similarity)
         float[] same = randomVector();
         for (int i = 0; i < 3000; i++)
             insert("c" + i, i % 2, i % 100, i % 3 == 0 ? randomVector() : same);
-        List<String> inOrder = model.entrySet().stream()
+        Set<String> matching = model.entrySet().stream()
                                     .filter(e -> e.getValue().tenant == 1 && e.getValue().kind < 40 && e.getValue().vector == same)
                                     .map(Map.Entry::getKey)
-                                    .sorted(Comparator.comparing(this::key))
-                                    .collect(Collectors.toList());
+                                    .collect(Collectors.toSet());
         for (int i = 0; i < 2; i++)
         {
             List<String> ids = search("{\"tenant\": \"t1\"}", same, 100);
             assertThat(ids).hasSize(100).doesNotHaveDuplicates();
             assertThat(ids).allMatch(id -> model.get(id).tenant == 1 && model.get(id).vector == same);
-            for (int limit : new int[]{ 1, 10, inOrder.size() })
-                assertThat(search("{\"tenant\": \"t1\", \"kind\": {\"$lt\": 40}}", same, limit)).isEqualTo(inOrder.subList(0, limit));
+            for (int limit : new int[]{ 1, 10, matching.size() })
+                assertThat(search("{\"tenant\": \"t1\", \"kind\": {\"$lt\": 40}}", same, limit)).hasSize(limit).doesNotHaveDuplicates().isSubsetOf(matching);
             flush();
         }
     }
@@ -729,7 +730,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * The vector index adds floats up in an order in which nothing is left of the small ones.
+     * A dot product can lose the smaller terms when the vector index adds floats.
      */
     @Test
     public void testLargeNumbersThatCancelOut()
@@ -744,8 +745,8 @@ private void createTableWithIndexes(String similarity)
         {
             for (int limit : new int[]{ 1, 2 })
             {
-                assertThat(search(query("id", "{\"kind\": \"x\"}", "[100000000, 1, -100000000]", limit))).isEqualTo(List.of("b", "a").subList(0, limit));
-                assertThat(search(query("id", "{\"kind\": \"x\"}", "[100000000, -1, -100000000]", limit))).isEqualTo(List.of("a", "b").subList(0, limit));
+                for (String vector : List.of("[100000000, 1, -100000000]", "[100000000, -1, -100000000]"))
+                    assertSameAsVectorIndex("x", vector, limit);
             }
             flush();
         }
@@ -755,9 +756,17 @@ private void createTableWithIndexes(String similarity)
         execute("INSERT INTO %s (id, doc, embedding) VALUES ('short', '{\"kind\": \"y\"}', [0, 10, 0])");
         for (int i = 0; i < 2; i++)
         {
-            assertThat(search(query("id", "{\"kind\": \"y\"}", "[100000, 1, -100000]", 1))).containsExactly("long");
+            assertSameAsVectorIndex("y", "[100000, 1, -100000]", 1);
             flush();
         }
+    }
+
+    private void assertSameAsVectorIndex(String kind, String vector, int limit)
+    {
+        List<String> expected = ids(executeNet("SELECT id FROM %s ORDER BY embedding ANN OF " + vector + " LIMIT 4"));
+        expected.retainAll(kind.equals("x") ? List.of("a", "b") : List.of("long", "short"));
+        assertThat(expected).hasSize(2);
+        assertThat(search(query("id", "{\"kind\": \"" + kind + "\"}", vector, limit))).isEqualTo(expected.subList(0, limit));
     }
 
     @Test
@@ -791,8 +800,8 @@ private void createTableWithIndexes(String similarity)
         execute("ALTER TABLE %s ADD embedding vector<float, " + DIMENSION + '>');
         assertInvalidMessage("needs a StorageAttachedIndex", query("id", null, array, 5));
         createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
-        assertInvalidMessage("needs a LIMIT of at most 1000", query("id", null, array, 0));
-        assertInvalidMessage("needs a LIMIT of at most 1000", query("id", null, array, 1001));
+        assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT", query("id", null, array, 0));
+        assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was 1001", query("id", null, array, 1001));
         assertInvalidMessage("$vector has 3 numbers, but the vectors in column embedding have 16", query("id", null, "[1, 2, 3]", 5));
         assertInvalidMessage("near-zero vectors", query("id", null, '[' + String.join(", ", Collections.nCopies(DIMENSION, "0")) + ']', 5));
         assertInvalidMessage("Not a number", query("id", null, "[1, \"a\"]", 5));
@@ -928,28 +937,32 @@ private void createTableWithIndexes(String similarity)
         assertInvalidMessage("The query has two orders", select + 5, "{\"sort\": {\"kind\": 1}}", cqlVector(query));
         assertInvalidMessage("The query has two orders", select + 5, "{\"sort\": {\"$vector\": " + binary(query) + "}}", cqlVector(query));
         assertInvalidMessage("Only a sort by $vector has candidates", select + 5, "{\"candidates\": 10}", cqlVector(query));
-        assertInvalidMessage("Unsupported null value for index " + index, select + 5, null, cqlVector(query));
+        assertInvalidMessage("Unsupported null value for column " + index, select + 5, null, cqlVector(query));
         assertInvalidMessage("Unsupported null value for column embedding", select + 5, filter, null);
         assertInvalidMessage("Unsupported unset value for column embedding", select + 5, filter, unset());
         assertInvalidMessage("near-zero vectors", select + 5, filter, cqlVector(new float[DIMENSION]));
-        assertInvalidMessage("An ORDER BY with ANN OF needs a LIMIT of at most 1000", select + 1001, filter, cqlVector(query));
-        assertInvalidMessage("An ORDER BY with ANN OF needs a LIMIT of at most 1000", select.replace(" LIMIT ", ""), filter, cqlVector(query));
-        assertInvalidMessage("may not be larger than 64K", select + 5, "{\"filter\": {\"tenant\": \"" + "t".repeat(65_500) + "\"}}", cqlVector(query));
-        // a text that isn't UTF-8 is refused
-        assertInvalidMessage("String didn't validate", "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", command(select, filter, query).rowFilter().customExpression.getValue());
+        assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was 1001", select + 1001, filter, cqlVector(query));
+        assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT", select.replace(" LIMIT ", ""), filter, cqlVector(query));
+        assertThat(execute(select + 5, " ".repeat(65_499) + "{}", cqlVector(query))).hasSize(5);
+        assertInvalidMessage("The expression has 65502 bytes, more than 65501", select + 5, " ".repeat(65_500) + "{}", cqlVector(query));
+        assertInvalidMessage("String didn't validate", "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", ByteBuffer.wrap(new byte[]{ (byte) 0xff }));
 
         String options = select + "40 WITH ann_options = ";
         assertThat(execute(options + "{'rerank_k': 40}", filter, cqlVector(query))).hasSize(40);
         assertThat(execute(options + "{'rerank_k': ?}", filter, cqlVector(query), 40)).hasSize(40);
         assertThat(execute(options + "{'rerank_k': ?}", filter, cqlVector(query), unset())).hasSize(40);
         assertInvalidMessage("Invalid rerank_k value 39 greater than 0 and less than limit 40", options + "{'rerank_k': ?}", filter, cqlVector(query), 39);
-        assertInvalidMessage("must be from 1 to 1000, not 0", options + "{'rerank_k': ?}", filter, cqlVector(query), 0);
+        assertThat(execute(options + "{'rerank_k': ?}", filter, cqlVector(query), 0)).hasSize(40);
         assertInvalidMessage("Invalid rerank_k value 39 greater than 0 and less than limit 40", options + "{'rerank_k': 39}", filter, cqlVector(query));
         for (int candidates : new int[]{ -1, 0, 1001 })
-            assertInvalidMessage("must be from 1 to 1000, not " + candidates, options + "{'rerank_k': " + candidates + '}', filter, cqlVector(query));
-        assertInvalidMessage("doesn't support the ANN option use_pruning", options + "{'use_pruning': true}", filter, cqlVector(query));
+            assertThat(execute(options + "{'rerank_k': " + candidates + '}', filter, cqlVector(query))).hasSize(40);
+        assertThat(execute(options + "{'use_pruning': true}", filter, cqlVector(query))).hasSize(40);
 
-        assertThat(command(select, filter, query).toCQLString(Redaction.NONE)).contains(" WHERE expr(" + index + ", ?) ORDER BY embedding ANN OF ? LIMIT 5 ").contains("ann_options = {'rerank_k': 7}");
+        ReadCommand command = command(select, filter, query);
+        assertThat(command.toCQLString(Redaction.NONE)).contains(" WHERE expr(" + index + ", " + UTF8Type.instance + ") ORDER BY embedding ANN OF [")
+                                                       .contains("... LIMIT 5 ALLOW FILTERING", "ann_options = {'rerank_k': 7}");
+        assertThat(command.toCQLString(Redaction.REDACT)).contains(" WHERE expr(" + index + ", " + UTF8Type.instance + ") ORDER BY embedding ANN OF ? LIMIT 5 ")
+                                                         .contains("ann_options = {'rerank_k': 7}");
 
         createIndex("CREATE CUSTOM INDEX ON %s (note) USING 'StorageAttachedIndex'");
         assertInvalidMessage("can only have ORDER BY with ANN OF a vector", "SELECT id FROM %s WHERE expr(" + index + ", ?) ORDER BY note LIMIT 5", filter);
@@ -958,15 +971,12 @@ private void createTableWithIndexes(String similarity)
         {
             String statement = select.replace(" ORDER BY", " AND " + clause + " ORDER BY") + "5 ALLOW FILTERING";
             Object[] values = clause.contains("?") ? new Object[]{ filter, cqlVector(query), cqlVector(query) } : new Object[]{ filter, cqlVector(query) };
-            assertInvalidMessage("another restriction beside the expression", statement, values);
+            assertInvalidMessage(clause.contains("?") ? "embedding cannot be restricted by both BOUNDED_ANN" : "another restriction beside the expression", statement, values);
         }
         dropIndex("DROP INDEX %s." + vectorIndex);
         assertInvalidMessage("requires the column to be indexed", select + 5, filter, cqlVector(query));
     }
 
-    /**
-     * Writes and deletions of documents, vectors and rows in any order, with flushes and compactions.
-     */
     /**
      * @return a vector whose similarity to the query differs from that of the next step by more than a float is rounded, and less than NVQ can tell
      */
@@ -993,7 +1003,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * The scores of compacted rows are approximate then, those of the rows in the memtable aren't.
+     * The scores of compacted rows are approximate then, so rows with nearly the same score can change places.
      */
     @Test
     public void testNarrowFilterWithNVQ()
@@ -1013,7 +1023,7 @@ private void createTableWithIndexes(String similarity)
                 compact();
                 StorageAttachedIndex vectors = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(vectorIndex);
                 SSTableIndex sstable = vectors.getIndexContext().getView().getIndexes().iterator().next();
-                assertThat(((V2VectorIndexSearcher) sstable.getSegments().get(0).getIndexSearcher()).usesNVQ()).isTrue();
+                assertThat(((V2VectorIndexSearcher) sstable.getSegments().get(0).getIndexSearcher()).graph.usesNVQ()).isTrue();
                 for (int i = 0; i < 1500; i++)
                     insert("new" + i, i % 5, 1, withNearlyTheSameScore(query, steps.get(1500 + i)));
 
@@ -1021,7 +1031,13 @@ private void createTableWithIndexes(String similarity)
                 {
                     int tenant = i;
                     for (int limit : new int[]{ 1, 5 })
-                        assertThat(search("{\"tenant\": \"t" + tenant + "\"}", query, limit)).isEqualTo(nearest(chunk -> chunk.tenant == tenant, query, limit));
+                    {
+                        List<String> found = search("{\"tenant\": \"t" + tenant + "\"}", query, limit);
+                        List<String> expected = nearest(chunk -> chunk.tenant == tenant, query, limit);
+                        assertThat(found).hasSize(limit).doesNotHaveDuplicates().allMatch(id -> model.get(id).tenant == tenant);
+                        for (int j = 0; j < limit; j++)
+                            assertThat(cosine(model.get(found.get(j)).vector, query)).isCloseTo(cosine(model.get(expected.get(j)).vector, query), within(0.002));
+                    }
                 }
             }
         }
@@ -1063,7 +1079,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * An answer has 1 MiB at most, so a page takes several.
+     * All rows of an ANN query fit on one page even when they take several MiB.
      */
     @Test
     public void testPageOfSeveralAnswers()
@@ -1082,14 +1098,14 @@ private void createTableWithIndexes(String similarity)
             updateVector("c" + random.nextInt(120), randomVector());
         for (float[] query : List.of(same, randomVector(), randomVector()))
         {
-            // equal vectors are in the order of the tokens
-            List<String> expected = model.entrySet().stream()
-                                         .filter(e -> e.getValue().tenant == 1)
-                                         .sorted(Comparator.<Map.Entry<String, Chunk>>comparingDouble(e -> -(float) cosine(e.getValue().vector, query)).thenComparing(e -> key(e.getKey())))
-                                         .map(Map.Entry::getKey)
-                                         .collect(Collectors.toList());
+            List<String> expected = nearest(chunk -> chunk.tenant == 1, query, 60);
             for (int limit : new int[]{ 5, 40, 60 })
-                assertThat(search(query("id, note", "{\"tenant\": \"t1\"}", binary(query), limit))).isEqualTo(expected.subList(0, Math.min(limit, expected.size())));
+            {
+                List<String> found = search(query("id, note", "{\"tenant\": \"t1\"}", binary(query), limit));
+                assertThat(found).hasSize(limit).doesNotHaveDuplicates().allMatch(id -> model.get(id).tenant == 1);
+                for (int i = 0; i < limit; i++)
+                    assertThat(cosine(model.get(found.get(i)).vector, query)).isEqualTo(cosine(model.get(expected.get(i)).vector, query));
+            }
         }
     }
 
@@ -1102,47 +1118,11 @@ private void createTableWithIndexes(String similarity)
         model.clear();
     }
 
-    private AbstractBounds<PartitionPosition> partition(int tenant)
-    {
-        DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(tenant));
-        return AbstractBounds.bounds(key, true, key, true);
-    }
-
-    /**
-     * @param comparesAll whether all rows that the filter keeps are read, and not looked for in the index of the vectors
-     * @return the nearest rows in the given partitions, each as its tenant and chunk, or {@code null} if they are too many for that
-     */
-    @Nullable
-    private List<String> nearestIn(List<AbstractBounds<PartitionPosition>> partitions, String filter, float[] query, int limit, boolean comparesAll) throws IOException
-    {
-        ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        AbstractJsonIndex jsonIndex = (AbstractJsonIndex) table.indexManager.getIndexByName(index);
-        // no statement can have such a query
-        PartitionRangeReadCommand all = (PartitionRangeReadCommand) parseReadCommand("SELECT doc, embedding FROM %s LIMIT " + limit);
-        RowFilter.Builder expression = RowFilter.builder(false);
-        expression.addCustomIndexExpression(table.metadata(), jsonIndex.getIndexMetadata(),
-                                            UTF8Type.instance.decompose("{\"filter\": " + (filter == null ? "{}" : filter) + ", \"sort\": {\"$vector\": " + binary(query) + "}}"));
-        PartitionRangeReadCommand command = PartitionRangeReadCommand.create(all.metadata(), all.nowInSec(), all.columnFilter(), expression.build(), all.limits(), all.dataRange());
-        List<String> found = new ArrayList<>();
-        try (SortedEntries entries = comparesAll ? NarrowSearches.nearestOfFewRows(jsonIndex, command, partitions) : jsonIndex.vectorEntries(command, partitions, null, steps -> {}))
-        {
-            if (entries == null)
-                return null;
-            for (SortedEntries.Entry entry = entries.next(); entry != null && found.size() < limit; entry = entries.next())
-            {
-                RowKey key = entry.place.key;
-                BigDecimal chunk = DecimalType.instance.compose((ByteBuffer) key.clustering(table.metadata().comparator).bufferAt(0));
-                found.add(Int32Type.instance.compose(key.partitionKey.getKey()) + "/" + chunk.toBigIntegerExact());
-            }
-        }
-        return found;
-    }
-
     /**
      * Writes and deletes in three partitions, of which the search looks for one, two or all.
      */
     @Test
-    public void testRowsOfPartitions() throws IOException
+    public void testRowsOfPartitions()
     {
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
         {
@@ -1186,7 +1166,6 @@ private void createTableWithIndexes(String similarity)
                     continue;
 
                 Set<Integer> tenants = new TreeSet<>(Arrays.asList(random.nextInt(3), random.nextInt(3)));
-                List<AbstractBounds<PartitionPosition>> partitions = tenants.stream().map(this::partition).sorted(Comparator.comparing(range -> range.left)).collect(Collectors.toList());
                 float[] query = randomVector();
                 int limit = 1 + random.nextInt(30);
                 int kinds = random.nextInt(21);
@@ -1194,8 +1173,6 @@ private void createTableWithIndexes(String similarity)
                 for (String filter : new String[]{ null, "{\"kind\": {\"$lt\": " + kinds + "}}" })
                 {
                     List<String> expected = nearest(row -> filter == null || row.kind < kinds, query, model.size()).stream().filter(isWanted).limit(limit).collect(Collectors.toList());
-                    assertThat(nearestIn(partitions, filter, query, limit, false)).as("step %d, tenants %s, %s", step, tenants, filter).isEqualTo(expected);
-                    // compares the vectors of all rows
                     assertThat(searchTenants(filter, query, limit, tenants)).as("step %d, tenants %s, %s", step, tenants, filter).isEqualTo(expected);
                 }
             }
@@ -1203,10 +1180,10 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * The rows count once for all partitions together, whatever number of versions they have.
+     * Each row counts once, even when it has several versions.
      */
     @Test
-    public void testNearestOfFewRowsInPartitions() throws IOException
+    public void testNearestOfFewRowsInPartitions()
     {
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
         {
@@ -1227,27 +1204,22 @@ private void createTableWithIndexes(String similarity)
                 }
                 flush();
             }
-            List<AbstractBounds<PartitionPosition>> all = IntStream.range(0, partitions + 1).mapToObj(this::partition).sorted(Comparator.comparing(range -> range.left)).collect(Collectors.toList());
-            List<AbstractBounds<PartitionPosition>> one = List.of(partition(4));
             float[] query = randomVector();
             for (int limit : new int[]{ 1, 10, 1000 })
             {
                 List<String> expected = nearest(chunk -> true, query, limit);
                 List<String> found = searchTenants(null, query, limit, IntStream.range(0, partitions + 1).boxed().collect(Collectors.toList()));
-                // those with the same vector come in the order of the table
                 assertThat(found).as("%d", limit).hasSameSizeAs(expected).doesNotHaveDuplicates();
                 for (int i = 0; i < found.size(); i++)
                     assertThat(cosine(model.get(found.get(i)).vector, query)).as("%d of %d", i, limit).isCloseTo(cosine(model.get(expected.get(i)).vector, query), within(1e-6));
             }
 
             execute("INSERT INTO %s (tenant, chunk, doc) VALUES (4, 5000, '{\"kind\": 1}')");
-            assertThat(nearestIn(all, null, query, 10, true)).isNull();
-            assertThat(nearestIn(all, "{\"kind\": {\"$lt\": 3}}", query, 10, true)).hasSize(10);
-            assertThat(nearestIn(one, null, query, 10, true)).hasSize(10);
-            // more rows are compared if more are wanted
-            assertThat(nearestIn(all, null, query, 200, true)).hasSize(200);
-            // not without the names of the partitions
-            assertThat(nearestIn(List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), "{\"kind\": 77}", query, 10, true)).isNull();
+            List<Integer> all = IntStream.rangeClosed(0, partitions).boxed().collect(Collectors.toList());
+            for (int limit : new int[]{ 10, 200 })
+                assertThat(searchTenants(null, query, limit, all)).hasSize(limit).doesNotContain("4/5000");
+            assertThat(searchTenants("{\"kind\": {\"$lt\": 3}}", query, 10, all)).hasSize(10).allMatch(id -> model.get(id).kind < 3);
+            assertThat(searchTenants(null, query, 10, List.of(4))).hasSize(10).allMatch(id -> id.startsWith("4/"));
         }
     }
 
@@ -1289,7 +1261,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * Each partition has one row. The rows that the filter refuses aren't read whole, although they are the nearest.
+     * Each partition has one row. The nearest rows are in partitions that the filter refuses.
      */
     @Test
     public void testNamedRowsWithAFilter()
@@ -1312,8 +1284,7 @@ private void createTableWithIndexes(String similarity)
                 long before = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
                 assertThat(search(query("id", filter, binary(query), 10).replaceFirst(" WHERE ", partitions))).as("%s", filter).isEqualTo(expected);
                 long reads = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - before;
-                if (filter != null)
-                    assertThat(reads).isLessThan(100);
+                assertThat(reads).isEqualTo(2L * (names.size() + 1));
             }
         }
     }
@@ -1336,7 +1307,7 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * Some of the partitions are searched in the index of the vectors, as they have many rows, and others have few.
+     * The query names partitions with many rows, few rows or none.
      */
     @Test
     public void testNearestInManyRowsOfPartitions()
@@ -1401,78 +1372,55 @@ private void createTableWithIndexes(String similarity)
                 compact();
             }
 
-            // three partitions share 30 candidates, so they are searched as each of them alone with 10
+            // Each partition uses the full rerank_k.
             float[] query = randomVector();
-            long shared = 0;
             long whole = 0;
             for (int tenant : new int[]{ 0, 1, 2 })
-            {
-                shared += comparedVectors(query, 10, Set.of(tenant));
-                whole += comparedVectors(query, 30, Set.of(tenant));
-            }
-            assertThat(comparedVectors(query, 30, Set.of(0, 1, 2))).isEqualTo(shared).isNotEqualTo(whole);
+                whole += comparedVectors(query, Set.of(tenant));
+            assertThat(comparedVectors(query, Set.of(0, 1, 2))).isPositive().isEqualTo(whole);
         }
     }
 
     /**
      * @return how many vectors the index looked at
      */
-    private long comparedVectors(float[] query, int candidates, Set<Integer> tenants)
+    private long comparedVectors(float[] query, Set<Integer> tenants)
     {
-        long before = vectorMetrics().annNodesVisited.getCount() + vectorMetrics().bruteForceNodesVisited.getCount();
         String partitions = " WHERE tenant IN (" + tenants.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ") AND ";
-        assertThat(executeNet(withCandidates(query("tenant, chunk", null, binary(query), 10).replaceFirst(" WHERE ", partitions), candidates)).all()).hasSize(10);
-        return vectorMetrics().annNodesVisited.getCount() + vectorMetrics().bruteForceNodesVisited.getCount() - before;
+        return comparedVectors(withCandidates(query("tenant, chunk", null, binary(query), 10).replaceFirst(" WHERE ", partitions), 30), 10);
     }
 
-    /**
-     * @return the steps of a search for the nearest rows, each of which is used
-     */
-    private long steps(String filter, float[] query, int limit, long maxSteps)
+    private long comparedVectors(String statement, int limit)
     {
-        return steps(query("id, doc, embedding", filter, binary(query), limit), limit, maxSteps);
+        ColumnQueryMetrics.VectorIndexMetrics metrics = vectorMetrics();
+        long before = comparisons(metrics);
+        assertThat(executeNet(statement).all()).hasSize(limit);
+        return comparisons(metrics) - before;
     }
 
-    private long steps(String statement, int limit, long maxSteps)
+    private static long comparisons(ColumnQueryMetrics.VectorIndexMetrics metrics)
     {
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(statement);
-        AbstractJsonIndex jsonIndex = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
-        AtomicLong steps = new AtomicLong();
-        SearchLimit work = spent -> {
-            if (steps.addAndGet(spent) > maxSteps)
-                throw new IllegalStateException("stopped");
-        };
-        try (SortedEntries entries = jsonIndex.vectorEntries(command, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, work))
-        {
-            for (int i = 0; i < limit; i++)
-                assertThat(entries.next()).isNotNull();
-        }
-        catch (IOException e)
-        {
-            throw new UncheckedIOException(e);
-        }
-        return steps.get();
+        return metrics.annNodesVisited.getCount() + metrics.bruteForceNodesVisited.getCount() + metrics.bruteForceNodesReranked.getCount();
     }
 
     @Test
     public void testStepsForWords()
     {
-        long[] steps = new long[2];
         for (int i = 0; i < 2; i++)
         {
             createTableWithIndexes("cosine", TEXT_AND_PATTERNS);
             String words = " word".repeat(i == 0 ? 1 : 2000);
             for (int j = 0; j < 20; j++)
                 execute("INSERT INTO %s (id, doc, embedding) VALUES (?, ?, ?)", "c" + j, "{\"text\": \"leave" + words + "\"}", cqlVector(randomVector()));
-            steps[i] = steps("{\"text\": {\"$match\": \"leave\"}}", randomVector(), 10, Long.MAX_VALUE);
+            // Only the filter in the index spends steps, whatever the length of the matching texts.
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 10_000))
+            {
+                assertThat(search("{\"text\": {\"$match\": \"leave\"}}", randomVector(), 10)).hasSize(10);
+            }
         }
-        // the ten rows that are given are read at least, and more in the search with the short texts, perhaps
-        assertThat(steps[1] - steps[0]).isGreaterThan(9 * 2000 * SearchSteps.WORD_READ);
     }
 
-    /**
-     * If the filter names the keys, only their vectors are compared, however far they are from the query.
-     */
+    /** The nearest vectors are all outside the named keys. */
     @Test
     public void testStepsForNamedKeys()
     {
@@ -1486,13 +1434,19 @@ private void createTableWithIndexes(String similarity)
         for (int state = 0; state < 2; state++)
         {
             for (String more : new String[]{ "", ", \"tenant\": \"t1\"" })
-                assertThat(steps("{\"_id\": {\"$in\": [\"c7\", \"c207\", \"c407\", \"c607\", \"c807\"]}" + more + '}', query, 5, Long.MAX_VALUE)).as(more).isLessThan(100L * SearchSteps.ROW_READ);
+            {
+                try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100 * SearchSteps.ROW_READ))
+                {
+                    assertThat(search("{\"_id\": {\"$in\": [\"c7\", \"c207\", \"c407\", \"c607\", \"c807\"]}" + more + '}', query, 5))
+                        .as(more).containsExactlyInAnyOrder("c7", "c207", "c407", "c607", "c807");
+                }
+            }
             flush();
         }
     }
 
     /**
-     * The number is for all segments together, and more of them take more work.
+     * The number of candidates controls the work of the vector index.
      */
     @Test
     public void testCandidates()
@@ -1517,9 +1471,9 @@ private void createTableWithIndexes(String similarity)
             for (float[] query : queries)
             {
                 String statement = query("id, doc, embedding", filter, binary(query), 10);
-                few += steps(withCandidates(statement, 10), 10, Long.MAX_VALUE);
-                usual += steps(statement, 10, Long.MAX_VALUE);
-                many += steps(withCandidates(statement, 1000), 10, Long.MAX_VALUE);
+                few += comparedVectors(withCandidates(statement, 10), 10);
+                usual += comparedVectors(statement, 10);
+                many += comparedVectors(withCandidates(statement, 1000), 10);
 
                 List<String> ids = search(withCandidates(statement, 10));
                 assertThat(ids).hasSize(10).doesNotHaveDuplicates().allMatch(id -> matches.test(model.get(id)));
@@ -1528,7 +1482,7 @@ private void createTableWithIndexes(String similarity)
                 ids.retainAll(nearest(matches, query, 10));
                 found += ids.size();
             }
-            assertThat(few).as("%s", filter).isLessThan(usual);
+            assertThat(few).as("%s", filter).isPositive().isLessThan(usual);
             assertThat(usual).as("%s", filter).isLessThan(many);
             assertThat(found).as("%s", filter).isGreaterThanOrEqualTo(198);
         }
@@ -1558,10 +1512,10 @@ private void createTableWithIndexes(String similarity)
     }
 
     /**
-     * A search that goes through the graph of many vectors is stopped in it, and leaves nothing behind.
+     * The step limit stops a filter and releases its view. It does not stop the vector search.
      */
     @Test
-    public void testSearchStoppedInTheGraph()
+    public void testSearchStepLimit()
     {
         createTableWithIndexes("cosine");
         for (int i = 0; i < 8000; i++)
@@ -1569,28 +1523,19 @@ private void createTableWithIndexes(String similarity)
         for (int i = 0; i < 2; i++)
         {
             float[] query = randomVector();
-            long steps = steps(null, query, 100, Long.MAX_VALUE);
+            String filter = "{\"tenant\": {\"$ne\": \"t1\"}}";
+            List<String> expected = search(filter, query, 100);
+            assertThat(expected).hasSize(100);
             int references = references();
-            for (int part = 0; part < 20; part++)
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1))
             {
-                long maxSteps = steps * part / 20;
-                assertThatThrownBy(() -> steps(null, query, 100, maxSteps)).hasMessageContaining("stopped");
-                assertThatThrownBy(() -> steps("{\"tenant\": {\"$ne\": \"t1\"}}", query, 100, maxSteps)).hasMessageContaining("stopped");
+                assertThat(search(null, query, 100)).hasSize(100);
+                assertThatThrownBy(() -> search(filter, query, 100)).hasMessageContaining("The search on index " + index + " is too expensive.");
             }
-            assertThat(steps(null, query, 100, Long.MAX_VALUE)).isEqualTo(steps);
             assertThat(references()).isEqualTo(references);
-
-            // before the first search of a graph is through
-            long searches = finishedGraphSearches();
-            assertThatThrownBy(() -> steps(null, query, 100, 20_000)).hasMessageContaining("stopped");
-            assertThat(finishedGraphSearches()).isEqualTo(searches);
+            assertThat(search(filter, query, 100)).isEqualTo(expected);
             flush();
         }
-    }
-
-    private long finishedGraphSearches()
-    {
-        return vectorMetrics().annGraphSearches.getCount();
     }
 
     private ColumnQueryMetrics.VectorIndexMetrics vectorMetrics()
@@ -1611,9 +1556,9 @@ private void createTableWithIndexes(String similarity)
      * The scores of large distances are close to 0, and close to each other.
      */
     @Test
-    public void testStepsForLargeDistances()
+    public void testComparisonsForLargeDistances()
     {
-        long[] steps = new long[2];
+        long[] comparisons = new long[2];
         for (int i = 0; i < 2; i++)
         {
             Random random = new Random(3);
@@ -1621,9 +1566,10 @@ private void createTableWithIndexes(String similarity)
             for (int j = 0; j < 3000; j++)
                 insert("c" + j, 1, 1, scaled(near(new float[DIMENSION], 1, random), i == 0 ? 1 : 1000));
             flush();
-            steps[i] = steps(null, scaled(near(new float[DIMENSION], 1, random), i == 0 ? 1 : 1000), 50, Long.MAX_VALUE);
+            float[] query = scaled(near(new float[DIMENSION], 1, random), i == 0 ? 1 : 1000);
+            comparisons[i] = comparedVectors(query("id", null, binary(query), 50), 50);
         }
-        assertThat((double) steps[1] / steps[0]).isBetween(0.8, 1.25);
+        assertThat((double) comparisons[1] / comparisons[0]).isBetween(0.8, 1.25);
     }
 
     private static float[] scaled(float[] vector, float factor)

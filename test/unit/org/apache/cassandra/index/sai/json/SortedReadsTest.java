@@ -251,13 +251,15 @@ public class SortedReadsTest extends JsonIndexTester
                 long readsBefore = metrics.readMetrics.failures.getCount();
                 for (String partitions : new String[]{ "", in(SOME) })
                 {
-                    assertThatThrownBy(() -> sessionNet().execute(select(order, partitions))).as(order + partitions)
-                                                                                             .isInstanceOf(InvalidQueryException.class)
-                                                                                             .hasMessageContaining("is too expensive.");
+                    String query = select(order, partitions).replace("'{}'", "'{\"filter\": {\"price\": {\"$gte\": 0}}}'");
+                    assertThatThrownBy(() -> sessionNet().execute(query)).as(order + partitions)
+                                                                         .isInstanceOf(InvalidQueryException.class)
+                                                                         .hasMessageContaining("is too expensive.");
                 }
                 assertThat(metrics.rangeMetrics.failures.getCount() - rangesBefore).as(order.toString()).isEqualTo(1);
                 assertThat(metrics.readMetrics.failures.getCount() - readsBefore).as(order.toString()).isEqualTo(1);
-                assertThat(tracker.errorReads.get()).as(order.toString()).isEqualTo(2);
+                // no tracker is told of a top-K query of the whole table that fails
+                assertThat(tracker.errorReads.get()).as(order.toString()).isEqualTo(order == Order.VECTOR ? 1 : 2);
                 assertThat(tracker.rangeReads.get() + tracker.reads.get()).as(order.toString()).isZero();
             }
         }
@@ -304,7 +306,7 @@ public class SortedReadsTest extends JsonIndexTester
             assertThat(table.rangeLatency.tableOrKeyspaceMetric().latency.getCount() - rangesBefore).as(order.toString()).isEqualTo(1);
             assertThat(table.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore).as(order.toString()).isZero();
             assertThat(all(pages(select(order, in(SOME)), 100))).as(order.toString()).hasSize(SOME.length);
-            assertThat(table.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore).as(order.toString()).isEqualTo(1);
+            assertThat(table.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore).as(order.toString()).isEqualTo(order == Order.VECTOR ? SOME.length : 1);
         }
     }
 
@@ -391,7 +393,7 @@ public class SortedReadsTest extends JsonIndexTester
     public void testComparedVectorsAreNotCounted()
     {
         String[] ids = IntStream.range(0, ROWS).mapToObj(i -> "r" + i).toArray(String[]::new);
-        String select = select(Order.VECTOR, in(ids)).replace("SELECT id", "SELECT *").replace("LIMIT 100", "LIMIT ");
+        String select = select(Order.VECTOR, "").replace("SELECT id", "SELECT *").replace("LIMIT 100", "LIMIT ");
         boolean areEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
         DataStorageSpec.LongBytesBound limit = DatabaseDescriptor.getLocalReadSizeFailThreshold();
         try
@@ -400,6 +402,8 @@ public class SortedReadsTest extends JsonIndexTester
             DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(2, DataStorageSpec.DataStorageUnit.KIBIBYTES));
             assertThat(sessionNet().execute(select + 2).all()).hasSize(2);
             assertThatThrownBy(() -> sessionNet().execute(select + ROWS)).isInstanceOf(ReadFailureException.class);
+            String named = select(Order.VECTOR, in(ids)).replace("SELECT id", "SELECT *");
+            assertThat(sessionNet().execute(named).all()).hasSize(ROWS);
         }
         finally
         {

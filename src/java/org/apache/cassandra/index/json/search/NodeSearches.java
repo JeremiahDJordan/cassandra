@@ -243,52 +243,6 @@ final class NodeSearches
         return waiting.remove(search);
     }
 
-    /**
-     * Runs the work of a search that has a place in its thread, and at the same time in some others, for which it takes places if they are free and nobody waits for one. A
-     * search gets half of all places at most, and no more threads than {@link CassandraRelevantProperties#JSON_INDEX_MAX_THREADS_OF_A_SEARCH}. Each place is free again when
-     * its thread has nothing left to do.
-     *
-     * @param helpers how many threads can help
-     * @param work ends when nothing is left to begin
-     * @param awaitHelpers returns when what the others have begun is done. It is always called, also if the work fails in the thread of the search, so it can't wait for what
-     * nobody has begun
-     */
-    void runWithHelp(int helpers, Runnable work, Runnable awaitHelpers)
-    {
-        int maxThreads = CassandraRelevantProperties.JSON_INDEX_MAX_THREADS_OF_A_SEARCH.getInt(Math.max(2, places() / 4));
-        int taken = takeFreePlaces(Math.min(helpers, maxThreads - 1));
-        for (int i = 0; i < taken; i++)
-        {
-            ranked.execute(ExecutorLocals.current(), () -> {
-                try
-                {
-                    work.run();
-                }
-                finally
-                {
-                    leavePlaces(1);
-                }
-            });
-        }
-        try
-        {
-            work.run();
-        }
-        finally
-        {
-            awaitHelpers.run();
-        }
-    }
-
-    private synchronized int takeFreePlaces(int wanted)
-    {
-        if (!waiting.isEmpty())
-            return 0;
-        int taken = Math.max(0, Math.min(wanted, Math.min(places() / 2, places() - takenPlaces)));
-        takenPlaces += taken;
-        return taken;
-    }
-
     private void leavePlaces(int places)
     {
         synchronized (this)

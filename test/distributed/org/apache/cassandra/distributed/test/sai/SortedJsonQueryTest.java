@@ -511,39 +511,33 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         execute(cluster, nodes, "INSERT INTO %s (id, doc, embedding) VALUES ('" + id + "', '{\"acl\": \"" + acl + "\"}', " + vector(degrees) + ") USING TIMESTAMP " + timestamp);
     }
 
-    private List<String> searchVector(int coordinator, ConsistencyLevel consistency, int limit)
+    private List<String> searchVector(int coordinator, int limit)
     {
         String ofExpression = query(GRANTED).replace("id, doc, note", "id") + " LIMIT " + limit;
         String ofStatement = query("{\"filter\": {\"acl\": \"a\"}}").replace("id, doc, note", "id") + " ORDER BY embedding ANN OF [1, 0] LIMIT " + limit;
-        List<String> ids = searchVector(coordinator, consistency, ofExpression);
-        assertThat(searchVector(coordinator, consistency, ofStatement)).isEqualTo(ids);
+        List<String> ids = searchVector(coordinator, ofExpression);
+        assertThat(searchVector(coordinator, ofStatement)).isEqualTo(ids);
         return ids;
     }
 
-    private List<String> searchVector(int coordinator, ConsistencyLevel consistency, String query)
+    private List<String> searchVector(int coordinator, String query)
     {
         List<String> ids = new ArrayList<>();
-        for (Object[] row : cluster.get(coordinator).coordinator().execute(query, consistency))
+        for (Object[] row : cluster.get(coordinator).executeInternal(query))
             ids.add((String) row[0]);
         return ids;
     }
 
-    private void assertVectorsFound(String... expected)
+    private void assertVectorsFound(int coordinator, String... expected)
     {
-        for (int coordinator : ALL)
+        for (int limit : new int[]{ 1, 3, expected.length, 100 })
         {
-            for (int limit : new int[]{ 1, 3, expected.length, 100 })
-            {
-                List<String> nearest = Arrays.asList(expected).subList(0, Math.min(limit, expected.length));
-                assertThat(searchVector(coordinator, ConsistencyLevel.QUORUM, limit)).as("node %s, limit %s", coordinator, limit).isEqualTo(nearest);
-                assertThat(searchVector(coordinator, ConsistencyLevel.ALL, limit)).as("node %s, limit %s", coordinator, limit).isEqualTo(nearest);
-            }
+            List<String> nearest = Arrays.asList(expected).subList(0, Math.min(limit, expected.length));
+            assertThat(searchVector(coordinator, limit)).as("node %s, limit %s", coordinator, limit).isEqualTo(nearest);
         }
     }
 
-    /**
-     * Whichever two replicas a coordinator asks, one of them has each write.
-     */
+    /** A search sees the writes of one replica. */
     @Test
     public void testVectorWritesThatAReplicaMissed()
     {
@@ -564,7 +558,9 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         execute(cluster, nodes(1, 2), "DELETE FROM %s USING TIMESTAMP 20 WHERE id = 'k5'");
         for (int i = 0; i < 2; i++)
         {
-            assertVectorsFound("new1", "new2", "new3", "k10", "k6", "k3", "k7", "k8", "k9", "k11");
+            assertVectorsFound(1, "new1", "new3", "k1", "k6", "k3", "k7", "k8", "k9", "k10", "k11");
+            assertVectorsFound(2, "new1", "new2", "k10", "k2", "k4", "k6", "k3", "k7", "k8", "k9", "k11");
+            assertVectorsFound(3, "k0", "new2", "new3", "k10", "k3", "k5", "k6", "k7", "k8", "k9", "k11");
             cluster.forEach(node -> node.flush(KEYSPACE));
         }
     }
@@ -579,19 +575,25 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         for (int i = 0; i < 90; i++)
             insertVector(ALL, "k" + i, "a", i, 10);
         for (int coordinator : ALL)
-        {
-            assertThat(searchVector(coordinator, ConsistencyLevel.QUORUM, 3)).containsExactly("k" + (coordinator - 1), "k" + coordinator, "k" + (coordinator + 1));
-            int[] nodes = coordinator == 1 ? nodes(1, 2) : coordinator == 2 ? nodes(2, 3) : nodes(1, 3);
-            execute(cluster, nodes, "UPDATE %s USING TIMESTAMP 20 SET doc = '{\"acl\": \"b\"}' WHERE id = 'k" + (coordinator - 1) + '\'');
-            for (int other : ALL)
-                assertThat(searchVector(other, ConsistencyLevel.QUORUM, 3)).containsExactly("k" + coordinator, "k" + (coordinator + 1), "k" + (coordinator + 2));
-        }
+            assertThat(searchVector(coordinator, 3)).containsExactly("k0", "k1", "k2");
+
+        execute(cluster, nodes(1, 2), "UPDATE %s USING TIMESTAMP 20 SET doc = '{\"acl\": \"b\"}' WHERE id = 'k0'");
+        assertThat(searchVector(1, 3)).containsExactly("k1", "k2", "k3");
+        assertThat(searchVector(2, 3)).containsExactly("k1", "k2", "k3");
+        assertThat(searchVector(3, 3)).containsExactly("k0", "k1", "k2");
+
+        execute(cluster, nodes(2, 3), "UPDATE %s USING TIMESTAMP 20 SET doc = '{\"acl\": \"b\"}' WHERE id = 'k1'");
+        assertThat(searchVector(1, 3)).containsExactly("k1", "k2", "k3");
+        assertThat(searchVector(2, 3)).containsExactly("k2", "k3", "k4");
+        assertThat(searchVector(3, 3)).containsExactly("k0", "k2", "k3");
+
+        execute(cluster, nodes(1, 3), "UPDATE %s USING TIMESTAMP 20 SET doc = '{\"acl\": \"b\"}' WHERE id = 'k2'");
+        assertThat(searchVector(1, 3)).containsExactly("k1", "k3", "k4");
+        assertThat(searchVector(2, 3)).containsExactly("k2", "k3", "k4");
+        assertThat(searchVector(3, 3)).containsExactly("k0", "k3", "k4");
     }
 
-    /**
-     * The score in the vector index of the row that is left is too good, by as much as the large numbers of the query hide. The replica that has it is
-     * asked again after the other row turned out to be gone.
-     */
+    /** Only the third replica has the second row without the first. */
     @Test
     public void testVectorNextRowWithAWrongScoreInTheIndex()
     {
@@ -605,9 +607,15 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
             String query = query("{" + (isFiltered ? "\"filter\": {\"acl\": \"a\"}, " : "") + "\"sort\": {\"$vector\": [100000000, -1, -100000000]}}") + " LIMIT 1";
             for (int coordinator : ALL)
             {
-                Object[][] rows = cluster.get(coordinator).coordinator().execute(query, ConsistencyLevel.QUORUM);
-                assertThat(rows).as("node %s, with filter %s", coordinator, isFiltered).hasNumberOfRows(1);
-                assertThat(rows[0][0]).isEqualTo("second");
+                Object[][] rows = cluster.get(coordinator).executeInternal(query);
+                assertThat(rows).as("node %s, with filter %s", coordinator, isFiltered).hasNumberOfRows(coordinator == 2 ? 0 : 1);
+                if (coordinator == 1)
+                {
+                    String ann = "SELECT id FROM " + table + " ORDER BY embedding ANN OF [100000000, -1, -100000000] LIMIT 1";
+                    assertThat(rows[0][0]).isEqualTo(cluster.get(1).executeInternal(ann)[0][0]);
+                }
+                if (coordinator == 3)
+                    assertThat(rows[0][0]).isEqualTo("second");
             }
         }
     }

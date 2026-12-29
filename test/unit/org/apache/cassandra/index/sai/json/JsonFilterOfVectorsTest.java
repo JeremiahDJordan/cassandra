@@ -22,14 +22,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
-import org.junit.After;
-import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -43,12 +43,14 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
@@ -62,7 +64,7 @@ import org.apache.cassandra.transport.Dispatcher;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
-import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -78,6 +80,9 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     {
         private static boolean flushesBefore;
         private static boolean flushesAfter;
+        /** Runs once, after the first filter. */
+        @Nullable
+        private static Runnable actionAfter;
 
         public FlushedJsonIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
         {
@@ -93,6 +98,10 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             KeyFilter filter = super.keyFilter(expression, ranges, keys, context);
             if (flushesAfter)
                 baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            Runnable action = actionAfter;
+            actionAfter = null;
+            if (action != null)
+                action.run();
             return filter;
         }
     }
@@ -106,27 +115,20 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
 
     private final Random random = new Random(20261228);
     private final Map<String, Item> model = new TreeMap<>();
-    private WithProperties properties;
     private String index;
-
-    @Before
-    public void useIndexOfVectors()
-    {
-        properties = new WithProperties().set(JSON_INDEX_VECTORS_BY_SAI, true);
-    }
-
-    @After
-    public void restoreProperties()
-    {
-        properties.close();
-    }
+    private String vectorIndex;
 
     private void createTableWithIndexes(Class<?> indexClass)
     {
-        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">, note text)");
+        createTableWithIndexes(indexClass, "");
+    }
+
+    private void createTableWithIndexes(Class<?> indexClass, String options)
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">, note text)" + options);
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass.getName() + '\'');
-        createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
+        vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
         model.clear();
     }
 
@@ -350,6 +352,58 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         }
     }
 
+    /**
+     * The query can't be answered then, but has to release what its filter holds.
+     */
+    @Test
+    public void testVectorIndexDroppedDuringPlanning() throws Throwable
+    {
+        createTableWithIndexes(FlushedJsonIndex.class);
+        for (int i = 0; i < 100; i++)
+        {
+            writeDocument("c" + i, i % 3);
+            writeVector("c" + i, randomVector());
+        }
+        flush();
+        writeDocument("c1", 1);
+        StorageAttachedIndex vectors = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(vectorIndex);
+        CompletableFuture<?>[] dropped = new CompletableFuture<?>[1];
+        FlushedJsonIndex.actionAfter = () -> {
+            dropped[0] = CompletableFuture.runAsync(() -> dropIndex("DROP INDEX %s." + vectorIndex));
+            waitForAssert(() -> assertThat(vectors.getIndexContext().isDropped()).isTrue());
+        };
+        assertThatThrownBy(() -> execute(select(5), "{\"filter\": {\"kind\": 1}}", cqlVector(randomVector()))).isNotInstanceOf(AssertionError.class)
+                                                                                                          .hasStackTraceContaining("was dropped");
+        dropped[0].get(1, TimeUnit.MINUTES);
+        CompletableFuture.runAsync(this::flush).get(1, TimeUnit.MINUTES);
+    }
+
+    /**
+     * The filter lets more rows through than it is taken to at first, so it only tests those of the vector index.
+     */
+    @Test
+    public void testMoreKeysThanTheirMaximum() throws Throwable
+    {
+        createTableWithIndexes(JsonIndex.class);
+        for (int i = 0; i < 600; i++)
+        {
+            writeDocument("c" + i, i % 3);
+            writeVector("c" + i, randomVector());
+            if (i == 400)
+                flush();
+        }
+        try (WithProperties properties = new WithProperties().set(SAI_MAX_FILTER_THEN_SORT_KEYS, 20))
+        {
+            for (int limit : new int[]{ 1, 10, 100 })
+            {
+                float[] query = randomVector();
+                List<String> found = execute(select(limit) + " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}", "{\"filter\": {\"kind\": 1}}", cqlVector(query))
+                                     .stream().map(row -> row.getString("id")).collect(Collectors.toList());
+                assertThat(found).as("limit %d", limit).isEqualTo(nearest(item -> item.kind == 1, query, limit));
+            }
+        }
+    }
+
     @Test
     public void testPlans()
     {
@@ -543,6 +597,97 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         {
             DatabaseDescriptor.setTrieReadPathEnabled(savedTrieReadPath);
             DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+        }
+    }
+
+    /**
+     * Only the replicas need the documents, so their size doesn't count for the page weight.
+     */
+    @Test
+    public void testDocumentsThatAreNotSelected() throws Throwable
+    {
+        testDocumentsThatAreNotSelected("");
+    }
+
+    @Test
+    public void testDocumentsThatAreNotSelectedOfTrieReads() throws Throwable
+    {
+        boolean isEnabled = DatabaseDescriptor.isTrieReadPathEnabled();
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        try
+        {
+            testDocumentsThatAreNotSelected(" WITH memtable = 'trie'");
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(isEnabled);
+        }
+    }
+
+    private void testDocumentsThatAreNotSelected(String options) throws Throwable
+    {
+        createTableWithIndexes(JsonIndex.class, options);
+        alterTable("ALTER TABLE %s ADD m map<text, text>");
+        for (int i = 0; i < 10; i++)
+        {
+            execute("INSERT INTO %s (id, doc, m) VALUES (?, ?, ?)", "c" + i, "{\"kind\": 1, \"text\": \"" + "x".repeat(5000) + "\"}", map("small", "1", "large", "x".repeat(5000)));
+            writeVector("c" + i, randomVector());
+        }
+        String vector = Arrays.toString(randomVector());
+        String ofExpression = "SELECT %s FROM %%s WHERE expr(" + index + ", '{\"filter\": {\"kind\": 1}, \"sort\": {\"$vector\": " + vector + "}}') LIMIT 5";
+        String ofStatement = "SELECT %s FROM %%s WHERE expr(" + index + ", '{\"filter\": {\"kind\": 1}}') ORDER BY embedding ANN OF " + vector + " LIMIT 5";
+        Guardrails.instance.setPageWeightThreshold(null, "4KiB");
+        try
+        {
+            for (String query : new String[]{ ofExpression, ofStatement })
+            {
+                assertThat(executeNet(String.format(query, "id")).all()).as(query).hasSize(5);
+                assertThat(executeNet(String.format(query, "id, m['small']")).all()).as(query).hasSize(5);
+                assertThat(executeNet(String.format(query, "id, doc")).all()).as(query).hasSize(1);
+                assertThat(executeNet(String.format(query, "id, m")).all()).as(query).hasSize(1);
+            }
+        }
+        finally
+        {
+            Guardrails.instance.setPageWeightThreshold(null, null);
+        }
+    }
+
+    @Test
+    public void testGuardrailOfCandidates() throws Throwable
+    {
+        createTableWithIndexes(JsonIndex.class);
+        writeDocument("a", 1);
+        writeVector("a", randomVector());
+        String query = "SELECT id FROM %%s WHERE expr(" + index + ", '{\"sort\": {\"$vector\": " + Arrays.toString(randomVector()) + "}, \"candidates\": %d}') LIMIT 5";
+        int warn = Guardrails.instance.getSaiAnnRerankKWarnThreshold();
+        int fail = Guardrails.instance.getSaiAnnRerankKFailThreshold();
+        Guardrails.instance.setSaiAnnRerankKThreshold(-1, 20);
+        try
+        {
+            assertThat(executeNet(String.format(query, 20)).all()).hasSize(1);
+            assertThatThrownBy(() -> executeNet(String.format(query, 21))).isInstanceOf(InvalidQueryException.class).hasMessageContaining("sai_ann_rerank_k");
+        }
+        finally
+        {
+            Guardrails.instance.setSaiAnnRerankKThreshold(warn, fail);
+        }
+    }
+
+    @Test
+    public void testOrderOfClusterings() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))
+        {
+            createTable("CREATE TABLE %s (id text, ck int, doc text, embedding vector<float, " + DIMENSION + ">, PRIMARY KEY (id, ck))");
+            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+            createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex'");
+            String nearest = "{\"sort\": {\"$vector\": " + Arrays.toString(randomVector()) + "}}";
+            for (String partitions : new String[]{ "id = 'a'", "id IN ('a', 'b')" })
+            {
+                for (String order : new String[]{ "ASC", "DESC" })
+                    assertInvalidMessage(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, "SELECT id FROM %s WHERE " + partitions + " AND expr(" + index + ", ?) ORDER BY ck " + order + " LIMIT 5", nearest);
+            }
         }
     }
 

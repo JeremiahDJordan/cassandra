@@ -74,8 +74,6 @@ final class ReplicaSearch
 {
     /** Of a ranked search, for one place among those of the node, each with {@link SearchLimit#BYTES_OF_AN_OPEN_LIST}. */
     private static final int LISTS_OF_A_PLACE = 1000;
-    /** To begin the search for the nearest vectors in a partition, which looks at each sstable. */
-    private static final int STEPS_OF_A_PARTITION = 10_000;
     /** A batch ends with the hit that passes this size, as documents can be large. */
     static final long MAX_BATCH_BYTES = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 128;
 
@@ -100,11 +98,10 @@ final class ReplicaSearch
     static Future<ReplicaAnswer<SearchBatch>> searchRanked(SearchRequest request, InetAddressAndPort coordinator, long createdAtNanos, long expiresAtNanos)
     {
         int places = places(request);
-        boolean hasOtherWords = request.rankedText != null && request.rankedText.best() != null;
         PageLimit work;
-        if (hasOtherWords)
+        if (request.rankedText.best() != null)
             work = PageLimit.ofOtherWords(expiresAtNanos, request.usedSteps, places * LISTS_OF_A_PLACE);
-        else if (request.rankedText != null && (request.fewRows != NarrowSearch.NOT_FEW || request.rankedText.isOfAllStartedWords()))
+        else if (request.fewRows != NarrowSearch.NOT_FEW || request.rankedText.isOfAllStartedWords())
             work = PageLimit.ofStartedWords(expiresAtNanos, request.usedSteps, places * LISTS_OF_A_PLACE);
         else
             work = new PageLimit(expiresAtNanos, request.usedSteps);
@@ -123,7 +120,7 @@ final class ReplicaSearch
     {
         RankedText ranked = request.rankedText;
         // without the index the search fails when it begins, as it does with weights of another one
-        if (ranked == null || request.command.indexQueryPlan() == null)
+        if (request.command.indexQueryPlan() == null)
             return 1;
         SortOrder sort = AbstractJsonIndex.expression(request.command).query().sort();
         if (sort == null || sort.search() == null)
@@ -250,18 +247,6 @@ final class ReplicaSearch
     {
         NarrowSearch narrow = new NarrowSearch(index, request.command, expression, work);
         int limit = request.command.limits().count();
-        if (expression.query().sort().vector() != null)
-        {
-            SortedEntries few = narrow.nearestOfFewRows(request.ranges, request.after, limit);
-            if (few != null)
-                return few;
-            if (request.ranges.size() == 1 || !NamedPartitions.areNamed(request.ranges))
-                return index.vectorEntries(request.command, request.ranges, request.after, work);
-            return new NearestInPartitions(request.ranges, request.after, limit, NodeSearches.instance, (partition, after) -> {
-                work.spend(STEPS_OF_A_PARTITION);
-                return index.vectorEntries(request.command, Collections.singletonList(partition), after, request.ranges.size(), work);
-            });
-        }
         List<AbstractBounds<PartitionPosition>> ranges = NamedPartitions.ofFilter(expression, request.command.metadata().partitioner, request.ranges);
         if (ranges.isEmpty())
             return SortedEntries.of(Collections.emptyIterator());
