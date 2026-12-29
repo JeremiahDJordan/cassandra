@@ -167,6 +167,10 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - An Accord transaction that is running while a node joins, leaves or moves only rarely fails because the cluster
+      metadata has changed. The coordinator runs it again instead, up to three times in total and within its timeout.
+      It only does so once no node runs an earlier release, as replicas could otherwise agree that a transaction is
+      cancelled although it was applied. Nodes with different builds of the same version are not told apart.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
