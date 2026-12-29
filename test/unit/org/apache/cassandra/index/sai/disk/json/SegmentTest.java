@@ -1899,8 +1899,9 @@ public class SegmentTest
                         SortedSearch search = new SortedSearch(inputs, "a", isDescending, conditions, start, limit, steps::addAndGet);
                         List<SortedSearch.Hit> page = search.search();
                         assertEquals(matching.subList(first, first + limit), rowsOf(page));
+                        // the 251 tests would load about 100 pages of the scores, but the 16,000 rows of the range are in a few pages, so these are collected
                         if (matchesFirst)
-                            assertThat(steps.get()).isLessThan(collected.get() / 4);
+                            assertThat(steps.get()).isLessThan(collected.get() / 3);
                         else
                         {
                             assertThat(search.tested()).isPositive();
@@ -2986,6 +2987,70 @@ public class SegmentTest
             }
             assertEquals(expected, page);
             assertThat(steps.get()).isLessThan(inRange / 3L);
+        }
+    }
+
+    private static SearchLimit holding(Set<Object> parts, AtomicLong steps)
+    {
+        return new SearchLimit()
+        {
+            @Override
+            public void spend(int spent)
+            {
+                steps.addAndGet(spent);
+            }
+
+            @Override
+            public boolean tryHold(Object segment, Object part, long bytes)
+            {
+                parts.add(part);
+                return true;
+            }
+        };
+    }
+
+    /**
+     * A page would walk along the rows, but only few of them are in both ranges. When the walk ends, the rows of both are collected, and not tested one by one.
+     */
+    @Test
+    public void testWalkThroughTwoRangesWithFewCommonRows() throws Exception
+    {
+        String[] documents = new String[20_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"a\":" + (row % 10 == 0 ? row : 100_000 + row) + ",\"b\":" + (row % 2 == 1 || row % 1000 == 0 ? row : 100_000 + row) + '}';
+        Set<Object> collected = new HashSet<>();
+        SearchLimit limit = holding(collected, new AtomicLong());
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            SegmentCondition both = SegmentCondition.intersection(List.of(SegmentCondition.range("a", number(0), true, number(100_000), false, limit),
+                                                                          SegmentCondition.range("b", number(0), true, number(100_000), false, limit)), limit);
+            assertArrayEquals(IntStream.range(0, 20).map(i -> 1000 * i).toArray(), foundRows(segment, rows(documents.length), List.of(both), 0, documents.length, limit));
+            assertThat(collected).hasSize(2);
+        }
+    }
+
+    /**
+     * Two ranges with the same rows look as if they had few in common. A page is full after a short walk all the same, and doesn't need all rows of them.
+     */
+    @Test
+    public void testPageOfTwoRangesWithTheSameRows() throws Exception
+    {
+        String[] documents = new String[100_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"a\":" + (row % 20 == 0 ? row : 100_000 + row) + ",\"b\":" + (row % 20 == 0 ? row : 100_000 + row) + '}';
+        Set<Object> collected = new HashSet<>();
+        AtomicLong steps = new AtomicLong();
+        SearchLimit limit = holding(collected, steps);
+        SegmentCondition both = SegmentCondition.intersection(List.of(SegmentCondition.range("a", number(0), true, number(100_000), false, limit),
+                                                                      SegmentCondition.range("b", number(0), true, number(100_000), false, limit)), limit);
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents)));
+             RowSearch search = RowSearch.open(segment, rows(documents.length), List.of(both), new int[]{ 0, documents.length }, true, limit))
+        {
+            int[] page = new int[16];
+            assertEquals(page.length, search.next(page));
+            assertArrayEquals(IntStream.range(0, page.length).map(i -> 20 * i).toArray(), page);
+            assertThat(collected).isEmpty();
+            assertThat(steps.get()).isLessThan(5000);
         }
     }
 

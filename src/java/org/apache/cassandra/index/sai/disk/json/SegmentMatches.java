@@ -546,7 +546,10 @@ final class SegmentMatches implements Closeable
                     throw t;
                 }
             case INTERSECTION:
-                return isEmpty() ? PostingList.EMPTY : new RowsOfAll(candidates(members, isAll));
+                if (isEmpty())
+                    return PostingList.EMPTY;
+                RowsInRange walk = !isAll && isWalkShorter() ? members.get(0).walk() : null;
+                return new RowsOfAll(walk == null ? candidates(members, isAll) : walk, walk);
             case TEXT:
                 return new TextRows((int) count);
             case NOT:
@@ -566,6 +569,35 @@ final class SegmentMatches implements Closeable
             default:
                 throw unknownKind();
         }
+    }
+
+    /**
+     * To collect all ranges can take much longer than a walk to the first rows that are in each of them. How far that goes is an estimate, as if the ranges had nothing to do
+     * with each other.
+     */
+    private boolean isWalkShorter() throws IOException
+    {
+        double share = 1;
+        long rows = 0;
+        for (SegmentMatches member : members)
+        {
+            if (!member.isRange() || member.collected != null || member.column() == null)
+                return false;
+            // the walk goes through the rows with the path of the first range
+            share *= (double) member.count / Math.max(member.column.candidates(), members.get(0).column.candidates());
+            rows += member.count;
+        }
+        return ROWS_FOR_A_PAGE / share < rows;
+    }
+
+    /**
+     * @return the rows of a range, found by a look at each row for as long as it takes to collect them, about
+     */
+    private RowsInRange walk() throws IOException
+    {
+        RowsInRange rows = new RowsInRange(segment.column(condition.prefix), firstRank, lastRank);
+        rows.left = fitsInMemory() ? count : Long.MAX_VALUE;
+        return rows;
     }
 
     /**
@@ -1251,11 +1283,13 @@ final class SegmentMatches implements Closeable
         boolean isCheaper = count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < Math.min(testsThatRead(candidates), Math.max(tested, segment.rowCount() / count));
         if (isCheaper && testsForPage > 0)
         {
-            // the tests go on through the ranks, and each value with some rows can have a list in a page of its own
+            // the tests go on through the ranks. The keys of a range are beside each other, and so are the lists of the values with more than a few rows
             double rowsLeft = Math.min(1, (double) testsForPage / candidates) * segment.rowCount();
             double pages = Math.min(testsForPage, rowsLeft * PackedNumbers.bits(column.values) / (PageAware.PAGE_SIZE * Byte.SIZE));
             long lists = Math.min(lastRank - firstRank + 1, count / SegmentWriter.MAX_ROWS_IN_BLOCK);
-            return testsForPage * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ > count + (double) lists * SearchSteps.PAGE_READ;
+            long pagesOfLists = lists == 0 ? 0 : 1 + count * PackedNumbers.bits(segment.rowCount()) / (PageAware.PAGE_SIZE * Byte.SIZE);
+            long pagesOfKeys = 1 + (lastBlock - firstBlock) / PageAware.PAGE_SIZE;
+            return testsForPage * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ > count + (double) (pagesOfKeys + pagesOfLists) * SearchSteps.PAGE_READ;
         }
         return isCheaper;
     }
@@ -1450,15 +1484,19 @@ final class SegmentMatches implements Closeable
     private final class RowsOfAll implements PostingList
     {
         private final PostingList candidates;
+        /** The candidates if they come from a walk that is expected to fill a page soon. The other ranges aren't collected before it ends. */
+        @Nullable
+        private final RowsInRange walk;
         /** The last one of them that was read. */
         private int candidate = -1;
         private int[] rows = new int[16];
         private int size;
         private int next;
 
-        private RowsOfAll(PostingList candidates)
+        private RowsOfAll(PostingList candidates, @Nullable RowsInRange walk)
         {
             this.candidates = candidates;
+            this.walk = walk;
         }
 
         @Override
@@ -1488,7 +1526,10 @@ final class SegmentMatches implements Closeable
                 condition.work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
                 // a page may need few
                 int batch = size;
-                size = filterCandidates(members, rows, size);
+                if (walk != null && walk.others == null)
+                    size = filterByRanksOfAll(size);
+                else
+                    size = filterCandidates(members, rows, size);
                 next = 0;
                 if (batch == rows.length && batch < MAX_BATCH)
                     rows = Arrays.copyOf(rows, 4 * batch);
@@ -1499,6 +1540,13 @@ final class SegmentMatches implements Closeable
                 }
             }
             return END_OF_STREAM;
+        }
+
+        private int filterByRanksOfAll(int size) throws IOException
+        {
+            for (int i = 1; i < members.size() && size > 0; i++)
+                size = members.get(i).filterByRanks(rows, size);
+            return size;
         }
 
         @Override
