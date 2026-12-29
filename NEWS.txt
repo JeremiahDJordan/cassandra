@@ -60,6 +60,12 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - At its start, a node that was rolled back from DataStax 5.0 finishes or undoes the flushes and compactions of BTI
+      sstables that DataStax 5.0 left unfinished (bti-cc_txn_*.log files in the data directories). Earlier releases
+      ignored these files. If the node has already run an earlier release after the rollback, look for such files before
+      the upgrade. If there are any, take a snapshot first, because the first start can delete an sstable that the node
+      has used since. Run a full repair of the node after the start, or import the sstable from the snapshot if no other
+      replica has its data.
 
 Deprecation
 ---------

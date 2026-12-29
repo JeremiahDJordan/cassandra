@@ -62,7 +62,8 @@ final class LogFile implements AutoCloseable
     static String EXT = ".log";
     static char SEP = '_';
     // cc_txn_opname_id.log (where cc is one of the sstable versions defined in BigVersion)
-    static Pattern FILE_REGEX = Pattern.compile(String.format("^(.{2})_txn_(.*)_(.*)%s$", EXT));
+    // fmt-cc_txn_opname_id.log (written by 5.0 for other formats, where fmt is the format and cc is one of its versions)
+    static Pattern FILE_REGEX = Pattern.compile(String.format("^((?:[a-z]+-)?.{2}_)?txn_(.*)_(.*)%s$", EXT));
 
     // A set of physical files on disk, each file is an identical replica
     private final LogReplicaSet replicas = new LogReplicaSet();
@@ -484,7 +485,9 @@ final class LogFile implements AutoCloseable
     {
         StringBuilder str = new StringBuilder();
         str.append('[');
-        str.append(getFileName());
+        // a log that another version wrote can have another name
+        List<File> files = replicas.getFiles();
+        str.append(files.isEmpty() ? getFileName() : files.get(0).name());
         str.append(" in ");
         str.append(replicas.getDirectories());
         str.append(']');
