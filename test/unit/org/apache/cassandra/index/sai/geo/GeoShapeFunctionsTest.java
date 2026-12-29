@@ -235,7 +235,7 @@ public class GeoShapeFunctionsTest extends SAITester
         assertInvalid("The polygon of GEO_INTERSECTS must not be empty", "GEO_INTERSECTS(polygon, 'POLYGON EMPTY')");
         assertInvalid("The points of GEO_CONTAINS must have a longitude between", "GEO_CONTAINS(polygon, 'POINT(0 91)')");
         assertInvalid("Invalid null value for the point of GEO_CONTAINS on column polygon", "GEO_CONTAINS(polygon, null)");
-        assertInvalidMessage("cannot contain geo functions of geometric types",
+        assertInvalidMessage("cannot contain geo functions of places or shapes",
                              "CREATE MATERIALIZED VIEW " + KEYSPACE + ".shape_view AS SELECT * FROM %s WHERE k IS NOT NULL AND v IS NOT NULL AND GEO_CONTAINS(polygon, 'POINT(0 0)') PRIMARY KEY (v, k)");
     }
 

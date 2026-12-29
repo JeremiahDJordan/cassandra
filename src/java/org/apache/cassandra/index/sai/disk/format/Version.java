@@ -221,7 +221,7 @@ public class Version implements Comparable<Version>
                 continue;
 
             Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-            AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+            AbstractType<?> type = TypeUtil.indexedType(target.left, target.right, index.options);
             if (!canWrite(type))
                 return (type.isVector() ? "vector index " : "geo index ") + index.name;
         }

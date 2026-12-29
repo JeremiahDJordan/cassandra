@@ -123,6 +123,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.index.sai.plan.Operation;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
@@ -214,12 +215,15 @@ public class StorageAttachedIndex implements AttachedIndex
     public static final String GEO_COLUMN_ERROR =
     "A storage-attached index on a geometric type needs a regular or static column of type 'PointType', " +
     "'LineStringType' or 'PolygonType', and %s is not one";
-    public static final String GEO_OPTION_ERROR = "A storage-attached index on a geometric type doesn't support the option %s";
+    public static final String GEO_FORMAT_ERROR = "The option 'geo_format' has to be 'lat_lon', not '%s'";
+    public static final String GEO_FORMAT_COLUMN_ERROR =
+    "The option 'geo_format' needs a regular or static column of type text, varchar or ascii, and %s is not one";
+    public static final String GEO_OPTION_ERROR = "A storage-attached index on places or shapes doesn't support the option %s";
     public static final String GEO_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
-    "Cannot create a storage-attached index on the geometric column %s while there are nodes on a messaging version " +
+    "Cannot create a storage-attached index on the places or shapes of column %s while there are nodes on a messaging version " +
     "without it, because nodes %s do not support it";
     public static final String GEO_INDEX_UNSUPPORTED_IN_COMPATIBILITY_MODE_MESSAGE =
-    "Cannot create a storage-attached index on the geometric column %s while storage_compatibility_mode is %s; " +
+    "Cannot create a storage-attached index on the places or shapes of column %s while storage_compatibility_mode is %s; " +
     "set storage_compatibility_mode to UPGRADING or NONE";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
@@ -455,6 +459,7 @@ public class StorageAttachedIndex implements AttachedIndex
                                                                      IndexWriterConfig.SOURCE_MODEL,
                                                                      IndexWriterConfig.OPTIMIZE_FOR,
                                                                      IndexWriterConfig.COMPRESSION,
+                                                                     GeoText.GEO_FORMAT,
                                                                      IndexWriterConfig.POSITIONS,
                                                                      LuceneAnalyzer.INDEX_ANALYZER,
                                                                      LuceneAnalyzer.QUERY_ANALYZER,
@@ -462,7 +467,8 @@ public class StorageAttachedIndex implements AttachedIndex
 
     private static final Set<String> GEO_OPTIONS = ImmutableSet.of(IndexTarget.TARGET_OPTION_NAME,
                                                                    IndexTarget.CUSTOM_INDEX_OPTION_NAME,
-                                                                   IndexWriterConfig.COMPRESSION);
+                                                                   IndexWriterConfig.COMPRESSION,
+                                                                   GeoText.GEO_FORMAT);
 
     // this does not include vectors because each Vector declaration is a separate type instance
     public static final Set<CQL3Type> SUPPORTED_TYPES = ImmutableSet.of(CQL3Type.Native.ASCII, CQL3Type.Native.BIGINT, CQL3Type.Native.DATE,
@@ -592,12 +598,12 @@ public class StorageAttachedIndex implements AttachedIndex
         if (target == null)
             return;
 
-        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+        AbstractType<?> type = TypeUtil.indexedType(target.left, target.right, index.options);
         boolean hasBlobTerms = indexesBlobTerms(type);
         boolean hasCompression = index.options.containsKey(IndexWriterConfig.COMPRESSION);
         boolean hasPositionsOption = index.options.containsKey(IndexWriterConfig.POSITIONS);
         boolean isAnalyzedMapEntries = IndexContext.isAnalyzedMapEntries(type, index.options);
-        boolean isGeo = TypeUtil.isGeo(target.left.type);
+        boolean isGeo = TypeUtil.isGeo(type);
         if (!hasBlobTerms && !hasCompression && !hasPositionsOption && !isAnalyzedMapEntries && !isGeo)
             return;
 
@@ -770,8 +776,10 @@ public class StorageAttachedIndex implements AttachedIndex
                                                   var existingTarget = TargetParser.parse(metadata, index.options.get(IndexTarget.TARGET_OPTION_NAME));
                                                   if (existingTarget == null || !existingTarget.equals(target))
                                                       return false;
-                                                  // Also allow different indexes if one is analyzed and the other isn't
-                                                  return isAnalyzed == AbstractAnalyzer.isAnalyzed(index.options);
+                                                  // Also allow different indexes if one is analyzed and the other isn't,
+                                                  // or if one has the places of a text
+                                                  return GeoText.hasPlaces(options) == GeoText.hasPlaces(index.options)
+                                                         && isAnalyzed == AbstractAnalyzer.isAnalyzed(index.options);
                                               })
                                               .count();
         // >1 because "metadata.indexes" already includes current index
@@ -788,7 +796,15 @@ public class StorageAttachedIndex implements AttachedIndex
             }
         }
 
-        AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+        if (GeoText.hasPlaces(options))
+        {
+            if (!GeoText.LAT_LON.equals(options.get(GeoText.GEO_FORMAT)))
+                throw new InvalidRequestException(String.format(GEO_FORMAT_ERROR, options.get(GeoText.GEO_FORMAT)));
+            if (target.left.isPrimaryKeyColumn() || !GeoText.isText(target.left.type))
+                throw new InvalidRequestException(String.format(GEO_FORMAT_COLUMN_ERROR, target.left.name));
+        }
+
+        AbstractType<?> type = TypeUtil.indexedType(target.left, target.right, options);
 
         if (Boolean.parseBoolean(options.get(IndexWriterConfig.POSITIONS)) && (!isAnalyzed || target.left.type != UTF8Type.instance))
             throw new InvalidRequestException("SAI positions require an analyzed text or varchar column");
@@ -864,7 +880,7 @@ public class StorageAttachedIndex implements AttachedIndex
         }
         else if (TypeUtil.isGeo(type))
         {
-            if (target.left.isPrimaryKeyColumn() || !TypeUtil.isGeo(target.left.type))
+            if (target.left.isPrimaryKeyColumn() || !TypeUtil.isGeo(target.left.type) && !GeoText.hasPlaces(options))
                 throw new InvalidRequestException(String.format(GEO_COLUMN_ERROR, target.left.name));
             validateExistingVersions(target.left, type, metadata);
         }
@@ -891,7 +907,7 @@ public class StorageAttachedIndex implements AttachedIndex
         for (StorageAttachedIndex index : indexGroup.getIndexes())
         {
             IndexContext context = index.getIndexContext();
-            if (context.getDefinition().name.equals(column.name))
+            if (context.getDefinition().name.equals(column.name) && context.getValidator().equals(type))
                 return;
         }
 

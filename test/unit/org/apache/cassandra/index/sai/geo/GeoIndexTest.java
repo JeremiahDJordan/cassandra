@@ -436,7 +436,7 @@ public class GeoIndexTest extends SAITester
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, loc 'PointType')");
         assertInvalidIndex(StorageCompatibilityMode.HCD_1,
-                           "Cannot create a storage-attached index on the geometric column loc while storage_compatibility_mode is HCD_1");
+                           "Cannot create a storage-attached index on the places or shapes of column loc while storage_compatibility_mode is HCD_1");
     }
 
     @Test

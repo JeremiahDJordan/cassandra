@@ -104,6 +104,7 @@ import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -2608,7 +2609,8 @@ public class RowFilter
                 return "ORDER BY on several columns";
 
             if (expression.kind() == Kind.GEO)
-                return (operator == Operator.NOT_GEO ? "NOT " : "") + ((GeoExpression) expression).predicate.function() + " on a geometric column";
+                return (operator == Operator.NOT_GEO ? "NOT " : "") + ((GeoExpression) expression).predicate.function()
+                       + (GeoText.isText(expression.column.type) ? " on a text column" : " on a geometric column");
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {

@@ -77,7 +77,10 @@ public class PrimaryKeyWithDistance extends PrimaryKeyWithSortKey
     @Override
     protected boolean isIndexDataEqualToLiveData(ByteBuffer value)
     {
-        ByteBuffer key = GeoKeys.keyOf(value);
+        ByteBuffer point = context.indexedValue(value);
+        if (point == null)
+            return false;
+        ByteBuffer key = GeoKeys.keyOf(point);
         return key.hasRemaining() && order.of(key.getLong(key.position())) == distance;
     }
 

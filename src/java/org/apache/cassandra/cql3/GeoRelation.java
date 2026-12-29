@@ -27,6 +27,7 @@ import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.AbstractGeometricType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -37,6 +38,9 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  */
 public abstract class GeoRelation extends Relation
 {
+    public static final String TEXT_REQUIRES_INDEX_MESSAGE =
+    "%s on the text column %s requires a storage-attached index with the option 'geo_format'";
+
     protected final ColumnIdentifier entity;
     protected final boolean isNegated;
 
@@ -63,7 +67,8 @@ public abstract class GeoRelation extends Relation
 
     public boolean isOnGeometry(TableMetadata table)
     {
-        return table.getExistingColumn(entity).type.unwrap() instanceof AbstractGeometricType;
+        ColumnMetadata column = table.getExistingColumn(entity);
+        return column.type.unwrap() instanceof AbstractGeometricType || GeoText.hasPlaces(table, column);
     }
 
     protected Restriction newGeoRestriction(TableMetadata table,
@@ -72,11 +77,14 @@ public abstract class GeoRelation extends Relation
                                             List<Term.Raw> arguments)
     {
         ColumnMetadata column = table.getExistingColumn(entity);
-        if (!kind.isSupportedOn(column.type.unwrap()))
+        boolean isText = GeoText.isText(column.type.unwrap());
+        if (!(isText ? kind.isSupportedOnText() : kind.isSupportedOn(column.type.unwrap())))
             throw invalidRequest("%s is only supported on %s columns, and %s has type %s",
                                  function(), kind.columnTypes(), column.name, column.type.asCQL3Type());
         if (column.isPrimaryKeyColumn())
             throw invalidRequest("%s is not supported on the PRIMARY KEY column %s", function(), column.name);
+        if (isText && !GeoText.hasPlaces(table, column))
+            throw invalidRequest(TEXT_REQUIRES_INDEX_MESSAGE, function(), column.name);
 
         List<Term> terms = new ArrayList<>(arguments.size());
         for (int i = 0; i < arguments.size(); i++)

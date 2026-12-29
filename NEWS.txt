@@ -559,6 +559,19 @@ New features
       condition doesn't, those without a place included, as with the negation of a pattern. It isn't supported on
       vector<float, 2> columns. SAI serves it with the indexes on geometric types, and reads all rows if no other
       condition finds fewer. It needs the same nodes as the conditions.
+    - SAI can index places in a regular or static text, varchar or ascii column, with the latitude first: CREATE
+      CUSTOM INDEX ON shops(place) USING 'StorageAttachedIndex' WITH OPTIONS = {'geo_format': 'lat_lon'}. GEO_DISTANCE
+      and GEO_WITHIN_BOX, their negations, and ORDER BY GEO_DISTANCE then work on the column as on points. The points
+      in a query have the longitude first, as in GEO_DISTANCE(place, geo_point(4.9, 52.37)) < 2000. A place is two
+      decimal numbers with a comma between them, such as '52.37,4.9', in up to 100 characters. The numbers can have an
+      exponent, as in 5.237e1, and spaces before and after them, but no tabs. Any other text isn't a place, and
+      neither is one with a latitude over 90 or a longitude over 180, after the numbers are rounded to doubles.
+      Writing such a text doesn't fail, so a typing error goes unnoticed. It isn't indexed, matches no distance and no
+      box, and is returned by their negations. The same goes for the texts that are there when the index is created.
+      Without such an index the functions are refused on a text column. With AND they can't be combined with =, !=,
+      IN, LIKE and other conditions on the text of the same column, except for IS NOT NULL, IS NULL and patterns or
+      terms with NOT, such as NOT (place LIKE 'x%'), nor with ORDER BY on it. By themselves these need another index,
+      or the conditions ALLOW FILTERING, as before. The index has the same requirements as one on points.
     - LIKE restrictions on text, varchar and ascii columns no longer need an index supporting LIKE: with ALLOW
       FILTERING, the rows are filtered with the pattern, using the same pattern semantics as SAI ('%' and '_'
       wildcards anywhere, ESCAPE, and equality for a pattern without wildcards). Without ALLOW FILTERING, such a

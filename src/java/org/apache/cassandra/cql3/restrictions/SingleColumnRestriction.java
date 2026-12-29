@@ -1776,6 +1776,9 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 throw invalidRequest("%s cannot be restricted by both ORDER BY and %s",
                                      columnDef.name,
                                      otherRestriction.toString());
+            // the places of a text column and the texts are in different indexes
+            if (otherRestriction instanceof GeoRestriction)
+                throw invalidRequest("ORDER BY %s cannot be combined with a geo function of the same column", columnDef.name);
             var otherSingleColumnRestriction = (SingleColumnRestriction) otherRestriction;
             if (this.otherRestriction == null)
                 return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction, nulls, tieBreakers);

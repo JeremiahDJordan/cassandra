@@ -38,6 +38,7 @@ import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -75,6 +76,14 @@ public final class GeoRestriction extends SingleColumnRestriction
         public boolean isSupportedOn(AbstractType<?> type)
         {
             return columnTypes.contains(type);
+        }
+
+        /**
+         * Whether the function is supported on the places of a text column, see {@link GeoText}.
+         */
+        public boolean isSupportedOnText()
+        {
+            return this == DISTANCE_LT || this == DISTANCE_LTE || this == WITHIN_BOX || this == NEAREST;
         }
 
         /**

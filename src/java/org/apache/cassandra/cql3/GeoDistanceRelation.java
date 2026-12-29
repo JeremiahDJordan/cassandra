@@ -30,6 +30,7 @@ import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -81,7 +82,7 @@ public class GeoDistanceRelation extends GeoRelation
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         if (bound == Bound.START)
             throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-        if (columnDef.type.unwrap() instanceof PointType)
+        if (columnDef.type.unwrap() instanceof PointType || GeoText.isText(columnDef.type.unwrap()))
             return newGeoRestriction(table, boundNames,
                                      inclusive ? GeoRestriction.Kind.DISTANCE_LTE : GeoRestriction.Kind.DISTANCE_LT,
                                      List.of(point, distance));

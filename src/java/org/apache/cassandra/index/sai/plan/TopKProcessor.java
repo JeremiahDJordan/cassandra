@@ -377,8 +377,12 @@ public class TopKProcessor
             return multiColumnSort.read(partition.partitionKey(), partition.staticRow(), row);
 
         Cell<?> cell = row.getCell(expression.column());
-        ByteBuffer value = cell == null ? null : indexContext.sortKey(cell.buffer());
-        return order == null ? value : (Object) order.distance(value);
+        if (order != null)
+        {
+            ByteBuffer point = cell == null ? null : indexContext.indexedValue(cell.buffer());
+            return point == null ? Double.POSITIVE_INFINITY : order.distance(point);
+        }
+        return cell == null ? null : indexContext.sortKey(cell.buffer());
     }
 
     /**

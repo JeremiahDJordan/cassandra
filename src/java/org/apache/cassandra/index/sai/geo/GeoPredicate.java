@@ -229,10 +229,15 @@ public abstract class GeoPredicate implements GeoArea
     }
 
     /**
-     * Whether the given value of a column matches. An empty shape and one with a point that isn't on the earth never do.
+     * Whether the given value of a column matches. A text that isn't a place, an empty shape and one with a point that isn't on the earth never do.
      */
     public boolean matches(AbstractType<?> type, ByteBuffer value)
     {
+        if (GeoText.isText(type))
+        {
+            ByteBuffer point = GeoText.toPoint(value);
+            return point != null && matches(PointType.instance, point);
+        }
         if (type instanceof PointType)
         {
             double longitude = GeoUtils.longitude(value);

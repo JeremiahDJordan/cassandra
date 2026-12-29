@@ -659,8 +659,11 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 Cell<?> cell = row.getCell(column);
                 if (cell == null)
                     continue;
+                ByteBuffer point = indexContext.indexedValue(cell.buffer());
+                if (point == null)
+                    continue;
                 PrimaryKey primaryKey = indexContext.keyFactory().create(partitionKey, row.clustering());
-                PrimaryKeyWithSortKey key = PrimaryKeyWithDistance.create(indexContext, memtable, primaryKey, order, cell.buffer());
+                PrimaryKeyWithSortKey key = PrimaryKeyWithDistance.create(indexContext, memtable, primaryKey, order, point);
                 if (key != null)
                     keys.add(key);
             }

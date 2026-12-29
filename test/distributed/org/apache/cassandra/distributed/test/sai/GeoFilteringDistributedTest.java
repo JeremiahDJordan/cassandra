@@ -74,6 +74,41 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
         }
     }
 
+    /**
+     * As {@link #testReplicasWithDifferentData}, for places in a text column that a replica knows to be replaced by another text.
+     */
+    @Test
+    public void testReplicasWithDifferentTexts() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.set("hinted_handoff_enabled", false).set("storage_compatibility_mode", "NONE").with(GOSSIP).with(NETWORK))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, loc text, kind text) WITH read_repair = 'NONE'"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX loc_idx ON %s.t(loc) USING 'StorageAttachedIndex' WITH OPTIONS = {'geo_format': 'lat_lon'}"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX kind_idx ON %s.t(kind) USING 'StorageAttachedIndex'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+            for (int k = 1; k <= 3; k++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, loc, kind) VALUES (?, ?, 'city') USING TIMESTAMP 1"), ConsistencyLevel.ALL, k, k == 3 ? "n/a" : "52.3731,4.8932");
+            cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t USING TIMESTAMP 2 SET loc = 'n/a' WHERE k = 2"));
+            cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t USING TIMESTAMP 2 SET loc = '52.3731,4.8932' WHERE k = 3"));
+
+            for (boolean isStrict : new boolean[]{ true, false })
+            {
+                for (int node = 1; node <= 2; node++)
+                    SAIUtil.setNonStrictReplicaFiltering(cluster.get(node), !isStrict);
+                for (int node = 1; node <= 2; node++)
+                {
+                    for (String other : new String[]{ "", " AND kind = 'city'" })
+                    {
+                        assertRows(select(cluster, node, NEAR_AMSTERDAM + other), row(1), row(3));
+                        assertRows(select(cluster, node, "NOT (" + NEAR_AMSTERDAM + ")" + other), row(2));
+                    }
+                }
+            }
+        }
+    }
+
     private static void assertDifferentData(Cluster cluster)
     {
         for (int node = 1; node <= 2; node++)
@@ -170,7 +205,7 @@ public class GeoFilteringDistributedTest extends TestBaseImpl
                 .hasMessageContaining("GEO_DISTANCE on a geometric column is not supported while the query can contact nodes on a messaging version without it");
             }
             assertThatThrownBy(() -> cluster.coordinator(2).execute(withKeyspace("CREATE CUSTOM INDEX ON %s.t(loc) USING 'StorageAttachedIndex'"), ConsistencyLevel.ALL))
-            .hasMessageContaining("Cannot create a storage-attached index on the geometric column loc while there are nodes on a messaging version without it");
+            .hasMessageContaining("Cannot create a storage-attached index on the places or shapes of column loc while there are nodes on a messaging version without it");
             // the functions in the select list only run on the coordinator
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT geo_distance(loc, '" + AMSTERDAM + "') FROM %s.t"), ConsistencyLevel.ALL), row(0.0));
         }

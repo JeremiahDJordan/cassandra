@@ -31,6 +31,10 @@ produce tokens when reanalyzed during filtering, so they are not matched)
 `GEO_WITHIN_BOX(column, southwest, northeast)` and `GEO_INTERSECTS(column, polygon)`, and for polygons
 `GEO_CONTAINS(column, point)`
 * `NOT (...)` around a geo condition on points, lines or polygons, which also finds the rows without one
+* Places in a text column, latitude first as in `'52.37,4.9'`, with the index option `'geo_format': 'lat_lon'`:
+`GEO_DISTANCE(column, point) <` or `<=`, `GEO_WITHIN_BOX(column, southwest, northeast)`, `NOT (...)` around them, and
+`ORDER BY GEO_DISTANCE(column, point)` with a `LIMIT`. A text that isn't a place can be written, so a typing error goes
+unnoticed, and is only found by `NOT (...)`
 * `ORDER BY ... ASC` and `DESC` on a regular column with a non-analyzed index, except `decimal`, `varint`, `inet`,
 geospatial types and collections
 * `AND`, `OR` and parentheses to combine these restrictions

@@ -85,6 +85,7 @@ import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
 import org.apache.cassandra.index.sai.geo.GeoShape;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -193,6 +194,8 @@ public class IndexContext implements ComponentsContext
     private final ColumnMetadata column;
     private final IndexTarget.Type indexType;
     private final AbstractType<?> validator;
+    /** Whether the column is a text and the {@link #validator} is the type of its places, see {@link GeoText}. */
+    private final boolean hasPlacesAsText;
     private final ColumnFamilyStore cfs;
 
     // Config can be null if the column context is "fake" (i.e. created for a filtering expression).
@@ -242,7 +245,8 @@ public class IndexContext implements ComponentsContext
         this.indexType = indexType;
         this.config = config;
         this.viewManager = new IndexViewManager(this);
-        this.validator = TypeUtil.cellValueType(column, indexType);
+        this.hasPlacesAsText = config != null && GeoText.hasPlaces(config.options);
+        this.validator = config == null ? TypeUtil.cellValueType(column, indexType) : TypeUtil.indexedType(column, indexType, config.options);
         this.cfs = cfs;
 
         String columnName = column.name.toString();
@@ -1371,7 +1375,18 @@ public class IndexContext implements ComponentsContext
     @Nullable
     public ByteBuffer sortKey(@Nullable Cell<?> cell)
     {
-        return cell == null || !TypeUtil.indexesValue(cell.buffer(), validator) ? null : sortKey(cell.buffer());
+        ByteBuffer value = cell == null ? null : indexedValue(cell.buffer());
+        return value == null || !TypeUtil.indexesValue(value, validator) ? null : sortKey(value);
+    }
+
+    /**
+     * @param value of the column
+     * @return the value of the {@link #validator} that is indexed for it, or {@code null} for a text that isn't a place
+     */
+    @Nullable
+    public ByteBuffer indexedValue(ByteBuffer value)
+    {
+        return hasPlacesAsText ? GeoText.toPoint(value) : value;
     }
 
     /** The term used to order a live cell or compare it to a key read from the index. */
@@ -1402,9 +1417,9 @@ public class IndexContext implements ComponentsContext
 
         // Geometric types are indexed by numbers that only the geo functions can use
         if (op == Operator.GEO_ORDER)
-            return TypeUtil.isPoint(column.type) && column.isRegular();
-        if (TypeUtil.isGeo(column.type) || op == Operator.GEO)
-            return TypeUtil.isGeo(column.type) && op == Operator.GEO;
+            return TypeUtil.isPoint(validator) && column.isRegular();
+        if (TypeUtil.isGeo(validator) || op == Operator.GEO)
+            return TypeUtil.isGeo(validator) && op == Operator.GEO;
 
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
@@ -1503,7 +1518,7 @@ public class IndexContext implements ComponentsContext
                     return null;
             case REGULAR:
                 Cell cell = row.getCell(column);
-                return cell == null || !cell.isLive(nowInSecs) ? null : cell.buffer();
+                return cell == null || !cell.isLive(nowInSecs) ? null : indexedValue(cell.buffer());
 
             default:
                 return null;

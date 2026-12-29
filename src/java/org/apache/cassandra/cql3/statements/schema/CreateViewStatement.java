@@ -343,7 +343,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
         List<Function> functions = new ArrayList<>();
         restrictions.addFunctionsTo(functions);
         if (GeoFcts.isAnyIn(functions) || hasRestrictedGeometry(whereClause.root(), table))
-            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of geometric types", viewName);
+            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of places or shapes", viewName);
 
         List<ColumnIdentifier> nonRestrictedPrimaryKeyColumns =
             Lists.newArrayList(filter(primaryKeyColumns, name -> !restrictions.isRestricted(table.getColumn(name))));

@@ -31,6 +31,7 @@ import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -419,11 +420,14 @@ public class Ordering
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
-                if (!(column.type.unwrap() instanceof PointType))
+                boolean isText = GeoText.isText(column.type.unwrap());
+                if (!isText && !(column.type.unwrap() instanceof PointType))
                     throw invalidRequest("ORDER BY %s is only supported on 'PointType' columns, and %s has type %s",
                                          GeoPredicate.GEO_DISTANCE, column.name, column.type.asCQL3Type());
                 if (!column.isRegular())
                     throw invalidRequest("ORDER BY %s is only supported on regular columns, and %s is not one", GeoPredicate.GEO_DISTANCE, column.name);
+                if (isText && !GeoText.hasPlaces(table, column))
+                    throw invalidRequest(GeoRelation.TEXT_REQUIRES_INDEX_MESSAGE, GeoPredicate.GEO_DISTANCE, column.name);
                 Term value = point.prepare(table.keyspace, GeoRestriction.Kind.NEAREST.argument(column, 0));
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.GeoDistance(column, value);

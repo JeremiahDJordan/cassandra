@@ -66,6 +66,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.geo.GeoBoxes;
 import org.apache.cassandra.index.sai.geo.GeoKeys;
 import org.apache.cassandra.index.sai.geo.GeoShape;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -175,6 +176,15 @@ public class TypeUtil
         else if (isGeo(type))
             return GeoKeys.KEY_SIZE;
         return DEFAULT_FIXED_LENGTH;
+    }
+
+    /**
+     * @param options of the index
+     * @return the type of the values of an index, which is that of the cells unless they are texts with places
+     */
+    public static AbstractType<?> indexedType(ColumnMetadata column, IndexTarget.Type target, Map<String, String> options)
+    {
+        return GeoText.hasPlaces(options) ? PointType.instance : cellValueType(column, target);
     }
 
     public static AbstractType<?> cellValueType(ColumnMetadata columnMetadata, IndexTarget.Type indexType)
