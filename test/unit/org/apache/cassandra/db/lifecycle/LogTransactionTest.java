@@ -527,6 +527,36 @@ public class LogTransactionTest extends AbstractTransactionalTest
         assertNull(log.complete(null));
     }
 
+    /**
+     * A copy with another name next to the obsolete sstable
+     */
+    @Test
+    public void testRemoveUnfinishedLeftovers_commit_otherFile() throws Throwable
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+        SSTableReader sstableOld = sstable(dataFolder, cfs, 0, 128);
+        SSTableReader sstableNew = sstable(dataFolder, cfs, 1, 128);
+        File dataFile = new File(sstableOld.descriptor.filenameFor(Component.DATA));
+        assertTrue(new File(dataFile.getPath() + "-old").createNewFile());
+
+        LogTransaction log = new LogTransaction(OperationType.COMPACTION);
+        log.trackNew(sstableNew);
+        LogTransaction.SSTableTidier tidier = log.obsoleted(sstableOld);
+        log.txnFile().commit();
+
+        sstableNew.selfRef().release();
+        sstableOld.selfRef().release();
+
+        // normally called at startup
+        assertTrue(LogTransaction.removeUnfinishedLeftovers(cfs.metadata()));
+        assertFiles(dataFolder.getPath(), new HashSet<>(sstableNew.getAllFilePaths()));
+
+        // complete the transaction to avoid LEAK errors
+        tidier.run();
+        log.complete(null);
+    }
+
     @Test
     public void testRemoveUnfinishedLeftovers_commit_multipleFolders() throws Throwable
     {
