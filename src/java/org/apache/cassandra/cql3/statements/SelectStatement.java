@@ -95,6 +95,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadQuery;
 import org.apache.cassandra.db.ReadCommand;
@@ -1391,7 +1392,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
 
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
+        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table)
+            && options.getConsistency().blockFor(Keyspace.open(table.keyspace).getReplicationStrategy()) > 1)
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
 
         return SystemKeyspacesFiltering.filter(filter, table, state);
