@@ -643,7 +643,7 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                      outOfSyncInstance.runOnInstance(() -> HintsService.instance.resumeDispatch());
                      // The initial hinting attempt should fail
                      // Expect two retry on different system responses when migrating from Paxos to Accord, one from each
-                     // node that knows it is on the wrong system
+                     // node that knows it is on the wrong system, or more if the batch was hinted twice
                      Util.spinUntilTrue(() ->
                                         {
                                             outOfSyncInstance.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly());
@@ -656,7 +656,7 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                                                 if (reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
                                                     return true;
                                                 return false;
-                                            }).count() == 2;
+                                            }).count() >= 2;
                                         }, 20);
                      // After this hints should deliver and the final validation should succeed
                      // if we unpause enactment
