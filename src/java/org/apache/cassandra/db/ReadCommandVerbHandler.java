@@ -56,9 +56,8 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
     private static final String logMessageTemplate = "Receiving read(s) for token(s) neither owned nor pending. Example: from {} for token {} in {}.{}";
     private static final String exceptionMessageTemplate = "Exception thrown checking if token {} outside valid range for keyspace {} - permitting";
 
-    public void doVerb(Message<ReadCommand> message)
+    public static void checkReadiness(TableMetadata metadata)
     {
-        TableMetadata metadata = message.payload.metadata();
         if (metadata.isVirtual())
         {
             if (StorageService.instance.isBootstrapMode())
@@ -74,7 +73,11 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
                 throw new RuntimeException("Cannot service reads while bootstrapping!");
             }
         }
+    }
 
+    public void doVerb(Message<ReadCommand> message)
+    {
+        checkReadiness(message.payload.metadata());
         ReadCommand command = message.payload;
 
         // no out of token range checking for partition range reads yet
