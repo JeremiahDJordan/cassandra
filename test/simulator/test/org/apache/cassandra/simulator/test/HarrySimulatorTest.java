@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 
 import accord.utils.Invariants;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -68,6 +69,7 @@ import org.apache.cassandra.harry.op.Visit;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ReplicationParams;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.simulator.Action;
 import org.apache.cassandra.simulator.ActionList;
 import org.apache.cassandra.simulator.ActionSchedule;
@@ -689,6 +691,11 @@ public class HarrySimulatorTest implements Runnable
                                 true,
                                 true,
                                 false);
+
+                // the recurring task that was started with the node has ended with an earlier phase of the simulation
+                long intervalNanos = DatabaseDescriptor.getAccord().topology_watermark_interval.toNanoseconds();
+                if (AccordService.isStarted() && intervalNanos > 0)
+                    AccordService.instance().topologyService().fetchAndReportWatermarksRecurring(AccordService.instance().node(), intervalNanos);
             }
             catch (Throwable t)
             {
