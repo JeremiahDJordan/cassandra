@@ -27,6 +27,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -454,6 +455,8 @@ public class Ordering
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
+                if (column.type.unwrap().isCollection())
+                    throw invalidRequest(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, column);
                 Term value = queryValue.prepare(table.keyspace, column);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Bm25(column, value, direction);

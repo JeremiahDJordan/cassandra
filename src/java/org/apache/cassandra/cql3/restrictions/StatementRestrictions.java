@@ -132,6 +132,7 @@ public class StatementRestrictions
 
     public static final String GEO_DISTANCE_REQUIRES_INDEX_MESSAGE = "GEO_DISTANCE requires the vector column to be indexed";
     public static final String BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE = "BM25 ordering on column %s requires an analyzed index";
+    public static final String BM25_ORDERING_ON_COLLECTION_MESSAGE = "BM25 ordering on collection column %s is not supported";
     public static final String BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE = "BM25 ordering on %s column %s is not supported. " +
                                                                                "Only regular columns are supported.";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE =
@@ -951,6 +952,8 @@ public class StatementRestrictions
                     ColumnMetadata first = ordering.expression.getColumn();
                     checkTrue(first.isRegular(), MULTI_COLUMN_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE, first);
                 }
+                if (ordering.direction != Ordering.Direction.ASC && ordering.expression instanceof Ordering.Bm25)
+                    throw new InvalidRequestException("Descending BM25 ordering is not supported");
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
                     throw new InvalidRequestException("Descending ANN ordering is not supported");

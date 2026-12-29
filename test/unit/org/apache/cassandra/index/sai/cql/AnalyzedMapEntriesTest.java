@@ -395,7 +395,7 @@ public class AnalyzedMapEntriesTest extends CollectionSearchTester
         assertInvalidMessage("cannot be restricted by a ':' relation", "SELECT k FROM %s WHERE attrs : 'red'");
         assertInvalidMessage("Indexes on list entries (l[index] = value) are not currently supported", "SELECT k FROM %s WHERE l[0] : 'red'");
         assertInvalidMessage("Unsupported null map value for column attrs", "SELECT k FROM %s WHERE attrs['color'] : ?", (Object) null);
-        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, "attrs"),
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "attrs"),
                              "SELECT k FROM %s ORDER BY attrs BM25 OF {'color': 'red'} LIMIT 1");
     }
 

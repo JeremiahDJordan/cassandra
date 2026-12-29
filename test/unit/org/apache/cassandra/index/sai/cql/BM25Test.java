@@ -896,9 +896,15 @@ public class BM25Test extends SAITester
         createAnalyzedIndex("bodyset", true);
         createAnalyzedIndex("map_body", true);
 
-        // Improve message issue CNDB-13514
-        assertInvalidMessage("BM25 ordering on column bodyset requires an analyzed index",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
                              "SELECT * FROM %s ORDER BY bodyset BM25 OF ? LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
+                             "SELECT * FROM %s ORDER BY bodyset BM25 OF 'climate' LIMIT 10");
+
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF 'climate' DESC LIMIT 10");
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF ? DESC LIMIT 10");
 
         // Discussion of message incosistency CNDB-13526
         assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
@@ -1253,8 +1259,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE l CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"l\" of type list<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
                              "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1263,6 +1271,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(l) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(l)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1282,8 +1294,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE s CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"s\" of type set<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
                              "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1292,6 +1306,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, s frozen<set<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(s) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(s)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1313,8 +1331,10 @@ public class BM25Test extends SAITester
 
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS KEY 'orange' LIMIT 10"), row1, row2, row3);
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS 'orange' LIMIT 10"), row2, row4, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"m\" of type map<text, text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
                              "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1323,6 +1343,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<text, text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(m) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(m)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
