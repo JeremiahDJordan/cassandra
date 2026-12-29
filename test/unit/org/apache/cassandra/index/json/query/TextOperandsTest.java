@@ -111,6 +111,58 @@ public class TextOperandsTest
     }
 
     @Test
+    public void testPhrase() throws Exception
+    {
+        for (String operand : List.of("\"Red shoes\"", "{\"query\": \"Red shoes\"}", "{\"query\": \"Red shoes\", \"slop\": 2}"))
+        {
+            String condition = "{\"title, body\": {\"$phrase\": " + operand + "}}";
+            Filter filter = parse("{\"filter\": " + condition + '}').filter();
+            assertThat(filter.kind()).isEqualTo(Filter.Kind.OR);
+            List<Filter> members = ((Filter.Group) filter).members();
+            assertThat(members).hasSize(2);
+            assertThat(words(((Filter.PhraseMatch) members.get(0)).phrase().words())).containsExactly("red", "shoes");
+            assertThat(words(((Filter.PhraseMatch) members.get(1)).phrase().words())).containsExactly("red", "shoe");
+
+            for (String negated : List.of("{\"$not\": " + condition + '}', "{\"$nor\": [" + condition + "]}"))
+            {
+                Filter other = parse("{\"filter\": " + negated + '}').filter();
+                assertThat(other.kind()).isEqualTo(Filter.Kind.AND);
+                assertThat(((Filter.Group) other).members()).hasSize(2).allMatch(member -> ((Filter.PhraseMatch) member).isNegated());
+            }
+        }
+    }
+
+    @Test
+    public void testPhraseWithAtMostOneWord() throws Exception
+    {
+        String empty = "{\"body\": {\"$phrase\": \"the and\"}}";
+        assertThat(parse("{\"filter\": " + empty + '}').filter().kind()).isEqualTo(Filter.Kind.NOTHING);
+        assertThat(parse("{\"filter\": {\"$not\": " + empty + "}}").filter().kind()).isEqualTo(Filter.Kind.EVERY_DOCUMENT);
+
+        TextQuery phrase = match("{\"body\": {\"$phrase\": \"the shoes\"}}");
+        TextQuery query = match("{\"body\": {\"$match\": \"the shoes\"}}");
+        assertThat(words(phrase)).isEqualTo(words(query));
+        assertThat(phrase.path(0)).isEqualTo(query.path(0));
+        assertThat(phrase.isAll()).isEqualTo(query.isAll());
+    }
+
+    @Test
+    public void testInvalidPhrase()
+    {
+        for (String operand : List.of("null", "true", "1", "[]", "{}", "{\"slop\": 1}"))
+            assertInvalid("{\"filter\": {\"title\": {\"$phrase\": " + operand + "}}}", "Neither a string nor an object with a query");
+        assertInvalid("{\"filter\": {\"title\": {\"$phrase\": {\"query\": 1}}}}", "Not a string");
+        for (String key : List.of("prefix", "fuzzy", "matchCriteria", "path"))
+            assertInvalid("{\"filter\": {\"title\": {\"$phrase\": {\"query\": \"red shoes\", \"" + key + "\": true}}}}", "Unknown key");
+        for (String slop : List.of("null", "true", "1.5", "\"2\"", "-1"))
+            assertInvalid("{\"filter\": {\"title\": {\"$phrase\": {\"query\": \"red shoes\", \"slop\": " + slop + "}}}}", "Not an integer of 0 or more");
+        assertInvalid("{\"filter\": {\"title\": {\"$phrase\": {\"query\": \"red shoes\", \"slop\": 101}}}}", "0 to 100");
+        assertInvalid("{\"filter\": {\"title, title\": {\"$phrase\": \"red shoes\"}}}", "Repeated path");
+        assertInvalid("{\"filter\": {\"title,\": {\"$phrase\": \"red shoes\"}}}", "Empty path");
+        assertInvalid("{\"filter\": {\"title, other\": {\"$phrase\": \"red shoes\"}}}", "No index analyzes the path 'other'");
+    }
+
+    @Test
     public void testSearch() throws Exception
     {
         TextQuery query = search("{\"a.b\": \"red shoes\"}");

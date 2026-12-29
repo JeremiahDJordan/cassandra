@@ -885,6 +885,14 @@ New features
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
       documents that it doesn't, also those without a text at the path.
       A range under them needs a value of its type at the path, as under "$not" before.
+      "$phrase" finds words that follow each other, at one of the text_paths before it:
+        {"body": {"$phrase": "red running shoes"}}
+        {"title, body": {"$phrase": {"query": "red running shoes", "slop": 2}}}
+      The slop, from 0 to 100, is how far the words can be moved: 1 lets one other word stand between two of them, and
+      two neighbours in the other order need 2. A stop word that the analyzer leaves out between two others stands for
+      any word. No phrase goes from one string of an array into the next. The index finds the documents with all words,
+      and these are read, so that a phrase of frequent words can be too expensive without another condition. With "$not"
+      all documents are read that the other conditions let through.
     - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
       polygon, its edge included:
         {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}

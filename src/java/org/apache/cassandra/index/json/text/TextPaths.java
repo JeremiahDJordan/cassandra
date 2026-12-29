@@ -16,6 +16,7 @@
 package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -23,12 +24,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import io.netty.util.concurrent.FastThreadLocal;
 
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -485,6 +488,111 @@ public final class TextPaths implements AutoCloseable
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
         return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), wordsOfQuery(words, options), options.isAll, options.maxExpansions);
+    }
+
+    /**
+     * @param text of the client
+     * @param slop up to {@link TextPhrase#MAX_SLOP}
+     * @return {@code null} if the analyzer of the path leaves no word of the text
+     */
+    @Nullable
+    public TextPhrase phrase(String text, String path, int slop) throws InvalidTextQueryException
+    {
+        int place = indexOf(path);
+        if (place < 0)
+            throw new InvalidTextQueryException("No index analyzes the path " + EscapedPaths.quote(path));
+        if (slop < 0 || slop > TextPhrase.MAX_SLOP)
+            throw new InvalidTextQueryException("The slop of a phrase must be from 0 to " + TextPhrase.MAX_SLOP);
+
+        List<TreeSet<byte[]>> terms = new ArrayList<>();
+        IntArrayList offsets = new IntArrayList();
+        int[] last = { -1, 0 };
+        analyzePlaces(fields.get(place).queryAnalyzer, text, (word, position) -> {
+            if (word.length > MAX_WORD_BYTES)
+                throw new InvalidTextQueryException("A word of a phrase has more than " + MAX_WORD_BYTES + " bytes");
+            if (terms.isEmpty())
+                last[1] = position;
+            if (terms.isEmpty() || position != last[0])
+            {
+                if (terms.size() == TextQuery.MAX_WORDS)
+                    throw new InvalidTextQueryException("A phrase has more than " + TextQuery.MAX_WORDS + " words");
+                terms.add(new TreeSet<>(Arrays::compareUnsigned));
+                offsets.addInt(position - last[1]);
+                last[0] = position;
+            }
+            TreeSet<byte[]> ofPlace = terms.get(terms.size() - 1);
+            if (ofPlace.size() == TextQuery.MAX_TERMS_OF_WORD && !ofPlace.contains(bytesOf(word)))
+                throw new InvalidTextQueryException("The analyzer has more than " + TextQuery.MAX_TERMS_OF_WORD + " forms of a word of a phrase");
+            ofPlace.add(bytesOf(word));
+        });
+        return terms.isEmpty() ? null : new TextPhrase(place, terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
+    }
+
+    /**
+     * @param onWords gets the number of words of each string that was looked at
+     * @return whether the document has the phrase in the string at its path, or in one string of the array there
+     */
+    public boolean hasPhrase(JsonValue document, TextPhrase phrase, IntConsumer onWords)
+    {
+        Field field = fields.get(phrase.path());
+        JsonValue value = field.lookup.find(document);
+        if (value == null)
+            return false;
+        if (value.kind() == Kind.STRING)
+            return hasPhrase(field.indexAnalyzer, value, phrase, onWords);
+        if (value.kind() != Kind.ARRAY)
+            return false;
+        for (int i = 0; i < value.size(); i++)
+        {
+            JsonValue element = ((ArrayValue) value).element(i);
+            if (element.kind() == Kind.STRING && hasPhrase(field.indexAnalyzer, element, phrase, onWords))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasPhrase(Analyzer analyzer, JsonValue text, TextPhrase phrase, IntConsumer onWords)
+    {
+        TextPhrase.Occurrences occurrences = phrase.new Occurrences();
+        onWords.accept(analyzePlaces(analyzer, ((TextValue) text).text(), (word, position) -> occurrences.add(ByteBuffer.wrap(word.bytes, word.offset, word.length), position)));
+        return occurrences.havePhrase();
+    }
+
+    private interface PlaceVisitor<E extends Exception>
+    {
+        /**
+         * @param word not empty, and valid during the call
+         * @param position with those of the words that the analyzer leaves out, and the same for words at one place
+         */
+        void visit(BytesRef word, int position) throws E;
+    }
+
+    /**
+     * @return the number of places, with those of the words that the analyzer leaves out
+     */
+    private static <E extends Exception> int analyzePlaces(Analyzer analyzer, String text, PlaceVisitor<E> visitor) throws E
+    {
+        int position = 0;
+        try (TokenStream tokens = analyzer.tokenStream("text", text))
+        {
+            TermToBytesRefAttribute word = tokens.getAttribute(TermToBytesRefAttribute.class);
+            PositionIncrementAttribute place = tokens.addAttribute(PositionIncrementAttribute.class);
+            tokens.reset();
+            while (tokens.incrementToken())
+            {
+                position += place.getPositionIncrement();
+                BytesRef bytes = word.getBytesRef();
+                if (bytes.length > 0)
+                    visitor.visit(bytes, position);
+            }
+            tokens.end();
+            return position + place.getPositionIncrement();
+        }
+        catch (IOException e)
+        {
+            // the text is in memory
+            throw new AssertionError(e);
+        }
     }
 
     /**

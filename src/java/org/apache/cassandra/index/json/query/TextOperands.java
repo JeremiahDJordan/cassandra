@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.json.query;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,14 +35,16 @@ import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.index.json.text.InvalidTextQueryException;
 import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextPhrase;
 import org.apache.cassandra.index.json.text.TextQuery;
 
 /**
- * Reads the operands that search for words: that of {@code $match} in a filter, and those of a sort by score.
+ * Reads the operands that search for words: those of {@code $match} and {@code $phrase} in a filter, and those of a sort by score.
  */
 final class TextOperands
 {
     static final String MATCH = "$match";
+    static final String PHRASE = "$phrase";
     static final String SEARCH = "$search";
 
     private static final String QUERY = "query";
@@ -52,6 +55,8 @@ final class TextOperands
     private static final String MAX_EDITS = "maxEdits";
     private static final String PREFIX_LENGTH = "prefixLength";
     private static final String MAX_EXPANSIONS = "maxExpansions";
+    private static final String SLOP = "slop";
+    private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
     private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH);
@@ -82,6 +87,50 @@ final class TextOperands
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
         return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
+    }
+
+    /**
+     * @param name the list of paths before the operator
+     * @param position of the operand in the expression
+     * @return a filter for each path, as each cuts the text by itself
+     */
+    List<Filter> phrase(String name, JsonValue operand, ValuePath position, boolean isNegated) throws InvalidExpressionException
+    {
+        Map<String, Float> names = new LinkedHashMap<>();
+        for (String path : name.split(",", -1))
+            addPath(names, path.trim(), 1, position);
+        if (names.size() > TextQuery.MAX_PATHS)
+            throw InvalidExpressionException.at(position, "A phrase has more than " + TextQuery.MAX_PATHS + " paths");
+
+        String text;
+        int slop = 0;
+        if (operand.kind() == Kind.STRING)
+            text = ((TextValue) operand).text();
+        else
+        {
+            ObjectValue members = members(operand, PHRASE_KEYS, "Neither a string nor an object with a " + QUERY, position);
+            text = text(members.get(QUERY), position.member(QUERY));
+            slop = integer(members, SLOP, 0, position);
+        }
+        List<Filter> phrases = new ArrayList<>(names.size());
+        for (String path : names.keySet())
+        {
+            try
+            {
+                TextPhrase phrase = paths.phrase(text, path, slop);
+                if (phrase == null)
+                    phrases.add(isNegated ? Filter.EVERY_DOCUMENT : Filter.NOTHING);
+                else if (phrase.isOneWord())
+                    phrases.add(new Filter.TextMatch(path, phrase.words(), isNegated));
+                else
+                    phrases.add(new Filter.PhraseMatch(path, phrase, isNegated));
+            }
+            catch (InvalidTextQueryException e)
+            {
+                throw InvalidExpressionException.at(position, e.getMessage());
+            }
+        }
+        return phrases;
     }
 
     /**

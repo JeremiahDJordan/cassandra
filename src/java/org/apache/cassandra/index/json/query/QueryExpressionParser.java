@@ -395,6 +395,20 @@ public final class QueryExpressionParser
                 group.add(texts.match(name, operators.value(i), position.member(operator), isNegated));
                 return;
             }
+            if (operator.equals(TextOperands.PHRASE))
+            {
+                if (operators.size() > 1)
+                    throw InvalidExpressionException.at(position, TextOperands.PHRASE + " must be the only operator");
+                // at one of the paths, or negated at none
+                GroupAccumulator paths = new GroupAccumulator(isNegated);
+                for (Filter phrase : texts.phrase(name, operators.value(i), position.member(operator), isNegated))
+                {
+                    countProperty(position);
+                    paths.add(phrase);
+                }
+                group.add(paths.result());
+                return;
+            }
             if (operator.equals(ESCAPE) && operators.get(LIKE) != null)
                 continue;
             if (!OPERATORS.containsKey(operator))

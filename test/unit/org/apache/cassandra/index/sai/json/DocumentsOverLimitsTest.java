@@ -230,6 +230,21 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         assertThat(steps.get()).isGreaterThan(3 * (SearchSteps.ROW_READ + 900 * SearchSteps.WORD_READ));
     }
 
+    @Test
+    public void testPhraseInDocumentsOverTheLimit() throws Throwable
+    {
+        createTableWithoutIndex();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        writeUnchecked("ordered", overLimit("\"title\": \"red shoes\""));
+        writeUnchecked("reversed", overLimit("\"title\": \"shoes red\""));
+        String select = "SELECT id FROM %s WHERE expr(" + index + ", ?)";
+        String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(select, "{\"filter\": " + phrase + '}'), row("ordered"));
+            assertRows(execute(select, "{\"filter\": {\"$not\": " + phrase + "}}"), row("reversed"));
+        });
+    }
+
     /**
      * Documents that aren't parsed, with too many bytes and with too many values, are found by their own words and not by those of the document before.
      */

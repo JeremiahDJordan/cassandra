@@ -151,18 +151,23 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
 
     private void createTable(String options, String readRepair, String indexClass)
     {
+        createTable(KEYSPACE, options, readRepair, indexClass);
+    }
+
+    private void createTable(String keyspace, String options, String readRepair, String indexClass)
+    {
         String name = "text" + tables++;
-        table = KEYSPACE + '.' + name;
+        table = keyspace + '.' + name;
         cluster.schemaChange("CREATE TABLE " + table + ' ' + JsonTableModel.COLUMNS + " WITH read_repair = '" + readRepair +
                              // a compaction between the counts and the search would change the weights
                              "' AND compaction = {'class': 'UnifiedCompactionStrategy', 'enabled': false}");
         cluster.schemaChange("CREATE CUSTOM INDEX " + name + "_idx ON " + table + " (doc) USING '" + indexClass + "' WITH OPTIONS = " + options);
-        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE, name + "_idx");
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace, name + "_idx");
     }
 
     private String lastTable()
     {
-        return table.substring(KEYSPACE.length() + 1);
+        return table.substring(table.indexOf('.') + 1);
     }
 
     private String index()
@@ -520,6 +525,33 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             for (int pageSize : new int[]{ 3, 100 })
                 assertThat(list(select(coordinator, searchFor(expression), ConsistencyLevel.QUORUM, pageSize))).extracting(row -> row.id).containsAll(frequent);
         }
+    }
+
+    @Test
+    public void testNegatedPhraseWhenAReplicaMissesAWrite()
+    {
+        String keyspace = KEYSPACE + "_phrase";
+        cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter0': 2}");
+        createTable(keyspace, "{'text_paths': 'title'}", "NONE", JsonIndex.class.getName());
+        String ordered = "{\"title\": \"red shoes\"}";
+        String reversed = "{\"title\": \"shoes red\"}";
+        String insert = "INSERT INTO " + table + " (id, doc) VALUES (?, ?) USING TIMESTAMP 10";
+        cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "ordered", ordered);
+        cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "reversed", reversed);
+        cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "changed", reversed);
+        List<Integer> replicas = new ArrayList<>();
+        for (int node = 1; node <= 3; node++)
+            if (cluster.get(node).executeInternal("SELECT id FROM " + table + " WHERE id = 'changed'").length > 0)
+                replicas.add(node);
+        assertThat(replicas).hasSize(2);
+        int current = replicas.get(0);
+        int stale = replicas.get(1);
+        cluster.get(current).executeInternal(Write.updateDoc("changed", ordered, 20).withLiterals(table));
+
+        String query = searchFor("{\"filter\": {\"$not\": {\"title\": {\"$phrase\": \"red shoes\"}}}, \"sort\": {\"title\": \"red\"}}");
+        assertThat(ids(select(stale, query, ConsistencyLevel.ONE, 1))).containsExactlyInAnyOrder("changed", "reversed");
+        assertThat(ids(select(current, query, ConsistencyLevel.ONE, 1))).containsExactly("reversed");
+        assertThat(ids(select(stale, query, ConsistencyLevel.ALL, 1))).containsExactly("reversed");
     }
 
     /**

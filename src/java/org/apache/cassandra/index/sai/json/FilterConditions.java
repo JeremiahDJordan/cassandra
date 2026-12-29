@@ -91,6 +91,13 @@ final class FilterConditions
                 SegmentCondition words = SegmentCondition.text(match.query(), work);
                 conditions.add(match.isNegated() ? SegmentCondition.not(words) : words);
                 break;
+            case PHRASE:
+                // the index knows only which documents have all words
+                isComplete = false;
+                Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
+                if (!phrase.isNegated())
+                    conditions.add(SegmentCondition.text(phrase.phrase().words(), work));
+                break;
             case NOTHING:
                 isComplete = false;
                 break;

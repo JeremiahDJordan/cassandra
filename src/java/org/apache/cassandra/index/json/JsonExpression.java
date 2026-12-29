@@ -25,6 +25,8 @@ import java.util.Set;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
+import com.google.common.primitives.Ints;
+
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -435,7 +437,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (document == null)
             return null;
         byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document) : null;
-        work.spend(SearchSteps.wordsRead(document.analyzedWords()));
+        work.spend(Ints.saturatedCast((long) SearchSteps.wordsRead(document.analyzedWords()) + SearchSteps.wordsTested(document.wordsOfPhrases())));
         return sortKey == null ? null : new SortedPlace(sortKey, key);
     }
 

@@ -25,6 +25,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.text.TextPhrase;
 import org.apache.cassandra.index.json.text.TextQuery;
 
 /**
@@ -47,7 +48,9 @@ public abstract class Filter
         OR,
         CONDITION,
         /** The words of a {@link TextMatch}. */
-        TEXT
+        TEXT,
+        /** The words of a {@link PhraseMatch}. */
+        PHRASE
     }
 
     static final Filter EVERY_DOCUMENT = new Constant(Kind.EVERY_DOCUMENT);
@@ -153,6 +156,49 @@ public abstract class Filter
         public String toString()
         {
             return EscapedPaths.quote(paths) + (isNegated ? " NOT_" : " ") + kind();
+        }
+    }
+
+    /**
+     * Words that a document needs in the order of a phrase at one analyzed path, or must not have so.
+     */
+    public static final class PhraseMatch extends Filter
+    {
+        private final String path;
+        private final TextPhrase phrase;
+        private final boolean isNegated;
+
+        /**
+         * @param path in the form of {@link EscapedPaths}
+         * @param isNegated whether it is for all documents without the phrase, also those without a text
+         */
+        PhraseMatch(String path, TextPhrase phrase, boolean isNegated)
+        {
+            super(Kind.PHRASE);
+            this.path = path;
+            this.phrase = phrase;
+            this.isNegated = isNegated;
+        }
+
+        public String path()
+        {
+            return path;
+        }
+
+        public TextPhrase phrase()
+        {
+            return phrase;
+        }
+
+        public boolean isNegated()
+        {
+            return isNegated;
+        }
+
+        @Override
+        public String toString()
+        {
+            return EscapedPaths.quote(path) + (isNegated ? " NOT_" : " ") + kind();
         }
     }
 

@@ -27,12 +27,15 @@ import java.util.stream.IntStream;
 import com.google.common.base.Strings;
 import org.junit.Test;
 
+import org.apache.cassandra.index.json.model.DocumentParser;
+import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.TextPaths.Definition;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.index.json.text.Texts.document;
 import static org.apache.cassandra.index.json.text.Texts.options;
@@ -277,6 +280,95 @@ public class TextQueryTest
             assertMatches(text, words(true), "{\"title\": \"red\"}", false);
             assertMatches(text, words(false), "{\"title\": \"red\"}", false);
         }
+    }
+
+    private static void assertPhrase(TextPaths paths, String query, int slop, String json, boolean expected) throws Exception
+    {
+        TextPhrase phrase = paths.phrase(query, "title", slop);
+        JsonValue document = DocumentParser.parse(ByteBufferUtil.bytes(json), 100, DocumentParser.UNLIMITED_VALUES).root();
+        assertThat(paths.hasPhrase(document, phrase, words -> {})).as("%s, slop %s in %s", query, slop, json).isEqualTo(expected);
+    }
+
+    @Test
+    public void testPhraseSlop() throws Exception
+    {
+        for (int slop = 0; slop <= 3; slop++)
+        {
+            assertPhrase(paths, "red shoes", slop, "{\"title\": \"two RED shoes here\"}", true);
+            assertPhrase(paths, "red shoes", slop, "{\"title\": \"red running shoes\"}", slop >= 1);
+            assertPhrase(paths, "red shoes", slop, "{\"title\": \"shoes red\"}", slop >= 2);
+            assertPhrase(paths, "red shoes", slop, "{\"title\": \"shoes in red\"}", slop >= 3);
+            assertPhrase(paths, "a b a", slop, "{\"title\": \"a a b a\"}", true);
+            assertPhrase(paths, "a b a", slop, "{\"title\": \"a b\"}", false);
+            assertPhrase(paths, "a b a", slop, "{\"title\": \"b a a\"}", slop >= 2);
+        }
+    }
+
+    @Test
+    public void testStopWordsInAPhrase() throws Exception
+    {
+        TextPaths english = paths("english", "title");
+        assertPhrase(english, "the shoes for men and", 0, "{\"title\": \"shoe and men\"}", true);
+        assertPhrase(english, "shoes for men", 0, "{\"title\": \"the shoes and men the\"}", true);
+        assertPhrase(english, "shoes for men", 0, "{\"title\": \"shoes men\"}", false);
+        assertPhrase(english, "shoes men", 0, "{\"title\": \"shoes for men\"}", false);
+        assertPhrase(english, "shoes men", 1, "{\"title\": \"shoes for men\"}", true);
+        assertThat(english.phrase("the and", "title", 0)).isNull();
+        // to leave a word out takes as long as to keep it
+        int[] words = new int[1];
+        JsonValue document = DocumentParser.parse(ByteBufferUtil.bytes("{\"title\": \"the red and the\"}"), 100, DocumentParser.UNLIMITED_VALUES).root();
+        english.hasPhrase(document, english.phrase("red shoes", "title", 0), count -> words[0] += count);
+        assertThat(words[0]).isEqualTo(4);
+    }
+
+    @Test
+    public void testPhraseInOneString() throws Exception
+    {
+        for (String json : List.of("{}", "{\"title\": null}", "{\"title\": 42}", "{\"title\": {\"name\": \"red shoes\"}}",
+                                   "{\"title\": [\"red\", \"shoes\"]}", "{\"title\": [\"red\", null, 7, [\"red shoes\"], \"shoes\"]}"))
+            for (int slop : new int[]{ 0, 100 })
+                assertPhrase(paths, "red shoes", slop, json, false);
+        assertPhrase(paths, "red shoes", 0, "{\"title\": [\"blue\", \"red shoes\"]}", true);
+        assertPhrase(paths, "red shoes", 0, "{\"title\": [\"blue\", 3, {}, \"red shoes\"]}", true);
+    }
+
+    @Test
+    public void testStopWordsBetweenArrayElements() throws Exception
+    {
+        assertPhrase(paths("english", "title"), "red " + "the ".repeat(128) + "shoes", 0, "{\"title\": [\"red\", \"shoes\"]}", false);
+    }
+
+    @Test
+    public void testSynonymsInAPhrase() throws Exception
+    {
+        for (String analyzer : List.of("whitespace", SYNONYMS))
+        {
+            TextPaths synonyms = new TextPaths(List.of(new Definition("title", analyzer, SYNONYMS)));
+            assertPhrase(synonyms, "wi-fi router", 0, "{\"title\": \"wifi router\"}", true);
+            assertPhrase(synonyms, "wi-fi router", 0, "{\"title\": \"wi-fi router\"}", true);
+            assertPhrase(synonyms, "wi-fi router", 0, "{\"title\": \"wifi new router\"}", false);
+            assertPhrase(synonyms, "wi-fi wi-fi", 1, "{\"title\": \"wi-fi\"}", false);
+        }
+        assertPhrase(paths(SYNONYMS, "title"), "wifi router", 0, "{\"title\": \"wi-fi router\"}", true);
+    }
+
+    @Test
+    public void testLongWordBetweenWordsOfAPhrase() throws Exception
+    {
+        TextPaths letters = paths("{\"tokenizer\": {\"name\": \"simplePattern\", \"args\": {\"pattern\": \"[a-z]+\"}}}", "title");
+        String json = "{\"title\": \"red " + "x".repeat(1025) + " shoes\"}";
+        assertPhrase(letters, "red shoes", 0, json, false);
+        assertPhrase(letters, "red shoes", 1, json, true);
+    }
+
+    @Test
+    public void testPhraseLimits()
+    {
+        for (int slop : new int[]{ -1, 101 })
+            assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> paths.phrase("red shoes", "title", slop)).withMessageContaining("0 to 100");
+        assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> paths.phrase("red ".repeat(513), "title", 0)).withMessageContaining("512 words");
+        TextPaths keyword = paths("keyword", "title");
+        assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> keyword.phrase("w".repeat(1025), "title", 0)).withMessageContaining("1024 bytes");
     }
 
     @Test

@@ -561,6 +561,125 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                                                   "'index_analyzer.body': 'standard', 'index_analyzer.tags': 'whitespace', 'typing_paths': 'title'}";
 
     @Test
+    public void testPhraseWithDifferentAnalyzers() throws Throwable
+    {
+        createTableWithIndex(MIXED_ANALYZERS);
+        String title = "{\"title\": \"red shoe\", \"price\": 1, \"sku\": \"old\"}";
+        String reversed = "{\"title\": \"shoes red\", \"price\": 1, \"sku\": \"old\"}";
+        String body = "{\"body\": \"red shoes\", \"price\": 2, \"sku\": \"old\"}";
+        createRows(Map.of("a", title, "b", reversed, "c", body,
+                          "split", "{\"title\": \"red\", \"body\": \"shoes\", \"price\": 3, \"sku\": \"new\"}",
+                          "singular", "{\"body\": \"red shoe\", \"price\": 4, \"sku\": \"old\"}",
+                          "gap", "{\"title\": \"red running shoes\", \"price\": 5, \"sku\": \"old\"}"));
+        assertPhrases("a", "b", "c");
+        flush();
+        createRows(Map.of("a", reversed, "b", title, "d", body));
+        execute("DELETE FROM %s WHERE id = 'c'");
+        runThenFlushThenCompact(() -> assertPhrases("b", "a", "d"));
+    }
+
+    private void assertPhrases(String title, String reversed, String body)
+    {
+        String phrase = "{\"title, body\": {\"$phrase\": \"red shoes\"}}";
+        assertThat(ids("{\"filter\": {\"title\": {\"$phrase\": \"red shoes\"}}}", 0)).containsExactly(title);
+        assertThat(ids("{\"filter\": " + phrase + '}', 0)).containsExactlyInAnyOrder(title, body);
+        assertThat(ids("{\"filter\": {\"$not\": " + phrase + "}}", 0)).containsExactlyInAnyOrder(reversed, "split", "singular", "gap");
+        assertThat(ids("{\"filter\": {\"title, body\": {\"$phrase\": {\"query\": \"red shoes\", \"slop\": 1}}}}", 0)).containsExactlyInAnyOrder(title, body, "gap");
+        assertThat(ids("{\"filter\": {\"$and\": [" + phrase + ", {\"price\": 1}]}}", 0)).containsExactly(title);
+        assertThat(ids("{\"filter\": {\"$or\": [" + phrase + ", {\"price\": 4}]}}", 0)).containsExactlyInAnyOrder(title, body, "singular");
+        assertThat(ids("{\"filter\": {\"$or\": [" + phrase + ", {\"$not\": {\"sku\": {\"$like\": \"_ld\"}}}]}}", 0)).containsExactlyInAnyOrder(title, body, "split");
+    }
+
+    @Test
+    public void testPagesWithoutAPhrase() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, body'}");
+        for (int i = 0; i < 8; i++)
+        {
+            String title = i % 2 == 0 ? "red shoes" : "shoes red";
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"price\": " + i + ", \"title\": \"" + title + "\", \"body\": \"sale" + " x".repeat(i) + "\"}");
+        }
+        createRows(Map.of("missing", "{\"price\": 8, \"body\": \"sale x x x x x x x x\"}"));
+        String filter = "{\"filter\": {\"$not\": {\"title\": {\"$phrase\": \"red shoes\"}}}";
+        String ascending = select(filter + ", \"sort\": {\"price\": 1}}", 0);
+        String descending = select(filter + ", \"sort\": {\"price\": -1}}", 0);
+        String ranked = select(filter + ", \"sort\": {\"$search\": {\"query\": \"sale\", \"path\": \"body\"}}}", 10);
+        beforeAndAfterFlush(() -> {
+            assertThat(ids(filter + '}', 0)).containsExactlyInAnyOrder("k1", "k3", "k5", "k7", "missing");
+            for (int size : new int[]{ 1, 2, 10 })
+            {
+                assertThat(idsOfPages(ascending, size)).containsExactly("k1", "k3", "k5", "k7", "missing");
+                assertThat(idsOfPages(descending, size)).containsExactly("missing", "k7", "k5", "k3", "k1");
+                assertThat(idsOfPages(ranked, size)).containsExactly("k1", "k3", "k5", "k7", "missing");
+            }
+        });
+    }
+
+    @Test
+    public void testFewRowsWithoutAPhrase() throws Throwable
+    {
+        createTenants();
+        createRows(Map.of("ordered", "{\"tenant\": \"small\", \"title\": \"red shoes\"}",
+                          "reversed", "{\"tenant\": \"small\", \"title\": \"shoes red\"}"));
+        String expression = "{\"filter\": {\"tenant\": \"small\", \"$not\": {\"title\": {\"$phrase\": \"red shoes\"}}}, " +
+                            "\"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}";
+        NarrowSearches.readRows();
+        try
+        {
+            beforeAndAfterFlush(() -> assertThat(ids(expression, 10)).containsExactlyInAnyOrder("small0", "small1", "small2", "small3", "reversed"));
+        }
+        finally
+        {
+            NarrowSearches.reset();
+        }
+    }
+
+    @Test
+    public void testLimitOfAPhrase()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 40; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoes red\"}");
+        String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
+        String query = select("{\"filter\": " + phrase + '}', 0);
+        String negated = select("{\"filter\": {\"$not\": " + phrase + "}}", 0);
+        assertThat(page(query, 50, null)).isEmpty();
+        assertThat(page(negated, 50, null)).hasSize(40);
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+        {
+            assertThatThrownBy(() -> page(query, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("all words of the $phrase");
+            assertThatThrownBy(() -> page(negated, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("doesn't have the $phrase");
+        }
+    }
+
+    @Test
+    public void testLimitOfWordsInAFilter()
+    {
+        for (int words : new int[]{ 0, 4096 })
+        {
+            createTableWithIndex("{'text_paths': 'title'}");
+            String phrase = select("{\"filter\": {\"title\": {\"$phrase\": \"red shoes\"}}}", 0);
+            String match = select("{\"filter\": {\"title\": {\"$match\": \"red shoes\"}, \"$not\": {\"sku\": {\"$like\": \"_ld\"}}}}", 0);
+            String document = "{\"title\": \"shoes red" + " x".repeat(words) + "\", \"sku\": \"new\"}";
+            for (int i = 0; i < 16; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, document);
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 500_000))
+            {
+                if (words == 0)
+                {
+                    assertThat(page(phrase, 20, null)).isEmpty();
+                    assertThat(page(match, 20, null)).hasSize(16);
+                }
+                else
+                {
+                    for (String select : List.of(phrase, match))
+                        assertThatThrownBy(() -> page(select, 20, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
+                }
+            }
+        }
+    }
+
+    @Test
     public void testMatchWithDifferentAnalyzers() throws Throwable
     {
         createTableWithIndex(MIXED_ANALYZERS);

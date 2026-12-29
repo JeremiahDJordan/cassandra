@@ -219,6 +219,19 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     }
 
     @Test
+    public void testNegatedPhrase() throws Throwable
+    {
+        createTableWithIndexes(JsonIndex.class);
+        float[] query = randomVector();
+        writeVector("ordered", query);
+        writeVector("reversed", randomVector());
+        execute("UPDATE %s SET doc = ? WHERE id = 'ordered'", "{\"name\": \"red shoes\"}");
+        execute("UPDATE %s SET doc = ? WHERE id = 'reversed'", "{\"name\": \"shoes red\"}");
+        String filter = "{\"$not\": {\"name\": {\"$phrase\": \"red shoes\"}}}";
+        beforeAndAfterFlush(() -> assertThat(search(filter, query, 1)).containsExactly("reversed"));
+    }
+
+    @Test
     public void testFilters()
     {
         createTableWithIndexes(JsonIndex.class);

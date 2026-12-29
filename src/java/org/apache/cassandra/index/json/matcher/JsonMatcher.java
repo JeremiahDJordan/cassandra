@@ -114,7 +114,7 @@ public final class JsonMatcher
         Row row = new Row(key, document, null, this);
         // a filter that did not look at the document says nothing of its validity
         boolean matches = filter.matches(row) && row.isValid();
-        int words = row.document == null ? 0 : row.document.analyzedWords();
+        int words = row.document == null ? 0 : row.document.analyzedWords() + row.document.wordsOfPhrases();
         if (words > 0)
             onWords.accept(words);
         return matches;
@@ -200,6 +200,12 @@ public final class JsonMatcher
                 Filter.TextMatch match = (Filter.TextMatch) filter;
                 addPaths(match.query());
                 return new TextTest(match);
+            }
+            case PHRASE:
+            {
+                Filter.PhraseMatch match = (Filter.PhraseMatch) filter;
+                paths.add(EscapedPaths.split(match.path()));
+                return new PhraseTest(match);
             }
             default:
                 throw new IllegalArgumentException("Unknown kind " + filter.kind());
@@ -288,7 +294,9 @@ public final class JsonMatcher
         KEY,
         DOCUMENT,
         /** The words of the document. */
-        TEXT
+        TEXT,
+        /** All words of a text in their order. */
+        PHRASE
     }
 
     /**
@@ -364,6 +372,24 @@ public final class JsonMatcher
         {
             MatchedDocument document = row.matchedDocument();
             return document != null && match.query().matches(document.text()) != match.isNegated();
+        }
+    }
+
+    private static final class PhraseTest extends Test
+    {
+        private final Filter.PhraseMatch match;
+
+        private PhraseTest(Filter.PhraseMatch match)
+        {
+            super(Cost.PHRASE);
+            this.match = match;
+        }
+
+        @Override
+        boolean matches(Row row)
+        {
+            MatchedDocument document = row.matchedDocument();
+            return document != null && document.hasPhrase(match.phrase()) != match.isNegated();
         }
     }
 

@@ -21,9 +21,10 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextPhrase;
 
 /**
- * A parsed document that is cut into words when they are first asked for, and once. Used by one thread.
+ * A parsed document that is cut into words when they are first asked for, and once more for each phrase. Used by one thread.
  */
 public final class MatchedDocument
 {
@@ -32,6 +33,7 @@ public final class MatchedDocument
     private boolean isAnalyzed;
     @Nullable
     private TextDocument text;
+    private int wordsOfPhrases;
 
     public MatchedDocument(ObjectValue root, TextPaths textPaths)
     {
@@ -58,11 +60,24 @@ public final class MatchedDocument
         return text;
     }
 
+    public boolean hasPhrase(TextPhrase phrase)
+    {
+        return textPaths.hasPhrase(root, phrase, words -> wordsOfPhrases += words);
+    }
+
     /**
      * @return the words that the texts were cut into, 0 if nothing has asked for them
      */
     public int analyzedWords()
     {
         return isAnalyzed && text != null ? text.length() : 0;
+    }
+
+    /**
+     * @return the words that the texts were cut into to look for phrases, once for each of them
+     */
+    public int wordsOfPhrases()
+    {
+        return wordsOfPhrases;
     }
 }

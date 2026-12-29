@@ -210,6 +210,13 @@ public final class ExpensiveSearch extends InvalidRequestException
             case TEXT:
                 addSearch(((Filter.TextMatch) filter).query(), ((Filter.TextMatch) filter).paths(), causes);
                 break;
+            case PHRASE:
+                Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
+                String path = EscapedPaths.quote(phrase.path());
+                causes.add("$phrase", phrase.isNegated() ? "To know that a document doesn't have the $phrase at " + path + ", it has to be read"
+                                                         : "The documents with all words of the $phrase at " + path + " may be too many, as each is read to " +
+                                                           "find the words in their order. Use a rarer word");
+                break;
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.operator().isPattern())

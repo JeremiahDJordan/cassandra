@@ -42,6 +42,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.sai.analyzer.PhraseModel;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
@@ -58,10 +59,60 @@ public final class TextModel
     /** What the rounding to floats can change. */
     private static final double TOLERANCE = 1e-5;
 
+    interface Condition
+    {
+        String match();
+
+        boolean matches(Row row);
+    }
+
+    static final class Phrase implements Condition
+    {
+        private final List<String> paths;
+        private final List<String> terms;
+        private final int slop;
+
+        Phrase(List<String> paths, List<String> terms, int slop)
+        {
+            this.paths = paths;
+            this.terms = terms;
+            this.slop = slop;
+        }
+
+        @Override
+        public String match()
+        {
+            return "{\"" + String.join(", ", paths) + "\": {\"$phrase\": {\"query\": \"" + String.join(" ", terms) + "\", \"slop\": " + slop + "}}}";
+        }
+
+        @Override
+        public boolean matches(Row row)
+        {
+            for (String path : paths)
+            {
+                JsonNode value = value(row, path);
+                if (value == null)
+                    continue;
+                if (contains(value))
+                    return true;
+                if (value.isArray())
+                    for (JsonNode element : value)
+                        if (contains(element))
+                            return true;
+            }
+            return false;
+        }
+
+        private boolean contains(JsonNode value)
+        {
+            return value.isTextual() && PhraseModel.contains(words(value.textValue()), terms, slop);
+        }
+    }
+
     /**
      * What a client searches for, in the language of the index.
      */
-    public static final class Search implements Serializable
+    public static final class Search implements Serializable, Condition
     {
         public final String text;
         public final Map<String, Double> paths;
@@ -101,7 +152,13 @@ public final class TextModel
                    (hasPrefix ? ", \"prefix\": true" : "");
         }
 
-        /** @return the condition of a filter */
+        @Override
+        public boolean matches(Row row)
+        {
+            return TextModel.matches(this, row);
+        }
+
+        @Override
         public String match()
         {
             return "{\"" + String.join(", ", paths.keySet()) + "\": {\"$match\": {" + members() + "}}}";
@@ -364,26 +421,35 @@ public final class TextModel
         return words;
     }
 
-    private static List<String> text(Row row, String path)
+    @Nullable
+    private static JsonNode value(Row row, String path)
     {
         if (row.doc == null)
-            return new ArrayList<>();
+            return null;
         try
         {
             JsonNode node = JsonUtils.JSON_OBJECT_MAPPER.readTree(row.doc);
             for (String name : path.split("\\."))
                 node = node == null ? null : node.get(name);
-            List<String> words = new ArrayList<>();
-            if (node != null && node.isTextual())
-                words.addAll(words(node.textValue()));
-            if (node != null && node.isArray())
-                node.forEach(element -> words.addAll(element.isTextual() ? words(element.textValue()) : new ArrayList<>()));
-            return words;
+            return node;
         }
         catch (IOException e)
         {
             throw new AssertionError(row.doc, e);
         }
+    }
+
+    private static List<String> text(Row row, String path)
+    {
+        JsonNode node = value(row, path);
+        List<String> words = new ArrayList<>();
+        if (node != null && node.isTextual())
+            words.addAll(words(node.textValue()));
+        if (node != null && node.isArray())
+            for (JsonNode element : node)
+                if (element.isTextual())
+                    words.addAll(words(element.textValue()));
+        return words;
     }
 
     private boolean isPrefix(int position)

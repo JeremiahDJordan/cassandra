@@ -182,6 +182,8 @@ public class JsonIndexFilterTest extends JsonCQLTester
             // most titles have a word of their own, and half of them one that others have
             if (path.equals("title") && random.nextInt(8) > 0)
                 value = "\"" + (random.nextInt(2) == 0 ? "red " : "") + "word" + number + '"';
+            if (path.equals("title") && number % 40 < 2)
+                value = number % 40 == 0 ? "\"blue shoes\"" : "\"shoes and blue\"";
             if (path.equals("b.c"))
                 members.add("\"b\": " + (random.nextInt(6) == 0 ? value : "{\"c\": " + value + '}'));
             else if (random.nextInt(6) > 0)
@@ -291,7 +293,16 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 return List.of("{\"title\": {\"$match\": \"red\"}}",
                                "{\"title\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"any\"}}}",
                                "{\"title\": {\"$match\": {\"query\": \"rad blue\", \"matchCriteria\": \"any\", \"fuzzy\": {\"maxEdits\": 1, \"prefixLength\": 0}}}}",
-                               "{\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}");
+                               "{\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}",
+                               "{\"$not\": {\"title\": {\"$match\": \"red\"}}}",
+                               "{\"$not\": {\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}}");
+            case PHRASE:
+                return List.of("{\"title\": {\"$phrase\": \"blue shoes\"}}",
+                               "{\"title\": {\"$phrase\": \"shoes blue\"}}",
+                               "{\"title\": {\"$phrase\": {\"query\": \"shoes blue\", \"slop\": 2}}}",
+                               "{\"title\": {\"$phrase\": \"red word7\"}}",
+                               "{\"$not\": {\"title\": {\"$phrase\": \"blue shoes\"}}}",
+                               "{\"$not\": {\"title\": {\"$phrase\": \"shoes blue\"}}}");
             case AND:
             case OR:
                 // each condition beside one of every other form
@@ -299,6 +310,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 List<String> others = List.of("{\"price\": {\"$gte\": 3}}", "{\"title\": {\"$match\": \"red\"}}", "{\"sku\": {\"$like\": \"%4410%\"}}", "{\"b.c\": {\"$ne\": 3}}");
                 List<String> single = new ArrayList<>(filters(Filter.Kind.CONDITION));
                 single.addAll(filters(Filter.Kind.TEXT));
+                single.addAll(filters(Filter.Kind.PHRASE));
                 for (int i = 0; i < single.size(); i++)
                     groups.add("{\"" + (kind == Filter.Kind.AND ? "$and" : "$or") + "\": [" + single.get(i) + ", " + others.get(i % others.size()) + "]}");
                 // so many values cost more to look up than to compare in the few rows that the other condition leaves

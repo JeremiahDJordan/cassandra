@@ -84,6 +84,13 @@ public class QueryExpressionParserTest
     }
 
     @Test
+    public void testPhraseBesideAnotherOperator()
+    {
+        assertInvalidFilter("{\"a\": {\"$phrase\": \"red shoes\", \"$exists\": true}}", "$phrase must be the only operator, at path 'filter.a'");
+        assertInvalidFilter("{\"a\": {\"$exists\": true, \"$phrase\": \"red shoes\"}}", "$phrase must be the only operator, at path 'filter.a'");
+    }
+
+    @Test
     public void testSort() throws Exception
     {
         assertThat(parse("{\"filter\": {}}").sort()).isNull();
