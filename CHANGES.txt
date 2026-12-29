@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Don't start an automatic repair while a replica is being repaired if the ring changes during the check (CASSANDRA-XXXXX)
  * Fail the build of a secondary index if a flush during it has failed (CASSANDRA-XXXXX)
  * Hint the result of a counter update for replicas that don't answer (CASSANDRA-XXXXX)
  * Fail a forwarded counter update whose result doesn't reach the consistency level (CASSANDRA-XXXXX)
