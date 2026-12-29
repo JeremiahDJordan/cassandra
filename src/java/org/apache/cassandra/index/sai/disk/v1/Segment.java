@@ -214,7 +214,7 @@ public class Segment implements Closeable
     {
         V2VectorIndexSearcher searcher = (V2VectorIndexSearcher) getIndexSearcher();
         int rerankK = orderer.rerankKFor(limit, searcher.getCompression());
-        return searcher.estimateAnnSearchCost(rerankK, candidates);
+        return searcher.estimateAnnSearchCost(limit, rerankK, candidates);
     }
 
     /**
