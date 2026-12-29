@@ -21,8 +21,10 @@ package org.apache.cassandra.repair.autorepair;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
@@ -49,8 +51,11 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.locator.EndpointsByRange;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.SimpleStrategy;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig.RepairType;
@@ -1036,6 +1041,67 @@ public class AutoRepairUtilsTest extends CQLTester
         finally
         {
             tokenMetadata.removeEndpoint(otherEndpoint);
+        }
+    }
+
+    @Test
+    public void testGetMostEligibleHostToRepairWithRingChange() throws UnknownHostException
+    {
+        InetAddressAndPort otherEndpoint = InetAddressAndPort.getByName("127.0.0.2");
+        UUID otherHostId = UUID.randomUUID();
+        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
+        Collection<Token> localTokens = tokenMetadata.getTokens(localEndpoint);
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': '" + RingChangingStrategy.class.getName() + "', 'replication_factor': 2}");
+
+        try
+        {
+            tokenMetadata.updateNormalToken(new Murmur3Partitioner.LongToken(0), localEndpoint);
+            tokenMetadata.updateNormalToken(new Murmur3Partitioner.LongToken(100), otherEndpoint);
+            tokenMetadata.updateHostId(otherHostId, otherEndpoint);
+
+            // the other node is being repaired, and is a replica of all ranges of the local node
+            long now = System.currentTimeMillis();
+            AutoRepairHistory otherHistory = new AutoRepairHistory(otherHostId, null, now, now - 100, null, 0, false);
+            AutoRepairHistory myHistory = new AutoRepairHistory(hostId, null, now - 200, now - 100, null, 0, false);
+            CurrentRepairStatus currentRepairStatus = new CurrentRepairStatus(List.of(otherHistory, myHistory), null, hostId);
+            assertNull(AutoRepairUtils.getMostEligibleHostToRepair(repairType, currentRepairStatus, hostId));
+
+            // still a replica of them after a move
+            RingChangingStrategy.ringChange = () -> tokenMetadata.updateNormalToken(new Murmur3Partitioner.LongToken(200), otherEndpoint);
+            assertNull(AutoRepairUtils.getMostEligibleHostToRepair(repairType, currentRepairStatus, hostId));
+            assertNull(RingChangingStrategy.ringChange);
+        }
+        finally
+        {
+            RingChangingStrategy.ringChange = null;
+            tokenMetadata.removeEndpoint(otherEndpoint);
+            tokenMetadata.updateNormalTokens(localTokens, localEndpoint);
+            schemaChange("DROP KEYSPACE " + keyspace);
+        }
+    }
+
+    /**
+     * Changes the ring once, after the endpoints of all ranges were calculated.
+     */
+    public static class RingChangingStrategy extends SimpleStrategy
+    {
+        private static Runnable ringChange;
+
+        public RingChangingStrategy(String keyspaceName, TokenMetadata tokenMetadata, IEndpointSnitch snitch, Map<String, String> configOptions)
+        {
+            super(keyspaceName, tokenMetadata, snitch, configOptions);
+        }
+
+        @Override
+        public EndpointsByRange getRangeAddresses(TokenMetadata metadata)
+        {
+            EndpointsByRange endpointsByRange = super.getRangeAddresses(metadata);
+            if (ringChange != null)
+            {
+                ringChange.run();
+                ringChange = null;
+            }
+            return endpointsByRange;
         }
     }
 
