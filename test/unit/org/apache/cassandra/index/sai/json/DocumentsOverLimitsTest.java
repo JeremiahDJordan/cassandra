@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.Set;
 
@@ -48,7 +49,6 @@ import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.MonotonicClock;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -295,8 +295,14 @@ public class DocumentsOverLimitsTest extends JsonSAITester
                 }
                 assertThat(reads.get()).isEqualTo(i == 0 ? 50 : 0);
             }
-            try (SortedEntries entries = sortedEntries("{\"sort\": {\"n\": -1}}", new PageLimit(MonotonicClock.Global.approxTime.now() - 1, 0)))
+            AtomicBoolean isStopped = new AtomicBoolean();
+            SearchLimit work = steps -> {
+                if (isStopped.get())
+                    throw new AbortedOperationException();
+            };
+            try (SortedEntries entries = sortedEntries("{\"sort\": {\"n\": -1}}", work))
             {
+                isStopped.set(true);
                 assertThatThrownBy(entries::next).isInstanceOf(AbortedOperationException.class);
             }
         }
