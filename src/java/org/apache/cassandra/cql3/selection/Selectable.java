@@ -518,6 +518,7 @@ public interface Selectable extends AssignmentTestable
      */
     class WithScore implements Selectable
     {
+        public static final String NO_SCORE = "score() can only be selected in queries with ORDER BY ... BM25 OF or ORDER BY ... ANN OF, or with an expr() that orders the rows by a score";
         static final String NAME = "score";
         private static final FunctionName FUNCTION_NAME = FunctionName.nativeFunction(NAME);
 
@@ -525,7 +526,7 @@ public interface Selectable extends AssignmentTestable
 
         private WithScore(@Nullable ColumnMetadata column)
         {
-            this.column = checkNotNull(column, "score() can only be selected in queries with ORDER BY ... BM25 OF or ORDER BY ... ANN OF");
+            this.column = checkNotNull(column, NO_SCORE);
         }
 
         @Override

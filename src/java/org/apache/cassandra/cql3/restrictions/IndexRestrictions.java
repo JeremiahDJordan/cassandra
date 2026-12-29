@@ -178,7 +178,12 @@ public final class IndexRestrictions
 
     static InvalidRequestException indexNotFound(QualifiedName indexName, TableMetadata table)
     {
-        return new InvalidRequestException(String.format(INDEX_NOT_FOUND, indexName.getName(), table));
+        return indexNotFound(indexName.getName(), table);
+    }
+
+    public static InvalidRequestException indexNotFound(String indexName, TableMetadata table)
+    {
+        return new InvalidRequestException(String.format(INDEX_NOT_FOUND, indexName, table));
     }
 
     static InvalidRequestException nonCustomIndexInExpression(QualifiedName indexName)

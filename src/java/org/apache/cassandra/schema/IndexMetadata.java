@@ -255,6 +255,36 @@ public final class IndexMetadata
         return className.substring(className.lastIndexOf('.') + 1);
     }
 
+    /** Lets a custom index check the table and defer peer checks until after duplicate and schema checks. */
+    public static Runnable prepareIndexCreation(Map<String, String> options, TableMetadata table)
+    {
+        String name = expandAliases(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
+        Class<? extends Index> index;
+        try
+        {
+            index = FBUtilities.classForNameWithoutInitialization(name, "custom indexer", Index.class);
+        }
+        catch (ConfigurationException e)
+        {
+            // it is refused later, unless the same index is there already
+            return null;
+        }
+        try
+        {
+            return (Runnable) index.getMethod("prepareIndexCreation", TableMetadata.class).invoke(null, table);
+        }
+        catch (NoSuchMethodException e)
+        {
+            return null;
+        }
+        catch (ReflectiveOperationException e)
+        {
+            if (e.getCause() instanceof RequestValidationException)
+                throw (RequestValidationException) e.getCause();
+            throw new ConfigurationException("Failed to prepare creation of index " + name, e);
+        }
+    }
+
     private void validateCustomIndexOptions(TableMetadata table, Class<? extends Index> indexerClass, Map<String, String> options)
     {
         try

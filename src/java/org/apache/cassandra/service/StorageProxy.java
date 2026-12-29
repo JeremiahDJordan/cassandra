@@ -83,6 +83,7 @@ import org.apache.cassandra.db.view.ViewUtils;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CasWriteUnknownResultException;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -2541,9 +2542,16 @@ public class StorageProxy implements StorageProxyMBean
     {
         checkSinglePartitionReadGates(group, consistencyLevel);
 
-        return consistencyLevel.isSerialConsistency()
-             ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
-             : readRegular(group, consistencyLevel, requestTime, readTracker);
+        try
+        {
+            return consistencyLevel.isSerialConsistency()
+                 ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
+                 : readRegular(group, consistencyLevel, requestTime, readTracker);
+        }
+        catch (ReadFailureException e)
+        {
+            throw group.explainFailure(e);
+        }
     }
 
     public static boolean isSafeToPerformRead(List<SinglePartitionReadCommand> queries)
@@ -3041,7 +3049,8 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
                     // the site throwing AbortedOperationException is responsible for logging it
-                    if (!(t instanceof AbortedOperationException))
+                    if (!(t instanceof AbortedOperationException)
+                        && !(t instanceof InternalRequestExecutionException && ((InternalRequestExecutionException) t).report()))
                         throw t;
                 }
             }

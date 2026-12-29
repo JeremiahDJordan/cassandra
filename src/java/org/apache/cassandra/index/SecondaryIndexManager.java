@@ -1843,18 +1843,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (indexes.isEmpty() || rowFilter.isEmpty())
             return null;
 
-        for (RowFilter.Expression expression : rowFilter.expressions())
+        RowFilter.CustomExpression customExpression = rowFilter.customExpression;
+        if (customExpression != null)
         {
-            if (expression.isCustom())
-            {
-                // Only a single custom expression is allowed per query and, if present,
-                // we want to always favour the index specified in such an expression
-                RowFilter.CustomExpression customExpression = (RowFilter.CustomExpression) expression;
-                logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Index.Group group = getIndexGroup(customExpression.getTargetIndex());
-                return group == null ? null : group.queryPlanFor(rowFilter);
-            }
+            logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Index.Group group = getIndexGroup(customExpression.getTargetIndex());
+            return group == null ? null : group.queryPlanFor(rowFilter);
         }
 
         Set<Index.QueryPlan> queryPlans = new HashSet<>(indexGroups.size());

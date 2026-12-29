@@ -37,17 +37,21 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteOrigin;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -57,7 +61,9 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.internal.CollatedViewIndexBuilder;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
@@ -70,6 +76,8 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
 
 /**
  * Consisting of a top level Index interface and two sub-interfaces which handle read and write operations,
@@ -542,6 +550,30 @@ public interface Index
     default RowFilter.CustomExpression customExpressionFor(TableMetadata metadata, ByteBuffer value)
     {
         return new RowFilter.CustomExpression(metadata, getIndexMetadata(), value);
+    }
+
+    /**
+     * Returns whether a custom expression on this index can take the order of its query, which can only be one with ANN.
+     * The query is then one on this index alone, which returns the rows in this order.
+     *
+     * @param ordering of the query, by a column that isn't a clustering one
+     * @throws InvalidRequestException if a query on this index can't have such an order
+     */
+    default boolean supportsOrderingInExpression(Ordering.Expression ordering)
+    {
+        return false;
+    }
+
+    /**
+     * Returns a custom expression that gives the order of the query as well, by the similarity to a vector.
+     *
+     * @param value the custom expression value
+     * @param column with vectors, for which {@link #supportsOrderingInExpression} is true
+     * @param vector whose nearest ones come first
+     */
+    default RowFilter.CustomExpression customExpressionFor(TableMetadata metadata, ByteBuffer value, ColumnMetadata column, ByteBuffer vector, ANNOptions annOptions)
+    {
+        throw new InvalidRequestException("The index " + getIndexMetadata().name + " doesn't support ORDER BY in a query with an expression");
     }
 
     /**
@@ -1304,6 +1336,34 @@ public interface Index
         default Index getFirst()
         {
             return getIndexes().iterator().next();
+        }
+
+        /**
+         * Whether this plan can serve a read of the partitions of an IN on the partition key, or refuses it with an
+         * error of its own.
+         */
+        default boolean supportsPartitionKeyIN()
+        {
+            return false;
+        }
+
+        /** A pager for a plan that orders its rows, or null for the usual read in token order. */
+        @Nullable
+        default QueryPager pagerFor(PartitionRangeReadCommand command, @Nullable PagingState state)
+        {
+            return null;
+        }
+
+        @Nullable
+        default QueryPager pagerFor(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
+        {
+            return null;
+        }
+
+        /** The error for the client if a partition read fails before returning any rows. */
+        default CassandraException explainFailure(ReadFailureException failure, ReadCommand command)
+        {
+            return failure;
         }
 
         /**

@@ -286,6 +286,12 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     @Override
+    public boolean supportsPartitionKeyIN()
+    {
+        return true;
+    }
+
+    @Override
     public boolean shouldEstimateInitialConcurrency()
     {
         return false;

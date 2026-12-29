@@ -79,6 +79,7 @@ import org.apache.cassandra.cql3.facets.FacetValueCounter;
 import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
@@ -435,31 +436,58 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                              .filter(c -> restrictions.isRestricted(c) || isGroupedByFunctionOf(c))
                                                              .collect(Collectors.toList());
 
-            if (!queriedMaskedColumns.isEmpty())
-                throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
-                                                       "cannot query masked columns %s",
-                                                       state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+            checkNoMaskedColumns(state, queriedMaskedColumns);
         }
 
-        if (table.hasMaskedColumns())
-            authorizeScore(state);
+        ColumnMetadata scoreColumn = selection.scoreColumn();
+        if (scoreColumn != null && scoreColumn.sythenticSourceColumn != null)
+            authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
     }
 
     /**
      * The scores for some chosen vectors or terms give the value of the ordered column, which only users with UNMASK can
      * see. If masking is disabled, all users see the values anyway.
      */
-    private void authorizeScore(ClientState state)
+    private void authorizeScore(ClientState state, ColumnMetadata column)
     {
-        ColumnMetadata scoreColumn = selection.scoreColumn();
-        if (scoreColumn == null || !DatabaseDescriptor.getDynamicDataMaskingEnabled() || state.hasTablePermission(table, Permission.UNMASK))
+        if (column == null || !column.isMasked() || !DatabaseDescriptor.getDynamicDataMaskingEnabled())
             return;
 
-        ColumnMetadata column = table.getColumn(scoreColumn.sythenticSourceColumn);
-        if (column != null && column.isMasked())
+        if (!state.hasTablePermission(table, Permission.UNMASK))
             throw new UnauthorizedException(format("User %s has no UNMASK permission on table %s.%s, " +
                                                    "cannot select the score of masked column %s",
                                                    state.getUser().getName(), keyspace(), table(), column.name));
+    }
+
+    private void checkNoMaskedColumns(ClientState state, List<ColumnMetadata> queriedMaskedColumns)
+    {
+        if (!queriedMaskedColumns.isEmpty())
+            throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
+                                                   "cannot query masked columns %s",
+                                                   state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+    }
+
+    /**
+     * Only the value of a custom expression, which can be a bind variable, tells whether it restricts columns that its index doesn't depend on.
+     */
+    private void authorizeCustomExpressions(RowFilter filter, ClientState state)
+    {
+        if (filter.customExpression == null || !table.hasMaskedColumns()
+            || state.hasTablePermission(table, Permission.UNMASK) || state.hasTablePermission(table, Permission.SELECT_MASKED))
+            return;
+
+        List<ColumnMetadata> maskedColumns = new ArrayList<>();
+        for (ColumnMetadata column : table.columns())
+        {
+            if (!column.isMasked())
+                continue;
+            boolean isRestricted = false;
+            for (RowFilter.Expression expression : filter.expressions())
+                isRestricted |= expression.isCustom() && ((RowFilter.CustomExpression) expression).restricts(column);
+            if (isRestricted)
+                maskedColumns.add(column);
+        }
+        checkNoMaskedColumns(state, maskedColumns);
     }
 
     /**
@@ -946,6 +974,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 checkFalse(expression.operator() == Operator.BM25 && isPhrase(expression, indexRegistry), FACET_BY_BM25_PHRASE_ERROR);
         }
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictionsFilter, table, state);
+        authorizeCustomExpressions(rowFilter, state);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         if (restrictions.hasIndexBasedOrdering() && rowFilter.scalarOrdering() != null)
@@ -997,6 +1026,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         checkOrderingWithoutIndex(query);
         checkPartitionKeyINIndex(query);
+        checkIndexOfOrderedExpression(rowFilter, query);
+        checkScoreOfExpression(rowFilter, state);
 
         // Handle additional validation for topK queries
         if (restrictions.hasIndexBasedOrdering())
@@ -1090,25 +1121,50 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     }
 
     /**
-     * Rejects a read of the partitions of an IN on the partition key that uses another index than SAI. That depends on
-     * the index hints and on sai_options.prioritize_over_legacy_index when several indexes can serve the read.
+     * Rejects a read of the partitions of an IN on the partition key that uses an index that can't serve it. The index
+     * depends on the index hints and on sai_options.prioritize_over_legacy_index when several indexes can serve the read.
      */
     private void checkPartitionKeyINIndex(ReadQuery query)
     {
         if (restrictions.isKeyRange() || !restrictions.keyIsInRelation())
             return;
 
-        checkFalse(usesOtherIndexThanSAI(query), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+        checkFalse(usesIndexWithoutPartitionKeyIN(query), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
         if (query instanceof SinglePartitionReadQuery.Group)
         {
             for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
-                checkFalse(usesOtherIndexThanSAI(partitionQuery), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+                checkFalse(usesIndexWithoutPartitionKeyIN(partitionQuery), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
         }
     }
 
-    private static boolean usesOtherIndexThanSAI(ReadQuery query)
+    private static boolean usesIndexWithoutPartitionKeyIN(ReadQuery query)
     {
-        return query.indexQueryPlan() != null && !(query.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan);
+        return query.indexQueryPlan() != null && !query.indexQueryPlan().supportsPartitionKeyIN();
+    }
+
+    /**
+     * Without its index, which can be dropped at any time, the rows would come in the order of their tokens.
+     */
+    private void checkIndexOfOrderedExpression(RowFilter rowFilter, ReadQuery query)
+    {
+        RowFilter.CustomExpression expression = rowFilter.customExpression;
+        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && expression.isOrdered())
+            throw IndexRestrictions.indexNotFound(expression.getTargetIndex().name, table);
+    }
+
+    /**
+     * Only the value of a custom expression, which can be a bind variable, tells whether the rows have a score.
+     */
+    private void checkScoreOfExpression(RowFilter rowFilter, ClientState state)
+    {
+        if (selection.scoreColumn() == null || !parameters.orderings.isEmpty())
+            return;
+
+        RowFilter.CustomExpression expression = rowFilter.customExpression;
+        ColumnMetadata column = expression == null ? null : expression.selectScore();
+        checkNotNull(column, Selectable.WithScore.NO_SCORE);
+        // the index can have the column as it was before it got its mask
+        authorizeScore(state, table.getColumn(column.name));
     }
 
     /**
@@ -2390,7 +2446,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
 
             List<Ordering> orderings = getOrderings(table);
-            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table, getScoreColumn(orderings));
+            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table, getScoreColumn(table, orderings));
             boolean containsOnlyStaticColumns = selectOnlyStaticColumns(table, selectables);
 
             // Besides actual restrictions (where clauses), prepareRestrictions will include pseudo-restrictions
@@ -2398,6 +2454,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // Therefore, we don't want to convert an ANN Ordering column into a +score column until after that.
             StatementRestrictions restrictions = prepareRestrictions(
                     state, table, bindVariables, orderings, indexHints, containsOnlyStaticColumns, forView);
+
+            Parameters parameters = this.parameters;
+            if (restrictions.isOrderedByCustomExpression())
+            {
+                // the index returns the rows in this order, so there is nothing to sort by
+                orderings = Collections.emptyList();
+                parameters = parameters.withoutOrderings();
+            }
 
             // If we order post-query, the sorted column needs to be in the ResultSet for sorting,
             // even if we don't ultimately ship them to the client (CASSANDRA-4911).
@@ -2556,8 +2620,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
          * Returns the synthetic column that {@code score()} selects, or {@code null} if the rows have no score.
          */
         @Nullable
-        private static ColumnMetadata getScoreColumn(List<Ordering> orderings)
+        private ColumnMetadata getScoreColumn(TableMetadata table, List<Ordering> orderings)
         {
+            // see checkScoreOfExpression
+            if (orderings.isEmpty() && !whereClause.root().conjunctiveForm().expressions().isEmpty())
+                return ColumnMetadata.syntheticScoreColumn(table, FloatType.instance);
             if (orderings.isEmpty() || !orderings.get(0).expression.hasScore())
                 return null;
             return ColumnMetadata.syntheticScoreColumn(orderings.get(0).expression.getColumn(), FloatType.instance);
@@ -2741,7 +2808,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             checkFalse(restrictions.hasClusteringColumnsRestrictions() ||
                        restrictions.hasRestrictionUnderOr(ColumnMetadata.Kind.CLUSTERING) ||
-                       !Iterables.all(restrictions.nonPKRestrictedColumns(true), ColumnMetadata::isStatic),
+                       !Iterables.all(restrictions.nonPKRestrictedColumns(true, false), ColumnMetadata::isStatic),
                        "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns.");
 
             Collection<ColumnMetadata> requestedColumns = selection.getColumns();
@@ -3013,6 +3080,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             this.isDistinct = isDistinct;
             this.allowFiltering = allowFiltering;
             this.isJson = isJson;
+        }
+
+        private Parameters withoutOrderings()
+        {
+            return new Parameters(Collections.emptyList(), groups, isDistinct, allowFiltering, isJson);
         }
     }
 

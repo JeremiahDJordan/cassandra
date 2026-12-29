@@ -21,6 +21,7 @@ import java.util.List;
 
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.schema.TableMetadata;
@@ -36,6 +37,14 @@ public interface ExternalRestriction
      */
     default void addFunctionsTo(List<Function> functions)
     {
+    }
+
+    /**
+     * @param annOptions of the query, for a restriction that also gives its order
+     */
+    default void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options, ANNOptions annOptions)
+    {
+        addToRowFilter(filter, table, options);
     }
 
     /**

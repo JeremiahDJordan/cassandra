@@ -204,6 +204,14 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     }
 
     /**
+     * Creates the column of a score that only the coordinator adds to the rows, from a source that isn't known yet.
+     */
+    public static ColumnMetadata syntheticScoreColumn(TableMetadata table, AbstractType<?> type)
+    {
+        return new ColumnMetadata(table.keyspace, table.name, SYNTHETIC_SCORE_ID, type, NO_POSITION, Kind.SYNTHETIC, null, false, null);
+    }
+
+    /**
      * Rebuild the metadata for a dropped column from its recorded data.
      *
      * <p>Please note that this method expect that the provided arguments are those of a dropped column, and in

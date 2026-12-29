@@ -19,12 +19,15 @@ package org.apache.cassandra.cql3.restrictions;
 
 import java.util.List;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.*;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
 public class CustomIndexExpression implements ExternalRestriction
@@ -35,11 +38,20 @@ public class CustomIndexExpression implements ExternalRestriction
     public final Term.Raw valueRaw;
 
     private Term value;
+    /** The order of the query if the index takes it into the expression, otherwise {@code null}. */
+    @Nullable
+    private final Ordering.Ann ordering;
 
     public CustomIndexExpression(QualifiedName targetIndex, Term.Raw value)
     {
+        this(targetIndex, value, null);
+    }
+
+    CustomIndexExpression(QualifiedName targetIndex, Term.Raw value, @Nullable Ordering.Ann ordering)
+    {
         this.targetIndex = targetIndex;
         this.valueRaw = value;
+        this.ordering = ordering;
     }
 
     public void prepareValue(TableMetadata table, AbstractType<?> expressionType, VariableSpecifications boundNames)
@@ -49,13 +61,27 @@ public class CustomIndexExpression implements ExternalRestriction
         value.collectMarkerSpecification(boundNames);
     }
 
+    @Nullable
+    Ordering.Ann ordering()
+    {
+        return ordering;
+    }
+
     public void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options)
     {
-        filter.addCustomIndexExpression(table,
-                                        table.indexes
-                                             .get(targetIndex.getName())
-                                             .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table)),
-                                        value.bindAndGet(options));
+        addToRowFilter(filter, table, options, ANNOptions.NONE);
+    }
+
+    @Override
+    public void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options, ANNOptions annOptions)
+    {
+        IndexMetadata index = table.indexes
+                                   .get(targetIndex.getName())
+                                   .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table));
+        if (ordering == null)
+            filter.addCustomIndexExpression(table, index, value.bindAndGet(options));
+        else
+            filter.addCustomIndexExpression(table, index, value.bindAndGet(options), ordering.getColumn(), ordering.getVectorValue().bindAndGet(options), annOptions);
     }
 
     @Override

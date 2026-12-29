@@ -730,7 +730,7 @@ New features
           statistics of the data that each replica reads, so the same row can have another score in another query, on
           another replica, or after a flush or a compaction.
         * `score()` is refused in queries that have no such score. These are the ones without an `ORDER BY`, ordered by
-          the values of one or more columns, or that only search with the `expr()` of a custom index. It is also refused
+          the values of one or more columns or of a path, or with an `expr()` that gives the rows no score. It is also refused
           with aggregate functions, `GROUP BY` and `SELECT DISTINCT`, and outside of the selection. If an index orders
           the rows but provides no score for one of them, the query fails instead of returning null.
         * Selecting the score of a masked column needs the `UNMASK` permission.
