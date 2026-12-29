@@ -901,15 +901,15 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         Set<Descriptor> gone = new HashSet<>();
-        // before the view, which then has what was written after the deletions
-        Map<DecoratedKey, Long> deletedPartitions = mode == JsonIndexView.Mode.TEXTS_ONLY ? Collections.emptyMap() : deletedInMemtables(ranges);
         while (true)
         {
+            // before the view, which then has what was written after the deletions
+            Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables = mode == JsonIndexView.Mode.TEXTS_ONLY ? Collections.emptyMap() : deletedInMemtables(ranges);
             // before the rest: the newer document behind a later mark may not be in what follows
             long time = clock.get();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
             SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
-            JsonIndexView view = new JsonIndexView(this, index.column(), fragment, snapshot, time, ranges, deletedPartitions, newPrefetches);
+            JsonIndexView view = new JsonIndexView(this, index.column(), fragment, snapshot, time, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
                 if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, work))
@@ -1130,27 +1130,59 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /**
      * A search would read each row of a large partition to find out that it was deleted.
      *
-     * @return the newest deletion of each partition that the search names, if a memtable has one. Without clustering columns a partition is one row
+     * @return by memtable the deletion of each partition that the search names, or those that the index has kept for a search that names none. Without
+     * clustering columns a partition is one row
      */
-    private Map<DecoratedKey, Long> deletedInMemtables(List<AbstractBounds<PartitionPosition>> ranges)
+    private Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables(List<AbstractBounds<PartitionPosition>> ranges)
     {
         TableMetadata table = cfs.metadata();
-        if (table.comparator.size() == 0 || !NamedPartitions.areNamed(ranges))
+        if (table.comparator.size() == 0)
             return Collections.emptyMap();
-        Map<DecoratedKey, Long> deleted = new HashMap<>();
+        Map<Memtable, Map<DecoratedKey, Long>> deleted = new IdentityHashMap<>();
+        if (!NamedPartitions.areNamed(ranges))
+        {
+            for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
+            {
+                MemtableDocuments documents = memtables.get(memtable);
+                if (documents != null && !documents.deletedPartitions().isEmpty())
+                    deleted.put(memtable, new HashMap<>(documents.deletedPartitions()));
+            }
+            return deleted;
+        }
         try (OpOrder.Group reading = cfs.readOrdering.start())
         {
             for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
             {
+                MemtableDocuments documents = memtables.get(memtable);
+                if (documents == null)
+                    continue;
                 for (AbstractBounds<PartitionPosition> range : ranges)
                 {
                     DecoratedKey key = NamedPartitions.key(range);
                     Partition partition = memtable.getPartition(key);
-                    if (partition != null && !partition.partitionLevelDeletion().isLive())
-                        deleted.merge(key, partition.partitionLevelDeletion().markedForDeleteAt(), Math::max);
+                    if (partition == null || partition.partitionLevelDeletion().isLive())
+                        continue;
+                    // the memtable can have more of an update than the index
+                    Long time = documents.shard(key).isComplete() ? (Long) partition.partitionLevelDeletion().markedForDeleteAt() : documents.deletedPartitions().get(key);
+                    if (time != null)
+                        deleted.computeIfAbsent(memtable, m -> new HashMap<>()).put(key, time);
                 }
             }
         }
+        return deleted;
+    }
+
+    /**
+     * @param memtables those of a view. The rows of an sstable can be newer than a truncation or a compaction that has dropped the deletion of another one
+     * @return the newest deletion of each partition
+     */
+    private static Map<DecoratedKey, Long> deletedIn(Iterable<Memtable> memtables, Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables)
+    {
+        if (deletedInMemtables.isEmpty())
+            return Collections.emptyMap();
+        Map<DecoratedKey, Long> deleted = new HashMap<>();
+        for (Memtable memtable : memtables)
+            deletedInMemtables.getOrDefault(memtable, Collections.emptyMap()).forEach((key, time) -> deleted.merge(key, time, Math::max));
         return deleted;
     }
 

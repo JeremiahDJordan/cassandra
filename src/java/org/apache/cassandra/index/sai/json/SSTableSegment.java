@@ -35,6 +35,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -78,6 +79,7 @@ final class SSTableSegment
     /** Of a row that is compared, in {@link SearchSteps}. */
     static final int STEPS_OF_A_ROW = 16;
     static final SparseFixedBitSet NO_ROWS = new SparseFixedBitSet(1);
+    private static final int MAX_KNOWN_PARTITIONS = 1024;
 
     final Descriptor descriptor;
     final SegmentFiles files;
@@ -109,9 +111,25 @@ final class SSTableSegment
     /** What several others replace, all in one, for the last ones that a search has asked for. */
     private volatile CombinedRows combined;
     final Map<Memtable, DeadRows> replacedByMemtable = new ConcurrentHashMap<>();
+    /** The first row and the one after the last of partitions that were deleted later, both 0 for one that has few or none. */
+    private final Map<DecoratedKey, int[]> deletedPartitions = new ConcurrentHashMap<>();
     /** By sstables that may have newer documents, until they are compared. */
     private final Map<Descriptor, Pair> pairs = new ConcurrentHashMap<>();
     private final Map<Descriptor, VersionPairs> versions = new ConcurrentHashMap<>();
+
+    @Nullable
+    int[] rowsOfDeleted(DecoratedKey key)
+    {
+        return deletedPartitions.get(key);
+    }
+
+    void setRowsOfDeleted(DecoratedKey key, int first, int end)
+    {
+        // those of memtables that are gone
+        if (deletedPartitions.size() >= MAX_KNOWN_PARTITIONS)
+            deletedPartitions.clear();
+        deletedPartitions.put(key, new int[]{ first, end });
+    }
 
     /**
      * What searches know of two segments that weren't compared.

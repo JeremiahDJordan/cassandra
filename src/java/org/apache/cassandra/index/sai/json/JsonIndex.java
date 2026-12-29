@@ -47,6 +47,7 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
@@ -494,6 +495,8 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         {
             private boolean isStarted;
             private boolean needsFlush;
+            private boolean hasFailed;
+            private DeletionTime partitionDeletion = DeletionTime.LIVE;
             @Nullable
             private PreparedRow prepared = firstPrepared;
 
@@ -536,6 +539,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 {
                     // the table has the document, and a flush reads it there
                     shard.hasFailed = true;
+                    hasFailed = true;
                     needsFlush = true;
                     throw t;
                 }
@@ -555,13 +559,25 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 try
                 {
                     shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable, write);
+                    partitionDeletion = deletionTime;
                     needsFlush |= shard.isNearlyFull();
                 }
                 catch (Throwable t)
                 {
                     shard.hasFailed = true;
+                    hasFailed = true;
                     needsFlush = true;
                     throw t;
+                }
+            }
+
+            /** Not every memtable takes back what it has told the index if a write fails. */
+            private boolean isDeleted()
+            {
+                try (OpOrder.Group reading = baseCfs.readOrdering.start())
+                {
+                    Partition partition = memtable.getPartition(key);
+                    return partition != null && partition.partitionLevelDeletion().markedForDeleteAt() >= partitionDeletion.markedForDeleteAt();
                 }
             }
 
@@ -579,6 +595,9 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                     shard.finishUpdate();
                 if (firstPrepared != null)
                     firstPrepared.document.release();
+                // searches leave out older rows then, so the newer ones of the update have to be there
+                if (!partitionDeletion.isLive() && comparator.size() > 0 && !hasFailed && isDeleted())
+                    documents.addDeletedPartition(key, partitionDeletion.markedForDeleteAt());
                 // here the write has no lock of the memtable any more
                 if (needsFlush)
                     documents.requestFlush(memtable);

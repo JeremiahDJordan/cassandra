@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
+import com.codahale.metrics.Counter;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
@@ -40,6 +42,7 @@ import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.DriverException;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -78,6 +81,7 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -325,6 +329,179 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                 flush();
             }
             dropIndex("DROP INDEX %s." + index);
+        }
+    }
+
+    /**
+     * A search of the whole table doesn't read the rows of large partitions that were deleted after the last flush.
+     */
+    @Test
+    public void testLargePartitionsDeletedBeforeTheFlush() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        // in two sstables, the second has every third row again
+        Map<Integer, Set<Integer>> rows = new TreeMap<>();
+        for (int part = 0; part < 2; part++)
+        {
+            for (int k = 0; k < 12; k++)
+            {
+                for (int c = 0; c < (k % 4 == 3 ? 10 : 300); c += 1 + 2 * part)
+                    writeRow(rows, k, c, 1000 + part);
+            }
+            flush();
+        }
+        assertPartitions(rows, true);
+
+        for (int k : new int[]{ 0, 3, 5, 6, 11 })
+        {
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = ?", k);
+            rows.remove(k);
+        }
+        assertPartitions(rows, true);
+        // rows that are newer than the deletion, in the memtable
+        writeRow(rows, 5, 7, 3000);
+        writeRow(rows, 5, 1000, 3000);
+        assertPartitions(rows, true);
+        // a deletion that is older than the rows of the second sstable
+        execute("DELETE FROM %s USING TIMESTAMP 1000 WHERE k = 1");
+        rows.get(1).removeIf(c -> c % 3 != 0);
+        assertPartitions(rows, true);
+        execute("DELETE FROM %s USING TIMESTAMP 3000 WHERE k = 1");
+        rows.remove(1);
+        assertPartitions(rows, true);
+
+        flush();
+        assertPartitions(rows, true);
+        // the sstable of the newer rows can't be left out, the others can
+        execute("DELETE FROM %s USING TIMESTAMP 2500 WHERE k = 5");
+        assertPartitions(rows, true);
+        // more than the index keeps
+        for (int k = 100; k < 100 + 2 * MemtableDocuments.MAX_DELETED_PARTITIONS; k++)
+            execute("DELETE FROM %s USING TIMESTAMP 4000 WHERE k = ?", k);
+        execute("DELETE FROM %s USING TIMESTAMP 4000 WHERE k = 2");
+        rows.remove(2);
+        assertPartitions(rows, false);
+        flush();
+        compact();
+        assertPartitions(rows, true);
+        // nothing is left of the sstable
+        for (int k : List.copyOf(rows.keySet()))
+            execute("DELETE FROM %s USING TIMESTAMP 5000 WHERE k = ?", k);
+        rows.clear();
+        assertPartitions(rows, true);
+        writeRow(rows, 2, 4, 6000);
+        assertPartitions(rows, true);
+    }
+
+    /**
+     * A deletion that a truncation has dropped doesn't hide rows that came later with an older time.
+     */
+    @Test
+    public void testPartitionDeletedBeforeTruncation() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+        for (String partitions : new String[]{ "", "k = 0 AND " })
+        {
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = 0");
+            // a search has the deletion then, but not the sstables
+            Injections.Barrier barrier = Injections.newBarrier("hold_view_after_deletions" + partitions.length(), 2, false)
+                                                   .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class).onMethod("deletedInMemtables").atExit())
+                                                   .build();
+            Injections.inject(barrier);
+            try
+            {
+                String search = String.format("SELECT c FROM %s.%s WHERE %sexpr(%s, '{\"filter\": {\"price\": 1}}')", KEYSPACE, currentTable(), partitions, index);
+                CompletableFuture<Integer> found = CompletableFuture.supplyAsync(() -> executeFormattedQuery(search).size());
+                Util.spinAssertEquals(1L, barrier::getCount, 15);
+                getCurrentColumnFamilyStore().truncateBlocking();
+                for (int c = 0; c < 100; c++)
+                    execute("INSERT INTO %s (k, c, body) VALUES (0, ?, '{\"price\": 1}') USING TIMESTAMP 1500", c);
+                flush();
+                barrier.countDown();
+                assertThat(found.get(1, TimeUnit.MINUTES)).as(search).isEqualTo(100);
+            }
+            finally
+            {
+                Injections.deleteAll();
+            }
+        }
+    }
+
+    /**
+     * A write that deletes a partition and has a new version of one of its rows never hides both versions.
+     */
+    @Test
+    public void testPartitionReplacedDuringSearches() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'');
+        String search = "SELECT c FROM %s WHERE expr(" + index + ", '{\"filter\": {\"price\": 1}}')";
+        execute("INSERT INTO %s (k, c, body) VALUES (0, 0, '{\"price\": 1}') USING TIMESTAMP 10");
+        for (int c = 1; c < 100; c++)
+            execute("INSERT INTO %s (k, c, body) VALUES (0, ?, '{\"price\": 2}') USING TIMESTAMP 10", c);
+        flush();
+
+        String batch = String.format("BEGIN BATCH DELETE FROM %1$s USING TIMESTAMP 20 WHERE k = 0; " +
+                                     "INSERT INTO %1$s (k, c, body) VALUES (0, 0, '{\"price\": 1}') USING TIMESTAMP 30; APPLY BATCH", KEYSPACE + '.' + currentTable());
+        // the index has the deletion then, but not the row
+        Injections.Barrier barrier = Injections.newBarrier("hold_row_after_deletion", 2, false)
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(MemtableDocuments.class.getName() + "$Shard").onMethod("add"))
+                                               .build();
+        Injections.inject(barrier);
+        try
+        {
+            CompletableFuture<Void> write = CompletableFuture.runAsync(() -> executeFormattedQuery(batch));
+            Util.spinAssertEquals(1L, barrier::getCount, 15);
+            assertRows(execute(search), row(0));
+            assertRows(execute(search.replace("WHERE ", "WHERE k = 0 AND ")), row(0));
+            barrier.countDown();
+            write.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        assertRows(execute(search), row(0));
+    }
+
+    private void writeRow(Map<Integer, Set<Integer>> rows, int k, int c, long timestamp)
+    {
+        execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?) USING TIMESTAMP ?", k, c, "{\"price\": " + c % 10 + ", \"title\": \"red" + (c % 3 == 0 ? " shoe" : "") + "\"}", timestamp);
+        rows.computeIfAbsent(k, key -> new TreeSet<>()).add(c);
+    }
+
+    private void assertPartitions(Map<Integer, Set<Integer>> rows, boolean readsOnlyThese) throws Exception
+    {
+        Set<String> all = new HashSet<>();
+        rows.forEach((k, of) -> of.forEach(c -> all.add(k + "/" + c)));
+        String table = '.' + currentTable() + '.';
+        Counter fetched = CassandraMetricsRegistry.Metrics.getCounters((name, counter) -> name.contains(table) && name.contains(".TotalRowsFetched")).values().iterator().next();
+        String byWords = "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}";
+        for (String expression : new String[]{ byWords, BY_PRICE })
+        {
+            boolean isRanked = expression.equals(byWords);
+            Set<String> found = new HashSet<>();
+            for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT k, c FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT " + (isRanked ? 1000 : 100_000), 170))
+                assertThat(found.add(row.getInt("k") + "/" + row.getInt("c"))).isTrue();
+            assertThat(all).as(expression).containsAll(found);
+            assertThat(found).as(expression).hasSize(isRanked ? Math.min(1000, all.size()) : all.size());
+        }
+        for (String expression : new String[]{ "{\"filter\": {\"price\": {\"$gte\": 0}}}", BY_PRICE })
+        {
+            long before = fetched.getCount();
+            Set<String> found = new HashSet<>();
+            for (UntypedResultSet.Row row : execute("SELECT k, c FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100000"))
+                assertThat(found.add(row.getInt("k") + "/" + row.getInt("c"))).isTrue();
+            assertThat(found).as(expression).isEqualTo(all);
+            long read = fetched.getCount() - before;
+            // small partitions are read
+            if (readsOnlyThese)
+                assertThat(read).as(expression).isBetween((long) all.size(), all.size() + 60L);
         }
     }
 

@@ -33,10 +33,12 @@ import javax.annotation.Nullable;
 import com.carrotsearch.hppc.sorting.IndirectSort;
 import com.dynatrace.hash4j.hashing.Hasher64;
 import com.dynatrace.hash4j.hashing.Hashing;
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.lucene.util.IntroSelector;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -67,10 +69,18 @@ final class MemtableDocuments
     /** The {@link Shard#textRow} of a row without a text. */
     static final int NO_TEXT = -1;
 
+    /** The rows of others are read to find out that they were deleted. */
+    @VisibleForTesting
+    static final int MAX_DELETED_PARTITIONS = 100;
+    /** Of those, as their memory isn't counted as that of the memtable. */
+    private static final int MAX_BYTES_OF_KEY = 256;
+
     private final ShardBoundaries boundaries;
     final Shard[] shards;
     /** The words of the analyzed paths, none if there are none. */
     final MemtableTexts[] texts;
+    /** The time of the newest deletion of each of the first partitions that were deleted. */
+    private final Map<DecoratedKey, Long> deletedPartitions = new ConcurrentHashMap<>();
     private final AtomicBoolean isFlushRequested = new AtomicBoolean();
     /** Whether the memtable has no document from before the index. */
     private final boolean isFromStart;
@@ -116,6 +126,30 @@ final class MemtableDocuments
     {
         if (isFlushRequested.compareAndSet(false, true))
             memtable.signalFlushRequired(ColumnFamilyStore.FlushReason.INDEX_MEMTABLE_LIMIT, true);
+    }
+
+    /**
+     * Called when the index has all of the update with the deletion.
+     */
+    void addDeletedPartition(DecoratedKey key, long timestamp)
+    {
+        if (key.getKey().remaining() > MAX_BYTES_OF_KEY || !canKeepDeletion(key))
+            return;
+        synchronized (deletedPartitions)
+        {
+            if (canKeepDeletion(key))
+                deletedPartitions.merge(new BufferDecoratedKey(key.getToken(), ByteBufferUtil.clone(key.getKey())), timestamp, Math::max);
+        }
+    }
+
+    private boolean canKeepDeletion(DecoratedKey key)
+    {
+        return deletedPartitions.size() < MAX_DELETED_PARTITIONS || deletedPartitions.containsKey(key);
+    }
+
+    Map<DecoratedKey, Long> deletedPartitions()
+    {
+        return deletedPartitions;
     }
 
     Shard shard(DecoratedKey key)

@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,8 +39,10 @@ import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextSegment;
@@ -705,6 +708,8 @@ final class JsonIndexView implements Closeable
     final class Segment implements Source, TableRows, Closeable
     {
         private static final int ROWS_FOR_ONE_COMBINED = 32;
+        /** Of a deleted partition with fewer rows, those that match are read. */
+        private static final int MIN_DELETED_ROWS = 64;
 
         final SSTableSegment segment;
         /** Precomputed segments in the snapshot that can replace rows of this one. */
@@ -947,7 +952,68 @@ final class JsonIndexView implements Closeable
                 runs[size++] = first;
                 runs[size++] = end;
             }
-            return Arrays.copyOf(runs, size);
+            runs = Arrays.copyOf(runs, size);
+            return size == 0 || NamedPartitions.areNamed(ranges) ? runs : withoutDeletedPartitions(runs, work);
+        }
+
+        /**
+         * A search would read each of these rows to find out that it was deleted.
+         */
+        private int[] withoutDeletedPartitions(int[] runs, SearchLimit work) throws IOException
+        {
+            List<int[]> deleted = new ArrayList<>();
+            for (DecoratedKey key : deletedPartitions.keySet())
+            {
+                if (!isIn(ranges, key) || !isDeletedIn(sstable, key))
+                    continue;
+                int[] rows = segment.rowsOfDeleted(key);
+                if (rows == null)
+                {
+                    work.spendOnKeys(SearchSteps.lookedUp(1, SearchSteps.KEY_IN_SSTABLE));
+                    if (!mayContain(key))
+                        continue;
+                    rows = findPartition(key, work);
+                    segment.setRowsOfDeleted(key, rows[0], rows[1]);
+                }
+                if (rows[1] > 0)
+                    deleted.add(rows);
+            }
+            if (deleted.isEmpty())
+                return runs;
+            deleted.sort(Comparator.comparingInt(rows -> rows[0]));
+            int[] left = new int[runs.length + 2 * deleted.size()];
+            int size = 0;
+            for (int i = 0; i < runs.length; i += 2)
+            {
+                int first = runs[i];
+                for (int[] rows : deleted)
+                {
+                    if (rows[1] <= first || rows[0] >= runs[i + 1])
+                        continue;
+                    if (rows[0] > first)
+                    {
+                        left[size++] = first;
+                        left[size++] = rows[0];
+                    }
+                    first = rows[1];
+                }
+                if (first < runs[i + 1])
+                {
+                    left[size++] = first;
+                    left[size++] = runs[i + 1];
+                }
+            }
+            return Arrays.copyOf(left, size);
+        }
+
+        private int[] findPartition(DecoratedKey key, SearchLimit work) throws IOException
+        {
+            AbstractBounds<PartitionPosition> range = new Bounds<>(key, key);
+            work.spendOnKeys(2 * SearchSteps.LOOKUP_IN_ORDER);
+            int first = firstRow(range);
+            int end = endRow(range);
+            spendOnKeyPages(work);
+            return end - first < MIN_DELETED_ROWS ? new int[2] : new int[]{ first, end };
         }
 
         /**
