@@ -1104,6 +1104,9 @@ public enum CassandraRelevantProperties
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
     SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
 
+    // Number of likely next nodes to read together on a disk graph. One leaves the search to read each node on demand.
+    SAI_VECTOR_GRAPH_READ_AHEAD("cassandra.sai.vector.graph_read_ahead", "1"),
+
     // NVQ number of subvectors. This isn't really expected to change much so we're only exposing
     // it as a global variable in case it's needed.
     SAI_VECTOR_NVQ_NUM_SUB_VECTORS("cassandra.sai.vector.nvq_num_sub_vectors", "2"),

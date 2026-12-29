@@ -18,20 +18,24 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.util.HashMap;
+import java.util.Map;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import io.github.jbellis.jvector.util.Bits;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.index.sai.disk.vector.RerankFloor;
+import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.MonotonicClock;
-
-import static java.lang.Math.max;
 
 /**
  * Tracks state relevant to the execution of a single query, including metrics and timeout monitoring.
@@ -45,6 +49,8 @@ public class QueryContext
     private static final int CHECKPOINT_INTERVAL = 1024;
 
     private final ReadCommand command;
+    @Nullable
+    private Prefetches vectorPrefetches;
 
     /** The thread ID that the query is running on, used to verify single-threaded access. */
     private final long owningThreadId = Thread.currentThread().getId();
@@ -122,8 +128,16 @@ public class QueryContext
     /** Cumulative time spent searching ANN graph, in nanoseconds. */
     private long annGraphSearchLatency = 0;
 
-    /** The worst approximate score observed in ANN. */
-    private float annRerankFloor = Float.NEGATIVE_INFINITY; // only called from single-threaded setup code
+    /** The ordering of an ANN query and the number of rows it wants from all indexes together. */
+    @Nullable
+    private Orderer annOrderer;
+    private int annLimit;
+    /** The rerank floors of an ANN query, as the approximate scores of segments with different compressions can't be compared. */
+    @Nullable
+    private Map<VectorCompression, RerankFloor> annRerankFloors;
+    /** The same, for searches that switched to cosine for dot product, whose scores are on another scale. */
+    @Nullable
+    private Map<VectorCompression, RerankFloor> annCosineRerankFloors;
 
     private long postFilteringReadLatency = 0;
 
@@ -299,6 +313,16 @@ public class QueryContext
         bkdPostingsDecodes += val;
     }
 
+    /**
+     * Lets a query count the nodes of a vector graph that are compared, and stop the search by an exception.
+     *
+     * @return the nodes that are accepted, which are asked for each one that is compared
+     */
+    public Bits limitAnnSearch(Bits acceptBits)
+    {
+        return acceptBits;
+    }
+
     public void addAnnGraphSearchLatency(long val)
     {
         checkThreadOwnership();
@@ -309,6 +333,22 @@ public class QueryContext
     {
         checkThreadOwnership();
         postFilteringReadLatency += val;
+    }
+
+    /**
+     * @return for the full vectors that the query compares next
+     */
+    public Prefetches vectorPrefetches()
+    {
+        if (vectorPrefetches == null)
+            vectorPrefetches = new Prefetches();
+        return vectorPrefetches;
+    }
+
+    public void closeVectorPrefetches()
+    {
+        if (vectorPrefetches != null)
+            vectorPrefetches.close();
     }
 
     /**
@@ -363,18 +403,38 @@ public class QueryContext
             prefetches.close();
     }
 
-    public float getAnnRerankFloor()
+    /**
+     * Starts an ANN search of all indexes, without the rerank floors of an earlier one.
+     */
+    public void startAnnSearch(Orderer orderer, int limit)
     {
         checkThreadOwnership();
-        return annRerankFloor;
+        annOrderer = orderer;
+        annLimit = limit;
+        annRerankFloors = null;
+        annCosineRerankFloors = null;
     }
 
-    public void updateAnnRerankFloor(float observedFloor)
+    /**
+     * @param compression the compression of the vectors of a segment
+     * @return the floor from the segments with the same compression that were searched before, null outside of an ANN search
+     */
+    @Nullable
+    public RerankFloor getAnnRerankFloor(VectorCompression compression, boolean switchedToCosine)
     {
         checkThreadOwnership();
-
-        if (observedFloor < Float.POSITIVE_INFINITY)
-            annRerankFloor = max(annRerankFloor, observedFloor);
+        if (annOrderer == null)
+            return null;
+        Map<VectorCompression, RerankFloor> floors = switchedToCosine ? annCosineRerankFloors : annRerankFloors;
+        if (floors == null)
+        {
+            floors = new HashMap<>();
+            if (switchedToCosine)
+                annCosineRerankFloors = floors;
+            else
+                annRerankFloors = floors;
+        }
+        return floors.computeIfAbsent(compression, c -> new RerankFloor(annLimit, annOrderer.rerankKFor(annLimit, c)));
     }
 
     public long getPostFilteringReadLatency()

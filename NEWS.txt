@@ -1697,6 +1697,13 @@ Upgrading
       peers, except at NODE_LOCAL and on virtual tables.
     - During an upgrade from DataStax 4.0 (HCD 1.x), its nodes must announce their default messaging version: 5.0
       recognizes them by it. Lowering it with -Dds.current_messaging_version is not supported.
+    - ANN queries on SAI vector indexes with several segments can return more of the nearest rows, above all with
+      strongly compressed vectors, and compare more full vectors for it. The candidate cutoff that spares a segment
+      from comparing the others comes from more rows, the best of all segments with the same compression that were
+      searched before. It is still an approximation, which deleted, replaced or filtered rows can raise too far. The
+      system property cassandra.sai.rerank_floor=false turns it off. A query then compares up to rerank_k rows of each
+      segment at first, and more if it needs more rows. Segments with fused PQ graphs (index version fa, and fb or
+      later with cassandra.sai.vector.enable_fused=true) have no cutoff any more, so they compare that many in any case.
 
 5.0.8
 ======
