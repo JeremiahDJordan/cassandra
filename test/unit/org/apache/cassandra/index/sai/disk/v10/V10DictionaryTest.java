@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +36,7 @@ import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.agrona.collections.Int2IntHashMap;
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -66,6 +68,8 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -2010,6 +2014,632 @@ public class V10DictionaryTest
                 }
             }
         }
+    }
+
+    @Test
+    public void testChunkedAndBulkTermWritersMatchRawAndPostingListByteForByte() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("chunked_idx", UTF8Type.instance);
+
+        // Cover empty, singleton (freq 1 and >1), inline (<=255 rows fitting in 256 B),
+        // 1-block external (inline byte overflow <=128 rows), 2-block inline overflow (150 sparse rows),
+        // boundary sizes (127, 128, 129, 255, 256), and multi-block external (300, 1200 rows).
+        int[] rowCounts = new int[]{ 0, 1, 1, 2, 7, 60, 90, 127, 128, 129, 150, 255, 256, 300, 1200 };
+        byte[][] terms = new byte[rowCounts.length][];
+        int[][] allRows = new int[rowCounts.length][];
+        int[][] allFreqs = new int[rowCounts.length][];
+        Int2IntHashMap docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
+        int maxRowId = 0;
+
+        for (int t = 0; t < rowCounts.length; t++)
+        {
+            terms[t] = String.format("term_%03d", t).getBytes(StandardCharsets.UTF_8);
+            int n = rowCounts[t];
+            int[] rows = new int[n];
+            int[] freqs = new int[n];
+            // Sparse gaps on t == 6 (90 rows) and t == 10 (150 rows) overflow MAX_INLINE_BYTES=256 to external.
+            int step = (t == 6 || t == 10) ? 50_000 : 1;
+            int r = t * 3;
+            for (int i = 0; i < n; i++)
+            {
+                r += (i == 0) ? 1 : step;
+                rows[i] = r;
+                if (t == 2)
+                    freqs[i] = 5;
+                else
+                    freqs[i] = (i % 11 == 0) ? 3 : 1;
+                int len = 4 + (r % 250);
+                docLengths.put(r, len);
+                if (r > maxRowId)
+                    maxRowId = r;
+            }
+            allRows[t] = rows;
+            allFreqs[t] = freqs;
+        }
+
+        byte[] encodedNorms = new byte[maxRowId + 1];
+        for (Int2IntHashMap.EntryIterator it = docLengths.entrySet().iterator(); it.hasNext(); )
+        {
+            it.next();
+            encodedNorms[it.getIntKey()] = V10Bm25Impacts.encodeNorm(it.getIntValue());
+        }
+
+        int[] chunkSizes = new int[]{ 0, 1, 7, 127, 128, 129, 300 };
+
+        for (boolean withFreqs : new boolean[]{ false, true })
+        {
+            // Baseline written via addRaw + setDocLengths
+            IndexComponents.ForWrite rawComps = newWriteComponents(ctx);
+            SegmentMetadata.ComponentMetadataMap rawMetas;
+            try (V10IndexOutputs outputs = new V10IndexOutputs(rawComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, withFreqs, 0, null, Integer.MAX_VALUE, terms.length))
+            {
+                if (withFreqs)
+                    writer.setDocLengths(docLengths);
+                for (int t = 0; t < terms.length; t++)
+                    writer.addRaw(terms[t], 0, terms[t].length, allRows[t], withFreqs ? allFreqs[t] : null, allRows[t].length);
+                rawMetas = writer.complete();
+                outputs.finish();
+            }
+
+            byte[] expectedTerms = Files.readAllBytes(rawComps.get(IndexComponentType.TERMS_DATA).file().toPath());
+            byte[] expectedPostings = Files.readAllBytes(rawComps.get(IndexComponentType.POSTING_LISTS).file().toPath());
+            byte[] expectedCrc = Files.readAllBytes(rawComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath());
+
+            // 1. Existing add(PostingList) baseline matches addRaw byte-for-byte
+            IndexComponents.ForWrite plComps = newWriteComponents(ctx);
+            try (V10IndexOutputs outputs = new V10IndexOutputs(plComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, withFreqs, 0, null, Integer.MAX_VALUE, terms.length))
+            {
+                if (withFreqs)
+                    writer.setEncodedDocLengths(encodedNorms);
+                for (int t = 0; t < terms.length; t++)
+                    writer.add(terms[t], 0, terms[t].length, arrayPostingList(allRows[t], allFreqs[t]));
+                writer.complete();
+                outputs.finish();
+            }
+            assertComponentsEqual(rawComps, plComps, expectedTerms, expectedPostings, expectedCrc);
+
+            // 2. Plain one-shot addTerm on V10DictionaryWriter + setEncodedDocLengths matches byte-for-byte
+            IndexComponents.ForWrite bulkComps = newWriteComponents(ctx);
+            try (V10IndexOutputs outputs = new V10IndexOutputs(bulkComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, withFreqs, 0, null, Integer.MAX_VALUE, terms.length))
+            {
+                if (withFreqs)
+                    writer.setEncodedDocLengths(encodedNorms);
+                for (int t = 0; t < terms.length; t++)
+                    writer.addTerm(terms[t], 0, terms[t].length, allRows[t], withFreqs ? allFreqs[t] : null, allRows[t].length);
+                writer.complete();
+                outputs.finish();
+            }
+            assertComponentsEqual(rawComps, bulkComps, expectedTerms, expectedPostings, expectedCrc);
+
+            // 3. Chunked streaming across every chunk size pattern (including 0-length chunks and mixed sizes)
+            for (int pattern = 0; pattern < chunkSizes.length + 1; pattern++)
+            {
+                IndexComponents.ForWrite chunkComps = newWriteComponents(ctx);
+                try (V10IndexOutputs outputs = new V10IndexOutputs(chunkComps);
+                     V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, withFreqs, 0, null, Integer.MAX_VALUE, terms.length))
+                {
+                    if (withFreqs)
+                        writer.setEncodedDocLengths(encodedNorms);
+                    byte[] termCopy = new byte[64];
+                    for (int t = 0; t < terms.length; t++)
+                    {
+                        System.arraycopy(terms[t], 0, termCopy, 4, terms[t].length);
+                        writer.startTerm(termCopy, 4, terms[t].length);
+                        // Mutate caller buffer immediately after startTerm to verify writer copied the key
+                        Arrays.fill(termCopy, (byte) 'X');
+                        int[] rows = allRows[t];
+                        int[] freqs = withFreqs ? allFreqs[t] : null;
+                        writer.addTermRows(rows, freqs, 0, 0);
+                        int pos = 0;
+                        int stepIdx = 0;
+                        while (pos < rows.length)
+                        {
+                            int cs = pattern < chunkSizes.length ? chunkSizes[pattern] : chunkSizes[stepIdx % chunkSizes.length];
+                            stepIdx++;
+                            if (cs == 0)
+                            {
+                                writer.addTermRows(rows, freqs, pos, 0);
+                                if (pattern < chunkSizes.length)
+                                    cs = 1;
+                                else
+                                    continue;
+                            }
+                            int take = Math.min(cs, rows.length - pos);
+                            writer.addTermRows(rows, freqs, pos, take);
+                            pos += take;
+                        }
+                        writer.addTermRows(rows, freqs, rows.length, 0);
+                        writer.finishTerm();
+                    }
+                    writer.complete();
+                    outputs.finish();
+                }
+                assertComponentsEqual(rawComps, chunkComps, expectedTerms, expectedPostings, expectedCrc);
+            }
+
+            // 4. V10LiteralIndexWriter one-shot addTerm and chunked startTerm/addTermRows/finishTerm
+            IndexComponents.ForWrite litComps = newWriteComponents(ctx);
+            try (V10IndexOutputs outputs = new V10IndexOutputs(litComps);
+                 V10LiteralIndexWriter writer = new V10LiteralIndexWriter(outputs, withFreqs, null, terms.length))
+            {
+                if (withFreqs)
+                    writer.setEncodedDocLengths(encodedNorms);
+                for (int t = 0; t < terms.length; t++)
+                {
+                    if ((t & 1) == 0)
+                    {
+                        writer.addTerm(terms[t], 0, terms[t].length, allRows[t], withFreqs ? allFreqs[t] : null, allRows[t].length);
+                    }
+                    else
+                    {
+                        writer.startTerm(terms[t], 0, terms[t].length);
+                        int[] rows = allRows[t];
+                        int[] freqs = withFreqs ? allFreqs[t] : null;
+                        for (int pos = 0; pos < rows.length; )
+                        {
+                            int take = Math.min(127, rows.length - pos);
+                            writer.addTermRows(rows, freqs, pos, take);
+                            pos += take;
+                        }
+                        writer.finishTerm();
+                    }
+                }
+                writer.finish(null);
+                outputs.finish();
+            }
+            assertComponentsEqual(rawComps, litComps, expectedTerms, expectedPostings, expectedCrc);
+
+            // Verify reader round-trip on the resulting files
+            try (V10DictionaryReader reader = openReader(ctx, rawComps, rawMetas, false))
+            {
+                assertThat(reader.exactMatch(terms[0], 0, terms[0].length, withFreqs, null)).isNull();
+                for (int t = 1; t < terms.length; t++)
+                {
+                    try (PostingList pl = reader.exactMatch(terms[t], 0, terms[t].length, withFreqs, null))
+                    {
+                        assertThat(pl).isNotNull();
+                        for (int i = 0; i < allRows[t].length; i++)
+                        {
+                            assertThat(pl.nextPosting()).isEqualTo(allRows[t][i]);
+                            if (withFreqs)
+                                assertThat(pl.frequency()).isEqualTo(allFreqs[t][i]);
+                        }
+                        assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testConfigurableMaxInlineRowsAndLastListEndOffset() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("max_inline_idx", UTF8Type.instance);
+        int[] rowCounts = new int[]{ 1, 50, 128, 129, 200, 300 };
+        byte[][] terms = new byte[rowCounts.length][];
+        int[][] allRows = new int[rowCounts.length][];
+        int[][] allFreqs = new int[rowCounts.length][];
+        byte[] norms = new byte[4096];
+        Arrays.fill(norms, V10Bm25Impacts.encodeNorm(32));
+
+        for (int t = 0; t < rowCounts.length; t++)
+        {
+            terms[t] = String.format("k_%02d", t).getBytes(StandardCharsets.UTF_8);
+            allRows[t] = new int[rowCounts[t]];
+            allFreqs[t] = new int[rowCounts[t]];
+            for (int i = 0; i < rowCounts[t]; i++)
+            {
+                allRows[t][i] = i * 2 + 1;
+                allFreqs[t][i] = (i % 7 == 0) ? 2 : 1;
+            }
+        }
+
+        // Write with maxInlineRows = 128 using chunked streaming
+        IndexComponents.ForWrite chunkComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap chunkMetas;
+        long endAfter128;
+        long endAfter129;
+        long endAfter200;
+        long endAfter300;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(chunkComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms.length))
+        {
+            writer.setMaxInlineRows(128);
+            assertThat(writer.maxInlineRows()).isEqualTo(128);
+            writer.setEncodedDocLengths(norms);
+            long[] ends = new long[terms.length];
+            for (int t = 0; t < terms.length; t++)
+            {
+                writer.startTerm(terms[t], 0, terms[t].length);
+                int pos = 0;
+                while (pos < allRows[t].length)
+                {
+                    int take = Math.min(7, allRows[t].length - pos);
+                    writer.addTermRows(allRows[t], allFreqs[t], pos, take);
+                    pos += take;
+                }
+                writer.finishTerm();
+                ends[t] = writer.lastListEndOffset();
+            }
+            endAfter128 = ends[2];
+            endAfter129 = ends[3];
+            endAfter200 = ends[4];
+            endAfter300 = ends[5];
+            chunkMetas = writer.complete();
+            outputs.finish();
+        }
+
+        // 128 rows stayed inline (no external list written yet), 129/200/300 went external with strictly advancing end offsets
+        assertThat(endAfter128).isEqualTo(-1L);
+        assertThat(endAfter129).isGreaterThan(0L);
+        assertThat(endAfter200).isGreaterThan(endAfter129);
+        assertThat(endAfter300).isGreaterThan(endAfter200);
+
+        // Compare byte-for-byte with addRaw configured via setMaxInlineRows(128)
+        IndexComponents.ForWrite rawComps = newWriteComponents(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(rawComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms.length))
+        {
+            writer.setMaxInlineRows(128);
+            writer.setEncodedDocLengths(norms);
+            for (int t = 0; t < terms.length; t++)
+                writer.addRaw(terms[t], 0, terms[t].length, allRows[t], allFreqs[t], allRows[t].length);
+            writer.complete();
+            outputs.finish();
+        }
+        assertComponentsEqual(chunkComps,
+                              rawComps,
+                              Files.readAllBytes(chunkComps.get(IndexComponentType.TERMS_DATA).file().toPath()),
+                              Files.readAllBytes(chunkComps.get(IndexComponentType.POSTING_LISTS).file().toPath()),
+                              Files.readAllBytes(chunkComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath()));
+
+        // Verify V10PostingsWriter.lastListEndOffset() matches exact file pointer on 1-block and multi-block lists
+        IndexComponents.ForWrite postComps = newWriteComponents(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(postComps);
+             V10PostingsWriter pw = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true))
+        {
+            pw.setEncodedDocLengths(norms);
+            pw.startList();
+            pw.addRows(allRows[1], allFreqs[1], 0, 10);
+            pw.addRows(allRows[1], allFreqs[1], 10, 0);
+            pw.addRows(allRows[1], allFreqs[1], 10, 40);
+            assertThat(pw.finishList()).isTrue();
+            assertThat(pw.lastListEndOffset()).isEqualTo(pw.getFilePointer());
+            assertThat(pw.lastListEndOffset()).isEqualTo(pw.lastFooterOffset());
+
+            pw.startList();
+            pw.addRows(allRows[5], allFreqs[5], 0, 127);
+            pw.addRows(allRows[5], allFreqs[5], 127, 2);
+            pw.addRows(allRows[5], allFreqs[5], 129, 171);
+            assertThat(pw.finishList()).isTrue();
+            long endBeforeEmpty = pw.lastListEndOffset();
+            assertThat(endBeforeEmpty).isEqualTo(pw.getFilePointer());
+            assertThat(endBeforeEmpty).isGreaterThan(pw.lastFooterOffset());
+
+            // Starting and finishing an empty list retains the previous completed list's end offset
+            pw.startList();
+            assertThat(pw.finishList()).isFalse();
+            assertThat(pw.lastListEndOffset()).isEqualTo(endBeforeEmpty);
+
+            pw.complete();
+            outputs.finish();
+        }
+
+        // Verify reader reads every term cleanly
+        try (V10DictionaryReader reader = openReader(ctx, chunkComps, chunkMetas, false))
+        {
+            for (int t = 0; t < terms.length; t++)
+            {
+                try (PostingList pl = reader.exactMatch(terms[t], 0, terms[t].length, true, null))
+                {
+                    assertThat(pl).isNotNull();
+                    for (int i = 0; i < allRows[t].length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(allRows[t][i]);
+                        assertThat(pl.frequency()).isEqualTo(allFreqs[t][i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testMaxInlineRowsZeroForcesSingletonsExternal() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("zero_inline_idx", UTF8Type.instance);
+        byte[][] terms = new byte[][]
+        {
+            "a".getBytes(StandardCharsets.UTF_8),
+            "b".getBytes(StandardCharsets.UTF_8),
+            "c".getBytes(StandardCharsets.UTF_8)
+        };
+        int[][] allRows = new int[][]{ { 7 }, { 1, 5, 9 }, { 2, 4 } };
+        int[][] allFreqs = new int[][]{ { 1 }, { 1, 3, 1 }, { 2, 1 } };
+
+        IndexComponents.ForWrite chunkComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap chunkMetas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(chunkComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms.length))
+        {
+            writer.setMaxInlineRows(0);
+            assertThat(writer.lastListEndOffset()).isEqualTo(-1L);
+            long prevEnd = -1L;
+            for (int t = 0; t < terms.length; t++)
+            {
+                writer.startTerm(terms[t], 0, terms[t].length);
+                writer.addTermRows(allRows[t], allFreqs[t], 0, allRows[t].length);
+                writer.finishTerm();
+                long end = writer.lastListEndOffset();
+                assertThat(end).isGreaterThan(prevEnd);
+                prevEnd = end;
+            }
+            chunkMetas = writer.complete();
+            outputs.finish();
+        }
+
+        byte[] expectedTerms = Files.readAllBytes(chunkComps.get(IndexComponentType.TERMS_DATA).file().toPath());
+        byte[] expectedPostings = Files.readAllBytes(chunkComps.get(IndexComponentType.POSTING_LISTS).file().toPath());
+        byte[] expectedCrc = Files.readAllBytes(chunkComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath());
+
+        IndexComponents.ForWrite rawComps = newWriteComponents(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(rawComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms.length))
+        {
+            writer.setMaxInlineRows(0);
+            for (int t = 0; t < terms.length; t++)
+                writer.addRaw(terms[t], 0, terms[t].length, allRows[t], allFreqs[t], allRows[t].length);
+            writer.complete();
+            outputs.finish();
+        }
+        assertComponentsEqual(chunkComps, rawComps, expectedTerms, expectedPostings, expectedCrc);
+
+        IndexComponents.ForWrite plComps = newWriteComponents(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(plComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms.length))
+        {
+            writer.setMaxInlineRows(0);
+            for (int t = 0; t < terms.length; t++)
+                writer.add(terms[t], 0, terms[t].length, arrayPostingList(allRows[t], allFreqs[t]));
+            writer.complete();
+            outputs.finish();
+        }
+        assertComponentsEqual(chunkComps, plComps, expectedTerms, expectedPostings, expectedCrc);
+
+        try (V10DictionaryReader reader = openReader(ctx, chunkComps, chunkMetas, false))
+        {
+            for (int t = 0; t < terms.length; t++)
+            {
+                try (PostingList pl = reader.exactMatch(terms[t], 0, terms[t].length, true, null))
+                {
+                    assertThat(pl).isNotNull();
+                    for (int i = 0; i < allRows[t].length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(allRows[t][i]);
+                        assertThat(pl.frequency()).isEqualTo(allFreqs[t][i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testChunkedNumericWritesWithAuxPyramid() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("num_chunk_idx", Int32Type.instance);
+        int numKeys = 16_000;
+        byte[] keyBuf = new byte[Integer.BYTES];
+        int[] smallRows = new int[16];
+        int[] bigRows = new int[300];
+
+        IndexComponents.ForWrite rawComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap rawMetas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(rawComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Integer.BYTES, null, 8, numKeys))
+        {
+            for (int k = 0; k < numKeys; k++)
+            {
+                ByteArrayUtil.putInt(keyBuf, 0, k ^ 0x80000000);
+                if (k % 200 == 0)
+                {
+                    for (int r = 0; r < bigRows.length; r++)
+                        bigRows[r] = k + r * 3;
+                    writer.addRaw(keyBuf, 0, Integer.BYTES, bigRows, null, bigRows.length);
+                }
+                else
+                {
+                    for (int i = 0; i < smallRows.length; i++)
+                        smallRows[i] = k * 300 + i * 17;
+                    writer.addRaw(keyBuf, 0, Integer.BYTES, smallRows, null, smallRows.length);
+                }
+            }
+            rawMetas = writer.complete();
+            outputs.finish();
+        }
+
+        IndexComponents.ForWrite chunkComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap chunkMetas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(chunkComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Integer.BYTES, null, 8, numKeys))
+        {
+            for (int k = 0; k < numKeys; k++)
+            {
+                ByteArrayUtil.putInt(keyBuf, 0, k ^ 0x80000000);
+                writer.startTerm(keyBuf, 0, Integer.BYTES);
+                if (k % 200 == 0)
+                {
+                    for (int r = 0; r < bigRows.length; r++)
+                        bigRows[r] = k + r * 3;
+                    writer.addTermRows(bigRows, null, 0, 127);
+                    writer.addTermRows(bigRows, null, 127, 0);
+                    writer.addTermRows(bigRows, null, 127, 130);
+                    writer.addTermRows(bigRows, null, 257, 43);
+                }
+                else
+                {
+                    for (int i = 0; i < smallRows.length; i++)
+                        smallRows[i] = k * 300 + i * 17;
+                    writer.addTermRows(smallRows, null, 0, 5);
+                    writer.addTermRows(smallRows, null, 5, 11);
+                }
+                writer.finishTerm();
+            }
+            chunkMetas = writer.complete();
+            outputs.finish();
+        }
+
+        assertComponentsEqual(rawComps,
+                              chunkComps,
+                              Files.readAllBytes(rawComps.get(IndexComponentType.TERMS_DATA).file().toPath()),
+                              Files.readAllBytes(rawComps.get(IndexComponentType.POSTING_LISTS).file().toPath()),
+                              Files.readAllBytes(rawComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath()));
+        try (V10DictionaryReader reader = openReader(ctx, chunkComps, chunkMetas, false))
+        {
+            assertThat(reader.meta().hasAuxPyramid()).isTrue();
+            assertThat(reader.meta().postingCount).isEqualTo(rawMetas.get(IndexComponentType.TERMS_DATA).attributes.get("posting_count") != null
+                                                             ? Long.parseLong(rawMetas.get(IndexComponentType.TERMS_DATA).attributes.get("posting_count"))
+                                                             : -1L);
+        }
+    }
+
+    @Test
+    public void testChunkedTermWriterValidation() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("val_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+        byte[] termA = "a".getBytes(StandardCharsets.UTF_8);
+        byte[] termB = "b".getBytes(StandardCharsets.UTF_8);
+        byte[] termC = "c".getBytes(StandardCharsets.UTF_8);
+        int[] firstChunk = new int[300];
+        int[] firstFreqs = new int[300];
+        for (int i = 0; i < firstChunk.length; i++)
+        {
+            firstChunk[i] = i * 2 + 1;
+            firstFreqs[i] = (i % 5) + 1;
+        }
+
+        SegmentMetadata.ComponentMetadataMap metas;
+        long postingsWritten;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, 10))
+        {
+            assertThatThrownBy(() -> writer.setMaxInlineRows(-1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.setMaxInlineRows(V10PostingsWriter.MAX_INLINE_ROWS + 1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 1 }, new int[]{ 1 }, 0, 1)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(writer::finishTerm).isInstanceOf(IllegalStateException.class);
+
+            // Unsorted rows, reserved Integer.MAX_VALUE, and non-positive freqs across buffered chunks
+            writer.startTerm(termA, 0, 1);
+            assertThatThrownBy(() -> writer.startTerm(termB, 0, 1)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(writer::complete).isInstanceOf(IllegalStateException.class);
+            writer.addTermRows(new int[]{ 5, 10 }, new int[]{ 1, 2 }, 0, 2);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 10, 12 }, new int[]{ 1, 1 }, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ -1 }, new int[]{ 1 }, 0, 1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ Integer.MAX_VALUE }, new int[]{ 1 }, 0, 1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 11, 12 }, new int[]{ 1, 0 }, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+            writer.finishTerm();
+
+            assertThatThrownBy(() -> writer.setMaxInlineRows(64)).isInstanceOf(IllegalStateException.class);
+
+            // Multi-element invalid external chunks must fail atomically before mutating postingCount or rows
+            writer.startTerm(termB, 0, 1);
+            writer.addTermRows(firstChunk, firstFreqs, 0, firstChunk.length);
+            int last = firstChunk[firstChunk.length - 1];
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ last }, new int[]{ 1 }, 0, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 1000, 1000 }, new int[]{ 1, 1 }, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 1000, Integer.MAX_VALUE }, new int[]{ 1, 1 }, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTermRows(new int[]{ 1000, 1001 }, new int[]{ 1, 0 }, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+            writer.finishTerm();
+
+            // Rejected one-shot addTerm leaves the writer usable for a subsequent valid addTerm
+            assertThatThrownBy(() -> writer.addTerm(termC, 0, 1, new int[]{ 5, 5 }, new int[]{ 1, 1 }, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addTerm(termC, 0, 1, new int[]{ 1 }, new int[]{ 0 }, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+            writer.addTerm(termC, 0, 1, new int[]{ 42 }, new int[]{ 3 }, 1);
+            postingsWritten = writer.getPostingCount();
+            metas = writer.complete();
+            outputs.finish();
+        }
+
+        // Exact postingCount: 2 (termA) + 300 (termB) + 1 (termC) = 303
+        assertThat(postingsWritten).isEqualTo(303L);
+        try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+        {
+            assertThat(reader.meta().postingCount).isEqualTo(303L);
+            try (PostingList pl = reader.exactMatch(termB, 0, 1, true, null))
+            {
+                assertThat(pl).isNotNull();
+                for (int i = 0; i < firstChunk.length; i++)
+                {
+                    assertThat(pl.nextPosting()).isEqualTo(firstChunk[i]);
+                    assertThat(pl.frequency()).isEqualTo(firstFreqs[i]);
+                }
+                assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+            }
+            try (PostingList pl = reader.exactMatch(termC, 0, 1, true, null))
+            {
+                assertThat(pl).isNotNull();
+                assertThat(pl.nextPosting()).isEqualTo(42);
+                assertThat(pl.frequency()).isEqualTo(3);
+                assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+            }
+        }
+    }
+
+    private static void assertComponentsEqual(IndexComponents.ForWrite expectedComps,
+                                              IndexComponents.ForWrite actualComps,
+                                              byte[] expectedTerms,
+                                              byte[] expectedPostings,
+                                              byte[] expectedCrc) throws IOException
+    {
+        assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.TERMS_DATA).file().toPath())).isEqualTo(expectedTerms);
+        assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.POSTING_LISTS).file().toPath())).isEqualTo(expectedPostings);
+        assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath())).isEqualTo(expectedCrc);
+        assertThat(expectedComps.get(IndexComponentType.TERMS_DATA).file().length())
+            .isEqualTo(actualComps.get(IndexComponentType.TERMS_DATA).file().length());
+    }
+
+    private static PostingList arrayPostingList(int[] rows, int[] freqs)
+    {
+        return new PostingList()
+        {
+            private int idx = 0;
+
+            @Override
+            public int nextPosting()
+            {
+                return idx < rows.length ? rows[idx++] : END_OF_STREAM;
+            }
+
+            @Override
+            public int frequency()
+            {
+                return freqs[idx - 1];
+            }
+
+            @Override
+            public int size()
+            {
+                return rows.length;
+            }
+
+            @Override
+            public int advance(int targetRowID)
+            {
+                while (idx < rows.length && rows[idx] < targetRowID)
+                    idx++;
+                return idx < rows.length ? rows[idx++] : END_OF_STREAM;
+            }
+        };
     }
 
     @Test

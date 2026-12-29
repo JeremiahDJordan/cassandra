@@ -96,10 +96,19 @@ public final class V10DictionaryWriter implements Closeable
     private final IndexCompressionOptions.BlockCompressor blockCompressor;
 
     // Fixed-size buffer for deciding inline vs streaming external postings (at most 255 rows)
+    private int maxInlineRows = V10PostingsWriter.MAX_INLINE_ROWS;
     private final int[] inlineRowBuf = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     @Nullable
     private final int[] inlineFreqBuf;
     private final int[][] inlinePositions;
+
+    // Active chunked streaming term state
+    private boolean termActive;
+    private byte[] activeTermBytes = new byte[256];
+    private int activeTermLen;
+    private int activeBufferedRows;
+    private int activePrevRowId;
+    private boolean activeStreamingExternal;
 
     // Block starts & shortest-prefix separators for the upper page-aligned trie
     private long[] blockStartRelOffsets = new long[64];
@@ -240,21 +249,212 @@ public final class V10DictionaryWriter implements Closeable
         return postingCount;
     }
 
+    public void setMaxInlineRows(int maxInlineRows)
+    {
+        if (termCount > 0L || termActive)
+            throw new IllegalStateException("maxInlineRows must be configured before adding terms");
+        if (maxInlineRows < 0 || maxInlineRows > V10PostingsWriter.MAX_INLINE_ROWS)
+            throw new IllegalArgumentException("maxInlineRows out of range [0, " + V10PostingsWriter.MAX_INLINE_ROWS + "]: " + maxInlineRows);
+        this.maxInlineRows = maxInlineRows;
+    }
+
+    public int maxInlineRows()
+    {
+        return maxInlineRows;
+    }
+
     public void setDocLengths(@Nullable Int2IntHashMap docLengths)
     {
         postingsWriter.setDocLengths(docLengths);
     }
 
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms)
+    {
+        postingsWriter.setEncodedDocLengths(denseNorms);
+    }
+
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms, int length)
+    {
+        postingsWriter.setEncodedDocLengths(denseNorms, length);
+    }
+
+    /**
+     * Returns the end offset in {@code POSTING_LISTS} of the most recently finished external list
+     * (including numeric auxiliary lists), or {@code -1} if no external list has been written yet.
+     * Singleton and inline terms leave this offset unchanged.
+     */
+    public long lastListEndOffset()
+    {
+        return postingsWriter.lastListEndOffset();
+    }
+
+    /**
+     * Adds one strictly ascending term slice with strictly ascending row IDs and optional BM25 frequencies.
+     * If an {@link IOException} is thrown mid-term, the writer must be closed and discarded.
+     */
+    public void addTerm(byte[] termBytes, int termOff, int termLen, int[] rowIds, @Nullable int[] freqs, int count) throws IOException
+    {
+        validateRowSlice(rowIds, freqs, 0, count, -1);
+        startTerm(termBytes, termOff, termLen);
+        addTermRows(rowIds, freqs, 0, count);
+        finishTerm();
+    }
+
+    /**
+     * Begins a strictly ascending term whose sorted row IDs will be supplied in one or more chunks via
+     * {@link #addTermRows(int[], int[], int, int)} and finalized with {@link #finishTerm()}.
+     * If an {@link IOException} is thrown mid-term, the writer must be closed and discarded.
+     */
+    public void startTerm(byte[] termBytes, int termOff, int termLen)
+    {
+        if (termActive)
+            throw new IllegalStateException("A term is already active; call finishTerm() before starting another");
+        if (termOff < 0 || termLen < 0 || termOff > termBytes.length - termLen)
+            throw new IllegalArgumentException("Invalid term slice [" + termOff + ", " + termLen + ") for length " + termBytes.length);
+        if (isNumeric && termLen != fixedValueLength)
+            throw new IllegalArgumentException("Expected fixed numeric length " + fixedValueLength + ", got " + termLen);
+        if (inlinePositions != null)
+            throw new IllegalStateException("Row-only chunked writes cannot be used on a position-enabled writer");
+
+        if (termLen > activeTermBytes.length)
+            activeTermBytes = new byte[Math.max(termLen, activeTermBytes.length * 2)];
+        System.arraycopy(termBytes, termOff, activeTermBytes, 0, termLen);
+        activeTermLen = termLen;
+        activeBufferedRows = 0;
+        activePrevRowId = -1;
+        activeStreamingExternal = false;
+        termActive = true;
+    }
+
+    /**
+     * Appends a strictly ascending chunk of row IDs (and optional frequencies) to the active term.
+     * Accepts any {@code count >= 0} and buffers up to {@link #maxInlineRows()} rows before
+     * transitioning to external streaming.
+     */
+    public void addTermRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
+    {
+        if (!termActive)
+            throw new IllegalStateException("No active term; call startTerm() first");
+        int prev = validateRowSlice(rowIds, freqs, from, count, activePrevRowId);
+        if (count == 0)
+            return;
+
+        int end = from + count;
+        if (activeStreamingExternal)
+        {
+            postingsWriter.addRows(rowIds, freqs, from, count);
+            if (auxEnabled)
+            {
+                for (int i = from; i < end; i++)
+                    setAuxRow(rowIds[i]);
+            }
+            activePrevRowId = prev;
+            return;
+        }
+
+        if (count <= maxInlineRows - activeBufferedRows)
+        {
+            for (int i = from; i < end; i++)
+            {
+                inlineRowBuf[activeBufferedRows] = rowIds[i];
+                if (writeFrequencies)
+                    inlineFreqBuf[activeBufferedRows] = (freqs != null) ? freqs[i] : 1;
+                activeBufferedRows++;
+            }
+            activePrevRowId = prev;
+            return;
+        }
+
+        if (shouldFlushCurrentBlock(activeTermBytes, 0, activeTermLen, estimateNextPostingBytes(maxInlineRows + 1, -1, false)))
+            flushCurrentBlock(false);
+
+        recordTermKey(activeTermBytes, 0, activeTermLen);
+        postingsWriter.startList();
+        activeStreamingExternal = true;
+        int buffered = activeBufferedRows;
+        activeBufferedRows = 0;
+        if (buffered > 0)
+        {
+            postingsWriter.addRows(inlineRowBuf, inlineFreqBuf, 0, buffered);
+            if (auxEnabled)
+            {
+                for (int i = 0; i < buffered; i++)
+                    setAuxRow(inlineRowBuf[i]);
+            }
+        }
+        postingsWriter.addRows(rowIds, freqs, from, count);
+        if (auxEnabled)
+        {
+            for (int i = from; i < end; i++)
+                setAuxRow(rowIds[i]);
+        }
+        activePrevRowId = prev;
+    }
+
+    private int validateRowSlice(int[] rowIds, @Nullable int[] freqs, int from, int count, int prev)
+    {
+        if (from < 0 || count < 0 || from > rowIds.length - count)
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for rowIds length " + rowIds.length);
+        if (writeFrequencies && freqs != null && from > freqs.length - count)
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for freqs length " + freqs.length);
+        int end = from + count;
+        for (int i = from; i < end; i++)
+        {
+            int r = rowIds[i];
+            if (r < 0)
+                throw new IllegalArgumentException("Negative rowId: " + r);
+            if (r == Integer.MAX_VALUE)
+                throw new IllegalArgumentException("Reserved rowId: " + r);
+            if (r <= prev)
+                throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prev + ", cur=" + r);
+            if (writeFrequencies && freqs != null && freqs[i] <= 0)
+                throw new IllegalArgumentException("Non-positive frequency: " + freqs[i]);
+            prev = r;
+        }
+        return prev;
+    }
+
+    /**
+     * Finalizes the active term started with {@link #startTerm(byte[], int, int)}.
+     */
+    public void finishTerm() throws IOException
+    {
+        if (!termActive)
+            throw new IllegalStateException("No active term; call startTerm() first");
+        termActive = false;
+
+        if (activeStreamingExternal)
+        {
+            activeStreamingExternal = false;
+            if (postingsWriter.finishList())
+            {
+                int rowsWritten = postingsWriter.lastRowCount();
+                sectionB.addExternalList(postingsWriter.lastBlocksStart(), postingsWriter.lastFooterOffset(), rowsWritten);
+                postingCount += rowsWritten;
+            }
+            termCount++;
+            return;
+        }
+
+        int count = activeBufferedRows;
+        activeBufferedRows = 0;
+        if (count == 0)
+            return;
+        addRaw(activeTermBytes, 0, activeTermLen, inlineRowBuf, inlineFreqBuf, count);
+    }
+
     /**
      * Adds one strictly ascending term slice with its sorted {@link PostingList}, streaming large
-     * posting lists directly to {@code POSTING_LISTS} after buffering at most 255 rows.
+     * posting lists directly to {@code POSTING_LISTS} after buffering at most {@link #maxInlineRows()} rows.
      */
     public void add(byte[] termBytes, int termOff, int termLen, PostingList postings) throws IOException
     {
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() first");
         int buffered = 0;
         int positionCount = 0;
         int rowId;
-        while (buffered <= V10PostingsWriter.MAX_INLINE_ROWS
+        while (buffered <= maxInlineRows
                && (rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
         {
             inlineRowBuf[buffered] = rowId;
@@ -272,7 +472,7 @@ public final class V10DictionaryWriter implements Closeable
         if (buffered == 0)
             return;
 
-        if (buffered <= V10PostingsWriter.MAX_INLINE_ROWS && positionCount <= V10PostingsWriter.MAX_INLINE_BYTES)
+        if (buffered <= maxInlineRows && positionCount <= V10PostingsWriter.MAX_INLINE_BYTES)
         {
             addRaw(termBytes, termOff, termLen, inlineRowBuf, inlineFreqBuf, buffered);
             return;
@@ -312,11 +512,13 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addRaw(byte[] termBytes, int termOff, int termLen, int[] rowIds, @Nullable int[] freqs, int count) throws IOException
     {
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() first");
         if (count == 0)
             return;
 
-        int singletonRow = count == 1 ? rowIds[0] : -1;
-        boolean singletonFreqGt1 = count == 1 && writeFrequencies && freqs != null && freqs[0] > 1;
+        int singletonRow = (count == 1 && maxInlineRows >= 1) ? rowIds[0] : -1;
+        boolean singletonFreqGt1 = count == 1 && maxInlineRows >= 1 && writeFrequencies && freqs != null && freqs[0] > 1;
         if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextPostingBytes(count, singletonRow, singletonFreqGt1)))
             flushCurrentBlock(false);
 
@@ -329,9 +531,11 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addRawInt4(int unsignedKey, int[] rowIds, int count) throws IOException
     {
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() first");
         if (count == 0)
             return;
-        int singletonRow = count == 1 ? rowIds[0] : -1;
+        int singletonRow = (count == 1 && maxInlineRows >= 1) ? rowIds[0] : -1;
         if (shouldFlushNumericBlock(estimateNextPostingBytes(count, singletonRow, false)))
             flushCurrentBlock(false);
         numericBlock.addInt4(unsignedKey);
@@ -343,9 +547,11 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addRawInt8(long unsignedKey, int[] rowIds, int count) throws IOException
     {
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() first");
         if (count == 0)
             return;
-        int singletonRow = count == 1 ? rowIds[0] : -1;
+        int singletonRow = (count == 1 && maxInlineRows >= 1) ? rowIds[0] : -1;
         if (shouldFlushNumericBlock(estimateNextPostingBytes(count, singletonRow, false)))
             flushCurrentBlock(false);
         numericBlock.addInt8(unsignedKey);
@@ -360,12 +566,12 @@ public final class V10DictionaryWriter implements Closeable
                 setAuxRow(rowIds[i]);
         }
 
-        if (count == 1 && inlinePositions == null)
+        if (count == 1 && maxInlineRows >= 1 && inlinePositions == null)
         {
             int f = (writeFrequencies && freqs != null) ? freqs[0] : 1;
             sectionB.addSingleton(rowIds[0], f);
         }
-        else if (count <= V10PostingsWriter.MAX_INLINE_ROWS
+        else if (count <= maxInlineRows
                  && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count, writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES, inlinePositions))
         {
             sectionB.addInlineList(inlineScratch.getData(), inlineScratch.getLength());
@@ -397,7 +603,7 @@ public final class V10DictionaryWriter implements Closeable
         int entries = sectionB.count();
         int curEst = sectionB.estimatedBytes();
         int curWidth = sectionB.currentSlotWidth();
-        if (count == 1 && !singletonFreqGt1 && inlinePositions == null)
+        if (count == 1 && maxInlineRows >= 1 && !singletonFreqGt1 && inlinePositions == null)
         {
             if (sectionB.isAllSingletons())
             {
@@ -416,7 +622,7 @@ public final class V10DictionaryWriter implements Closeable
             return Math.max(0, nextEst - curEst);
         }
 
-        boolean maybeInline = count <= V10PostingsWriter.MAX_INLINE_ROWS;
+        boolean maybeInline = count <= maxInlineRows;
         int nextSlotVal = maybeInline ? sectionB.inlinePoolLength() : sectionB.extCount();
         int nextWidth = Math.max(curWidth, V10SectionB.rowIdWidth(nextSlotVal));
         int nextExtCount = sectionB.extCount() + (maybeInline ? 0 : 1);
@@ -820,6 +1026,8 @@ public final class V10DictionaryWriter implements Closeable
      */
     public SegmentMetadata.ComponentMetadataMap complete() throws IOException
     {
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() before complete()");
         flushCurrentBlock(true);
 
         if (numBlocks == 0)

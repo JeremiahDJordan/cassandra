@@ -99,6 +99,7 @@ public final class V10PostingsWriter implements Closeable
     // Active streaming list state
     private long blocksStartPos;
     private long lastFooterPos;
+    private long lastListEndPos = -1L;
     private int listRowCount;
     private int prevRowId;
     private int prevBlockMaxRowId = -1;
@@ -116,6 +117,7 @@ public final class V10PostingsWriter implements Closeable
     private boolean hasNorms = false;
     @Nullable
     private byte[] denseEncodedNorms;
+    private int denseEncodedNormsLen = 0;
     @Nullable
     private Int2IntHashMap sparseDocLengths;
     @Nullable
@@ -188,9 +190,43 @@ public final class V10PostingsWriter implements Closeable
         return lastFooterPos;
     }
 
+    /**
+     * Returns the end offset in {@code POSTING_LISTS} of the most recently finished external list,
+     * or {@code -1} if no external list has been finished yet.
+     */
+    public long lastListEndOffset()
+    {
+        return lastListEndPos;
+    }
+
     public int lastRowCount()
     {
         return listRowCount;
+    }
+
+    /**
+     * Supplies pre-encoded 1-byte {@link org.apache.lucene.util.SmallFloat} document norms indexed by
+     * segment-local row ID so callers that already hold dense norms avoid building a map and re-encoding.
+     */
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms)
+    {
+        setEncodedDocLengths(denseNorms, denseNorms == null ? 0 : denseNorms.length);
+    }
+
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms, int length)
+    {
+        if (!writeFrequencies || denseNorms == null)
+        {
+            clearNorms();
+            return;
+        }
+        if (length < 0 || length > denseNorms.length)
+            throw new IllegalArgumentException("Invalid encoded doc lengths length " + length + " for array length " + denseNorms.length);
+        this.denseEncodedNorms = denseNorms;
+        this.denseEncodedNormsLen = length;
+        this.sparseDocLengths = null;
+        ensureImpactBuffers();
+        this.hasNorms = true;
     }
 
     /**
@@ -224,11 +260,13 @@ public final class V10PostingsWriter implements Closeable
                     norms[rowId] = V10Bm25Impacts.encodeNorm(entryIt.getIntValue());
             }
             this.denseEncodedNorms = norms;
+            this.denseEncodedNormsLen = norms.length;
             this.sparseDocLengths = null;
         }
         else
         {
             this.denseEncodedNorms = null;
+            this.denseEncodedNormsLen = 0;
             this.sparseDocLengths = docLengths;
         }
         ensureImpactBuffers();
@@ -239,6 +277,7 @@ public final class V10PostingsWriter implements Closeable
     {
         this.hasNorms = false;
         this.denseEncodedNorms = null;
+        this.denseEncodedNormsLen = 0;
         this.sparseDocLengths = null;
     }
 
@@ -267,7 +306,7 @@ public final class V10PostingsWriter implements Closeable
     private byte encodedNormFor(int rowId)
     {
         if (denseEncodedNorms != null)
-            return (rowId >= 0 && rowId < denseEncodedNorms.length) ? denseEncodedNorms[rowId] : 0;
+            return (rowId >= 0 && rowId < denseEncodedNormsLen) ? denseEncodedNorms[rowId] : 0;
         int len = sparseDocLengths.get(rowId);
         return len == sparseDocLengths.missingValue() ? 0 : V10Bm25Impacts.encodeNorm(len);
     }
@@ -298,6 +337,56 @@ public final class V10PostingsWriter implements Closeable
         }
     }
 
+    public void addRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
+    {
+        if (from < 0 || count < 0 || from > rowIds.length - count)
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for rowIds length " + rowIds.length);
+        if (writeFrequencies && freqs != null && from > freqs.length - count)
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for freqs length " + freqs.length);
+        if (count == 0)
+            return;
+        if (blockPositions != null)
+            throw new IllegalArgumentException("Expected one position per occurrence");
+
+        int end = from + count;
+        int checkPrev = prevRowId;
+        for (int i = from; i < end; i++)
+        {
+            int rowId = rowIds[i];
+            if (rowId < 0)
+                throw new IllegalArgumentException("Negative rowId: " + rowId);
+            if (rowId == Integer.MAX_VALUE)
+                throw new IllegalArgumentException("Reserved rowId: " + rowId);
+            if (rowId <= checkPrev)
+                throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + checkPrev + ", cur=" + rowId);
+            if (writeFrequencies && freqs != null && freqs[i] <= 0)
+                throw new IllegalArgumentException("Non-positive frequency: " + freqs[i]);
+            checkPrev = rowId;
+        }
+
+        for (int i = from; i < end; i++)
+        {
+            int rowId = rowIds[i];
+            prevRowId = rowId;
+            listRowCount++;
+
+            blockRows[stagedLen] = rowId;
+            if (writeFrequencies)
+            {
+                int freq = freqs != null ? freqs[i] : 1;
+                blockFreqs[stagedLen] = freq;
+                if (hasNorms)
+                    blockPareto.add(freq, encodedNormFor(rowId));
+            }
+            stagedLen++;
+            if (stagedLen == BP128_SIZE)
+            {
+                emitPfor128Block(blockRows, blockFreqs);
+                stagedLen = 0;
+            }
+        }
+    }
+
     public void addRow(int rowId, int freq) throws IOException
     {
         addRow(rowId, freq, null);
@@ -305,16 +394,20 @@ public final class V10PostingsWriter implements Closeable
 
     public void addRow(int rowId, int freq, @Nullable int[] positions) throws IOException
     {
+        if (rowId < 0)
+            throw new IllegalArgumentException("Negative rowId: " + rowId);
+        if (rowId == Integer.MAX_VALUE)
+            throw new IllegalArgumentException("Reserved rowId: " + rowId);
+        if (rowId <= prevRowId)
+            throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prevRowId + ", cur=" + rowId);
+        if (writeFrequencies && freq <= 0)
+            throw new IllegalArgumentException("Non-positive frequency: " + freq);
         if (blockPositions != null)
         {
             if (!writeFrequencies || positions == null || freq != positions.length)
                 throw new IllegalArgumentException("Expected one position per occurrence");
             blockPositions[stagedLen] = positions;
         }
-        if (rowId < 0)
-            throw new IllegalArgumentException("Negative rowId: " + rowId);
-        if (rowId <= prevRowId)
-            throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prevRowId + ", cur=" + rowId);
         prevRowId = rowId;
         listRowCount++;
 
@@ -335,8 +428,8 @@ public final class V10PostingsWriter implements Closeable
 
     /**
      * Finalizes the active external posting list. Updates {@link #lastBlocksStart()},
-     * {@link #lastFooterOffset()}, and {@link #lastRowCount()}. Returns {@code true} if at least
-     * one row was written.
+     * {@link #lastFooterOffset()}, {@link #lastListEndOffset()}, and {@link #lastRowCount()}.
+     * Returns {@code true} if at least one row was written.
      */
     public boolean finishList() throws IOException
     {
@@ -429,6 +522,7 @@ public final class V10PostingsWriter implements Closeable
                 }
             }
         }
+        this.lastListEndPos = out.position();
         return true;
     }
 
@@ -445,8 +539,15 @@ public final class V10PostingsWriter implements Closeable
         if (count == 0)
             return false;
         startList();
-        for (int i = 0; i < count; i++)
-            addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1, positions == null ? null : positions[i]);
+        if (positions == null)
+        {
+            addRows(rowIds, freqs, 0, count);
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+                addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1, positions[i]);
+        }
         return finishList();
     }
 

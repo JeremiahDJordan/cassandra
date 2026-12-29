@@ -84,6 +84,60 @@ public final class V10LiteralIndexWriter implements Closeable
         dictionaryWriter.setPresentRows(rows);
     }
 
+    public void setMaxInlineRows(int maxInlineRows)
+    {
+        dictionaryWriter.setMaxInlineRows(maxInlineRows);
+    }
+
+    public void setDocLengths(@Nullable Int2IntHashMap docLengths)
+    {
+        dictionaryWriter.setDocLengths(docLengths);
+    }
+
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms)
+    {
+        dictionaryWriter.setEncodedDocLengths(denseNorms);
+    }
+
+    public void setEncodedDocLengths(@Nullable byte[] denseNorms, int length)
+    {
+        dictionaryWriter.setEncodedDocLengths(denseNorms, length);
+    }
+
+    public long lastListEndOffset()
+    {
+        return dictionaryWriter.lastListEndOffset();
+    }
+
+    /**
+     * Adds one strictly ascending term slice with strictly ascending row IDs and optional BM25 frequencies.
+     * If an {@link IOException} is thrown mid-term, the writer must be closed and discarded.
+     */
+    public void addTerm(byte[] term, int off, int len, int[] rowIds, @Nullable int[] freqs, int count) throws IOException
+    {
+        dictionaryWriter.addTerm(term, off, len, rowIds, freqs, count);
+    }
+
+    /**
+     * Begins a strictly ascending term whose sorted row IDs are appended via {@link #addTermRows}
+     * and completed via {@link #finishTerm()}. If an {@link IOException} is thrown mid-term,
+     * the writer must be closed and discarded.
+     */
+    public void startTerm(byte[] term, int off, int len)
+    {
+        dictionaryWriter.startTerm(term, off, len);
+    }
+
+    public void addTermRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
+    {
+        dictionaryWriter.addTermRows(rowIds, freqs, from, count);
+    }
+
+    public void finishTerm() throws IOException
+    {
+        dictionaryWriter.finishTerm();
+    }
+
     public SegmentMetadata.ComponentMetadataMap writeAll(TermsIterator terms, @Nullable Int2IntHashMap docLengths) throws IOException
     {
         dictionaryWriter.setDocLengths(docLengths);
@@ -138,7 +192,7 @@ public final class V10LiteralIndexWriter implements Closeable
         return finish(docLengths);
     }
 
-    private SegmentMetadata.ComponentMetadataMap finish(@Nullable Int2IntHashMap docLengths) throws IOException
+    public SegmentMetadata.ComponentMetadataMap finish(@Nullable Int2IntHashMap docLengths) throws IOException
     {
         postingsAdded = dictionaryWriter.getPostingCount();
         SegmentMetadata.ComponentMetadataMap metadataMap = dictionaryWriter.complete();
