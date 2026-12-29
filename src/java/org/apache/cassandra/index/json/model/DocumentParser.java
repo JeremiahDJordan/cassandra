@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
@@ -192,6 +193,14 @@ public final class DocumentParser
                 paths = child;
             }
             paths.whole = true;
+        }
+
+        /**
+         * @return the first segments of the paths
+         */
+        public Set<String> members()
+        {
+            return Collections.unmodifiableSet(members.keySet());
         }
 
         @Nullable
@@ -552,7 +561,7 @@ public final class DocumentParser
         }
     }
 
-    private static boolean isUuid(String text)
+    static boolean isUuid(String text)
     {
         int position = 0;
         for (int digits : UUID_GROUPS)
@@ -566,7 +575,7 @@ public final class DocumentParser
         return position == text.length();
     }
 
-    private static boolean isHexadecimal(String text, int from, int length)
+    static boolean isHexadecimal(String text, int from, int length)
     {
         if (from + length > text.length())
             return false;

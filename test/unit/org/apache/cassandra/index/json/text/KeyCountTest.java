@@ -86,8 +86,8 @@ public class KeyCountTest
                 JsonValue root = root("{\"t\": [\"" + text + "\"]}");
                 for (BuiltInAnalyzers analyzer : BuiltInAnalyzers.values())
                 {
-                    paths(analyzer.name(), false).document(root, () -> {}, new KeyCount("doc", text.length(), Integer.MAX_VALUE));
-                    paths(analyzer.name(), true).document(root, () -> {}, new KeyCount("doc", 2 * text.length(), Integer.MAX_VALUE));
+                    paths(analyzer.name(), false).document(root, () -> {}, new KeyCount("column doc", text.length(), Integer.MAX_VALUE));
+                    paths(analyzer.name(), true).document(root, () -> {}, new KeyCount("column doc", 2 * text.length(), Integer.MAX_VALUE));
                 }
             }
         }
@@ -124,11 +124,11 @@ public class KeyCountTest
         TextPaths paths = new TextPaths(List.of(new Definition("a", "whitespace", null), new Definition("b.c", "whitespace", null)));
         String document = "{\"a\": \"one two two two three\", \"b\": {\"c\": \"one four one\"}}";
         // the words of one path count apart from those of another one
-        paths.document(root(document), () -> {}, new KeyCount("doc", 5, 1000));
-        assertThatThrownBy(() -> paths.document(root(document), () -> {}, new KeyCount("doc", 4, 1000)))
+        paths.document(root(document), () -> {}, new KeyCount("column doc", 5, 1000));
+        assertThatThrownBy(() -> paths.document(root(document), () -> {}, new KeyCount("column doc", 4, 1000)))
         .isInstanceOf(InvalidRequestException.class).hasMessageContaining("Invalid document in column doc: it has more than 4 different words").hasMessageContaining("b.c");
-        paths.document(root(document), () -> {}, new KeyCount("doc", 1000, 18));
-        assertThatThrownBy(() -> paths.document(root(document), () -> {}, new KeyCount("doc", 1000, 17)))
+        paths.document(root(document), () -> {}, new KeyCount("column doc", 1000, 18));
+        assertThatThrownBy(() -> paths.document(root(document), () -> {}, new KeyCount("column doc", 1000, 17)))
         .isInstanceOf(InvalidRequestException.class).hasMessageContaining("more than 17 bytes");
         assertThat(paths.document(root(document), () -> {}, null).text(0).size()).isEqualTo(3);
     }

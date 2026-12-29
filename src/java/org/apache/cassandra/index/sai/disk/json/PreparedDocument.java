@@ -69,7 +69,8 @@ public final class PreparedDocument
     }
 
     /**
-     * @param parsed the document validated for a client write, or {@code null} to parse it here
+     * @param json can be {@code null} if the document is parsed
+     * @param parsed the document validated for a client write or made from a row, or {@code null} to parse it here
      * @param count gets each different word and piece of a string for patterns, and can refuse the document. {@code null} for one that has to be indexed whatever it has
      */
     public PreparedDocument(@Nullable ByteBuffer json, Set<String> patternPaths, @Nullable TextPaths textPaths,
@@ -83,7 +84,7 @@ public final class PreparedDocument
             BUFFER.set(null);
         this.textPaths = textPaths;
         DocumentKeys reader = new DocumentKeys(this, patternPaths);
-        isDocument = json != null && reader.read(json, parsed);
+        isDocument = (json != null || parsed != null) && reader.read(json, parsed);
         isWhole = isDocument && reader.isWhole();
         if (once != null && once.length <= MAX_KEPT_PLACES)
         {

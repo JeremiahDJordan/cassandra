@@ -140,6 +140,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     {
         if (!CassandraRelevantProperties.JSON_INDEX_COUNT_FROM_LISTS.getBoolean())
             return "index counts are disabled";
+        if (group.index.documents().areMerged())
+            return "a segment can have only a part of a row";
         RowFilter.FilterElement filter = command.rowFilter().root;
         if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().size() != 1 ||
             expression.isOrdered() || expression.query().usesId() || !command.limits().isUnlimited() ||

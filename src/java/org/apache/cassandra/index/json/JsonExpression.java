@@ -21,17 +21,20 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.primitives.Ints;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -121,6 +124,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     }
 
     private final TableMetadata table;
+    @Nullable
     private final ColumnMetadata column;
     private final DocumentSource documents;
     @Nullable
@@ -138,11 +142,12 @@ public final class JsonExpression extends RowFilter.CustomExpression
     private boolean isScoreSelected;
 
     /**
+     * @param column of the documents, {@code null} if they are rows
      * @param documents of the index
      * @param idType of the partition key, {@code null} when it has several columns
      * @param textPaths of the index
      */
-    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, ColumnMetadata column, DocumentSource documents, @Nullable IdType idType, TextPaths textPaths)
+    JsonExpression(TableMetadata table, IndexMetadata index, ByteBuffer value, @Nullable ColumnMetadata column, DocumentSource documents, @Nullable IdType idType, TextPaths textPaths)
     {
         super(table, index, value);
         this.table = table;
@@ -212,7 +217,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
             return current;
         try
         {
-            QueryExpression query = QueryExpressionParser.parseStatement(getValue(), AbstractJsonIndex.LIMITS.maxNumberLength, textPaths);
+            QueryExpression query = parse();
             current = new Parsed(new IdConditions(query, idType), textPaths);
         }
         catch (InvalidExpressionException e)
@@ -221,6 +226,15 @@ public final class JsonExpression extends RowFilter.CustomExpression
         }
         parsed = current;
         return current;
+    }
+
+    private QueryExpression parse() throws InvalidExpressionException
+    {
+        Map<String, AbstractType<?>> types = documents.types();
+        if (types == null)
+            return QueryExpressionParser.parseStatement(getValue(), AbstractJsonIndex.LIMITS.maxNumberLength, textPaths);
+        String keyColumn = idType == null ? null : table.partitionKeyColumns().get(0).name.toString();
+        return QueryExpressionParser.parseStatement(getValue(), AbstractJsonIndex.LIMITS.maxNumberLength, textPaths, types, keyColumn, idType);
     }
 
     /**
@@ -296,7 +310,9 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (sort.vector() != null)
             return orderColumn();
         isScoreSelected = true;
-        return column;
+        if (column != null)
+            return column;
+        return table.getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(textPaths.path(sort.search().path(0))).get(0), true));
     }
 
     /**
@@ -383,8 +399,9 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (last != null && last.key == partitionKey && last.document.isSameAs(document))
             return last.matches;
 
-        boolean matches = indexed != null && indexed.test(document) ||
-                          document.matches(parsed().matcher, partitionKey.getKey(), words -> work.spend(SearchSteps.wordsTested(words)));
+        JsonMatcher matcher = parsed().matcher;
+        boolean matches = indexed != null && document.isFasterToCompare(matcher) && indexed.test(document) ||
+                          document.matches(matcher, partitionKey.getKey(), nowInSec, words -> work.spend(SearchSteps.wordsTested(words)));
         lastMatch = new Match(partitionKey, document, matches);
         return matches;
     }
@@ -421,7 +438,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public boolean matches(SortedEntries.Entry entry, Row row, long nowInSec)
     {
         RowDocument document = documents.documentOf(entry.place.key.partitionKey, row);
-        return document != null && document.isLive(nowInSec) && entry.matches(document);
+        return document != null && document.isLive(nowInSec) && document.isFasterToCompare(parsed().matcher) && entry.matches(document);
     }
 
     /**
@@ -440,7 +457,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public SortedPlace place(RowKey key, Row row, long nowInSec, SearchLimit work)
     {
         RowDocument live = documents.documentOf(key.partitionKey, row);
-        MatchedDocument document = live == null || !live.isLive(nowInSec) ? null : live.parse(parsed().matcher);
+        MatchedDocument document = live == null || !live.isLive(nowInSec) ? null : live.parse(parsed().matcher, nowInSec);
         if (document == null)
             return null;
         byte[] sortKey = parsed().matcher.matchesParsed(key.partitionKey.getKey(), document) ? sortKey(document) : null;
@@ -455,7 +472,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Nullable
     public byte[] sortKey(RowDocument document)
     {
-        MatchedDocument parsed = document.parse(parsed().matcher);
+        MatchedDocument parsed = document.parse(parsed().matcher, 0);
         return parsed == null ? null : sortKey(parsed);
     }
 

@@ -355,7 +355,7 @@ public abstract class JsonValue
         /**
          * @param members in document order; the map is kept, and must not change
          */
-        static ObjectValue of(Map<String, JsonValue> members)
+        public static ObjectValue of(Map<String, JsonValue> members)
         {
             if (members.isEmpty())
                 return EMPTY;

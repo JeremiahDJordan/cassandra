@@ -67,13 +67,20 @@ public interface RowDocument
 
     /**
      * @param key the serialized partition key; its position is not changed
+     * @param nowInSec the values that aren't live then don't count
      * @param onWords gets the number of words that the document was cut into, if there are any
      */
-    boolean matches(JsonMatcher matcher, ByteBuffer key, IntConsumer onWords);
+    boolean matches(JsonMatcher matcher, ByteBuffer key, long nowInSec, IntConsumer onWords);
 
     /**
+     * @return whether {@link #hash} takes less time than {@link #matches}
+     */
+    boolean isFasterToCompare(JsonMatcher matcher);
+
+    /**
+     * @param nowInSec the values that aren't live then don't count
      * @return the values that the matcher needs, {@code null} if the document isn't valid
      */
     @Nullable
-    MatchedDocument parse(JsonMatcher matcher);
+    MatchedDocument parse(JsonMatcher matcher, long nowInSec);
 }

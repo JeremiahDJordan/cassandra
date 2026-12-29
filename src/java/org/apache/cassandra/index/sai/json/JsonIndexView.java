@@ -623,6 +623,9 @@ final class JsonIndexView implements Closeable
     @Nullable
     Memtable newerInMemtables(RowKey key, long timestamp)
     {
+        // a newer part of a row doesn't take the place of the others
+        if (documentSource.areMerged())
+            return null;
         Clustering<?> clustering = null;
         for (Memtable memtable : fragment.memtables)
         {

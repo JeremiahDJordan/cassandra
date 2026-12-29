@@ -46,6 +46,7 @@ import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
@@ -90,8 +91,9 @@ final class MemtableDocuments
      * @param patternPaths those that have the keys for patterns
      * @param textPaths the analyzed paths, {@code null} if there are none
      * @param isFromStart whether every document of the memtable comes here
+     * @param areMerged as {@link DocumentSource#areMerged}
      */
-    MemtableDocuments(ColumnFamilyStore cfs, AtomicLong clock, Set<String> patternPaths, @Nullable TextPaths textPaths, boolean isFromStart)
+    MemtableDocuments(ColumnFamilyStore cfs, AtomicLong clock, Set<String> patternPaths, @Nullable TextPaths textPaths, boolean isFromStart, boolean areMerged)
     {
         this.isFromStart = isFromStart;
         boolean hasClusterings = cfs.metadata().comparator.size() > 0;
@@ -101,7 +103,7 @@ final class MemtableDocuments
         for (int i = 0; i < shards.length; i++)
         {
             MemtableTexts part = textPaths == null ? null : texts[MemtableTexts.part(i, shards.length, texts.length)];
-            shards[i] = new Shard(i, boundaries.getBounds(i), hasClusterings, cfs.readOrdering, clock, patternPaths, textPaths, part);
+            shards[i] = new Shard(i, boundaries.getBounds(i), hasClusterings, cfs.readOrdering, clock, patternPaths, textPaths, part, areMerged);
         }
     }
 
@@ -245,13 +247,16 @@ final class MemtableDocuments
         private boolean hasEqualTimes;
         /** Whether the last document of a key may not be that of its row, as after a deletion. */
         private volatile boolean needsRows;
+        /** Whether each document has all that the memtable has of its row, so that the last one is the newest. */
+        private final boolean areMerged;
         private long rowBytes;
         private volatile long markedOnHeap;
         private volatile long markedOffHeap;
 
         private Shard(int position, AbstractBounds<PartitionPosition> bounds, boolean hasClusterings, OpOrder readOrder, AtomicLong clock, Set<String> patternPaths,
-                      @Nullable TextPaths textPaths, @Nullable MemtableTexts texts)
+                      @Nullable TextPaths textPaths, @Nullable MemtableTexts texts, boolean areMerged)
         {
+            this.areMerged = areMerged;
             this.partitions = hasClusterings ? new PartitionRows() : null;
             this.position = position;
             this.texts = texts;
@@ -276,6 +281,22 @@ final class MemtableDocuments
         boolean isComplete()
         {
             return unfinished.get() == 0 && !hasFailed;
+        }
+
+        /**
+         * To be called for a deletion that some of a row is newer than. A flush reads the row then, to have the deletion in the segment.
+         */
+        void onDeletionOfPart()
+        {
+            needsRows = true;
+        }
+
+        /**
+         * @return whether the last document of a key may not be that of its row
+         */
+        boolean needsRows()
+        {
+            return needsRows;
         }
 
         /**
@@ -398,12 +419,12 @@ final class MemtableDocuments
                 return;
             }
             // the read of the row decides between two with the same write time
-            if (KeyedRows.hides(timestamp(last), hash(last), timestamp(row)))
+            if (!areMerged && KeyedRows.hides(timestamp(last), hash(last), timestamp(row)))
             {
                 mark(row, memtable);
                 return;
             }
-            if (KeyedRows.hides(timestamp(row), hash(row), timestamp(last)))
+            if (areMerged || KeyedRows.hides(timestamp(row), hash(row), timestamp(last)))
                 mark(last, memtable);
             else
             {

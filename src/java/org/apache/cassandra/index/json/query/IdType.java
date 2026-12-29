@@ -99,6 +99,14 @@ public final class IdType
     }
 
     /**
+     * @return false if keys with equal numbers can have different bytes, as 1.1 and 1.10 or 0.0 and -0.0
+     */
+    boolean hasOneKeyForEachValue()
+    {
+        return !name.equals("decimal") && !name.equals("double") && !name.equals("float");
+    }
+
+    /**
      * @return whether the index has the order of the keys, so that ranges and sorts are accepted
      */
     public boolean isOrdered()

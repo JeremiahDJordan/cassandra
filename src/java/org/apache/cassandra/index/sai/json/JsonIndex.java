@@ -100,7 +100,7 @@ import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 /**
- * An index of all paths of the JSON documents in a column, with a segment beside each sstable and one in memory for each memtable. A
+ * An index of all paths of the JSON documents in a column, or of the rows of a table as documents, with a segment beside each sstable and one in memory for each memtable. A
  * query can sort on any path.
  */
 public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFilter.Source
@@ -421,7 +421,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             RowDocument document = documents.documentOf(update.partitionKey(), row);
             if (document == null || document.isDeletion())
                 continue;
-            if (hasNewer(memtable, update.partitionKey(), row.clustering(), document.timestamp()))
+            if (documents.areMerged() ? isInMemtable(memtable, update.partitionKey(), row.clustering()) : hasNewer(memtable, update.partitionKey(), row.clustering(), document.timestamp()))
                 continue;
             PreparedRow prepared = prepare(row.clustering(), document);
             if (first == null)
@@ -434,6 +434,15 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 break;
         }
         return first;
+    }
+
+    /**
+     * The row of an update isn't the one that is indexed then.
+     */
+    private boolean isInMemtable(Memtable memtable, DecoratedKey key, Clustering<?> clustering)
+    {
+        MemtableDocuments ofMemtable = group.existingDocuments(memtable);
+        return ofMemtable != null && ofMemtable.shard(key).hasDocument(RowKey.of(key, clustering, baseCfs.metadata().comparator));
     }
 
     private boolean hasNewer(Memtable memtable, DecoratedKey key, Clustering<?> clustering, long timestamp)
@@ -501,6 +510,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         OpOrder.Group write = CassandraWriteContext.fromContext(context).getGroup();
         return new Indexer()
         {
+            private final boolean areMerged = documents.areMerged();
             private boolean isStarted;
             private boolean needsFlush;
             private boolean hasFailed;
@@ -527,21 +537,48 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             @Override
             public void insertRow(Row row)
             {
+                // some memtables call it also for a row that they have, or with cells that were deleted before
+                if (areMerged && (shard.needsRows() || shard.hasDocument(RowKey.of(key, row.clustering(), comparator))))
+                    updateRow(null, row);
+                else
+                    add(row, true);
+            }
+
+            /**
+             * The memtable has the update already, and no other write can change the partition.
+             *
+             * @return false if there is nothing left of the row
+             */
+            private boolean addFromMemtable(Clustering<?> clustering)
+            {
+                Partition partition = memtable.getPartition(key);
+                Row row = partition == null ? null : partition.getRow(clustering);
+                return row != null && add(row, true);
+            }
+
+            /**
+             * @return whether the row has a document
+             */
+            private boolean add(Row row, boolean isWhole)
+            {
                 try
                 {
                     byte[] clustering = comparator.size() == 0 ? null : RowKey.bytesOf(row.clustering(), comparator);
-                    if (!row.deletion().isLive())
-                        shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable, write);
                     // a document that isn't the newest one does no harm, because searches read the row of each hit
-                    RowDocument document = documents.documentOf(key, row);
+                    RowDocument document = isWhole ? documents.documentOf(key, row) : null;
+                    if (!row.deletion().isLive() && areMerged && document != null)
+                        shard.onDeletionOfPart();
+                    else if (!row.deletion().isLive())
+                        shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable, write);
                     if (document != null)
                     {
                         if (document.isDeletion())
                             shard.delete(key, clustering, document.timestamp(), memtable, write);
                         else
-                            shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document), memtable, write);
+                            add(clustering, row.clustering(), document);
                     }
                     needsFlush |= shard.isNearlyFull();
+                    return document != null;
                 }
                 catch (Throwable t)
                 {
@@ -551,6 +588,15 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                     needsFlush = true;
                     throw t;
                 }
+            }
+
+            private void add(@Nullable byte[] bytes, Clustering<?> clustering, RowDocument document)
+            {
+                PreparedRow added = prepared(clustering, document);
+                shard.add(key, bytes, document.timestamp(), added, memtable, write);
+                // the others are released together
+                if (added != prepared)
+                    added.document.release();
             }
 
             private PreparedRow prepared(Clustering<?> clustering, RowDocument document)
@@ -566,7 +612,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             {
                 try
                 {
-                    shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable, write);
+                    // a write can have newer parts of the row, and then a search has to find it in between
+                    if (areMerged && addFromMemtable(Clustering.EMPTY))
+                        shard.onDeletionOfPart();
+                    else
+                        shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable, write);
                     partitionDeletion = deletionTime;
                     needsFlush |= shard.isNearlyFull();
                 }
@@ -593,7 +643,17 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             public void updateRow(Row oldRow, Row newRow)
             {
                 // has the cells that differ from the old ones
-                insertRow(newRow);
+                if (!areMerged || !addFromMemtable(newRow.clustering()))
+                    add(newRow, !areMerged);
+                else if (!newRow.deletion().isLive())
+                    shard.onDeletionOfPart();
+            }
+
+            @Override
+            public void removeRowData(Row row)
+            {
+                if (areMerged)
+                    addFromMemtable(row.clustering());
             }
 
             @Override

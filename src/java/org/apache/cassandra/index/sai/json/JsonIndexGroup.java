@@ -284,7 +284,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     MemtableDocuments documents(Memtable memtable)
     {
         MemtableDocuments documents = memtables.get(memtable);
-        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths(), hasFlushed));
+        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths(), hasFlushed, index.documents().areMerged()));
     }
 
     // Flushes and compactions

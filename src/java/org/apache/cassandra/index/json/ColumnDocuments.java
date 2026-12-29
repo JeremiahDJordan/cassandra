@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json;
 
 import java.nio.ByteBuffer;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
@@ -24,7 +25,9 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -79,6 +82,12 @@ final class ColumnDocuments implements DocumentSource
     }
 
     @Override
+    public boolean canBeInvalid(PartitionUpdate update, int minBytesToCount)
+    {
+        return true;
+    }
+
+    @Override
     public void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount)
     {
         ByteBuffer json = ((Document) document).cell.buffer();
@@ -92,7 +101,20 @@ final class ColumnDocuments implements DocumentSource
             throw new InvalidRequestException("Invalid document in column " + column.name + ": " + e.getMessage());
         }
         if (json.remaining() >= minBytesToCount)
-            new PreparedDocument(json, patternPaths, textPaths, parsed, new KeyCount(name())).release();
+            new PreparedDocument(json, patternPaths, textPaths, parsed, new KeyCount("column " + name())).release();
+    }
+
+    @Override
+    public boolean areMerged()
+    {
+        return false;
+    }
+
+    @Override
+    @Nullable
+    public Map<String, AbstractType<?>> types()
+    {
+        return null;
     }
 
     @Override
@@ -157,14 +179,20 @@ final class ColumnDocuments implements DocumentSource
         }
 
         @Override
-        public boolean matches(JsonMatcher matcher, ByteBuffer key, IntConsumer onWords)
+        public boolean matches(JsonMatcher matcher, ByteBuffer key, long nowInSec, IntConsumer onWords)
         {
             return matcher.matches(key, cell.buffer(), onWords);
         }
 
         @Override
+        public boolean isFasterToCompare(JsonMatcher matcher)
+        {
+            return true;
+        }
+
+        @Override
         @Nullable
-        public MatchedDocument parse(JsonMatcher matcher)
+        public MatchedDocument parse(JsonMatcher matcher, long nowInSec)
         {
             return matcher.parse(cell.buffer());
         }

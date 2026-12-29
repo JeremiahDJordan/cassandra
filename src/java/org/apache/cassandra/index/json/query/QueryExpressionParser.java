@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.json.model.ColumnValues;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.InvalidJsonException;
@@ -41,6 +43,7 @@ import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.serializers.MarshalException;
 
 /**
  * The parser of the expression of a query. Every part is checked, also one that does not change the result. In the same
@@ -95,6 +98,14 @@ public final class QueryExpressionParser
     private final int maxNumberLength;
     private final TextOperands texts;
     private final FilterLimits limits;
+    /** Of the rows that are the documents, {@code null} for documents with any members. */
+    @Nullable
+    private final Map<String, AbstractType<?>> columns;
+    /** Of the only column of the partition key, if it is one of the {@link #columns}. */
+    @Nullable
+    private final IdType keyType;
+    @Nullable
+    private final String keyColumn;
     private int properties;
     private int objects;
     @Nullable
@@ -102,8 +113,12 @@ public final class QueryExpressionParser
     private final List<Filter.Condition> idConditions = new ArrayList<>();
     private final List<ValuePath> idConditionPaths = new ArrayList<>();
 
-    private QueryExpressionParser(int maxNumberLength, TextPaths textPaths, FilterLimits limits)
+    private QueryExpressionParser(int maxNumberLength, TextPaths textPaths, FilterLimits limits, @Nullable Map<String, AbstractType<?>> columns, @Nullable String keyColumn,
+                                  @Nullable IdType keyType)
     {
+        this.columns = columns;
+        this.keyColumn = keyColumn;
+        this.keyType = keyType;
         this.maxNumberLength = maxNumberLength;
         this.texts = new TextOperands(textPaths);
         this.limits = limits;
@@ -123,10 +138,34 @@ public final class QueryExpressionParser
         return parseStatement(text, maxNumberLength, textPaths, FilterLimits.DEFAULT);
     }
 
+    /**
+     * Parses the expression of a statement on documents that are rows.
+     *
+     * @param columns the types of the columns that the documents have, by their names
+     * @param keyColumn the only column of the partition key, {@code null} if there are several
+     * @param keyType its type
+     */
+    public static QueryExpression parseStatement(ByteBuffer text,
+                                                 int maxNumberLength,
+                                                 TextPaths textPaths,
+                                                 Map<String, AbstractType<?>> columns,
+                                                 @Nullable String keyColumn,
+                                                 @Nullable IdType keyType) throws InvalidExpressionException
+    {
+        check(text);
+        return new QueryExpressionParser(maxNumberLength, textPaths, FilterLimits.DEFAULT, columns, keyColumn, keyType).parse(text);
+    }
+
     static QueryExpression parseStatement(ByteBuffer text,
                                           int maxNumberLength,
                                           TextPaths textPaths,
                                           FilterLimits limits) throws InvalidExpressionException
+    {
+        check(text);
+        return new QueryExpressionParser(maxNumberLength, textPaths, limits, null, null, null).parse(text);
+    }
+
+    private static void check(ByteBuffer text) throws InvalidExpressionException
     {
         if (text.remaining() > MAX_STATEMENT_BYTES)
             throw new InvalidExpressionException("The expression has " + text.remaining() + " bytes, more than " +
@@ -134,7 +173,6 @@ public final class QueryExpressionParser
         if (isEncoded(text))
             throw new InvalidExpressionException("The expression starts with the identity of an index, which only a " +
                                                  "node can add: it must be a JSON object");
-        return new QueryExpressionParser(maxNumberLength, textPaths, limits).parse(text);
     }
 
     private static boolean isEncoded(ByteBuffer value)
@@ -461,6 +499,8 @@ public final class QueryExpressionParser
         }
 
         String first = segments.get(0);
+        if (columns != null && !columns.containsKey(first))
+            throw InvalidExpressionException.at(position, "The index has no column " + first);
         boolean isId = first.equals(SpecialNames.ID);
         boolean isReserved = SpecialNames.isReservedField(first);
         for (int i = isReserved ? 1 : 0; i < segments.size(); i++)
@@ -536,8 +576,14 @@ public final class QueryExpressionParser
         Operator result = isNegated ? operator.negation() : operator;
         if (literals.isEmpty())
             return result == Operator.IN ? Filter.NOTHING : Filter.EVERY_DOCUMENT;
-        Filter.Condition condition = new Filter.Condition(field.path, field.segments, result, literals);
-        if (field.isId)
+        if (operator != Operator.SIZE)
+            literals = inDocuments(field, literals, position);
+        boolean isOnKey = field.isId || namesKeys(field, result, literals, position);
+        if (isOnKey && idPath == null)
+            idPath = position;
+        Filter.Condition condition = isOnKey ? new Filter.Condition(SpecialNames.ID, Collections.singletonList(SpecialNames.ID), result, literals)
+                                             : new Filter.Condition(field.path, field.segments, result, literals);
+        if (isOnKey)
         {
             idConditions.add(condition);
             idConditionPaths.add(position);
@@ -563,6 +609,7 @@ public final class QueryExpressionParser
                 throw unsupported("other conditions on an element than $gt, $gte, $lt and $lte", member);
             JsonValue bound = members.value(i);
             checkLiteral(field, bound, member);
+            bound = inDocuments(field, bound, member);
             if (!isOrdered(bound))
                 throw InvalidExpressionException.at(member, "Not a value with an order");
             for (int other = 0; other < bounds.size(); other++)
@@ -576,6 +623,51 @@ public final class QueryExpressionParser
             bounds.add(bound);
         }
         return new Filter.Condition(field.path, field.segments, operator, bounds, ranges);
+    }
+
+    /**
+     * @return whether the condition is one on the column of the partition key that names keys, as one on {@code _id} does
+     */
+    private boolean namesKeys(Field field, Operator operator, List<JsonValue> literals, ValuePath position)
+    {
+        if (operator != Operator.EQ && operator != Operator.IN || field.segments.size() > 1 || !field.segments.get(0).equals(keyColumn) || !keyType.hasOneKeyForEachValue())
+            return false;
+        try
+        {
+            for (JsonValue literal : literals)
+                keyType.key(literal, position);
+            return true;
+        }
+        catch (InvalidExpressionException e)
+        {
+            // the document decides, as for any other column
+            return false;
+        }
+    }
+
+    /**
+     * @return the literals as documents have equal values
+     */
+    private List<JsonValue> inDocuments(Field field, List<JsonValue> literals, ValuePath position) throws InvalidExpressionException
+    {
+        if (columns == null)
+            return literals;
+        List<JsonValue> converted = new ArrayList<>(literals.size());
+        for (JsonValue literal : literals)
+            converted.add(inDocuments(field, literal, position));
+        return converted;
+    }
+
+    private JsonValue inDocuments(Field field, JsonValue literal, ValuePath position) throws InvalidExpressionException
+    {
+        try
+        {
+            return columns == null ? literal : ColumnValues.literal(columns.get(field.segments.get(0)), field.segments, literal);
+        }
+        catch (MarshalException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
     }
 
     private static Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern)

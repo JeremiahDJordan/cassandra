@@ -54,6 +54,7 @@ public final class JsonMatcher
     private final DocumentParser.Paths paths = new DocumentParser.Paths();
     private final int maxNumberLength;
     private final TextPaths textPaths;
+    private boolean readsWords;
 
     /**
      * @param idConditions those of the expression to match, which hold it and the type of the partition key; the
@@ -74,8 +75,25 @@ public final class JsonMatcher
 
     private void addPaths(TextQuery query)
     {
+        readsWords = true;
         for (int i = 0; i < query.pathCount(); i++)
             textPaths.places(query.path(i)).forEach(paths::add);
+    }
+
+    /**
+     * @return the members of a document that the filter and the order read
+     */
+    public Set<String> members()
+    {
+        return paths.members();
+    }
+
+    /**
+     * @return whether documents are cut into words, which takes much longer than any other test
+     */
+    public boolean readsWords()
+    {
+        return readsWords;
     }
 
     /** Keeps the values for the filter and the order, or returns {@code null} for an invalid document. */
@@ -111,7 +129,26 @@ public final class JsonMatcher
     {
         if (document == null)
             return false;
-        Row row = new Row(key, document, null, this);
+        return matches(new Row(key, document, null, this), onWords);
+    }
+
+    /**
+     * As {@link #matches(ByteBuffer, ByteBuffer, IntConsumer)}, for a document that has no text.
+     *
+     * @param document has at least the {@link #members}
+     */
+    public boolean matches(ByteBuffer key, ObjectValue document, IntConsumer onWords)
+    {
+        return matches(new Row(key, null, document(document), this), onWords);
+    }
+
+    public MatchedDocument document(ObjectValue root)
+    {
+        return new MatchedDocument(root, textPaths);
+    }
+
+    private boolean matches(Row row, IntConsumer onWords)
+    {
         // a filter that did not look at the document says nothing of its validity
         boolean matches = filter.matches(row) && row.isValid();
         int words = row.document == null ? 0 : row.document.analyzedWords() + row.document.wordsOfPhrases();
@@ -205,6 +242,7 @@ public final class JsonMatcher
             {
                 Filter.PhraseMatch match = (Filter.PhraseMatch) filter;
                 textPaths.places(match.phrase()).forEach(paths::add);
+                readsWords = true;
                 return new PhraseTest(match);
             }
             default:

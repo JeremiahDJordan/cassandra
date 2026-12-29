@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
@@ -94,7 +95,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * What a JSON index is to its clients, however it stores its entries: the options, the documents and the queries it
- * accepts, and the test of a row. The index is on a column of type {@code text}.
+ * accepts, and the test of a row. The index is on a column of type {@code text}, or on none for the rows of the table.
  */
 public abstract class AbstractJsonIndex implements Index
 {
@@ -127,6 +128,8 @@ public abstract class AbstractJsonIndex implements Index
     protected static final DocumentLimits LIMITS = DocumentLimits.WRITE;
 
     protected final ColumnFamilyStore baseCfs;
+    /** {@code null} if the documents are the rows of the table. */
+    @Nullable
     protected final ColumnMetadata column;
     protected final DocumentSource documents;
     /** In the form of {@link EscapedPaths}. */
@@ -145,7 +148,7 @@ public abstract class AbstractJsonIndex implements Index
         this.metadata = metadata;
         TableMetadata table = baseCfs.metadata();
         this.column = target(metadata.options, table);
-        this.documents = new ColumnDocuments(column);
+        this.documents = column == null ? new RowDocuments(table) : new ColumnDocuments(column);
         this.patternPaths = paths(metadata.options, PATTERN_PATHS_OPTION);
         this.setOfPatternPaths = Set.copyOf(patternPaths);
         this.textPaths = textPaths(metadata.options);
@@ -205,10 +208,29 @@ public abstract class AbstractJsonIndex implements Index
         return () -> validateSupportedByAllNodes(table);
     }
 
+    /**
+     * @return {@code null} for an index of whole rows, which has no target
+     */
+    @Nullable
     private static ColumnMetadata target(Map<String, String> options, TableMetadata table)
     {
         if (!table.staticColumns().isEmpty())
             throw new InvalidRequestException("A JSON index needs a table without static columns");
+
+        if (options.get(IndexTarget.TARGET_OPTION_NAME).isEmpty())
+        {
+            if (!CassandraRelevantProperties.JSON_INDEX_ROWS.getBoolean())
+                throw new InvalidRequestException("A JSON index needs a column");
+            if (!table.clusteringColumns().isEmpty())
+                throw new InvalidRequestException("A JSON index of whole rows needs a table without clustering columns");
+            for (String option : options.keySet())
+            {
+                if (option.startsWith(SOURCES_OPTION + '.'))
+                    throw new InvalidRequestException("A JSON index of whole rows can't have the option " + option);
+            }
+            RowDocuments.validate(table);
+            return null;
+        }
 
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, options.get(IndexTarget.TARGET_OPTION_NAME));
         if (target == null)
@@ -514,6 +536,9 @@ public abstract class AbstractJsonIndex implements Index
         // without clusterings a row and the deletion of its partition are merged, as a row and its own deletion are
         if (update.hasDroppedLiveData() && update.metadata().comparator.size() > 0)
             throw new InvalidRequestException(DELETED_ROW_IN_UPDATE_ERROR);
+        // without clusterings that is all, and to go through the rows takes time
+        if (update.metadata().comparator.size() == 0 && !documents.canBeInvalid(update, minBytesToCount))
+            return;
         for (Row row : update.rows())
         {
             if (isDeletedInUpdate(row, update))

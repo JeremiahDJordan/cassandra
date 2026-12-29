@@ -16,13 +16,16 @@
 
 package org.apache.cassandra.index.json;
 
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.text.TextPaths;
@@ -57,10 +60,26 @@ public interface DocumentSource
     long timestampIn(Memtable memtable, DecoratedKey key, Clustering<?> clustering);
 
     /**
+     * @return false if {@link #validate} would accept all documents of the update
+     */
+    boolean canBeInvalid(PartitionUpdate update, int minBytesToCount);
+
+    /**
      * @param minBytesToCount a shorter document isn't analyzed
      * @throws InvalidRequestException if the document can't be written
      */
     void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount);
+
+    /**
+     * @return whether a write can change a part of a document, so that only the memtable has the whole one after it
+     */
+    boolean areMerged();
+
+    /**
+     * @return the types of the members that documents can have, {@code null} if they can have any
+     */
+    @Nullable
+    Map<String, AbstractType<?>> types();
 
     /**
      * @return what messages call the documents

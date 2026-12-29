@@ -36,6 +36,14 @@ public final class ParsedDocument
         this.loneSurrogate = loneSurrogate;
     }
 
+    /**
+     * @param root made without a text, so that nothing had to be repaired
+     */
+    public static ParsedDocument of(JsonValue.ObjectValue root)
+    {
+        return new ParsedDocument(root, null, null);
+    }
+
     public JsonValue.ObjectValue root()
     {
         return root;

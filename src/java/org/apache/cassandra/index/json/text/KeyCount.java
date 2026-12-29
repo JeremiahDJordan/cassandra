@@ -38,24 +38,24 @@ public final class KeyCount
      */
     private static final int MIN_BYTES_FOR_LONG_WORDS = 20_000;
 
-    private final String column;
+    private final String place;
     private final int maxKeys;
     private final int maxBytes;
     private int keys;
     private long bytes;
 
     /**
-     * @param column of the document
+     * @param place where the document is, for messages
      */
-    public KeyCount(String column)
+    public KeyCount(String place)
     {
-        this(column, MAX_KEYS, MAX_BYTES);
+        this(place, MAX_KEYS, MAX_BYTES);
     }
 
     @VisibleForTesting
-    KeyCount(String column, int maxKeys, int maxBytes)
+    KeyCount(String place, int maxKeys, int maxBytes)
     {
-        this.column = column;
+        this.place = place;
         this.maxKeys = maxKeys;
         this.maxBytes = maxBytes;
     }
@@ -91,7 +91,7 @@ public final class KeyCount
 
     private InvalidRequestException tooMany(String path, String limit)
     {
-        return new InvalidRequestException("Invalid document in column " + column + ": it has more than " + limit + ", counted up to the path " + EscapedPaths.quote(path) +
+        return new InvalidRequestException("Invalid document in " + place + ": it has more than " + limit + ", counted up to the path " + EscapedPaths.quote(path) +
                                            ". Use an analyzer that makes fewer of them, or leave the path out of the options of the index");
     }
 }

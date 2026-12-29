@@ -28,6 +28,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -752,5 +753,24 @@ public class JsonCountTest extends JsonSAITester
         assertCount(RED, 22, 0);
         flush();
         assertCount(RED, 22, 0);
+    }
+
+    /**
+     * A row can match with columns that are in several segments, and be in several lists.
+     */
+    @Test
+    public void testRowsOfTheTable()
+    {
+        settings.set(CassandraRelevantProperties.JSON_INDEX_ROWS, true);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (id, a, b) VALUES (1, 1, 1)");
+        execute("INSERT INTO %s (id, a, b) VALUES (2, 1, 2)");
+        flush();
+        execute("INSERT INTO %s (id, a, b) VALUES (2, 1, 3)");
+        assertThat(count("{\"a\": 1}")).isEqualTo(2);
+        assertThat(metric("CountedFromLists")).isZero();
+        assertThat(metric("CountedByReading")).isOne();
     }
 }
