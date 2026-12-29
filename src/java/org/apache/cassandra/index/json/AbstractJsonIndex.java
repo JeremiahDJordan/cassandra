@@ -98,7 +98,10 @@ public abstract class AbstractJsonIndex implements Index
 {
     /** The paths whose strings are found by any three of their characters, for patterns that begin with a wildcard. */
     public static final String PATTERN_PATHS_OPTION = "pattern_paths";
-    /** The paths whose texts are cut into words, with the analyzers of SAI's options {@code index_analyzer} and {@code query_analyzer}. */
+    /**
+     * The paths whose texts are cut into words, with the analyzers of SAI's options {@code index_analyzer} and {@code query_analyzer}, or with those of the same options
+     * followed by a dot and the path.
+     */
     public static final String TEXT_PATHS_OPTION = "text_paths";
     /** Those of the text paths that are also searched with what somebody has typed so far. */
     public static final String TYPING_PATHS_OPTION = "typing_paths";
@@ -165,6 +168,7 @@ public abstract class AbstractJsonIndex implements Index
         unknown.remove(VECTOR_COLUMN_OPTION);
         unknown.remove(LuceneAnalyzer.INDEX_ANALYZER);
         unknown.remove(LuceneAnalyzer.QUERY_ANALYZER);
+        unknown.keySet().removeIf(AbstractJsonIndex::isAnalyzerOfPath);
         return unknown;
     }
 
@@ -242,6 +246,31 @@ public abstract class AbstractJsonIndex implements Index
         return Collections.unmodifiableList(paths);
     }
 
+    private static boolean isAnalyzerOfPath(String option)
+    {
+        return option.startsWith(LuceneAnalyzer.INDEX_ANALYZER + '.') || option.startsWith(LuceneAnalyzer.QUERY_ANALYZER + '.');
+    }
+
+    /**
+     * @param name of the option for all paths
+     * @return the analyzers of the paths that have their own one
+     */
+    private static Map<String, String> analyzersOfPaths(Map<String, String> options, String name, List<String> textPaths)
+    {
+        Map<String, String> analyzers = new HashMap<>();
+        for (Map.Entry<String, String> option : options.entrySet())
+        {
+            if (!option.getKey().startsWith(name + '.'))
+                continue;
+            List<String> path = paths(Map.of(option.getKey(), option.getKey().substring(name.length() + 1)), option.getKey());
+            if (path.size() > 1 || !textPaths.containsAll(path))
+                throw new InvalidRequestException("The path of " + option.getKey() + " must be in " + TEXT_PATHS_OPTION);
+            if (analyzers.put(path.get(0), option.getValue()) != null)
+                throw new InvalidRequestException("Repeated path in the options " + name + ": " + EscapedPaths.quote(path.get(0)));
+        }
+        return analyzers;
+    }
+
     private static TextPaths textPaths(Map<String, String> options)
     {
         List<String> paths = paths(options, TEXT_PATHS_OPTION);
@@ -252,13 +281,27 @@ public abstract class AbstractJsonIndex implements Index
         if (queryAnalyzer != null && indexAnalyzer == null)
             throw new InvalidRequestException("Cannot specify " + LuceneAnalyzer.QUERY_ANALYZER + " without " + LuceneAnalyzer.INDEX_ANALYZER);
 
+        Map<String, String> indexAnalyzers = analyzersOfPaths(options, LuceneAnalyzer.INDEX_ANALYZER, paths);
+        Map<String, String> queryAnalyzers = analyzersOfPaths(options, LuceneAnalyzer.QUERY_ANALYZER, paths);
+
+        for (String path : queryAnalyzers.keySet())
+        {
+            if (indexAnalyzer == null && !indexAnalyzers.containsKey(path))
+                throw new InvalidRequestException("Cannot specify " + LuceneAnalyzer.QUERY_ANALYZER + '.' + path + " without " + LuceneAnalyzer.INDEX_ANALYZER +
+                                                  " or " + LuceneAnalyzer.INDEX_ANALYZER + '.' + path);
+        }
+
         List<String> typingPaths = paths(options, TYPING_PATHS_OPTION);
         if (!paths.containsAll(typingPaths))
             throw new InvalidRequestException("The paths in " + TYPING_PATHS_OPTION + " must be in " + TEXT_PATHS_OPTION + ": " + options.get(TYPING_PATHS_OPTION));
 
         List<TextPaths.Definition> definitions = new ArrayList<>(paths.size());
         for (String path : paths)
-            definitions.add(new TextPaths.Definition(path, indexAnalyzer, queryAnalyzer, typingPaths.contains(path)));
+        {
+            // the default for queries goes with the default for documents
+            String ofQueries = queryAnalyzers.getOrDefault(path, indexAnalyzers.containsKey(path) ? null : queryAnalyzer);
+            definitions.add(new TextPaths.Definition(path, indexAnalyzers.getOrDefault(path, indexAnalyzer), ofQueries, typingPaths.contains(path)));
+        }
         TextPaths textPaths = new TextPaths(definitions);
         if (textPaths.size() > MAX_TEXT_FIELDS)
         {

@@ -158,6 +158,17 @@ public class JsonIndexSystemViewsTest extends SegmentsOfSSTablesTester
     }
 
     @Test
+    public void testAnalyzersOfPaths()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() +
+                            "' WITH OPTIONS = {'text_paths': 'title, tags, body', 'index_analyzer': 'english', " +
+                            "'index_analyzer.tags': 'whitespace', 'index_analyzer.body': 'standard', 'query_analyzer.body': 'english'}");
+        for (String table : new String[]{ "indexes", "sai_column_indexes" })
+            assertRows(sstables(table, "analyzer", index), row("english, body: standard, tags: whitespace"));
+    }
+
+    @Test
     public void testAnalyzerAndTruncate()
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, other text)");

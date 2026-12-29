@@ -17,12 +17,14 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Callable;
 
 import javax.annotation.Nullable;
@@ -325,11 +327,24 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         return null;
     }
 
+    /**
+     * @return the option for all paths, and after it those of single paths
+     */
     @Override
     @Nullable
     public String analyzer()
     {
-        return getIndexMetadata().options.get(LuceneAnalyzer.INDEX_ANALYZER);
+        Map<String, String> options = getIndexMetadata().options;
+        List<String> analyzers = new ArrayList<>();
+        for (Map.Entry<String, String> option : new TreeMap<>(options).entrySet())
+        {
+            if (option.getKey().startsWith(LuceneAnalyzer.INDEX_ANALYZER + '.'))
+                analyzers.add(option.getKey().substring(LuceneAnalyzer.INDEX_ANALYZER.length() + 1) + ": " + option.getValue());
+        }
+        String ofAllPaths = options.get(LuceneAnalyzer.INDEX_ANALYZER);
+        if (ofAllPaths != null)
+            analyzers.add(0, ofAllPaths);
+        return analyzers.isEmpty() ? null : String.join(", ", analyzers);
     }
 
     @Override

@@ -552,6 +552,58 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     }
 
     @Test
+    public void testAnalyzersOfPaths() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, tags, body', 'index_analyzer': 'english', 'query_analyzer': 'standard', " +
+                             "'index_analyzer.tags': 'whitespace', 'query_analyzer.body': 'english'}");
+        createRows(Map.of("a", "{\"title\": \"running\", \"tags\": \"running\", \"body\": \"running\"}",
+                          "b", "{\"title\": \"run\", \"tags\": \"run\", \"body\": \"run\"}"));
+
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"run\"}}}", 0)).containsExactlyInAnyOrder("a", "b");
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"running\"}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"tags\": {\"$match\": \"run\"}}}", 0)).containsExactly("b");
+            assertThat(ids("{\"filter\": {\"tags\": {\"$match\": \"running\"}}}", 0)).containsExactly("a");
+            assertThat(ids("{\"filter\": {\"tags\": {\"$match\": \"RUNNING\"}}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"body\": {\"$match\": \"running\"}}}", 0)).containsExactlyInAnyOrder("a", "b");
+        });
+    }
+
+    @Test
+    public void testAnalyzersOfPathsThatAreRefused()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        for (String option : List.of("index_analyzer", "query_analyzer"))
+        {
+            String options = "{'text_paths': 'title', 'index_analyzer': 'english', '" + option + '.';
+            assertOptionsRefused(options + "tags': 'standard'}", "The path of " + option + ".tags must be in text_paths");
+            assertOptionsRefused(options + "title': 'standard', '" + option + ". title': 'english'}", "Repeated path in the options " + option + ": 'title'");
+            assertOptionsRefused(options + "title': 'no such'}", "Invalid analyzer config");
+        }
+        assertOptionsRefused("{'text_paths': 'title, tags', 'index_analyzer.title': 'english', 'query_analyzer.tags': 'standard'}",
+                             "Cannot specify query_analyzer.tags without index_analyzer or index_analyzer.tags");
+    }
+
+    @Test
+    public void testWholeValuesOfATextPath() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title', 'index_analyzer.title': 'english', 'query_analyzer.title': 'whitespace'}");
+        String start = "x".repeat(127) + ' ';
+        createRows(Map.of("first", "{\"title\": \"running\"}",
+                          "second", "{\"title\": \"" + start + "left\"}",
+                          "third", "{\"title\": \"" + start + "right\"}"));
+
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"run\"}}}", 0)).containsExactly("first");
+            assertThat(ids("{\"filter\": {\"title\": \"run\"}}", 0)).isEmpty();
+            assertThat(ids("{\"filter\": {\"title\": \"" + start + "right\"}}", 0)).containsExactly("third");
+            assertThat(ids("{\"filter\": {\"title\": {\"$in\": [\"running\", \"" + start + "left\"]}}}", 0)).containsExactlyInAnyOrder("first", "second");
+            assertThat(ids("{\"sort\": {\"title\": 1}}", 0)).containsExactly("first", "second", "third");
+            assertThat(ids("{\"sort\": {\"title\": -1}}", 0)).containsExactly("third", "second", "first");
+        });
+    }
+
+    @Test
     public void testOptionsThatAreRefused()
     {
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
