@@ -68,8 +68,9 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
         this.tableId = tableId;
         this.consistency = consistency;
 
-        ReplicationParams replication = keyspace.getMetadata().params.replication;
-        this.placement = replication.isLocal() || replication.isMeta() ? null : readPlacement(ClusterMetadata.current());
+        ClusterMetadata metadata = ClusterMetadata.current();
+        ReplicationParams replication = keyspace.getMetadata(metadata).params.replication;
+        this.placement = replication.isLocal() || replication.isMeta() ? null : readPlacement(metadata);
         List<? extends AbstractBounds<PartitionPosition>> l = placement == null ? keyRange.unwrap() : getRestrictedRanges(keyRange);
         this.ranges = l.iterator();
         this.rangeCount = l.size();
@@ -156,7 +157,7 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
 
     private ReplicaGroups readPlacement(ClusterMetadata metadata)
     {
-        return metadata.placement(keyspace.getMetadata().params.replication).reads;
+        return metadata.placement(keyspace.getMetadata(metadata).params.replication).reads;
     }
 
     private List<Token> placementTokens()

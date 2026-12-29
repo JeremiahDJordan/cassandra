@@ -45,6 +45,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.RingReplicas;
 import org.apache.cassandra.locator.SimpleStrategy;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
@@ -108,11 +109,13 @@ final class FullRangeContacts
         if (!command.dataRange().keyRange().left.isMinimum() || !command.dataRange().keyRange().right.isMinimum() || consistencyLevel == ConsistencyLevel.EACH_QUORUM)
             return null;
 
-        ReplicationParams replication = keyspace.getMetadata().params.replication;
+        ClusterMetadata metadata = ClusterMetadata.current();
+        KeyspaceMetadata keyspaceMetadata = keyspace.getMetadata(metadata);
+        ReplicationParams replication = keyspaceMetadata.params.replication;
         if (replication.klass != SimpleStrategy.class && replication.klass != NetworkTopologyStrategy.class)
             return null;
 
-        RingReplicas ring = ClusterMetadata.current().placement(replication).reads.ringReplicas();
+        RingReplicas ring = metadata.placement(replication).reads.ringReplicas();
         if (ring == null)
             return null;
 
@@ -125,7 +128,7 @@ final class FullRangeContacts
         for (int node = 0; node < states.length; node++)
             states[node] = state(nodes.get(node), command.indexQueryPlan(), keyspace.getName(), consistencyLevel);
 
-        int required = consistencyLevel.blockFor(keyspace.getReplicationStrategy());
+        int required = consistencyLevel.blockFor(keyspaceMetadata.replicationStrategy);
         boolean[] isContacted = new boolean[states.length];
         int[] replicas = new int[ring.maxReplicas()];
         for (int range = 0; range < ring.size(); range++)

@@ -73,7 +73,6 @@ import accord.utils.async.AsyncResults;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -235,7 +234,7 @@ public class AccordInteropExecution implements ReadCoordinator
         EndpointsForToken all = EndpointsForToken.of(token, replicas);
         Set<InetAddressAndPort> readable = ReplicaLayout.forNonLocalStrategyTokenRead(metadata, keyspace, token).endpoints();
         EndpointsForToken readReplicas = all.keep(readable);
-        return readReplicas.size() >= consistencyLevel.blockFor(Keyspace.open(keyspace.name).getReplicationStrategy()) ? readReplicas : all;
+        return readReplicas.size() >= consistencyLevel.blockFor(keyspace.replicationStrategy) ? readReplicas : all;
     }
 
     @Override
