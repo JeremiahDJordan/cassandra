@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Retire all earlier Accord epochs before a move or replication change returns a range (CASSANDRA-XXXXX)
  * Fix a starting node hanging if two threads use RequestFailure and RequestFailureReason first (CASSANDRA-XXXXX)
  * Count comparisons of the same map entry as one cell in the intersect filtering guardrail (CASSANDRA-XXXXX)
  * Skip the intersect filtering guardrail for reads that wait for only one replica (CASSANDRA-XXXXX)
