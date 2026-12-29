@@ -122,7 +122,6 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -788,7 +787,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // make it read many more partitions.
         boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey()
                                       && cfs.metadata().hasClustering()
-                                      && (cfs.metadata().hasStaticColumns() || hasDroppedStaticColumns());
+                                      && (cfs.metadata().hasStaticColumns() || cfs.metadata().hasDroppedStaticColumns());
         OptimizerOptions.HybridSortOrder hybridSortOrder = forceSortThenFilter
                                                            ? OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER
                                                            : optimizerOptions.hybridSortOrder();
@@ -831,16 +830,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             default:
                 return plan;
         }
-    }
-
-    private boolean hasDroppedStaticColumns()
-    {
-        for (DroppedColumn dropped : cfs.metadata().droppedColumns.values())
-        {
-            if (dropped.column.isStatic())
-                return true;
-        }
-        return false;
     }
 
     private static boolean isOrderedScan(Plan.Leaf leaf)
@@ -1452,7 +1441,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // index on a static column or a partition key component gives them. (An index on a static column orders static
         // rows, so their keys are the ones it needs.)
         if (table.clusteringColumns().isEmpty()
-            || !table.hasStaticColumns()
+            || !(table.hasStaticColumns() || table.hasDroppedStaticColumns())
             || orderedColumn.isStatic()
             || !command.rowFilter().hasPartitionLevelExpression())
             return keys;
@@ -1890,7 +1879,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         assert !indexFeatureSet.isRowAware() ||
                !cfs.metadata().hasClustering() && !firstKey.hasClustering() ||
-               cfs.metadata().hasClustering() && (firstKey.hasClustering() || cfs.metadata().hasStaticColumns()) :
+               cfs.metadata().hasClustering() && (firstKey.hasClustering() || cfs.metadata().hasStaticColumns() || cfs.metadata().hasDroppedStaticColumns()) :
         "PrimaryKey " + firstKey + " clustering does not match table. There should be a clustering of size " + cfs.metadata().comparator.size();
 
         ClusteringIndexFilter clusteringIndexFilter = clusteringIndexFilter(firstKey.partitionKey());

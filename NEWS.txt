@@ -1524,6 +1524,9 @@ Upgrading
       for files named *_txn_*.log in its data directories. If there are any, complete them with this release's
       sstableutil --cleanup <keyspace> <table>, and check that they are gone. The other modes write the logs as before.
     - SAI BM25 queries now break equal-score ties deterministically by primary key on replicas as well as coordinators.
+    - SAI queries on tables whose static columns were dropped now expand historical static partition-key entries and
+      skip historical static keys during regular-column full scans, preventing missed rows in filter-then-sort ORDER BY
+      and NOT CONTAINS queries across pre-drop and post-drop SSTables.
 
 5.0.9
 =====

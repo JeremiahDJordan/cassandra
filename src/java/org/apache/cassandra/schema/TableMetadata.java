@@ -472,6 +472,16 @@ public class TableMetadata implements SchemaElement
         return !staticColumns().isEmpty();
     }
 
+    public boolean hasDroppedStaticColumns()
+    {
+        for (DroppedColumn dropped : droppedColumns.values())
+        {
+            if (dropped.column.isStatic())
+                return true;
+        }
+        return false;
+    }
+
     public boolean hasVectorType()
     {
         for (ColumnMetadata column : columns.values())

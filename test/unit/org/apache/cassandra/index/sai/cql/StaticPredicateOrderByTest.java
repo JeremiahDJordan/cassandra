@@ -41,12 +41,20 @@ public class StaticPredicateOrderByTest extends VectorTester
 
     private void assertOrdered(String query, Object[]... expected)
     {
+        assertOrderedWithOptions(query, "", expected);
+    }
+
+    private void assertOrderedWithOptions(String query, String extraOption, Object[]... expected)
+    {
         for (String plan : PLANS)
         {
+            String options = plan;
+            if (!extraOption.isEmpty())
+                options = options.isEmpty() ? " WITH " + extraOption : options + " AND " + extraOption;
             for (int limit : new int[]{ 1, 2, 3, 100 })
             {
                 Object[][] rows = Arrays.copyOf(expected, Math.min(limit, expected.length));
-                assertRows(execute(String.format("%s LIMIT %d %s", query, limit, plan)), rows);
+                assertRows(execute(String.format("%s LIMIT %d%s", query, limit, options)), rows);
             }
         }
     }
@@ -176,5 +184,93 @@ public class StaticPredicateOrderByTest extends VectorTester
         execute("INSERT INTO %s (k, s) VALUES (3, 1)");
 
         beforeAndAfterFlush(() -> assertOrdered("SELECT k, r FROM %s WHERE s = 1 ORDER BY c ANN OF [1, 0]", row(1, 1), row(1, 2)));
+    }
+
+    /**
+     * After dropping the last static column, pre-drop SSTables still emit static partition-key entries without a
+     * clustering. Overlapping pre-drop and post-drop SSTables must expand those keys for ANN, generic ORDER BY, and
+     * disjunctive BM25 queries that do not intersect with term postings.
+     */
+    @Test
+    public void testDroppedStaticColumnWithPartitionKeyPredicate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k1 int, k2 int, ck int, s int static, v vector<float, 2>, n int, t text, PRIMARY KEY ((k1, k2), ck))");
+        createOrderingIndexes();
+        createIndex("CREATE CUSTOM INDEX ON %s(k1) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        // Pre-drop SSTable holds static rows and regular rows for partitions (1, 1), (1, 2), and (2, 1).
+        execute("INSERT INTO %s (k1, k2, s) VALUES (1, 1, 1)");
+        insertRow("k1, k2, ck", 1, 1, 1, 1);
+        execute("INSERT INTO %s (k1, k2, s) VALUES (1, 2, 2)");
+        insertRow("k1, k2, ck", 3, 1, 2, 1);
+        execute("INSERT INTO %s (k1, k2, s) VALUES (2, 1, 3)");
+        insertRow("k1, k2, ck", 0, 2, 1, 1);
+        flush();
+
+        execute("ALTER TABLE %s DROP s");
+
+        // Post-drop writes add rows to the same partitions (1, 1) and (1, 2), plus a new partition (1, 3).
+        insertRow("k1, k2, ck", 4, 1, 1, 2);
+        insertRow("k1, k2, ck", 2, 1, 2, 2);
+        insertRow("k1, k2, ck", 5, 1, 3, 1);
+
+        runThenFlushThenCompact(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k1, k2, ck FROM %s WHERE k1 = 1"),
+                                    row(1, 1, 1), row(1, 1, 2), row(1, 2, 1), row(1, 2, 2), row(1, 3, 1));
+            for (String ordering : ORDERINGS)
+            {
+                assertOrdered("SELECT k1, k2, ck FROM %s WHERE k1 = 1 " + ordering,
+                              row(1, 1, 1), row(1, 2, 2), row(1, 2, 1), row(1, 1, 2), row(1, 3, 1));
+            }
+            assertOrderedWithOptions("SELECT k1, k2, ck FROM %s WHERE k1 = 1 ORDER BY t BM25 OF 'apple missing'",
+                                     "bm25_options = {'operator': 'OR'}",
+                                     row(1, 1, 1), row(1, 2, 2), row(1, 2, 1), row(1, 1, 2), row(1, 3, 1));
+        });
+    }
+
+    /**
+     * After dropping the last static column, regular-column full scans such as NOT CONTAINS must skip historical
+     * static keys in pre-drop SSTables so unioning with overlapping post-drop SSTables does not collapse regular rows.
+     */
+    @Test
+    public void testDroppedStaticColumnWithRegularNotContainsScan() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, tags set<text>, v vector<float, 2>, n int, t text, PRIMARY KEY (pk, ck))");
+        createOrderingIndexes();
+        createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        // Pre-drop SSTable with static rows and regular rows.
+        execute("INSERT INTO %s (pk, s) VALUES (1, 1)");
+        insertRow("pk, ck", 0, 1, 1);
+        execute("UPDATE %s SET tags = {'skip'} WHERE pk = 1 AND ck = 1");
+        insertRow("pk, ck", 3, 1, 2);
+        execute("UPDATE %s SET tags = {'keep'} WHERE pk = 1 AND ck = 2");
+        execute("INSERT INTO %s (pk, s) VALUES (2, 2)");
+        insertRow("pk, ck", 2, 2, 1);
+        execute("UPDATE %s SET tags = {'keep'} WHERE pk = 2 AND ck = 1");
+        flush();
+
+        execute("ALTER TABLE %s DROP s");
+
+        // Post-drop writes to overlapping partitions 1 and 2.
+        insertRow("pk, ck", 1, 1, 3);
+        execute("UPDATE %s SET tags = {'keep'} WHERE pk = 1 AND ck = 3");
+        insertRow("pk, ck", 4, 2, 2);
+        execute("UPDATE %s SET tags = {'keep'} WHERE pk = 2 AND ck = 2");
+
+        runThenFlushThenCompact(() -> {
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE tags NOT CONTAINS 'skip'"),
+                                    row(1, 2), row(1, 3), row(2, 1), row(2, 2));
+            for (String ordering : ORDERINGS)
+            {
+                assertOrdered("SELECT pk, ck FROM %s WHERE tags NOT CONTAINS 'skip' " + ordering,
+                              row(1, 3), row(2, 1), row(1, 2), row(2, 2));
+            }
+            assertOrderedWithOptions("SELECT pk, ck FROM %s WHERE tags NOT CONTAINS 'skip' ORDER BY t BM25 OF 'apple missing'",
+                                     "bm25_options = {'operator': 'OR'}",
+                                     row(1, 3), row(2, 1), row(1, 2), row(2, 2));
+        });
     }
 }
