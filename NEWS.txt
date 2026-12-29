@@ -263,6 +263,10 @@ Upgrading
       one. Use -Dcassandra.allow_unsafe_replace=true to override the check only if no other node gains ranges.
       The property also allows a replacement without bootstrap, so make sure that the new node isn't one of its
       seeds and that auto_bootstrap isn't false. (CASSANDRA-XXXXX)
+    - An Accord transaction that is running while a node joins, leaves or moves only rarely fails because the cluster
+      metadata has changed. The coordinator runs it again instead, up to three times in total and within its timeout.
+      It only does so once no node runs an earlier release, as replicas could otherwise agree that a transaction is
+      cancelled although it was applied. Nodes with different builds of the same version are not told apart.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - A counter update that isn't coordinated by one of its replicas fails if its result doesn't reach the consistency
