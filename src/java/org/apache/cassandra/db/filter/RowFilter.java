@@ -478,7 +478,7 @@ public class RowFilter
 
     /**
      * @return true if this filter contains an intersection on either any static column, two regular mutable
-     *         columns, or multiple expressions against the same multi-cell collection column. The branches of a
+     *         columns, or different cells of the same multi-cell collection column. The branches of a
      *         disjunction aren't intersected.
      */
     public boolean isMutableIntersection()
@@ -503,7 +503,7 @@ public class RowFilter
         for (FilterElement child : element.children())
             parts.add(child.traversedExpressions());
 
-        Set<ColumnMetadata> columns = new HashSet<>();
+        Set<Object> cells = new HashSet<>();
         int mutableParts = 0;
         for (List<Expression> part : parts)
         {
@@ -516,8 +516,10 @@ public class RowFilter
 
                 if (!e.column.isPrimaryKeyColumn())
                 {
+                    if (e.column.type.isMultiCell() && e instanceof MapComparisonExpression)
+                        cells.add(Pair.create(e.column, ((MapComparisonExpression) e).key));
                     // A frozen collection is a single cell, so this doesn't apply to it.
-                    if (partColumns.add(e.column) && !columns.add(e.column) && e.column.type.isMultiCell())
+                    else if (partColumns.add(e.column) && !cells.add(e.column) && e.column.type.isMultiCell())
                         return true;
                     mutable = true;
                 }
@@ -525,7 +527,7 @@ public class RowFilter
             if (mutable)
                 mutableParts++;
         }
-        return mutableParts > 1 && columns.size() > 1;
+        return mutableParts > 1 && cells.size() > 1;
     }
 
     /**
