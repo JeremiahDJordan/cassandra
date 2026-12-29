@@ -1,13 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
+ * Copyright IBM Corp.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,25 +16,47 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.net.InetSocketAddress;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.OutboundConnections;
+import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * ANN queries of the whole ring while nodes have data of ranges that they don't replicate anymore.
@@ -79,6 +99,68 @@ public class VectorRangeOwnershipTest extends TestBaseImpl
             awaitRingJoin(cluster.get(2), cluster.get(3));
             SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
             deleteNearestAndAssert(cluster);
+        }
+    }
+
+    /**
+     * The largest custom parameter of a message leaves room for the other parts of the header.
+     */
+    @Test
+    public void testLargestRangesInLargeMessage() throws Throwable
+    {
+        try (Cluster cluster = cluster(2))
+        {
+            createAndPopulate(cluster, 1);
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ADD s text"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(s) USING 'sai'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+            String query = withKeyspace("SELECT k FROM %s.t WHERE s = '" + "x".repeat(OutboundConnections.LARGE_MESSAGE_THRESHOLD) + "' ORDER BY v ANN OF [1, 1] LIMIT 10");
+            InetSocketAddress receiver = cluster.get(2).broadcastAddress();
+            cluster.get(1).runOnInstance(() -> {
+                SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(query, ClientState.forInternalCalls());
+                PartitionRangeReadCommand command = (PartitionRangeReadCommand) select.getQuery(QueryOptions.DEFAULT, FBUtilities.nowInSeconds());
+                InetAddressAndPort to = InetAddressAndPort.getByAddressOverrideDefaults(receiver.getAddress(), receiver.getPort());
+                int count = 1;
+                while (isAllowed(command, to, ranges(count + 1)))
+                    count++;
+                Tracing.instance.newSession(ClientState.forInternalCalls(), Tracing.TraceType.QUERY);
+                Message<ReadCommand> message = command.createMessage(Dispatcher.RequestTime.forImmediateExecution(), ranges(count));
+                Map<String, byte[]> params = new HashMap<>(message.header.customParams());
+                params.put("other", new byte[3000]);
+                message = message.withParam(ParamType.CUSTOM_MAP, params);
+                Tracing.instance.stopSession();
+                assertTrue(message.serializedSize(MessagingService.current_version) > OutboundConnections.LARGE_MESSAGE_THRESHOLD);
+
+                try
+                {
+                    MessagingService.instance().sendWithResult(message, to).get(1, TimeUnit.MINUTES);
+                }
+                catch (Exception e)
+                {
+                    throw new AssertionError("No answer with " + count + " ranges", e);
+                }
+            });
+        }
+    }
+
+    private static ReplicatedRanges ranges(int count)
+    {
+        ReplicatedRanges ranges = new ReplicatedRanges();
+        for (int i = 0; i < count; i++)
+            ranges.add(new Range<>(new Murmur3Partitioner.LongToken(4L * i).maxKeyBound(), new Murmur3Partitioner.LongToken(4L * i + 2).maxKeyBound()));
+        return ranges;
+    }
+
+    private static boolean isAllowed(PartitionRangeReadCommand command, InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        try
+        {
+            command.validateReplicatedRanges(node, ranges);
+            return true;
+        }
+        catch (InvalidRequestException e)
+        {
+            return false;
         }
     }
 
@@ -152,7 +234,7 @@ public class VectorRangeOwnershipTest extends TestBaseImpl
     {
         Set<Integer> keys = new TreeSet<>();
         for (Object[] row : cluster.coordinator(node).execute(withKeyspace("SELECT k FROM %s.t " + clauses), ConsistencyLevel.ONE))
-            keys.add((Integer) row[0]);
+            assertTrue("returned twice: " + row[0], keys.add((Integer) row[0]));
         return keys;
     }
 }

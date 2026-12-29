@@ -39,9 +39,11 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -117,25 +119,32 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         Set<InetAddressAndPort> replicasToQuery = new HashSet<>();
-        Map<InetAddressAndPort, ScanAllRangesCommandIterator.ReplicatedRanges> replicatedRanges = new HashMap<>();
-        int planCount = 0;
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
         while (replicaPlans.hasNext())
         {
             ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
-            for (InetAddressAndPort endpoint : replicaPlan.readCandidates().endpoints())
-                replicatedRanges.computeIfAbsent(endpoint, e -> new ScanAllRangesCommandIterator.ReplicatedRanges()).add(replicaPlan.range(), planCount);
-            planCount++;
+            EndpointsForRange contacts = replicaPlan.contacts();
+            for (int index = 0; index < contacts.size(); index++)
+                replicasToQuery.add(contacts.endpoint(index));
+            EndpointsForRange candidates = replicaPlan.readCandidates();
+            for (int index = 0; index < candidates.size(); index++)
+                replicatedRanges.computeIfAbsent(candidates.endpoint(index), endpoint -> new ReplicatedRanges()).add(replicaPlan.range());
         }
         if (replicasToQuery.isEmpty())
             return null;
+
+        ReplicatedRanges allRanges = new ReplicatedRanges();
+        allRanges.add(command.dataRange().keyRange());
+        replicatedRanges.keySet().retainAll(replicasToQuery);
+        replicatedRanges.values().removeIf(allRanges::equals);
+        replicatedRanges.forEach(command::validateReplicatedRanges);
 
         ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, replicaPlans.size());
         List<ReadCommand> commands = new ArrayList<>(plan.contacts().size());
         for (Replica replica : plan.contacts())
         {
-            ScanAllRangesCommandIterator.ReplicatedRanges ranges = replicatedRanges.get(replica.endpoint());
-            commands.add(ranges.planCount == planCount ? command : command.withReplicatedRanges(ranges.ranges));
+            ReplicatedRanges ranges = replicatedRanges.get(replica.endpoint());
+            commands.add(ranges == null ? command : command.withReplicatedRanges(ranges));
         }
         return new ScanAllRangesPlan(plan, commands);
     }

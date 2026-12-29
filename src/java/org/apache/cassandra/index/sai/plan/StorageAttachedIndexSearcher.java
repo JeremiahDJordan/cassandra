@@ -55,6 +55,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
@@ -110,7 +111,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     private final TableQueryMetrics tableQueryMetrics;
     // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
     @Nullable
-    private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
+    private final ReplicatedRanges replicatedRanges;
     private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
@@ -139,15 +140,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
     private boolean isReplicated(DecoratedKey key)
     {
-        return replicatedRanges == null || isInRanges(key, replicatedRanges);
-    }
-
-    static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
-    {
-        for (AbstractBounds<PartitionPosition> range : ranges)
-            if (range.contains(key))
-                return true;
-        return false;
+        return replicatedRanges == null || replicatedRanges.contains(key.getToken());
     }
 
     @Override
@@ -879,7 +872,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private boolean isInRange(DecoratedKey key)
         {
-            return (coversFullRing || isInRanges(key, keyRanges)) && isReplicated(key);
+            if (!isReplicated(key))
+                return false;
+
+            if (coversFullRing)
+                return true;
+
+            for (AbstractBounds<PartitionPosition> range : keyRanges)
+                if (range.contains(key))
+                    return true;
+            return false;
         }
 
         /**

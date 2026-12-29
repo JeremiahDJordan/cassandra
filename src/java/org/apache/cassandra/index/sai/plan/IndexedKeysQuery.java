@@ -30,6 +30,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -55,7 +56,7 @@ public final class IndexedKeysQuery
     private final Iterator<? extends PrimaryKey> keys;
     // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
     @Nullable
-    private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
+    private final ReplicatedRanges replicatedRanges;
 
     private IndexedKeysQuery(ReadCommand command,
                              QueryController controller,
@@ -190,8 +191,7 @@ public final class IndexedKeysQuery
     /// Whether the key's clustering is selected by the command, and its partition is in a range that this node replicates.
     public boolean selects(PrimaryKey key)
     {
-        return controller.selects(key)
-               && (replicatedRanges == null || StorageAttachedIndexSearcher.isInRanges(key.partitionKey(), replicatedRanges));
+        return controller.selects(key) && (replicatedRanges == null || replicatedRanges.contains(key.token()));
     }
 
     /// The clustering filter to read the rows of `keys`, which share one partition.
