@@ -865,11 +865,6 @@ final class JsonIndexView implements Closeable
                 int first = firstRow(range);
                 int end = endRow(range);
                 spendOnKeyPages(work);
-                // several keys can have the token at the edge
-                while (first < end && !range.left.isMinimum() && !range.contains(decoratedKey(first)))
-                    first++;
-                while (first < end && !range.right.isMinimum() && !range.contains(decoratedKey(end - 1)))
-                    end--;
                 if (first >= end)
                     continue;
                 if (size > 0 && runs[size - 1] == first)
@@ -930,7 +925,7 @@ final class JsonIndexView implements Closeable
          */
         int firstRow(AbstractBounds<PartitionPosition> range) throws IOException
         {
-            return range.left.isMinimum() ? 0 : keys.firstRowFrom(range.left.getToken().getLongValue(), null, null);
+            return range.left.isMinimum() ? 0 : firstRow(range.left, !range.inclusiveLeft());
         }
 
         /**
@@ -938,7 +933,21 @@ final class JsonIndexView implements Closeable
          */
         int endRow(AbstractBounds<PartitionPosition> range) throws IOException
         {
-            return range.right.isMinimum() ? rowCount() : keys.firstRowAfter(range.right.getToken().getLongValue(), null, null);
+            return range.right.isMinimum() ? rowCount() : firstRow(range.right, range.inclusiveRight());
+        }
+
+        /**
+         * @param isAfter whether to leave out the rows of the position itself if it is a key
+         */
+        private int firstRow(PartitionPosition position, boolean isAfter) throws IOException
+        {
+            long token = position.getToken().getLongValue();
+            if (position.kind() == PartitionPosition.Kind.ROW_KEY)
+            {
+                ByteBuffer key = ((DecoratedKey) position).getKey();
+                return isAfter ? keys.firstRowAfter(token, key, null) : keys.firstRowFrom(token, key, null);
+            }
+            return position.kind() == PartitionPosition.Kind.MAX_BOUND ? keys.firstRowAfter(token, null, null) : keys.firstRowFrom(token, null, null);
         }
 
         @Override

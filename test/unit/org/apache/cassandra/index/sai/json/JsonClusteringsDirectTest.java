@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -44,6 +45,9 @@ import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
@@ -247,6 +251,64 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
         for (AbstractBounds<PartitionPosition> partition : partitions)
             filteredKeys("{\"n\": 7}", List.of(partition), alone::addAndGet);
         assertThat(together.get()).isLessThan(alone.get() / 2);
+    }
+
+    /**
+     * Partitions with one token are told apart at both ends of a range.
+     */
+    @Test
+    public void testEdgesOfRangesWithEqualTokens() throws Exception
+    {
+        createTable("CREATE TABLE %s (k blob, c int, body text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + JsonIndex.class.getName() + '\'');
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        List<DecoratedKey> keys = new ArrayList<>();
+        ByteBuffer prefix = ByteBufferUtil.bytes("same_token_for_all");
+        for (int i = 0; i < 4; i++)
+            keys.add(table.decorateKey(Util.generateMurmurCollision(prefix, (byte) i)));
+        for (int i = 0; i < 20; i++)
+            keys.add(table.decorateKey(ByteBufferUtil.bytes("other" + i)));
+        Collections.sort(keys);
+        List<DecoratedKey> rows = new ArrayList<>();
+        for (int i = 0; i < keys.size(); i++)
+        {
+            for (int c = 0; c <= i % 5; c++)
+            {
+                execute("INSERT INTO %s (k, c, body) VALUES (?, ?, '{\"n\": 1}')", keys.get(i).getKey(), c);
+                rows.add(keys.get(i));
+            }
+        }
+        flush();
+
+        List<PartitionPosition> edges = new ArrayList<>(keys);
+        for (DecoratedKey key : keys)
+        {
+            edges.add(key.getToken().minKeyBound());
+            edges.add(key.getToken().maxKeyBound());
+        }
+        edges.add(table.getPartitioner().getMinimumToken().minKeyBound());
+        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+        for (PartitionPosition left : edges)
+        {
+            for (PartitionPosition right : edges)
+            {
+                if (!right.isMinimum() && left.compareTo(right) >= 0)
+                    continue;
+                List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>(List.of(new Range<>(left, right), new ExcludingBounds<>(left, right)));
+                if (!right.isMinimum())
+                    ranges.addAll(List.of(new Bounds<>(left, right), new IncludingExcludingBounds<>(left, right)));
+                for (AbstractBounds<PartitionPosition> range : ranges)
+                {
+                    int[] expected = IntStream.range(0, rows.size()).filter(row -> range.contains(rows.get(row))).toArray();
+                    try (JsonIndexView view = group.view(List.of(range), false, steps -> {}))
+                    {
+                        int[] runs = view.segments().isEmpty() ? new int[0] : view.segments().get(0).rowsIn(table, steps -> {});
+                        assertThat(runs).as("%s", range).isEqualTo(expected.length == 0 ? new int[0] : new int[]{ expected[0], expected[expected.length - 1] + 1 });
+                    }
+                }
+            }
+        }
     }
 
     /**
