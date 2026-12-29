@@ -3004,7 +3004,8 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 catch (RejectException e)
                 {
-                    if (!command.isTrackingWarnings())
+                    // too many tombstones are always a failure, as they aren't among the params of the response
+                    if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
                         throw e;
 
                     response = command.createEmptyResponse();
