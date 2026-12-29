@@ -29,6 +29,7 @@ package org.apache.cassandra.index.sai.analyzer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -235,6 +236,38 @@ public class LuceneAnalyzerTest
                       "{\"synonyms\": \"as => like\", \"analyzer\":\"" + ClassLoadingTestNonAssignable.class.getName() + "\"}}]}";
         assertThatThrownBy(() -> tokenize("irrelevant text", json)).isInstanceOf(RuntimeException.class);
         assertFalse(ClassLoadingTestSupport.wasInitialized(ClassLoadingTestNonAssignable.class));
+    }
+
+    @Test
+    public void testMaxTokenLengthBounds()
+    {
+        assertBounds("english", 3 * 255, 3 * 100);
+        assertBounds("simple", 3 * 256, 3 * 100);
+        assertBounds("stop", 3 * 256, 3 * 100);
+        assertBounds("whitespace", 3 * 256, 3 * 100);
+
+        assertBounds("{\"charFilters\": [{\"name\": \"htmlStrip\"}], " +
+                     "\"tokenizer\": {\"name\": \"standard\"}, " +
+                     "\"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"englishPossessive\"}, {\"name\": \"porterStem\"}]}",
+                     3 * 255, 3 * 100);
+        assertBounds("{\"tokenizer\": {\"name\": \"whitespace\"}}", 3 * 256, 3 * 100);
+        assertBounds("{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}",
+                     3 * 5001, 3 * 100);
+
+        assertBounds("{\"tokenizer\": {\"name\": \"whitespace\"}, " +
+                     "\"filters\": [{\"name\": \"patternReplace\", \"args\": {\"pattern\": \"a\", \"replacement\": \"aa\", \"replace\": \"all\"}}]}",
+                     -1, -1);
+        assertBounds("{\"tokenizer\": {\"name\": \"ngram\", \"args\": {\"minGramSize\": \"2\", \"maxGramSize\": \"3\"}}}",
+                     -1, -1);
+    }
+
+    private static void assertBounds(String analyzerOption, long expectedMaxTermFor10K, long expectedMaxTermsFor100)
+    {
+        AbstractAnalyzer.AnalyzerFactory factory = AbstractAnalyzer.fromOptions("v",
+                                                                                UTF8Type.instance,
+                                                                                Collections.singletonMap(LuceneAnalyzer.INDEX_ANALYZER, analyzerOption));
+        assertEquals(expectedMaxTermFor10K, factory.maxTermSize(10_000));
+        assertEquals(expectedMaxTermsFor100, factory.maxTermsSize(100));
     }
 
     public static List<String> tokenize(String testString, String json) throws Exception

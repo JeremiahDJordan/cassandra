@@ -274,4 +274,16 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", oversizedTerm)).result.size(), 0);
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", smallTerm)).result.size(), 1);
     }
+
+    @Test
+    public void testWhitespaceTokenizerMaxTokenLen() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                    "WITH OPTIONS = {'index_analyzer': '{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}'}");
+
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD)));
+        assertWarns("v", "INSERT INTO %s (k, v) VALUES (1, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD + 1)));
+        assertFails("v", "INSERT INTO %s (k, v) VALUES (2, ?)", UTF8Type.instance.decompose("a".repeat(FAIL_THRESHOLD + 1)));
+    }
 }
