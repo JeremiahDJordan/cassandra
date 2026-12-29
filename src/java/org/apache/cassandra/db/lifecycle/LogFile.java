@@ -213,8 +213,7 @@ final class LogFile implements AutoCloseable
             {
                 String key = record.absolutePath.get();
                 existingFiles = recordFiles.getOrDefault(key, Collections.emptyList());
-                // DSE compatibility: a record naming a path finds its files by the URI, in every mode
-                // (DseTransactionLogs)
+                // A record naming a path finds its files by the URI in every mode.
                 if (existingFiles.isEmpty() && DseTransactionLogs.isPathRecord(key))
                     existingFiles = recordFiles.getOrDefault(DseTransactionLogs.uriOfRecordPath(key),
                                                              Collections.emptyList());
@@ -543,8 +542,8 @@ final class LogFile implements AutoCloseable
     {
         StringBuilder str = new StringBuilder();
         str.append('[');
-        // DSE compatibility: the name on disk, which differs from getFileName() for a log written in another mode
-        str.append(DseCompat.writesForDse() ? nameOnDisk() : getFileName());
+        // the name on disk, which differs from getFileName() for a log written in another mode
+        str.append(nameOnDisk());
         str.append(" in ");
         str.append(replicas.getDirectories());
         str.append(']');
@@ -588,6 +587,10 @@ final class LogFile implements AutoCloseable
         // DSE compatibility: while the node, or a tool, writes the sstables DSE reads, the name DSE reads too
         if (DseCompat.writesForDse())
             return DseTransactionLogs.fileName(version, id);
+
+        // Apache Cassandra refuses unknown operation types. Only the records decide which files to delete.
+        if (DseTransactionLogs.writesForApache())
+            type = OperationType.COMPACTION;
 
         // For pre-5.0 versions, only BigFormat is supported, and the file name includes only the version string.
         // To retain the ability to downgrade to 4.x, we keep the old file naming scheme for BigFormat sstables
