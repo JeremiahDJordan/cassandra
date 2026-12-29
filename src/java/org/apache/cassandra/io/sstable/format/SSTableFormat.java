@@ -25,6 +25,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.trieindex.TrieIndexFormat;
+import org.apache.cassandra.service.ApacheUpgradePath;
 
 /**
  * Provides the accessors to data on disk.
@@ -55,6 +56,9 @@ public interface SSTableFormat
 
         public static Type current()
         {
+            // Apache Cassandra 4.0 reads only big sstables
+            if (ApacheUpgradePath.isActive())
+                return BIG;
             return Type.valueOf(System.getProperty(FORMAT_DEFAULT_PROP, BTI.name()).toUpperCase());
         }
 

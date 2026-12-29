@@ -284,6 +284,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         return new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, t, canHaveShadowedData);
     }
 
+    @Override
+    public TriePartitionUpdate withOnlyPresentColumns()
+    {
+        return new TriePartitionUpdate(metadata, partitionKey, PartitionUpdate.presentColumns(this), stats, rowCountIncludingStatic, dataSize, trie, false);
+    }
+
     /**
      * The number of "operations" contained in the update.
      * <p>

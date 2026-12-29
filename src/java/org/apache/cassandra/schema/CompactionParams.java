@@ -35,6 +35,7 @@ import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
@@ -90,6 +91,21 @@ public final class CompactionParams
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
         }
+    }
+
+    // Apache Cassandra 4.0's default (cassandra-4.0.21 CompactionParams)
+    private static final CompactionParams CASSANDRA_4_DEFAULT = new CompactionParams(SizeTieredCompactionStrategy.class,
+                                                                                     CompactionStrategyOptions.DEFAULT_THRESHOLDS,
+                                                                                     DEFAULT_ENABLED,
+                                                                                     DEFAULT_PROVIDE_OVERLAPPING_TOMBSTONES);
+
+    /**
+     * The compaction of a table defined without one: {@link #DEFAULT}, or Apache Cassandra 4.0's default while the
+     * Apache upgrade path is active.
+     */
+    public static CompactionParams defaultCompaction()
+    {
+        return ApacheUpgradePath.isActive() ? CASSANDRA_4_DEFAULT : DEFAULT;
     }
 
     private final CompactionStrategyOptions strategyOptions;

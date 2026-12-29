@@ -19,7 +19,10 @@ package org.apache.cassandra.db.partitions;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
@@ -142,6 +145,23 @@ public interface PartitionUpdate extends Partition
     }
 
     PartitionUpdate withUpdatedTimestamps(long timestamp);
+
+    /**
+     * A copy of this update that declares only the columns its rows have cells for.
+     */
+    PartitionUpdate withOnlyPresentColumns();
+
+    static RegularAndStaticColumns presentColumns(Partition partition)
+    {
+        Set<ColumnMetadata> columnSet = new HashSet<>();
+
+        Iterator<Row> rows = partition.rowIterator();
+        while (rows.hasNext())
+            for (ColumnData column : rows.next())
+                columnSet.add(column.column());
+
+        return RegularAndStaticColumns.builder().addAll(columnSet).build();
+    }
 
     static Builder builder(TableMetadata metadata, DecoratedKey partitionKey, RegularAndStaticColumns columns, int initialRowCapacity)
     {

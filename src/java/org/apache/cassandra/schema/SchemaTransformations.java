@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
@@ -197,6 +198,13 @@ public class SchemaTransformations
             public Optional<Long> fixedTimestampMicros()
             {
                 return Optional.of(generation);
+            }
+
+            // the keyspace row at 0 and the tables at the generation, as Apache Cassandra 4.0 writes them
+            @Override
+            public Optional<Long> fixedKeyspaceTimestampMicros()
+            {
+                return ApacheUpgradePath.isActive() ? Optional.of(0L) : Optional.empty();
             }
 
             @Override

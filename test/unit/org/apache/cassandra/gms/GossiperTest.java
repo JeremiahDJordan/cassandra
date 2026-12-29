@@ -22,9 +22,12 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableMap;
@@ -46,8 +49,12 @@ import org.apache.cassandra.gms.VersionedValue.VersionedValueFactory;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
 import org.mockito.Mockito;
 
 import static org.apache.cassandra.db.SystemKeyspace.CURRENT_VERSION;
@@ -104,6 +111,55 @@ public class GossiperTest
     public static void afterClass()
     {
         Gossiper.instance.stop();
+    }
+
+    @Test
+    public void testOwnStatesSentToPeer() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.250");
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        EndpointState state = new EndpointState(new HeartBeatState(1, 20));
+        state.addApplicationState(ApplicationState.DC, VersionedValue.unsafeMakeVersionedValue("dc1", 8));
+        state.addApplicationState(ApplicationState.RACK, VersionedValue.unsafeMakeVersionedValue("rack1", 19));
+
+        List<EndpointState> answers = new ArrayList<>();
+        BiPredicate<Message<?>, InetAddressAndPort> sink = (message, to) -> {
+            if (message.verb() == Verb.GOSSIP_DIGEST_ACK2 && to.equals(peer))
+                answers.add(((GossipDigestAck2) message.payload).epStateMap.get(self));
+            return false;
+        };
+        MessagingService.instance().outboundSink.add(sink);
+        try
+        {
+            Gossiper.instance.start(1);
+            Gossiper.instance.endpointStateMap.put(self, state);
+            // 1024 is the version that DSE 6.8 gossips
+            for (int version : new int[]{ MessagingService.VERSION_3014, 1024, MessagingService.VERSION_40, MessagingService.current_version })
+            {
+                MessagingService.instance().versions.set(peer, version);
+                List<GossipDigest> digests = Collections.singletonList(new GossipDigest(self, 1, 15));
+                Map<InetAddressAndPort, EndpointState> answerToSyn = new HashMap<>();
+                Gossiper.instance.examineGossiper(digests, new ArrayList<>(), answerToSyn, peer);
+                answers.add(answerToSyn.get(self));
+                GossipDigestAck ack = new GossipDigestAck(digests, Collections.emptyMap());
+                GossipDigestAckVerbHandler.instance.doVerb(Message.builder(Verb.GOSSIP_DIGEST_ACK, ack).from(peer).build());
+            }
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.remove(sink);
+            MessagingService.instance().versions.reset(peer);
+            Gossiper.instance.stop();
+            Gossiper.instance.endpointStateMap.clear();
+        }
+
+        assertEquals(8, answers.size());
+        for (int i = 0; i < answers.size(); i++)
+        {
+            // the first four are for nodes before 4.0, which get only what is newer than the version they asked for
+            assertEquals(i >= 4, answers.get(i).containsApplicationState(ApplicationState.DC));
+            assertTrue(answers.get(i).containsApplicationState(ApplicationState.RACK));
+        }
     }
 
     @Test

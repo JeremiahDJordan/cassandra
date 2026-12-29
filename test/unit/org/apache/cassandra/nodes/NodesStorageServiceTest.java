@@ -46,6 +46,7 @@ import org.apache.cassandra.db.virtual.VirtualSchemaKeyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.OutboundConnectionSettings;
 import org.apache.cassandra.nodes.virtual.NodeConstants;
 import org.apache.cassandra.nodes.virtual.NodesSystemViews;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -102,6 +103,20 @@ public class NodesStorageServiceTest
         peers().update(peer, p -> p.setPreferred(preferred));
         assertTrue(peers().hasPreferred(peer));
         assertEquals(preferred, peers().getPreferred(peer));
+    }
+
+    @Test
+    public void testPreferredIpInZeroNetworkNotConnectedTo() throws UnknownHostException
+    {
+        final InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        final InetAddressAndPort preferred = InetAddressAndPort.getByName("0.0.27.88");
+
+        peers().update(peer, p -> p.setPreferred(preferred));
+        assertFalse(peers().hasPreferred(peer));
+        assertEquals(peer, new OutboundConnectionSettings(peer).connectTo());
+
+        peers().updatePreferredIP(peer, peer);
+        assertEquals(peer, peers().get(peer).getPreferred());
     }
 
     @Test

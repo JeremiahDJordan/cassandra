@@ -38,11 +38,14 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.IncomingStream;
 import org.apache.cassandra.streaming.OutgoingStream;
 import org.apache.cassandra.streaming.PreviewKind;
@@ -53,6 +56,8 @@ import org.apache.cassandra.streaming.messages.StreamMessageHeader;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.db.lifecycle.SSTableIntervalTree.buildSSTableIntervalTree;
 import java.util.UUID;
 
@@ -137,10 +142,13 @@ public class CassandraStreamManager implements TableStreamManager
 
             List<Range<Token>> normalizedFullRanges = Range.normalize(replicas.onlyFull().ranges());
             List<Range<Token>> normalizedAllRanges = Range.normalize(replicas.ranges());
+            checkApacheReadable(session, refs);
+
             //Create outgoing file streams for ranges possibly skipping repaired ranges in sstables
             List<OutgoingStream> streams = new ArrayList<>(refs.size());
             for (SSTableReader sstable : refs)
             {
+
                 List<Range<Token>> ranges = sstable.isRepaired() ? normalizedFullRanges : normalizedAllRanges;
                 List<BigTableReader.PartitionPositionBounds> sections = sstable.getPositionsForRanges(ranges);
 
@@ -161,5 +169,34 @@ public class CassandraStreamManager implements TableStreamManager
             refs.release();
             throw t;
         }
+    }
+
+    /**
+     * Throws, while the Apache upgrade path is active, if {@code sstables} has sstables that the session's peer can't
+     * read when it may run Apache Cassandra 4.0 (at messaging version 12 or of unknown version), which can't take a
+     * stream of them even by partitions.
+     */
+    private static void checkApacheReadable(StreamSession session, Iterable<SSTableReader> sstables)
+    {
+        if (!ApacheUpgradePath.isActive())
+            return;
+        Integer version = MessagingService.instance().versions.getRawIfKnown(session.peer);
+        if (version != null && version != MessagingService.VERSION_40)
+            return;
+
+        List<String> unreadable = new ArrayList<>();
+        for (SSTableReader sstable : sstables)
+        {
+            List<String> reasons = ApacheReadability.unreadable(sstable);
+            if (!reasons.isEmpty())
+                unreadable.add(sstable.descriptor + " (" + String.join(", ", reasons) + ')');
+        }
+        if (!unreadable.isEmpty())
+            throw new IllegalStateException(String.format("Not streaming to %s, which may run Apache Cassandra 4.0, sstables it can't read: %s; " +
+                                                          "rewrite them with nodetool upgradesstables -a once this node writes what Apache " +
+                                                          "Cassandra 4.0 reads: the default -D%s (CRC32) and -D%s, flush_compression other " +
+                                                          "than adaptive, and table compressors Apache Cassandra 4.0 has",
+                                                          session.peer, String.join("; ", unreadable), SSTABLE_CHECKSUM_TYPE.getKey(),
+                                                          SSTABLE_COMPRESSION_SELECTOR_CLASS.getKey()));
     }
 }

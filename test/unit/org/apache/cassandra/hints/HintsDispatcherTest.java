@@ -48,6 +48,7 @@ import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -84,7 +85,7 @@ public class HintsDispatcherTest
         File directory = new File(Files.createTempDirectory(null));
         try
         {
-            File file = writeHint(directory, MATCHING_VERSION_TABLE);
+            File file = writeHint(directory, MATCHING_VERSION_TABLE, HintsDescriptor.VERSION_DS_12);
             SchemaTestUtil.announceTableDrop(KEYSPACE, MATCHING_VERSION_TABLE);
             MockMessagingSpy spy = respondingSpy();
 
@@ -108,7 +109,7 @@ public class HintsDispatcherTest
         File directory = new File(Files.createTempDirectory(null));
         try
         {
-            File file = writeHint(directory, DIFFERENT_VERSION_TABLE);
+            File file = writeHint(directory, DIFFERENT_VERSION_TABLE, HintsDescriptor.VERSION_DS_12);
             SchemaTestUtil.announceTableDrop(KEYSPACE, DIFFERENT_VERSION_TABLE);
             MockMessagingSpy spy = respondingSpy();
 
@@ -131,7 +132,7 @@ public class HintsDispatcherTest
         File directory = new File(Files.createTempDirectory(null));
         try
         {
-            File file = writeHint(directory, LIVE_TABLE);
+            File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_12);
             MockMessagingSpy spy = respondingSpy();
 
             try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_11))
@@ -149,10 +150,36 @@ public class HintsDispatcherTest
         }
     }
 
-    private static File writeHint(File directory, String tableName) throws Exception
+    @Test
+    public void dispatchesEncodedHintOfLowerVersionSizedAtCurrentVersion() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            // a version-2 file kept from a run in storage_compatibility_mode CASSANDRA_4, sent to a peer at 12
+            File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_40);
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_40))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            // the outbound connections size a message at this node's version to pick a connection
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage.Encoded);
+            assertEquals(message.serializedSize(MessagingService.VERSION_40), message.serializedSize(MessagingService.current_version));
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    private static File writeHint(File directory, String tableName, int version) throws Exception
     {
         HintsDescriptor descriptor = new HintsDescriptor(HOST_ID,
-                                                         HintsDescriptor.VERSION_DS_12,
+                                                         version,
                                                          System.currentTimeMillis(),
                                                          ImmutableMap.of());
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, tableName);

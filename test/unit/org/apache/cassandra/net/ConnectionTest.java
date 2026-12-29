@@ -19,6 +19,7 @@
 package org.apache.cassandra.net;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -56,10 +59,13 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.EventLoop;
+import org.apache.cassandra.auth.IInternodeAuthenticator;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownColumnException;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
@@ -67,6 +73,8 @@ import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.OutboundConnectionInitiator.Result;
+import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.utils.FBUtilities;
 import org.awaitility.Awaitility;
 
@@ -78,13 +86,16 @@ import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.ConnectionUtils.*;
 import static org.apache.cassandra.net.ConnectionType.LARGE_MESSAGES;
+import static org.apache.cassandra.net.ConnectionType.LEGACY_MESSAGES;
 import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
 import static org.apache.cassandra.net.OutboundConnectionSettings.Framing.LZ4;
+import static org.apache.cassandra.net.OutboundConnectionInitiator.initiateMessaging;
 import static org.apache.cassandra.net.OutboundConnections.LARGE_MESSAGE_THRESHOLD;
 import static org.apache.cassandra.utils.MonotonicClock.approxTime;
 
@@ -507,6 +518,128 @@ public class ConnectionTest
         });
     }
 
+    /**
+     * The loss of the connection while a large message is written is handled like a timeout by the request callback,
+     * as the request may succeed if tried again: it is not a failure to serialize the message for the peer's version.
+     */
+    @Test
+    public void testLargeMessageConnectionResetFailsCallbackAsTimeout() throws Throwable
+    {
+        doTestManual(Settings.LARGE, (settings, inboundSockets, outbound, endpoint) -> {
+            inboundSockets.open().sync();
+            int size = LARGE_MESSAGE_THRESHOLD * 16;
+            unsafeSetSerializer(Verb._TEST_1, () -> new IVersionedSerializer<Object>()
+            {
+                public void serialize(Object o, DataOutputPlus out, int version) throws IOException
+                {
+                    for (int i = 0; i < size; i++)
+                    {
+                        // the peer goes away while the large message is being written to the network
+                        if (i == size / 4)
+                        {
+                            try
+                            {
+                                inboundSockets.close().get(30L, SECONDS);
+                            }
+                            catch (Exception e)
+                            {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                        out.writeByte(i);
+                    }
+                }
+
+                public Object deserialize(DataInputPlus in, int version) throws IOException
+                {
+                    in.skipBytesFully(size);
+                    return noPayload;
+                }
+
+                public long serializedSize(Object o, int version)
+                {
+                    return size;
+                }
+            });
+            unsafeSetHandler(Verb._TEST_1, () -> msg -> {});
+
+            Assert.assertEquals(RequestFailureReason.TIMEOUT, failureReasonOf(outbound, endpoint));
+        });
+    }
+
+    /**
+     * A message that fails to serialize is handled like a timeout by the request callback, unless it can't be
+     * serialized for the messaging version of the peer, in which case the request fails right away (see
+     * {@link RequestCallbacks#onFailedSerialize}).
+     */
+    @Test
+    public void testSerializeErrorFailureReason() throws Throwable
+    {
+        test((inbound, outbound, endpoint) -> {
+            for (boolean incompatible : new boolean[]{ false, true })
+            {
+                unsafeSetSerializer(Verb._TEST_1, () -> new IVersionedSerializer<Object>()
+                {
+                    public void serialize(Object o, DataOutputPlus out, int version) throws IOException
+                    {
+                        if (incompatible)
+                            throw new IncompatibleMessagingVersionException("can't serialize for version " + version);
+                        throw new IOException();
+                    }
+
+                    public Object deserialize(DataInputPlus in, int version) throws IOException
+                    {
+                        in.readByte();
+                        return null;
+                    }
+
+                    public long serializedSize(Object o, int version)
+                    {
+                        return 1;
+                    }
+                });
+                unsafeSetHandler(Verb._TEST_1, () -> msg -> {});
+
+                Assert.assertEquals(incompatible ? RequestFailureReason.UNKNOWN : RequestFailureReason.TIMEOUT,
+                                    failureReasonOf(outbound, endpoint));
+            }
+        });
+    }
+
+    /** Sends a _TEST_1 message expiring in a minute and returns the reason its request callback fails with. */
+    private static RequestFailureReason failureReasonOf(OutboundConnection outbound, InetAddressAndPort endpoint) throws Exception
+    {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<RequestFailureReason> reason = new AtomicReference<>();
+        Message<?> message = Message.builder(Verb._TEST_1, new Object())
+                                    .withExpiresAt(System.nanoTime() + SECONDS.toNanos(60L))
+                                    .build();
+        MessagingService.instance().callbacks.addWithExpiration(new RequestCallback<Object>()
+        {
+            @Override
+            public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+            {
+                reason.set(failureReason);
+                done.countDown();
+            }
+
+            @Override
+            public boolean invokeOnFailure()
+            {
+                return true;
+            }
+
+            @Override
+            public void onResponse(Message<Object> msg)
+            {
+                throw new IllegalStateException("Unexpected response");
+            }
+        }, message, endpoint);
+        outbound.enqueue(message);
+        Assert.assertTrue(done.await(30L, SECONDS));
+        return reason.get();
+    }
+
     @Test
     public void testSerializeError() throws Throwable
     {
@@ -646,25 +779,225 @@ public class ConnectionTest
     @Test
     public void testPendingOutboundConnectionUpdatesMessageVersionOnReconnectAttempt() throws Throwable
     {
+        // the version is incorrectly known to be 4.0 when the connection is created, and corrected in the connection's
+        // versions after the first connection attempt
+        testLegacySslStoragePortPeer(VERSION_40,
+                                     outbound -> outbound.settings().endpointToVersion.set(FBUtilities.getBroadcastAddressAndPort(), VERSION_30),
+                                     (settings, inbound, outbound, endpoint) -> Assert.assertTrue(String.format("expect less successful connections (%d) than attempts (%d)",
+                                                                                                                outbound.successfulConnections(), outbound.connectionAttempts()),
+                                                                                                  outbound.successfulConnections() < outbound.connectionAttempts()));
+    }
+
+    @Test
+    public void testOutboundConnectionUsesLegacySslStoragePortOfPre40PeerLearnedLater() throws Throwable
+    {
+        // the version a node before 4.0 connects on, as its inbound handshake shows
+        testLegacySslStoragePortPeer(null,
+                                     outbound -> MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), VERSION_3014),
+                                     (settings, inbound, outbound, endpoint) -> {});
+    }
+
+    @Test
+    public void testOutboundConnectionUsesLegacySslStoragePortOfDsePeerLearnedLater() throws Throwable
+    {
+        // the version a DSE 6.8 node announces in gossip, which is above 4.0
+        testLegacySslStoragePortPeer(null,
+                                     outbound -> MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), 4 << 8),
+                                     (settings, inbound, outbound, endpoint) -> {});
+    }
+
+    @Test
+    public void testOutboundConnectionUsesVersion3014ToPeerKnownOnVersion30() throws Throwable
+    {
+        // a DSE 6.9 node connects on VERSION_30 and goes on with the version a connection to it asks for, as a node
+        // answering a first handshake message before 4.0 with a version above ours does
+        testLegacySslStoragePortPeer(VERSION_30,
+                                     legacyInbound -> legacyInbound.withAcceptMessaging(new AcceptVersions(VERSION_30, VERSION_DSE_68)),
+                                     outbound -> {},
+                                     (settings, inbound, outbound, endpoint) -> Assert.assertEquals(VERSION_3014, outbound.messagingVersion()));
+    }
+
+    @Test
+    public void testOutboundConnectionKeepsVersion30OfPeerAcceptingOnlyVersion30() throws Throwable
+    {
+        // a node accepting only VERSION_30 answers the VERSION_3014 a connection to it asks for with VERSION_30
+        testLegacySslStoragePortPeer(VERSION_30,
+                                     legacyInbound -> legacyInbound.withAcceptMessaging(new AcceptVersions(VERSION_30, VERSION_30)),
+                                     outbound -> {},
+                                     (settings, inbound, outbound, endpoint) -> {
+                                         Assert.assertEquals(VERSION_30, outbound.messagingVersion());
+                                         Assert.assertTrue(String.format("expect less successful connections (%d) than attempts (%d)",
+                                                                         outbound.successfulConnections(), outbound.connectionAttempts()),
+                                                           outbound.successfulConnections() < outbound.connectionAttempts());
+                                     });
+    }
+
+    @Test
+    public void testOutboundConnectionUsesStoragePortOfPeerUpgradedFromPre40() throws Throwable
+    {
+        testPeerUpgradedFromPre40(false);
+    }
+
+    @Test
+    public void testOutboundConnectionUsesStoragePortOfUpgradedPeerAfterItsPre40Handshake() throws Throwable
+    {
+        testPeerUpgradedFromPre40(true);
+    }
+
+    @Test
+    public void testOutboundConnectionUsesStoragePortOfPeerUpgradedWhileConnecting() throws Throwable
+    {
+        // the peer's current version is learned while the connection to its SSL storage port is handshaking
+        CountDownLatch handshaking = new CountDownLatch(1);
+        CountDownLatch learned = new CountDownLatch(1);
+        IInternodeAuthenticator holdFirstHandshake = new IInternodeAuthenticator()
+        {
+            public boolean authenticate(InetAddress remoteAddress, int remotePort)
+            {
+                if (handshaking.getCount() > 0)
+                {
+                    handshaking.countDown();
+                    Uninterruptibles.awaitUninterruptibly(learned, 30, SECONDS);
+                }
+                return true;
+            }
+
+            public void validateConfiguration()
+            {
+            }
+        };
+        InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
+        InboundConnectionSettings inboundSettings = new InboundConnectionSettings().withEncryption(encryptionOptions.withLegacySslStoragePort(false))
+                                                                                   .withBindAddress(endpoint)
+                                                                                   .withSocketFactory(factory);
+        InboundSockets inbound = new InboundSockets(Collections.singletonList(inboundSettings));
+        try
+        {
+            inbound.open().sync();
+            testLegacySslStoragePortPeer(VERSION_3014,
+                                         legacyInbound -> legacyInbound.withAuthenticator(holdFirstHandshake),
+                                         outbound -> {
+                                             Assert.assertTrue(Uninterruptibles.awaitUninterruptibly(handshaking, 30, SECONDS));
+                                             MessagingService.instance().versions.set(endpoint, current_version);
+                                             learned.countDown();
+                                         },
+                                         (settings, legacyInbound, outbound, to) -> Assert.assertEquals(current_version, outbound.messagingVersion()));
+        }
+        finally
+        {
+            inbound.close().get(30L, SECONDS);
+        }
+    }
+
+    @Test
+    public void testOutboundConnectionUsesLegacySslStoragePortOfPeerBackBefore40() throws Throwable
+    {
+        // the peer was known on the current version, and connects as a DSE or 3.x node after it was restarted on one
+        testLegacySslStoragePortPeer(current_version, outbound -> {
+            OutboundConnectionSettings legacySettings = new OutboundConnectionSettings(FBUtilities.getBroadcastAddressAndPort()).withAcceptVersions(legacy)
+                                                                                                                                .withEncryption(encryptionOptions)
+                                                                                                                                .withSocketFactory(factory)
+                                                                                                                                .withDefaults(ConnectionCategory.MESSAGING)
+                                                                                                                                .withLegacyPortIfNecessary(VERSION_3014);
+            EventLoop eventLoop = factory.defaultGroup().next();
+            try
+            {
+                Result<MessagingSuccess> result = initiateMessaging(eventLoop, LEGACY_MESSAGES, legacySettings, VERSION_3014, new AsyncPromise<>(eventLoop)).get(30, SECONDS);
+                result.success().channel.close();
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        }, (settings, inbound, outbound, endpoint) -> {});
+    }
+
+    /**
+     * Sends a message to a node before 4.0 on the SSL storage port, then restarts it on the current version, listening
+     * only on the storage port, and sends it another message once its version is known, after it connected with a first
+     * handshake message before 4.0 if {@code connectsBefore40}.
+     */
+    private void testPeerUpgradedFromPre40(boolean connectsBefore40) throws Throwable
+    {
+        testLegacySslStoragePortPeer(VERSION_3014, outbound -> {}, (settings, legacyInbound, outbound, endpoint) -> {
+            legacyInbound.close().get(30L, SECONDS);
+            Awaitility.await().atMost(30, SECONDS).until(() -> !outbound.isConnected());
+            MessagingService.instance().removeInbound(endpoint);
+            InboundConnectionSettings inboundSettings = settings.inbound.apply(new InboundConnectionSettings().withEncryption(encryptionOptions.withLegacySslStoragePort(false)))
+                                                                        .withBindAddress(endpoint)
+                                                                        .withSocketFactory(factory);
+            InboundSockets inbound = new InboundSockets(Collections.singletonList(inboundSettings));
+            try
+            {
+                inbound.open().sync();
+                MessagingService.instance().versions.set(endpoint, current_version);
+
+                if (connectsBefore40)
+                {
+                    // the node still holds a version before 4.0 for this node
+                    OutboundConnectionSettings legacyTemplate = new OutboundConnectionSettings(endpoint).withAcceptVersions(legacy)
+                                                                                                        .withDefaultReserveLimits()
+                                                                                                        .withSocketFactory(factory)
+                                                                                                        .withDefaults(ConnectionCategory.MESSAGING);
+                    ResourceLimits.EndpointAndGlobal reserveCapacityInBytes = new ResourceLimits.EndpointAndGlobal(new ResourceLimits.Concurrent(legacyTemplate.applicationSendQueueReserveEndpointCapacityInBytes), legacyTemplate.applicationSendQueueReserveGlobalCapacityInBytes);
+                    OutboundConnection legacyOutbound = new OutboundConnection(SMALL_MESSAGES, legacyTemplate, reserveCapacityInBytes);
+                    try
+                    {
+                        CountDownLatch received = new CountDownLatch(1);
+                        unsafeSetHandler(Verb._TEST_1, () -> (msg) -> received.countDown());
+                        legacyOutbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                        Assert.assertTrue(received.await(30, SECONDS));
+                        Assert.assertEquals(VERSION_3014, legacyOutbound.messagingVersion());
+                    }
+                    finally
+                    {
+                        legacyOutbound.close(false).get(30L, SECONDS);
+                    }
+                }
+
+                CountDownLatch done = new CountDownLatch(1);
+                unsafeSetHandler(Verb._TEST_1, () -> (msg) -> done.countDown());
+                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                Assert.assertTrue(done.await(30, SECONDS));
+                Assert.assertEquals(current_version, outbound.messagingVersion());
+            }
+            finally
+            {
+                inbound.close().get(30L, SECONDS);
+            }
+        });
+    }
+
+    /**
+     * Sends a message to a node before 4.0, which listens for encrypted connections only on the SSL storage port, with
+     * {@code versionAtStart} known for it when the outbound connection is created and {@code learnVersion} applied after
+     * the first connection attempt, then runs {@code then} once the message is delivered.
+     */
+    private void testLegacySslStoragePortPeer(Integer versionAtStart, Consumer<OutboundConnection> learnVersion, ManualSendTest then) throws Throwable
+    {
+        testLegacySslStoragePortPeer(versionAtStart, inbound -> inbound, learnVersion, then);
+    }
+
+    private void testLegacySslStoragePortPeer(Integer versionAtStart, Function<InboundConnectionSettings, InboundConnectionSettings> legacyInbound,
+                                              Consumer<OutboundConnection> learnVersion, ManualSendTest then) throws Throwable
+    {
         final String storagePortProperty = Config.PROPERTY_PREFIX + "ssl_storage_port";
         final String originalStoragePort = System.getProperty(storagePortProperty);
         try
         {
-            // Set up an inbound connection listening *only* on the SSL storage port to
-            // replicate a 3.x node.  Force the messaging version to be incorrectly set to 4.0
-            // before the outbound connection attempt.
             final Settings settings = Settings.LARGE;
             final InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
-
-            MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(),
-                                                     MessagingService.VERSION_40);
+            if (versionAtStart == null)
+                MessagingService.instance().versions.reset(endpoint);
+            else
+                MessagingService.instance().versions.set(endpoint, versionAtStart);
 
             System.setProperty(storagePortProperty, "7011");
             final InetAddressAndPort legacySSLAddrsAndPort = endpoint.withPort(DatabaseDescriptor.getSSLStoragePort());
-            InboundConnectionSettings inboundSettings = settings.inbound.apply(new InboundConnectionSettings().withEncryption(encryptionOptions))
-                                                                        .withBindAddress(legacySSLAddrsAndPort)
-                                                                        .withAcceptMessaging(new AcceptVersions(VERSION_30, VERSION_3014))
-                                                                        .withSocketFactory(factory);
+            InboundConnectionSettings inboundSettings = legacyInbound.apply(settings.inbound.apply(new InboundConnectionSettings().withEncryption(encryptionOptions))
+                                                                                            .withBindAddress(legacySSLAddrsAndPort)
+                                                                                            .withAcceptMessaging(new AcceptVersions(VERSION_30, VERSION_3014))
+                                                                                            .withSocketFactory(factory));
             InboundSockets inbound = new InboundSockets(Collections.singletonList(inboundSettings));
             OutboundConnectionSettings outboundTemplate = settings.outbound.apply(new OutboundConnectionSettings(endpoint).withEncryption(encryptionOptions))
                                                                            .withDefaultReserveLimits()
@@ -680,15 +1013,10 @@ public class ConnectionTest
                 CountDownLatch done = new CountDownLatch(1);
                 unsafeSetHandler(Verb._TEST_1,
                                  () -> (msg) -> done.countDown());
+                // a message before 4.0 doesn't carry its expiration, which the receiver takes from the verb
+                unsafeSetExpiration(Verb._TEST_1, unit -> unit.convert(30, SECONDS));
+                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
 
-                // Enqueuing outbound message will initiate an outbound
-                // connection with pending data in the pipeline
-                Message<?> message = Message.out(Verb._TEST_1, noPayload);
-                outbound.enqueue(message);
-
-                // Wait until the first connection attempt has taken place
-                // before updating the endpoint messaging version so that the
-                // connection takes place to a 4.0 node.
                 int attempts = 0;
                 final long waitForAttemptMillis = TimeUnit.SECONDS.toMillis(15);
                 while (outbound.connectionAttempts() == 0 && attempts < waitForAttemptMillis / 10)
@@ -696,22 +1024,11 @@ public class ConnectionTest
                     Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
                     attempts++;
                 }
+                learnVersion.accept(outbound);
 
-                // Now that the connection is being attempted, set the endpoint version so
-                // that on the reconnect attempt the messaging version is rechecked and the
-                // legacy ssl logic picks the storage port instead.  This should trigger a
-                // TRACE level log message "Endpoint version changed from 12 to 10 since
-                // connection initialized, updating."
-                outbound.settings().endpointToVersion.set(endpoint, VERSION_30);
-
-                // The connection should have successfully connected and delivered the _TEST_1
-                // message within the timout.
                 Assert.assertTrue(done.await(15, SECONDS));
                 Assert.assertTrue(outbound.isConnected());
-                Assert.assertTrue(String.format("expect less successful connections (%d) than attempts (%d)",
-                                                outbound.successfulConnections(), outbound.connectionAttempts()),
-                                  outbound.successfulConnections() < outbound.connectionAttempts());
-
+                then.accept(settings, inbound, outbound, endpoint);
             }
             finally
             {

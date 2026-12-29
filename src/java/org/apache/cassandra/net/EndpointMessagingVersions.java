@@ -20,6 +20,9 @@ package org.apache.cassandra.net;
 import java.net.UnknownHostException;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
+
+import javax.annotation.Nullable;
 
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
 
@@ -60,6 +63,16 @@ public class EndpointMessagingVersions
         return v == null ? version : v;
     }
 
+    /**
+     * Sets the version for the endpoint unless the version known for it matches {@code keep}
+     */
+    public void setUnless(InetAddressAndPort endpoint, int version, IntPredicate keep)
+    {
+        logger.trace("Setting version {} for {} unless kept", version, endpoint);
+
+        versions.compute(endpoint, (e, known) -> known != null && keep.test(known) ? known : version);
+    }
+
     public void reset(InetAddressAndPort endpoint)
     {
         logger.trace("Resetting version for {}", endpoint);
@@ -97,6 +110,16 @@ public class EndpointMessagingVersions
         if (v == null)
             throw new IllegalStateException("getRawVersion() was called without checking knowsVersion() result first");
         return v;
+    }
+
+    /**
+     * Returns the messaging-version exactly as announced by the given endpoint, {@code null} if it isn't known: a single
+     * lookup, unlike {@link #knows} then {@link #getRaw}, which can race with {@link #reset}.
+     */
+    @Nullable
+    public Integer getRawIfKnown(InetAddressAndPort endpoint)
+    {
+        return versions.get(endpoint);
     }
 
     public boolean knows(InetAddressAndPort endpoint)

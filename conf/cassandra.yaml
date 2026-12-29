@@ -955,13 +955,33 @@ compaction_throughput_mb_per_sec: 64
 # between the sstables, reducing page cache churn and keeping hot rows hot
 sstable_preemptive_open_interval_in_mb: 50
 
-# Starting from 4.1 sstables support UUID based generation identifiers. They are disabled by default
-# because once enabled, there is no easy way to downgrade. When the node is restarted with this option
+# Starting from 4.1 sstables support UUID based generation identifiers. When the node is restarted with this option
 # set to true, each newly created sstable will have a UUID based generation identifier and such files are
-# not readable by previous Cassandra versions. At some point, this option will become true by default
-# and eventually get removed from the configuration.
-# In Converged Cassandra, we enable this option by default
-enable_uuid_sstable_identifiers: true
+# not readable by previous Cassandra versions, so once enabled, there is no easy way to downgrade.
+# In Converged Cassandra, unset means true, except in storage_compatibility_mode CASSANDRA_4, which writes the
+# integer generations Apache Cassandra 4.0 reads and refuses true.
+# enable_uuid_sstable_identifiers: true
+
+# The Cassandra version whose storage formats and internode protocol this node stays compatible with. It is read at
+# startup only.
+#
+# Possible values are:
+#
+# ** CASSANDRA_4: Writes only what Apache Cassandra 4.0 reads (sstables, commit logs, hints, batches, Paxos state,
+#                 schema and node metadata) and talks to the other nodes as Apache Cassandra 4.0 does, so that
+#                 Apache Cassandra 4.0 nodes can run in the cluster and every node can go back to Apache Cassandra
+#                 4.0.21 or later, as NEWS.txt describes. DataStax-only features stay unavailable until the upgrade
+#                 from Apache Cassandra is finished. Use it to upgrade from Apache Cassandra 4.0, then move to
+#                 UPGRADING and NONE.
+# ** UPGRADING:   After CASSANDRA_4, uses the messaging version of this release, but keeps the sstable format,
+#                 default compaction, schema and features of Apache Cassandra 4.0 while Apache Cassandra 4.0 or
+#                 CASSANDRA_4 nodes, or nodes of unknown version, remain in the cluster, then turns on the formats and
+#                 features of this release. On a node that hasn't run in CASSANDRA_4 it acts as NONE.
+# ** NONE:        The formats and features of this release. The default.
+#
+# Leave it unset outside an upgrade from Apache Cassandra 4.0: DataStax 5.0 reads the same setting, and a NONE carried
+# over to it changes what it writes (see NEWS.txt).
+# storage_compatibility_mode: NONE
 
 # When enabled, permits Cassandra to zero-copy stream entire eligible
 # SSTables between nodes, including every component.

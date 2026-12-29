@@ -21,6 +21,7 @@ package org.apache.cassandra.schema;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.BeforeClass;
@@ -102,6 +103,43 @@ public class SchemaTest
 
         assertThat(schemaManager.getKeyspaceMetadata("ks")).isEqualTo(newKs);
         assertThat(schemaManager.getKeyspaceInstance("ks")).isNull(); // means that we didn't open the keyspace, which is expected since Keyspace is uninitialized
+    }
+
+    @Test
+    public void testSchemaVersionUpdates() {
+        KeyspaceMetadata ksm = KeyspaceMetadata.create("testSchemaVersionUpdates", KeyspaceParams.simple(1));
+        SchemaTransformationResult r = Schema.instance.transform(current -> current.withAddedOrUpdated(ksm));
+
+        // later than the transformation's own mutations, and the second replay later than the first
+        long timestamp = FBUtilities.timestampMicros() + 1;
+        try
+        {
+            Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(r.diff, timestamp, timestamp);
+            if (Schema.instance.updateHandler instanceof DefaultSchemaUpdateHandler)
+            {
+                ((DefaultSchemaUpdateHandler) Schema.instance.updateHandler).applyMutations(mutations);
+                // now as if a 2nd schema update is received with same data (ie same alter to 2 differnet nodes)
+                mutations = SchemaKeyspace.convertSchemaDiffToMutations(r.diff, timestamp + 1, timestamp + 1);
+                ((DefaultSchemaUpdateHandler) Schema.instance.updateHandler).applyMutations(mutations);
+                // schema should match the current digest
+                assertEquals(SchemaKeyspace.calculateSchemaDigest(), Schema.instance.getVersion());
+            }
+        }
+        finally
+        {
+            Schema.instance.transform(new SchemaTransformation()
+            {
+                public Keyspaces apply(Keyspaces current)
+                {
+                    return current.without(ksm.name);
+                }
+
+                public Optional<Long> fixedTimestampMicros()
+                {
+                    return Optional.of(timestamp + 2);
+                }
+            });
+        }
     }
 
     @Test
