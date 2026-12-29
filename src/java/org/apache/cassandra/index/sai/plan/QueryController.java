@@ -87,6 +87,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -654,7 +655,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case FILTER_THEN_SORT:
             {
                 // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan.
+                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized
+                // plan may intersect.
                 Plan.Leaf orderedScan = null;
                 for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
                 {
@@ -666,7 +668,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 }
                 if (orderedScan == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeysPlan, orderer);
+                Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+                Plan.KeysSort keysSort = planFactory.sortForced(whereKeys, orderer);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
@@ -754,8 +757,52 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     QueryView getQueryView(IndexContext context) throws QueryView.Builder.MissingIndexException
     {
-        return queryViews.computeIfAbsent(context,
-                                          c -> new QueryView.Builder(c, mergeRange, keyInFilters).build());
+        QueryView view = queryViews.get(context);
+        while (view == null)
+        {
+            QueryView taken = new QueryView.Builder(context, mergeRange, keyInFilters).build();
+            try
+            {
+                if (isUsable(taken, context))
+                    view = taken;
+            }
+            finally
+            {
+                if (view == null)
+                    taken.close();
+            }
+
+            if (view == null)
+                queryContext.checkpoint();
+        }
+        queryViews.put(context, view);
+        return view;
+    }
+
+    /**
+     * A full rebuild makes the index non-queryable, takes sstables out of its view, and publishes other views until it
+     * ends, so a view that lacks them is either refused or not the current one anymore.
+     *
+     * @return false if the query has to take another view, because this isn't the current one anymore
+     */
+    private boolean isUsable(QueryView view, IndexContext context)
+    {
+        for (Index index : command.indexQueryPlan().getIndexes())
+        {
+            if (((StorageAttachedIndex) index).getIndexContext() != context)
+                continue;
+
+            if (!cfs.indexManager.isIndexQueryable(index))
+            {
+                // A dropped index leaves the index manager before it becomes non-queryable
+                if (cfs.indexManager.getIndexByName(context.getIndexName()) != index)
+                    throw new QueryView.Builder.MissingIndexException(context, true);
+                cfs.indexManager.checkQueryability(index);
+            }
+            return view.saiView == context.getView();
+        }
+        // The planner also estimates the selectivity of indexes that the query doesn't use
+        return true;
     }
 
     private float avgCellsPerRow()
@@ -1314,7 +1361,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private boolean addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
     {
-        QueryView view = getQueryView(orderer.context);
+        QueryView view = getOrderingQueryView();
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
         int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
         Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
@@ -1380,7 +1427,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
-    private QueryView getOrderingQueryView()
+    QueryView getOrderingQueryView()
     {
         try
         {
@@ -1388,7 +1435,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (orderer.context.isDropped())
+            if (e.isDropped)
                 throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
             else
                 throw new IllegalStateException("Index not found but hasn't been dropped", e);
@@ -1825,7 +1872,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Preconditions.checkArgument(limit > 0, "limit must be > 0");
 
-        QueryView queryView = getQueryView(orderer.context);
+        QueryView queryView = getOrderingQueryView();
 
         int memoryRerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
         double cost = 0;

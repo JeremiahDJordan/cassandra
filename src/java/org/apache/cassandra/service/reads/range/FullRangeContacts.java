@@ -192,7 +192,7 @@ final class FullRangeContacts
     }
 
     /**
-     * The sorter must only compare replicas that the read can use.
+     * Replicas that the read can't use would influence how the others are sorted.
      *
      * @return the number of replicas left
      */

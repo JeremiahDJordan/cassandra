@@ -19,9 +19,11 @@
 package org.apache.cassandra.index.sai.plan;
 
 import java.io.IOError;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -39,11 +41,13 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.MinMaxPriorityQueue;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -64,12 +68,14 @@ import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.monitoring.Monitorable;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BTreeComplexColumn;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
@@ -85,10 +91,14 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
+import org.apache.cassandra.index.sai.utils.CellWithSource;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -98,6 +108,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.btree.BTree;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import io.netty.util.concurrent.FastThreadLocal;
 
@@ -210,12 +221,24 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 {
                     assert !(keysIterator instanceof KeyRangeIterator);
                     var scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
-                    var retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
+                    ScoreOrderedResultRetriever retriever;
+                    TopKProcessor topKProcessor;
+                    try
+                    {
+                        retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
                                                                     executionController, queryContext,
                                                                     command.nowInSec(),
                                                                     command.limits().count(),
                                                                     ordering.context.getDefinition());
-                    result = new TopKProcessor(command).filter(retriever);
+                        topKProcessor = new TopKProcessor(command);
+                    }
+                    catch (Throwable t)
+                    {
+                        // the index may have been dropped since the keys were opened
+                        FileUtils.closeQuietly(scoredKeysIterator);
+                        throw t;
+                    }
+                    result = topKProcessor.filter(retriever);
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
             }
@@ -710,6 +733,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final HashSet<PrimaryKey> processedKeys;
         private final Queue<UnfilteredRowIterator> pendingRows;
 
+        // Rows whose index entry is outdated because of a write to a memtable, at the place of their current value.
+        // The memtable's index may have given its keys before the write, so scoredPrimaryKeyIterator may lack them.
+        private final MinMaxPriorityQueue<PrimaryKeyIterator> overwrittenRows;
+        private int overwrittenRowCount;
+        private final Comparator<? super PrimaryKeyWithSortKey> comparator;
+
+        // The next key of scoredPrimaryKeyIterator, if it was compared with overwrittenRows and not taken
+        @Nullable
+        private PrimaryKeyWithSortKey peekedKey;
+
         // Null indicates we are not sending the synthetic score column to the coordinator
         @Nullable
         private final ColumnMetadata syntheticScoreColumn;
@@ -752,8 +785,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             int limit,
                                             ColumnMetadata orderedColumn)
         {
-            IndexContext context = controller.getOrderer().context;
-            this.view = controller.getQueryView(context).viewFragment;
+            this.view = controller.getOrderingQueryView().viewFragment;
             this.keyRanges = controller.dataRanges().stream().map(DataRange::keyRange).collect(Collectors.toList());
             this.coversFullRing = keyRanges.size() == 1 && RangeUtil.coversFullRing(keyRanges.get(0));
 
@@ -766,6 +798,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
             this.processedKeys = new HashSet<>(limit);
             this.pendingRows = new ArrayDeque<>(limit);
+            this.comparator = controller.getOrderer().getComparator();
+            this.overwrittenRows = MinMaxPriorityQueue.<PrimaryKeyIterator>orderedBy((a, b) -> comparator.compare(a.sortKey, b.sortKey))
+                                                      .create();
             this.softLimit = limit;
             this.maxRowsPerPartition = Math.min(limit, controller.command().limits().perPartitionCount());
 
@@ -805,9 +840,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             // scan the whole ordering index).
             if (oneKeyAtATime)
             {
-                PrimaryKeyWithSortKey key;
-                while (pendingRows.isEmpty() && (key = nextSelectedKeyInRange()) != null)
+                while (pendingRows.isEmpty())
                 {
+                    PrimaryKeyWithSortKey key = nextSelectedKeyInRange();
+                    if (takeOverwrittenRow(key) || key == null)
+                        return;
                     var partitionIterator = readAndValidatePartition(key.primaryKey(), Collections.singletonList(key));
                     if (partitionIterator != null)
                         pendingRows.add(partitionIterator);
@@ -843,7 +880,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         /**
          * Fills the `groupedKeys` Map with the next `count` unique primary keys that are in the keys produced by calling
          * {@link #nextSelectedKeyInRange()}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
-         * primary key can be in the result set multiple times, but with different source tables.
+         * primary key can be in the result set multiple times, but with different source tables. An overwritten row that
+         * comes before the next key takes its place and goes to the pendingRows, as it was read already.
          * @param groupedKeys the map to fill
          * @param count the number of unique PrimaryKeys to consume from the iterator
          * @param primaryKeyPriorityQueue the priority queue to add new keys to. If the queue is null, we do not add
@@ -851,10 +889,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private void fillKeys(Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys, int count, PriorityQueue<PrimaryKey> primaryKeyPriorityQueue)
         {
-            int initialSize = groupedKeys.size();
-            while (groupedKeys.size() - initialSize < count)
+            int targetSize = groupedKeys.size() + count;
+            while (groupedKeys.size() < targetSize)
             {
-                var primaryKeyWithSortKey = nextSelectedKeyInRange();
+                PrimaryKeyWithSortKey primaryKeyWithSortKey = nextSelectedKeyInRange();
+                if (takeOverwrittenRow(primaryKeyWithSortKey))
+                {
+                    targetSize--;
+                    continue;
+                }
                 if (primaryKeyWithSortKey == null)
                     return;
                 var nextPrimaryKey = primaryKeyWithSortKey.primaryKey();
@@ -884,6 +927,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
         {
+            if (peekedKey != null)
+            {
+                PrimaryKeyWithSortKey key = peekedKey;
+                peekedKey = null;
+                if (!isPartitionFull(key.partitionKey()))
+                    return key;
+            }
             while (scoredPrimaryKeyIterator.hasNext())
             {
                 var key = scoredPrimaryKeyIterator.next();
@@ -922,7 +972,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          *         - The key has already been processed
          *         - The partition does not pass index filters
          *         - The partition contains no valid rows
-         *         - The row data does not match the index metadata for any of the provided primary keys
+         *         - The row data does not match the index metadata for any of the provided primary keys. If the current
+         *           value is in a memtable, the row is added to the overwrittenRows.
          */
         public UnfilteredRowIterator readAndValidatePartition(PrimaryKey pk, List<PrimaryKeyWithSortKey> sourceKeys)
         {
@@ -954,9 +1005,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     }
                 }
 
-                // If the static row isn't valid, we can skip the partition.
-                if (validStaticKey == null)
-                    return null;
+                boolean overwritten = validStaticKey == null;
+                if (overwritten)
+                {
+                    validStaticKey = currentSortKey(pk, staticRow);
+                    if (validStaticKey == null)
+                        return null;
+                }
 
                 // Whether it matches or not, the partition is read once
                 if (keySelectsPartition)
@@ -988,7 +1043,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     if (rows.isEmpty() && (!staticRow.hasLiveData(nowInSec, enforceStrictLiveness)
                                            || !filterTree.isSatisfiedByStaticRow(partition.partitionKey(), staticRow)))
                         return null;
-                    return new PrimaryKeyIterator(partition, staticRow, rows, validStaticKey, syntheticScoreColumn, controller.getOrderer());
+                    PrimaryKeyIterator result = new PrimaryKeyIterator(partition, staticRow, rows, validStaticKey, syntheticScoreColumn, controller.getOrderer());
+                    if (!overwritten)
+                        return result;
+                    addOverwrittenRow(result);
+                    return null;
                 }
 
                 // A primary key column has no cell to tell a stale key with (isIndexDataValid accepts any row), so the
@@ -1016,6 +1075,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                             countReturnedRow(partition.partitionKey());
                             return new PrimaryKeyIterator(partition, staticRow, Collections.singletonList(row), sourceKey, syntheticScoreColumn, controller.getOrderer());
                         }
+                    }
+                    PrimaryKeyWithSortKey currentKey = currentSortKey(pk, (Row) row);
+                    if (currentKey != null)
+                    {
+                        processedKeys.add(pk);
+                        addOverwrittenRow(new PrimaryKeyIterator(partition, staticRow, Collections.singletonList(row), currentKey, syntheticScoreColumn, controller.getOrderer()));
                     }
                 }
                 return null;
@@ -1047,6 +1112,89 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return null;
         }
 
+        private void addOverwrittenRow(PrimaryKeyIterator row)
+        {
+            // A partition can't take more than its limit of the places in the queue either.
+            if (rowsByPartition != null && overwrittenRows.size() >= maxRowsPerPartition)
+            {
+                int count = 0;
+                PrimaryKeyIterator worst = row;
+                for (PrimaryKeyIterator other : overwrittenRows)
+                {
+                    if (!other.partitionKey().equals(row.partitionKey()))
+                        continue;
+                    count++;
+                    if (comparator.compare(other.sortKey, worst.sortKey) > 0)
+                        worst = other;
+                }
+                if (count == maxRowsPerPartition)
+                {
+                    if (worst == row)
+                        return;
+                    overwrittenRows.remove(worst);
+                    overwrittenRowCount--;
+                }
+            }
+
+            overwrittenRows.add(row);
+            overwrittenRowCount += row.rowCount;
+            // A static value can give a whole partition. Keep it only if at least one row can make the limit.
+            while (overwrittenRowCount - overwrittenRows.peekLast().rowCount >= softLimit)
+                overwrittenRowCount -= overwrittenRows.pollLast().rowCount;
+        }
+
+        private boolean takeOverwrittenRow(@Nullable PrimaryKeyWithSortKey next)
+        {
+            while (!overwrittenRows.isEmpty() && (next == null || comparator.compare(overwrittenRows.peek().sortKey, next) <= 0))
+            {
+                PrimaryKeyIterator row = overwrittenRows.poll();
+                overwrittenRowCount -= row.rowCount;
+                if (isPartitionFull(row.partitionKey()))
+                    continue;
+                countReturnedRow(row.partitionKey());
+                pendingRows.add(row);
+                peekedKey = next;
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * @return the sort key of the row's current value, or null if the value isn't in a memtable, or isn't indexed
+         */
+        private @Nullable PrimaryKeyWithSortKey currentSortKey(PrimaryKey pk, Row row)
+        {
+            Orderer orderer = controller.getOrderer();
+            IndexContext context = orderer.context;
+            Cell<?> cell = row.getCell(context.getDefinition());
+            if (cell == null || !cell.isLive(nowInSec) || !(cell instanceof CellWithSource))
+                return null;
+            if (cell.valueSize() == 0 && TypeUtil.skipsEmptyValue(context.getValidator()))
+                return null;
+
+            CellSourceIdentifier source = ((CellWithSource<?>) cell).sourceTable();
+            if (!(source instanceof Memtable))
+                return null;
+
+            if (orderer.isBM25())
+                return BM25Utils.computeScore(pk, cell, orderer, (Memtable) source);
+
+            if (orderer.isANN())
+            {
+                if (!context.validateMaxTermSize(pk.partitionKey(), cell.buffer(), context.version()))
+                    return null;
+                float score = orderer.score(cell.buffer());
+                // The index leaves out vectors without a similarity, which can come from the commit log.
+                return Float.isNaN(score) ? null : new PrimaryKeyWithScore(context, (Memtable) source, pk, score);
+            }
+
+            ByteBuffer value = TypeUtil.asIndexBytes(cell.buffer(), context.getValidator());
+            if (!context.validateMaxTermSize(pk.partitionKey(), value, context.version()))
+                return null;
+            ByteComparable encoded = context.version().onDiskFormat().encodeForTrie(value, context.getValidator());
+            return new PrimaryKeyWithByteComparable(context, (Memtable) source, pk, encoded);
+        }
+
         @Override
         public TableMetadata metadata()
         {
@@ -1062,6 +1210,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         public class PrimaryKeyIterator extends AbstractUnfilteredRowIterator
         {
             private final Iterator<Unfiltered> rows;
+            private final PrimaryKeyWithSortKey sortKey;
+            private final int rowCount;
 
             /**
              * @param content the rows of the partition, which all have the sort value of {@code primaryKeyWithSortKey}.
@@ -1082,6 +1232,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                       staticRow,
                       partition.isReverseOrder(),
                       partition.stats());
+                this.sortKey = primaryKeyWithSortKey;
+                this.rowCount = Math.max(1, content.size());
 
                 // Only a regular ordered column has the synthetic score, and its key gives a single row
                 if (content.isEmpty() || syntheticScoreColumn == null || !(primaryKeyWithSortKey instanceof PrimaryKeyWithScore))

@@ -31,6 +31,7 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -160,6 +161,9 @@ public class BM25Utils
         if (documents.isEmpty())
             return CloseableIterator.emptyIterator();
 
+        if (isOldFormat && source instanceof Memtable)
+            docStats.setAvgDocLength((Memtable) source, avgDocLength);
+
         // Calculate BM25 scores.
         // Uses a NodeQueue that avoids allocating an object for each document.
         var nodeQueue = new NodeQueue(new BoundedLongHeap(documents.size()), NodeQueue.Order.MAX_HEAP);
@@ -190,6 +194,24 @@ public class BM25Utils
         nodeQueue.pushMany(iter, documents.size());
 
         return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source);
+    }
+
+    /**
+     * Computes the score that a document has in a memtable, after the search of the orderer's query.
+     *
+     * @return null if the document lacks some of the query terms
+     */
+    @Nullable
+    public static PrimaryKeyWithSortKey computeScore(PrimaryKey pk, Cell<?> cell, Orderer orderer, Memtable source)
+    {
+        List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        DocTF doc = EagerDocTF.createFromDocument(pk, cell, orderer.context.getAnalyzerFactory().create(), queryTerms);
+        if (doc == null)
+            return null;
+
+        DocBm25Stats docStats = orderer.bm25stats;
+        float score = scoreDoc(doc, docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(source, doc.termCount()), queryTerms);
+        return doc.primaryKey(orderer.context, source, score);
     }
 
     private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)

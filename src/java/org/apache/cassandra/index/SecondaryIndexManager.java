@@ -770,23 +770,29 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public void checkQueryability(Index.QueryPlan queryPlan)
     {
-        InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
-
         for (Index index : queryPlan.getIndexes())
-        {
-            String indexName = index.getIndexMetadata().name;
-            Index.Status indexStatus = IndexStatusManager.instance.getIndexStatus(endpoint, keyspace.getName(), indexName);
+            checkQueryability(index);
+    }
 
-            if (!isIndexQueryable(index))
-            {
-                // In Astra index can be queryable during index build, thus we need to check both not queryable and building
-                // Plus isQueryable is always true for non-SAI index implementations
-                if (indexStatus == Index.Status.FULL_REBUILD_STARTED)
-                    throw new IndexBuildInProgressException(index);
+    /**
+     * Throws an {@link IndexNotAvailableException}, or an {@link IndexBuildInProgressException} during a full rebuild,
+     * if the specified index is not queryable, as it's defined by {@link #isIndexQueryable(Index)}.
+     *
+     * @param index an index of this table
+     */
+    public void checkQueryability(Index index)
+    {
+        if (isIndexQueryable(index))
+            return;
 
-                throw new IndexNotAvailableException(index);
-            }
-        }
+        // In Astra index can be queryable during index build, thus we need to check both not queryable and building
+        // Plus isQueryable is always true for non-SAI index implementations
+        InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
+        Index.Status indexStatus = IndexStatusManager.instance.getIndexStatus(endpoint, keyspace.getName(), index.getIndexMetadata().name);
+        if (indexStatus == Index.Status.FULL_REBUILD_STARTED)
+            throw new IndexBuildInProgressException(index);
+
+        throw new IndexNotAvailableException(index);
     }
 
     /**

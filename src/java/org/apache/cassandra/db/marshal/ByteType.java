@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.marshal;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 
 import org.apache.commons.lang3.mutable.MutableByte;
@@ -86,6 +87,10 @@ public class ByteType extends NumberType<Byte>
 
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        // a number with a fraction or an exponent is rejected, as its Double is
+        if (parsed instanceof BigDecimal)
+            parsed = ((BigDecimal) parsed).doubleValue();
+
         if (parsed instanceof String || parsed instanceof Number)
             return new Constants.Value(fromString(String.valueOf(parsed)));
 

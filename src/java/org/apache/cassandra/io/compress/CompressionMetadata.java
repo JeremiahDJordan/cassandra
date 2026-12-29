@@ -168,6 +168,11 @@ public class CompressionMetadata extends WrappedSharedCloseable
      */
     private final int startChunkIndex;
 
+    /**
+     * The largest size of a chunk with its checksum, computed on the first read of a chunk.
+     */
+    private volatile long maxChunkSize = -1;
+
     public static CompressionMetadata open(File chunksIndexFile, long compressedLength, boolean hasMaxCompressedSize)
     {
         return open(chunksIndexFile, compressedLength, hasMaxCompressedSize, SliceDescriptor.NONE);
@@ -253,7 +258,9 @@ public class CompressionMetadata extends WrappedSharedCloseable
     {
         String compressorName = stream.readUTF();
         int optionCount = stream.readInt();
-        Map<String, String> options = new HashMap<>(optionCount);
+        if (optionCount < 0)
+            throw new IOException("Invalid compression option count " + optionCount);
+        Map<String, String> options = new HashMap<>();
         for (int i = 0; i < optionCount; ++i)
         {
             String key = stream.readUTF();
@@ -329,8 +336,6 @@ public class CompressionMetadata extends WrappedSharedCloseable
             startChunkIndex = Math.toIntExact(uncompressedOffset >> chunkLengthBits);
             assert uncompressedOffset == (long) startChunkIndex << chunkLengthBits;
 
-            int endChunkIndex = Math.toIntExact((uncompressedOffset + dataLength - 1) >> chunkLengthBits) + 1;
-
             final int chunkCount;
             try
             {
@@ -344,6 +349,14 @@ public class CompressionMetadata extends WrappedSharedCloseable
             }
 
             long offsetsStart = stream.getBytesRead();
+            if (offsetsStart + chunkCount * 8L > inputStream.getChannel().size())
+                throw new IOException(String.format("%d chunks do not fit in the file", chunkCount));
+            // the writer adds an empty chunk at the end when it is synced after writing its last chunk
+            long dataChunks = (readDataLength + chunkLength - 1) >> chunkLengthBits;
+            if (readDataLength < 0 || chunkCount < dataChunks || chunkCount > dataChunks + 1)
+                throw new IOException(String.format("%d chunks of %d bytes do not match %d bytes of data", chunkCount, chunkLength, readDataLength));
+
+            int endChunkIndex = Math.toIntExact((uncompressedOffset + dataLength - 1) >> chunkLengthBits) + 1;
             chunkOffsets = CompressionChunkOffsetsFactory.instance.getInstance(chunksIndexFile,
                                                                                 stream,
                                                                                 offsetsStart,
@@ -353,6 +366,10 @@ public class CompressionMetadata extends WrappedSharedCloseable
                                                                                 compressedLength,
                                                                                 readerType);
             compressedFileLength = chunkOffsets.compressedFileLength();
+
+            // offsets that are not in memory are read lazily, and not checked here
+            if (chunkOffsets instanceof CompressionChunkOffsets.InMemory)
+                checkChunkOffsets(chunksIndexFile, chunkOffsets, startChunkIndex, parameters);
 
             // the compression dictionary, if any, follows the chunk offsets
             stream.skipBytesFully(Math.toIntExact(offsetsStart + (long) chunkCount * Long.BYTES - stream.getBytesRead()));
@@ -387,6 +404,57 @@ public class CompressionMetadata extends WrappedSharedCloseable
         if (compressionDictionaryRef != null)
             Throwables.closeNonNullAndAddSuppressed(failure, compressionDictionaryRef::release);
         Throwables.closeNonNullAndAddSuppressed(failure, chunkOffsets);
+    }
+
+    /**
+     * @return the largest size of a chunk with its checksum: twice the larger of the chunk length and the compressor's
+     * buffer length, which leaves room for compressors whose output can exceed their initial buffer length, plus the
+     * checksum, and at most an int plus the checksum. The buffer length of an encryptor is not used because it needs
+     * the current encryption key.
+     */
+    private static long maxChunkSize(File chunksIndexFile, CompressionParams parameters)
+    {
+        long maxChunkSize = Integer.MAX_VALUE + 4L;
+        ICompressor compressor = parameters.getSstableCompressor();
+        if (compressor.encryptionOnly() != null)
+            return maxChunkSize;
+
+        try
+        {
+            return Math.min(maxChunkSize, 2L * Math.max(parameters.chunkLength(), compressor.initialCompressedBufferLength(parameters.chunkLength())) + 4);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new CorruptSSTableException(new IOException(String.format("Corrupted Index File %s: invalid chunk length %d.", chunksIndexFile.path(), parameters.chunkLength()), e), chunksIndexFile);
+        }
+    }
+
+    /**
+     * Checks that the first chunk of the file starts at offset 0, or the first chunk of a slice at a positive offset,
+     * and that every chunk, the last one ending at the end of the data file, is at least as large as its checksum and
+     * at most {@link #maxChunkSize}.
+     */
+    private static void checkChunkOffsets(File chunksIndexFile, CompressionChunkOffsets chunkOffsets, int startChunkIndex, CompressionParams parameters)
+    {
+        int chunkCount = chunkOffsets.size();
+        if (chunkCount == 0)
+            return;
+
+        long maxChunkSize = maxChunkSize(chunksIndexFile, parameters);
+        String error = null;
+        if (startChunkIndex == 0 ? chunkOffsets.get(0) != 0 : chunkOffsets.get(0) < 0)
+            error = String.format("first chunk at offset %d", chunkOffsets.get(0));
+        for (int i = 0; error == null && i < chunkCount; i++)
+        {
+            long end = i == chunkCount - 1 ? chunkOffsets.get(0) + chunkOffsets.compressedFileLength() : chunkOffsets.get(i + 1);
+            long size = end - chunkOffsets.get(i);
+            // the size includes the 4 bytes of the checksum
+            if (end < chunkOffsets.get(i) || size < 4 || size > maxChunkSize)
+                error = String.format("chunk %d has a size of %d bytes", startChunkIndex + i, size);
+        }
+
+        if (error != null)
+            throw new CorruptSSTableException(new IOException(String.format("Corrupted Index File %s: %s.", chunksIndexFile.path(), error)), chunksIndexFile);
     }
 
     private static FileInputStreamPlus openInputStream(File chunksIndexFile, CompressionMetadataReaderType readerType) throws IOException
@@ -655,6 +723,11 @@ public class CompressionMetadata extends WrappedSharedCloseable
 
     private Chunk chunk(long chunkOffset, long nextChunkOffset)
     {
+        // offsets that are read lazily are not checked when the metadata is opened
+        if (maxChunkSize < 0)
+            maxChunkSize = maxChunkSize(chunksIndexFile, parameters);
+        if (chunkOffset < 0 || nextChunkOffset < chunkOffset || nextChunkOffset - chunkOffset < 4 || nextChunkOffset - chunkOffset > maxChunkSize)
+            throw new CorruptSSTableException(new IOException(String.format("Corrupted Index File %s: chunk at offset %d ends at %d.", chunksIndexFile.path(), chunkOffset, nextChunkOffset)), chunksIndexFile);
         return new Chunk(chunkOffset, Math.toIntExact(nextChunkOffset - chunkOffset - 4)); // "4" bytes reserved for checksum
     }
 
