@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -70,8 +71,14 @@ public abstract class AccordDecommissionTestBase extends TestBaseImpl
 
     static Cluster start(int nodes, int rf, String globalDurabilityCycle) throws Throwable
     {
+        return start(nodes, nodes, rf, globalDurabilityCycle);
+    }
+
+    static Cluster start(int nodes, int maxNodes, int rf, String globalDurabilityCycle) throws Throwable
+    {
         Cluster cluster = init(Cluster.build(nodes)
-                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(nodes))
+                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(maxNodes))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(maxNodes, "dc0", "rack0"))
                                       .withConfig(c -> c.with(NETWORK, GOSSIP)
                                                         .set("progress_barrier_min_consistency_level", NODE_LOCAL)
                                                         .set("progress_barrier_default_consistency_level", NODE_LOCAL)
@@ -182,5 +189,26 @@ public abstract class AccordDecommissionTestBase extends TestBaseImpl
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByAddress(peer.broadcastAddress());
         instance.runOnInstance(() -> spinUntilTrue(() -> FailureDetector.instance.isAlive(endpoint) == alive, WAIT_SECONDS));
+    }
+
+    static void join(Cluster cluster)
+    {
+        cluster.bootstrap(cluster.newInstanceConfig().set("auto_bootstrap", true)).startup(cluster);
+    }
+
+    static void stop(Cluster cluster, int node) throws Throwable
+    {
+        cluster.get(node).shutdown(false).get();
+        for (int i = 1; i <= cluster.size(); i++)
+        {
+            if (!cluster.get(i).isShutdown())
+                awaitAlive(cluster.get(i), cluster.get(node), false);
+        }
+    }
+
+    static void write(Cluster cluster, int node, int value)
+    {
+        for (int k = 0; k < KEYS; k++)
+            cluster.coordinator(node).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, value);
     }
 }
