@@ -926,13 +926,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // As in CompactionGraph, JVector gets the local file: the parallel writer opens an AsynchronousFileChannel on
         // this path, which a non-local file system provider may not support for writes.
         var path = indexFile.toJavaIOFile().toPath();
-        int parallelThreads = forSearching ? parallelFlushThreads() : CompactionGraph.PARALLEL_ENCODING_WRITING_NUM_THREADS;
         boolean parallelDirectBuffers = forSearching ? parallelFlushDirectBuffers() : CompactionGraph.PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS;
         var indexWriterBuilder = (useParallelWriter(forSearching)
                                   ? new OnDiskParallelGraphIndexWriter.Builder(builder.getGraph(), path)
                                     .withStartOffset(termsOffset)
-                                    .withParallelWorkerThreads(parallelThreads)
-                                    .withExecutor(forSearching ? parallelFlushWriterPool() : null)
+                                    .withExecutor(forSearching ? parallelFlushWriterPool() : CompactionGraph.parallelWriterPool())
                                     .withParallelDirectBuffers(parallelDirectBuffers)
                                   : new OnDiskGraphIndexWriter.Builder(builder.getGraph(), path).withStartOffset(termsOffset))
             .withVersion(version.onDiskFormat().jvectorFileFormatVersion())

@@ -70,6 +70,7 @@ import net.openhft.chronicle.hash.serialization.SizeMarshaller;
 import net.openhft.chronicle.map.ChronicleMap;
 import net.openhft.chronicle.map.ChronicleMapBuilder;
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.agrona.collections.Int2ObjectHashMap;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.Keyspace;
@@ -91,7 +92,9 @@ import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 import static java.lang.Math.max;
@@ -118,7 +121,6 @@ public class CompactionGraph implements Closeable, Accountable
 
     // Read by CassandraOnHeapGraph too, for graphs it builds from sstables; tests set it directly.
     public static boolean PARALLEL_ENCODING_WRITING = parallelEncodingWritingEnabled();
-    static int PARALLEL_ENCODING_WRITING_NUM_THREADS = parallelEncodingWritingNumThreads();
     static boolean PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS = parallelEncodingWritingDirectBuffers();
 
     private final VectorType.VectorSerializer serializer;
@@ -242,11 +244,17 @@ public class CompactionGraph implements Closeable, Accountable
                .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED.getBoolean());
     }
 
+    /**
+     * The number of threads shared by the parallel writes of all graphs built from sstables: by default half the available
+     * processors, and 0 for all of them; at least 1.
+     */
     @VisibleForTesting
     static int parallelEncodingWritingNumThreads()
     {
-        return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
-               .getInt(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS.getInt());
+        int threads = CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
+                      .getInt(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS
+                              .getInt(FBUtilities.getAvailableProcessors() / 2));
+        return threads == 0 ? FBUtilities.getAvailableProcessors() : max(1, threads);
     }
 
     @VisibleForTesting
@@ -254,6 +262,23 @@ public class CompactionGraph implements Closeable, Accountable
     {
         return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS
                .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS.getBoolean());
+    }
+
+    /**
+     * The pool that runs the parallel writes of all graphs built from sstables, created on first use. It isn't the pool
+     * of the memtable flushes, which would then wait for the graphs of compactions. The writers do not shut it down.
+     */
+    @VisibleForTesting
+    public static ExecutorPlus parallelWriterPool()
+    {
+        return ParallelWriterPool.INSTANCE;
+    }
+
+    private static class ParallelWriterPool
+    {
+        private static final ExecutorPlus INSTANCE = executorFactory().configurePooled("VectorCompactionGraphWriter", parallelEncodingWritingNumThreads())
+                                                                      .withThreadPriority(Thread.MIN_PRIORITY)
+                                                                      .build();
     }
 
     private RandomAccessOnDiskGraphIndexWriter createTermsWriter(File termsFile, long termsOffset,
@@ -267,7 +292,7 @@ public class CompactionGraph implements Closeable, Accountable
         var writerBuilder = PARALLEL_ENCODING_WRITING
                             ? new OnDiskParallelGraphIndexWriter.Builder(graph, path)
                               .withStartOffset(termsOffset)
-                              .withParallelWorkerThreads(PARALLEL_ENCODING_WRITING_NUM_THREADS)
+                              .withExecutor(parallelWriterPool())
                               .withParallelDirectBuffers(PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS)
                             : new OnDiskGraphIndexWriter.Builder(graph, path).withStartOffset(termsOffset);
 
