@@ -22,7 +22,6 @@ import java.util.Arrays;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.sai.disk.PostingList;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -744,18 +743,18 @@ public final class V10SectionB
                                           String filePath) throws CorruptIndexException
     {
         int p = offset;
-        int rawCnt = V10RebuffererCursor.readVInt(secB, p, secBEnd, filePath);
-        p += V10RebuffererCursor.unsignedVIntSize(secB, p);
+        int rawCnt = V10PageCursor.readVInt(secB, p, secBEnd, filePath);
+        p += V10PageCursor.unsignedVIntSize(secB, p);
         int cnt = hasFreqs ? (rawCnt >>> 1) : rawCnt;
         if (cnt < 1 || cnt > V10PostingsWriter.MAX_INLINE_ROWS)
             throw new CorruptIndexException("Invalid Section B inline list count " + cnt, filePath);
-        int cur = V10RebuffererCursor.readVInt(secB, p, secBEnd, filePath);
-        p += V10RebuffererCursor.unsignedVIntSize(secB, p);
+        int cur = V10PageCursor.readVInt(secB, p, secBEnd, filePath);
+        p += V10PageCursor.unsignedVIntSize(secB, p);
         collector.addRowId(cur);
         for (int j = 1; j < cnt; j++)
         {
-            int d = V10RebuffererCursor.readVInt(secB, p, secBEnd, filePath);
-            p += V10RebuffererCursor.unsignedVIntSize(secB, p);
+            int d = V10PageCursor.readVInt(secB, p, secBEnd, filePath);
+            p += V10PageCursor.unsignedVIntSize(secB, p);
             cur += d + 1;
             collector.addRowId(cur);
         }
@@ -784,7 +783,7 @@ public final class V10SectionB
                 return 1;
             if (tag == TAG_EXTERNAL_LIST)
                 return totalCount;
-            int rawCnt = V10RebuffererCursor.readVInt(secB, inlineOffset, inlineLimit, filePath);
+            int rawCnt = V10PageCursor.readVInt(secB, inlineOffset, inlineLimit, filePath);
             int cnt = hasFrequencies ? (rawCnt >>> 1) : rawCnt;
             if (cnt < 1 || cnt > V10PostingsWriter.MAX_INLINE_ROWS)
                 throw new CorruptIndexException("Invalid Section B inline list count " + cnt, filePath);

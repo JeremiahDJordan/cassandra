@@ -22,7 +22,6 @@ import java.util.Arrays;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.LikePatterns;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.FastByteOperations;
@@ -313,8 +312,8 @@ public final class V10StringLeafBlock
             }
             else
             {
-                this.blockPrefixLen = V10RebuffererCursor.readVInt(buf, p, secAEnd, filePath);
-                p += V10RebuffererCursor.unsignedVIntSize(buf, p);
+                this.blockPrefixLen = V10PageCursor.readVInt(buf, p, secAEnd, filePath);
+                p += V10PageCursor.unsignedVIntSize(buf, p);
             }
             if (blockPrefixLen > secAEnd - p)
                 throw new CorruptIndexException("Invalid string leaf blockPrefixLen " + blockPrefixLen, filePath);
@@ -485,8 +484,8 @@ public final class V10StringLeafBlock
             int suffixLen = header & 0x0F;
             if (suffixLen == 15)
             {
-                int ext = V10RebuffererCursor.readVInt(buf, pos, secAEnd, filePath);
-                pos += V10RebuffererCursor.unsignedVIntSize(buf, pos);
+                int ext = V10PageCursor.readVInt(buf, pos, secAEnd, filePath);
+                pos += V10PageCursor.unsignedVIntSize(buf, pos);
                 if (ext < 0 || ext > Integer.MAX_VALUE - 15)
                     throw new CorruptIndexException("Invalid string leaf suffix length overflow: " + ext, filePath);
                 suffixLen = 15 + ext;
@@ -508,16 +507,16 @@ public final class V10StringLeafBlock
             int suffixLen = header & 0x0F;
             if (shared == 15)
             {
-                int ext = V10RebuffererCursor.readVInt(buf, pos, secAEnd, filePath);
-                pos += V10RebuffererCursor.unsignedVIntSize(buf, pos);
+                int ext = V10PageCursor.readVInt(buf, pos, secAEnd, filePath);
+                pos += V10PageCursor.unsignedVIntSize(buf, pos);
                 if (ext < 0 || ext > Integer.MAX_VALUE - 15)
                     throw new CorruptIndexException("Invalid string leaf shared prefix overflow: " + ext, filePath);
                 shared = 15 + ext;
             }
             if (suffixLen == 15)
             {
-                int ext = V10RebuffererCursor.readVInt(buf, pos, secAEnd, filePath);
-                pos += V10RebuffererCursor.unsignedVIntSize(buf, pos);
+                int ext = V10PageCursor.readVInt(buf, pos, secAEnd, filePath);
+                pos += V10PageCursor.unsignedVIntSize(buf, pos);
                 if (ext < 0 || ext > Integer.MAX_VALUE - 15)
                     throw new CorruptIndexException("Invalid string leaf suffix length overflow: " + ext, filePath);
                 suffixLen = 15 + ext;
@@ -1069,8 +1068,8 @@ public final class V10StringLeafBlock
         int suffixLen = hdr & 0x0F;
         if (suffixLen == 15)
         {
-            int ext = V10RebuffererCursor.readVInt(secA, p, leaf.secAEnd, filePath);
-            p += V10RebuffererCursor.unsignedVIntSize(secA, p);
+            int ext = V10PageCursor.readVInt(secA, p, leaf.secAEnd, filePath);
+            p += V10PageCursor.unsignedVIntSize(secA, p);
             if (ext < 0 || ext > Integer.MAX_VALUE - 15)
                 throw new CorruptIndexException("Invalid string leaf suffix length overflow: " + ext, filePath);
             suffixLen = 15 + ext;

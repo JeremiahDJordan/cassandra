@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
@@ -94,6 +95,8 @@ public class SSTableIndexWriter implements PerIndexWriter
 
     // segment writer
     private SegmentBuilder currentBuilder;
+    @Nullable
+    private V10IndexOutputs v10Outputs;
     private final List<SegmentMetadata> segments = new ArrayList<>();
 
     public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
@@ -231,6 +234,11 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         finally
         {
+            if (v10Outputs != null)
+            {
+                v10Outputs.close();
+                v10Outputs = null;
+            }
             indexContext.getIndexMetrics().ifPresent(m -> {
                 m.segmentsPerCompaction.update(segments.size());
                 segments.clear();
@@ -263,6 +271,8 @@ public class SSTableIndexWriter implements PerIndexWriter
             logger.debug("Aborting index writer for SSTable {} released {}. Global segment memory usage now at {}",
                          perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(allocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
         }
+
+        abortV10Outputs();
 
         if (CassandraRelevantProperties.DELETE_CORRUPT_SAI_COMPONENTS.getBoolean())
             perIndexComponents.forceDeleteAllComponents();
@@ -404,6 +414,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         catch (Throwable t)
         {
             logger.error("Failed to build index for SSTable {}", perIndexComponents.descriptor(), t);
+            abortV10Outputs();
             perIndexComponents.forceDeleteAllComponents();
 
             indexContext.getIndexMetrics().ifPresent(m -> m.segmentFlushErrors.inc());
@@ -415,7 +426,10 @@ public class SSTableIndexWriter implements PerIndexWriter
     private void writeSegmentsMetadata() throws IOException
     {
         if (segments.isEmpty())
+        {
+            abortV10Outputs();
             return;
+        }
 
         // A segment with no terms has no metadata to hold the presence map.
         if (missingPresence && perIndexComponents.version() == Version.JA && !indexContext.isVector())
@@ -434,17 +448,41 @@ public class SSTableIndexWriter implements PerIndexWriter
             }
         }
 
-        try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
+        try
         {
-            if (perIndexComponents.version().isApache())
-                ApacheSegmentMetadata.write(writer, segments, indexContext.comparator());
-            else
-                SegmentMetadata.write(writer, segments);
+            if (v10Outputs != null)
+                v10Outputs.finish();
+
+            try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
+            {
+                if (perIndexComponents.version().isApache())
+                    ApacheSegmentMetadata.write(writer, segments, indexContext.comparator());
+                else
+                    SegmentMetadata.write(writer, segments);
+                if (v10Outputs != null)
+                    v10Outputs.writeMetadata(writer);
+            }
         }
         catch (IOException e)
         {
             abort(e);
             throw e;
+        }
+    }
+
+    private V10IndexOutputs getOrCreateV10Outputs() throws IOException
+    {
+        if (v10Outputs == null)
+            v10Outputs = new V10IndexOutputs(perIndexComponents);
+        return v10Outputs;
+    }
+
+    private void abortV10Outputs()
+    {
+        if (v10Outputs != null)
+        {
+            v10Outputs.abort();
+            v10Outputs = null;
         }
     }
 
@@ -490,7 +528,8 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         else if (indexContext.isLiteral())
         {
-            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter, isFlush);
+            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter, isFlush,
+                                                                 perIndexComponents.version().onOrAfter(Version.JA) ? this::getOrCreateV10Outputs : null);
         }
         else if (apacheTermType != null)
         {
@@ -498,7 +537,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         else if (perIndexComponents.version().onOrAfter(Version.JA))
         {
-            builder = new V10NumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter, indexContext.getIndexWriterConfig(), isFlush);
+            builder = new V10NumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter, indexContext.getIndexWriterConfig(), isFlush, this::getOrCreateV10Outputs);
         }
         else
         {

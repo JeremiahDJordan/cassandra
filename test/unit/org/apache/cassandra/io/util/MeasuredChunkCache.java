@@ -137,6 +137,30 @@ public final class MeasuredChunkCache extends ChunkCache
         }
 
         @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return wrapped.instantiateUncachedRebufferer();
+        }
+
+        @Override
+        public RebuffererFactory verifying()
+        {
+            return wrapped.verifying();
+        }
+
+        @Override
+        public RebuffererFactory verifyingSmallestChunks()
+        {
+            return wrapped.verifyingSmallestChunks();
+        }
+
+        @Override
+        public RebuffererFactory withoutChecksums()
+        {
+            return wrapped.withoutChecksums();
+        }
+
+        @Override
         public int chunkSize()
         {
             return wrapped.chunkSize();

@@ -59,6 +59,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.MetadataWriter;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadataBuilder;
@@ -79,6 +80,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -229,7 +231,8 @@ public class V10Bm25WandTest
         }
 
         long smallStart, smallFooter, largeStart, largeFooter;
-        try (V10PostingsWriter writer = new V10PostingsWriter(writeComps, true))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true))
         {
             writer.setDocLengths(docLengths);
             assertThat(writer.write(smallRows, smallFreqs, nSmall)).isTrue();
@@ -240,14 +243,16 @@ public class V10Bm25WandTest
             largeStart = writer.lastBlocksStart();
             largeFooter = writer.lastFooterOffset();
             writer.complete();
+            outputs.finish();
         }
         File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
 
         for (boolean mmapped : new boolean[]{ true, false })
         {
             if (!mmapped && ChunkCache.instance != null)
                 ChunkCache.instance.clear();
-            try (FileHandle fh = openChecked(postFile, mmapped, 4096))
+            try (FileHandle fh = openChecked(postFile, crcFile, 0L, mmapped, 4096))
             {
                 try (V10PostingList pl = V10PostingList.openExternal(fh, smallStart, smallFooter, nSmall, true, true, null))
                 {
@@ -792,7 +797,8 @@ public class V10Bm25WandTest
         IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
         IndexComponents.ForWrite writeComps = desc.newPerIndexComponentsForWrite(ctx);
         SegmentMetadata.ComponentMetadataMap compMap;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, true, 0, null, Integer.MAX_VALUE, numTerms))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, numTerms))
         {
             writer.setDocLengths(docLengths);
             for (int i = 0; i < numTerms; i++)
@@ -811,18 +817,21 @@ public class V10Bm25WandTest
                 writer.addRaw(key, 0, key.length, rArr, fArr, cnt);
             }
             compMap = writer.complete();
+            outputs.finish();
         }
 
         File termsFile = writeComps.get(IndexComponentType.TERMS_DATA).file();
         File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long termsPages = termsFile.length() >>> PageChecksums.PAGE_SHIFT;
 
         String[] probes = { "aple_0002", "databse_0010", "planat_0023", "serch_0027", "vectr_0034" };
         for (boolean mmapped : new boolean[]{ true, false })
         {
             if (!mmapped && ChunkCache.instance != null)
                 ChunkCache.instance.clear();
-            try (FileHandle tfh = openChecked(termsFile, mmapped, 4096);
-                 FileHandle pfh = openChecked(postFile, mmapped, 4096);
+            try (FileHandle tfh = openChecked(termsFile, crcFile, 0L, mmapped, 4096);
+                 FileHandle pfh = openChecked(postFile, crcFile, termsPages, mmapped, 4096);
                  V10DictionaryReader reader = new V10DictionaryReader(ctx, tfh, pfh, compMap.get(IndexComponentType.TERMS_DATA), ByteComparable.Version.OSS50))
             {
                 assertThat(reader.meta().numBlocks).isGreaterThan(5);
@@ -980,13 +989,22 @@ public class V10Bm25WandTest
         metaBuilder.setTotalTermCount(totalTerms);
 
         SegmentMetadata.ComponentMetadataMap compMap;
-        try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(writeComps, true, compression, vocab.length))
+        SegmentMetadata segmentMeta;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps))
         {
-            TermsIterator termsIter = simpleTermsIterator(sortedBcs, sortedRows, sortedFreqs, minTermBb, maxTermBb);
-            compMap = writer.writeAll(metaBuilder.intercept(termsIter), docLenMap);
+            try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(outputs, true, compression, vocab.length))
+            {
+                TermsIterator termsIter = simpleTermsIterator(sortedBcs, sortedRows, sortedFreqs, minTermBb, maxTermBb);
+                compMap = writer.writeAll(metaBuilder.intercept(termsIter), docLenMap);
+            }
+            outputs.finish();
+            metaBuilder.setComponentsMetadata(compMap);
+            segmentMeta = metaBuilder.build();
+            try (MetadataWriter metadataWriter = new MetadataWriter(writeComps))
+            {
+                outputs.writeMetadata(metadataWriter);
+            }
         }
-        metaBuilder.setComponentsMetadata(compMap);
-        SegmentMetadata segmentMeta = metaBuilder.build();
 
         SSTableReader mockSstable = mock(SSTableReader.class);
         setFinalField(mockSstable, "descriptor", sstableDesc);
@@ -1241,19 +1259,32 @@ public class V10Bm25WandTest
         };
     }
 
-    private static FileHandle openChecked(File file, boolean mmapped, int chunkSize)
+    private static FileHandle openChecked(File file, File crcFile, long firstPage, boolean mmapped, int chunkSize)
     {
-        FileHandle.Builder b = new FileHandle.Builder(file)
-                               .order(ByteOrder.BIG_ENDIAN)
-                               .mmapped(mmapped)
-                               .comparePages(V10PageChecksums.pageCheck(file));
+        FileHandle.Builder crcBuilder = new FileHandle.Builder(crcFile)
+                                        .order(ByteOrder.LITTLE_ENDIAN)
+                                        .mmapped(mmapped)
+                                        .comparePages(PageChecksums.selfCheck(crcFile, 0L, crcFile.length(), null));
         if (!mmapped)
         {
-            b.bufferSize(chunkSize);
+            crcBuilder.bufferSize(chunkSize);
             if (ChunkCache.instance != null)
-                b.withChunkCache(ChunkCache.instance);
+                crcBuilder.withChunkCache(ChunkCache.instance);
         }
-        return b.complete();
+        try (FileHandle crcHandle = crcBuilder.complete())
+        {
+            FileHandle.Builder b = new FileHandle.Builder(file)
+                                   .order(ByteOrder.BIG_ENDIAN)
+                                   .mmapped(mmapped)
+                                   .comparePages(new PageChecksums(file, crcHandle.sharedCopy(), 0L, firstPage, file.length(), null));
+            if (!mmapped)
+            {
+                b.bufferSize(chunkSize);
+                if (ChunkCache.instance != null)
+                    b.withChunkCache(ChunkCache.instance);
+            }
+            return b.complete();
+        }
     }
 
     private static void setFinalField(Object target, String fieldName, Object value)

@@ -59,6 +59,7 @@ import org.apache.cassandra.index.sai.disk.v1.kdtree.BKDTreeRamBuffer;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.MutableOneDimPointValues;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
@@ -210,17 +211,24 @@ public abstract class SegmentBuilder
         final RAMStringIndexer ramIndexer;
         private final ByteComparable.Version byteComparableVersion;
         private final boolean isFlush;
+        @Nullable
+        private final V10IndexOutputs.Provider v10OutputsProvider;
 
         RAMStringSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
         {
-            this(components, rowIdOffset, limiter, false);
+            this(components, rowIdOffset, limiter, false, null);
         }
 
-        RAMStringSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter, boolean isFlush)
+        RAMStringSegmentBuilder(IndexComponents.ForWrite components,
+                                long rowIdOffset,
+                                NamedMemoryLimiter limiter,
+                                boolean isFlush,
+                                @Nullable V10IndexOutputs.Provider v10OutputsProvider)
         {
             super(components, rowIdOffset, limiter);
             this.byteComparableVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
             this.isFlush = isFlush;
+            this.v10OutputsProvider = v10OutputsProvider;
             ramIndexer = new RAMStringIndexer(writeFrequencies(), positions != null);
             totalBytesAllocated = ramIndexer.estimatedBytesUsed();
             totalBytesAllocatedConcurrent.add(totalBytesAllocated);
@@ -273,7 +281,8 @@ public abstract class SegmentBuilder
                 IndexContext ctx = components.context();
                 CompressionParams compression = ctx.getIndexWriterConfig().compressionFor(ctx.getKeyspace(), isFlush);
                 boolean writeBM25 = V10OnDiskFormat.supportsBM25(ctx);
-                try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeBM25, compression, ramIndexer.termCount()))
+                V10IndexOutputs outputs = v10OutputsProvider.get();
+                try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(outputs, writeBM25, compression, ramIndexer.termCount()))
                 {
                     writer.setPresentRows(presentRows);
                     SegmentMetadata.ComponentMetadataMap metadataMap = writer.writeAll(ramIndexer, metadataBuilder,

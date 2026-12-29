@@ -99,7 +99,7 @@ public class Version implements Comparable<Version>
     // uses key lookup store instead of sorted terms.
     public static final Version GA = new Version("ga", V9OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ga"));
     // Unified page-aligned trie over self-framing two-section leaf blocks for strings and 1D numerics,
-    // with inline small postings, streaming PFOR-128 postings, inline page CRC32Cs, and optional block compression.
+    // with inline small postings, streaming PFOR-128 postings, out-of-line page CRC32Cs, and optional block compression.
     public static final Version JA = new Version("ja", V10OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ja"));
 
     /**

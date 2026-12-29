@@ -31,13 +31,15 @@ import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
-import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexCompressionOptions;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
+import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
 
@@ -53,8 +55,8 @@ import org.apache.cassandra.utils.Throwables;
 @NotThreadSafe
 public final class V10DictionaryWriter implements Closeable
 {
-    public static final int DEFAULT_TARGET_BLOCK_BYTES = V10PageChecksums.USABLE_PAGE_BYTES;
-    public static final int DEFAULT_UNCOMPRESSED_STRING_BLOCK_BYTES = V10PageChecksums.USABLE_PAGE_BYTES;
+    public static final int DEFAULT_TARGET_BLOCK_BYTES = PageAware.PAGE_SIZE;
+    public static final int DEFAULT_UNCOMPRESSED_STRING_BLOCK_BYTES = PageAware.PAGE_SIZE;
     public static final int MAX_UNCOMPRESSED_STRING_ENTRIES = 128;
     private static final int PAGE_PAD_THRESHOLD = 128;
     private static final int FILTER_ALIGNMENT = V10SegmentFilter.BLOCK_BYTES;
@@ -75,13 +77,14 @@ public final class V10DictionaryWriter implements Closeable
     private final int auxFanout;
     private final long maxAuxMemoryBytes;
 
-    private final IndexOutputWriter termsOut;
-    private final V10PageChecksums.Writer termsWriter;
+    private final Version version;
+    private final PageChecksums.Output termsWriter;
     private final V10PostingsWriter postingsWriter;
     private BitSet presentRows;
     private final long termsStartOffset;
     private final long postingsStartOffset;
-    private final long blocksStart;
+    private boolean termsHeaderWritten;
+    private long blocksStart;
 
     private final V10StringLeafBlock.Builder stringBlock;
     private final V10NumericLeafBlock.Builder numericBlock;
@@ -131,7 +134,7 @@ public final class V10DictionaryWriter implements Closeable
     private long termCount = 0L;
     private long postingCount = 0L;
 
-    public V10DictionaryWriter(IndexComponents.ForWrite components,
+    public V10DictionaryWriter(V10IndexOutputs outputs,
                                boolean isNumeric,
                                boolean writeFrequencies,
                                int fixedValueLength,
@@ -139,11 +142,11 @@ public final class V10DictionaryWriter implements Closeable
                                int auxMinBlocks,
                                long expectedTermCount) throws IOException
     {
-        this(components, isNumeric, writeFrequencies, fixedValueLength, compression, auxMinBlocks,
+        this(outputs, isNumeric, writeFrequencies, fixedValueLength, compression, auxMinBlocks,
              expectedTermCount, DEFAULT_MAX_AUX_MEMORY_BYTES);
     }
 
-    public V10DictionaryWriter(IndexComponents.ForWrite components,
+    public V10DictionaryWriter(V10IndexOutputs outputs,
                                boolean isNumeric,
                                boolean writeFrequencies,
                                int fixedValueLength,
@@ -152,6 +155,8 @@ public final class V10DictionaryWriter implements Closeable
                                long expectedTermCount,
                                long maxAuxMemoryBytes) throws IOException
     {
+        IndexComponents.ForWrite components = outputs.components();
+        this.version = outputs.version();
         this.isNumeric = isNumeric;
         this.writeFrequencies = !isNumeric && writeFrequencies;
         this.fixedValueLength = isNumeric ? fixedValueLength : 0;
@@ -180,19 +185,17 @@ public final class V10DictionaryWriter implements Closeable
         this.auxFanout = DEFAULT_AUX_FANOUT;
         this.auxMinBlocks = this.auxEnabled ? Math.max(auxBaseGroup, auxMinBlocks) : Integer.MAX_VALUE;
 
-        this.termsOut = components.addOrGet(IndexComponentType.TERMS_DATA).openOutput(true);
+        this.termsWriter = outputs.termsOutput();
+        this.termsStartOffset = termsWriter.position();
+        assert (termsStartOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned terms segment start: " + termsStartOffset;
+        this.blocksStart = termsStartOffset;
+        this.lastBlockStart = termsStartOffset;
+
         V10PostingsWriter pw = null;
         IndexCompressionOptions.BlockCompressor bc = null;
         try
         {
-            this.termsStartOffset = termsOut.getFilePointer();
-            this.termsWriter = new V10PageChecksums.Writer(termsOut.asSequentialWriter());
-            if (termsWriter.segmentStart() == 0L)
-                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(termsWriter), termsOut.version());
-            this.blocksStart = termsWriter.position();
-            this.lastBlockStart = this.blocksStart;
-
-            pw = new V10PostingsWriter(components, this.writeFrequencies, inlinePositions != null);
+            pw = new V10PostingsWriter(outputs.postingsOutput(), version, this.writeFrequencies, inlinePositions != null);
             this.postingsStartOffset = pw.getStartOffset();
 
             this.stringBlock = isNumeric ? null : new V10StringLeafBlock.Builder();
@@ -220,7 +223,7 @@ public final class V10DictionaryWriter implements Closeable
         }
         catch (Throwable t)
         {
-            Throwables.closeNonNullAndAddSuppressed(t, bc, pw, termsOut);
+            Throwables.closeNonNullAndAddSuppressed(t, bc, pw);
             throw t;
         }
         this.postingsWriter = pw;
@@ -484,6 +487,15 @@ public final class V10DictionaryWriter implements Closeable
         if (entryCount == 0)
             return;
 
+        if (!termsHeaderWritten)
+        {
+            termsHeaderWritten = true;
+            if (termsWriter.position() == 0L)
+                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(termsWriter), version);
+            this.blocksStart = termsWriter.position();
+            this.lastBlockStart = this.blocksStart;
+        }
+
         byte[] firstKey;
         int firstKeyLen;
         byte[] lastKey;
@@ -528,8 +540,8 @@ public final class V10DictionaryWriter implements Closeable
         {
             boolean wide = V10BlockCodec.needsWideHeader(secALen, secALen, secBLen, prevDelta);
             int exactLen = V10BlockCodec.headerBytes(false, wide) + secALen + secBLen;
-            long afterBlock = V10PageChecksums.advancePayloadPos(blockStartPos, exactLen);
-            if (V10PageChecksums.usableBytesLeftInPage(afterBlock) < PAGE_PAD_THRESHOLD)
+            long afterBlock = blockStartPos + exactLen;
+            if (PageAware.bytesLeftInPage(afterBlock) < PAGE_PAD_THRESHOLD)
             {
                 padToPage = true;
                 blockFlags |= V10BlockCodec.FLAG_PAD_TO_PAGE;
@@ -804,7 +816,7 @@ public final class V10DictionaryWriter implements Closeable
 
     /**
      * Completes the segment, writes the optional aux pyramid directory, 4 KiB page-aligned upper trie,
-     * 64-byte aligned foldable Bloom filter, and {@link SAICodecUtils} footers.
+     * and 64-byte aligned foldable Bloom filter, and pads both segment tails to a 4 KiB page boundary.
      */
     public SegmentMetadata.ComponentMetadataMap complete() throws IOException
     {
@@ -813,8 +825,7 @@ public final class V10DictionaryWriter implements Closeable
         if (numBlocks == 0)
         {
             postingsWriter.complete();
-            termsWriter.finishSegment();
-            SAICodecUtils.writeFooter(termsOut);
+            termsWriter.padToPageBoundary();
             return new SegmentMetadata.ComponentMetadataMap();
         }
 
@@ -845,11 +856,7 @@ public final class V10DictionaryWriter implements Closeable
                 termsWriter.writeInt(auxGroupEndCount);
                 termsWriter.alignInPage(Long.BYTES);
                 for (int i = 0; i < auxGroupEndCount; i++)
-                {
-                    if (termsWriter.bytesLeftInPage() < Long.BYTES)
-                        termsWriter.padToPageBoundary();
                     termsWriter.writeLong(auxGroupEndOffsets[i]);
-                }
                 for (int l = 0; l < validLevels; l++)
                 {
                     AuxLevelList nodes = auxLevels.get(l);
@@ -857,8 +864,6 @@ public final class V10DictionaryWriter implements Closeable
                     termsWriter.writeInt(nodes.size());
                     for (int i = 0; i < nodes.size(); i++)
                     {
-                        if (termsWriter.bytesLeftInPage() < V10SectionB.EXT_ENTRY_BYTES)
-                            termsWriter.padToPageBoundary();
                         termsWriter.writeLong(nodes.starts[i]);
                         termsWriter.writeLong(nodes.footers[i]);
                         termsWriter.writeInt(nodes.counts[i]);
@@ -872,7 +877,7 @@ public final class V10DictionaryWriter implements Closeable
         if (numBlocks > 1)
             trieRoot = V10UpperTrie.write(termsWriter, separators, blockStartRelOffsets, numBlocks, hasAux);
 
-        // 3. Write 64-byte aligned split-block Bloom filter packed 63 blocks/page (only when numBlocks >= 4).
+        // 3. Write 64-byte aligned split-block Bloom filter packed 64 blocks/page (only when numBlocks >= 4).
         long filterStart = 0L;
         int filterBlockCount = 0;
         if (!isNumeric && numBlocks >= V10SegmentFilter.MIN_BLOCKS_FOR_FILTER && filterBuilder != null)
@@ -897,13 +902,12 @@ public final class V10DictionaryWriter implements Closeable
         }
         filterBuilder = null;
 
-        long dataEnd = termsWriter.finishSegment();
-        assert dataEnd == termsOut.getFilePointer() : "Footer pointer mismatch: " + termsOut.getFilePointer() + " vs " + dataEnd;
-        SAICodecUtils.writeFooter(termsOut);
+        long dataEnd = termsWriter.position();
+        termsWriter.padToPageBoundary();
         long presentRoot = postingsWriter.writePresentRows(presentRows);
         postingsWriter.complete();
 
-        long termsLength = termsOut.getFilePointer() - termsStartOffset;
+        long termsLength = termsWriter.position() - termsStartOffset;
         long postingsLength = postingsWriter.getFilePointer() - postingsStartOffset;
 
         V10SegmentMeta meta = new V10SegmentMeta(isNumeric, fixedValueLength, blocksStart, blocksEnd, lastBlockStart,
@@ -924,6 +928,6 @@ public final class V10DictionaryWriter implements Closeable
         inlineScratch.close();
         if (blockCompressor != null)
             blockCompressor.close();
-        Throwables.maybeFail(Throwables.close(null, postingsWriter, termsOut), IOException.class);
+        postingsWriter.close();
     }
 }

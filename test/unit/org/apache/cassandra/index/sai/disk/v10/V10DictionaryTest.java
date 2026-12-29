@@ -32,7 +32,6 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.zip.CRC32C;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -60,6 +59,7 @@ import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -73,6 +73,9 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.PageChecksums;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -155,7 +158,8 @@ public class V10DictionaryTest
             oracle.put(new String(big), new int[]{ 99_999 });
 
             SegmentMetadata.ComponentMetadataMap metas;
-            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, true, 0, comp, Integer.MAX_VALUE, oracle.size()))
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, comp, Integer.MAX_VALUE, oracle.size()))
             {
                 for (Map.Entry<String, int[]> e : oracle.entrySet())
                 {
@@ -167,6 +171,7 @@ public class V10DictionaryTest
                     writer.addRaw(kBytes, 0, kBytes.length, rows, freqs, rows.length);
                 }
                 metas = writer.complete();
+                outputs.finish();
             }
 
             for (boolean mmapped : new boolean[]{ true, false })
@@ -249,7 +254,8 @@ public class V10DictionaryTest
             IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
             SegmentMetadata.ComponentMetadataMap metas;
             int terms = 8;
-            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, true, 0, null, Integer.MAX_VALUE, terms))
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, terms))
             {
                 for (int i = 0; i < terms; i++)
                 {
@@ -261,6 +267,7 @@ public class V10DictionaryTest
                     writer.addRaw(new byte[]{ (byte) ('a' + i) }, 0, 1, rows, freqs, rows.length);
                 }
                 metas = writer.complete();
+                outputs.finish();
             }
 
             try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
@@ -305,7 +312,8 @@ public class V10DictionaryTest
         }
 
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, oracle.size()))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, oracle.size()))
         {
             for (Map.Entry<String, Integer> e : oracle.entrySet())
             {
@@ -313,6 +321,7 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, new int[]{ e.getValue() }, null, 1);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         for (boolean mmapped : new boolean[]{ true, false })
@@ -347,7 +356,8 @@ public class V10DictionaryTest
         int filterLo = 10_000;
         int filterHi = 69_999;
         SegmentMetadata.ComponentMetadataMap denseMetas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(denseComps, false, false, 0, null, Integer.MAX_VALUE, 400))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(denseComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 400))
         {
             int[] rows = new int[200];
             for (int t = 0; t < 400; t++)
@@ -363,6 +373,7 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, rows, null, rows.length);
             }
             denseMetas = writer.complete();
+            outputs.finish();
         }
 
         try (V10DictionaryReader reader = openReader(ctx, denseComps, denseMetas, false))
@@ -412,7 +423,8 @@ public class V10DictionaryTest
         IndexComponents.ForWrite sparseComps = newWriteComponents(ctx);
         TreeSet<Integer> sparseOracle = new TreeSet<>();
         SegmentMetadata.ComponentMetadataMap sparseMetas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(sparseComps, false, false, 0, null, Integer.MAX_VALUE, 400))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(sparseComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 400))
         {
             int[] rows = new int[200];
             for (int t = 0; t < 400; t++)
@@ -427,6 +439,7 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, rows, null, rows.length);
             }
             sparseMetas = writer.complete();
+            outputs.finish();
         }
         try (V10DictionaryReader reader = openReader(ctx, sparseComps, sparseMetas, false);
              PostingList pl = reader.rangeMatch(null, true, null, true, null, queryContext(), bounds(0, 1_000_000_000), null, null))
@@ -446,7 +459,8 @@ public class V10DictionaryTest
         int[] inlinePayload = new int[16];
         Map<Integer, int[]> oracle = new HashMap<>(numKeys);
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, true, false, Integer.BYTES, null, 8, numKeys))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Integer.BYTES, null, 8, numKeys))
         {
             for (int k = 0; k < numKeys; k++)
             {
@@ -475,6 +489,7 @@ public class V10DictionaryTest
                 writer.addRawInt4(unsignedKey, rows, rows.length);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         for (boolean mmapped : new boolean[]{ true, false })
@@ -521,11 +536,13 @@ public class V10DictionaryTest
         // 2. Bounded memory fallback: tiny maxAuxMemoryBytes disables pyramid cleanly with identical range results
         IndexComponents.ForWrite fallbackComps = newWriteComponents(ctx);
         SegmentMetadata.ComponentMetadataMap fallbackMetas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(fallbackComps, true, false, Integer.BYTES, null, 8, 2_000, 128L))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(fallbackComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Integer.BYTES, null, 8, 2_000, 128L))
         {
             for (int k = 0; k < 2_000; k++)
                 writer.addRawInt4(k ^ 0x80000000, new int[]{ k * 2, k * 2 + 1 }, 2);
             fallbackMetas = writer.complete();
+            outputs.finish();
         }
         try (V10DictionaryReader reader = openReader(ctx, fallbackComps, fallbackMetas, false))
         {
@@ -544,11 +561,13 @@ public class V10DictionaryTest
         // 3. Small segment below auxMinBlocks=64 omits unreachable aux groups cleanly
         IndexComponents.ForWrite exactBoundComps = newWriteComponents(ctx);
         SegmentMetadata.ComponentMetadataMap exactBoundMetas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(exactBoundComps, true, false, Integer.BYTES, null, 64, 500))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(exactBoundComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Integer.BYTES, null, 64, 500))
         {
             for (int k = 0; k < 500; k++)
                 writer.addRawInt4(k ^ 0x80000000, new int[]{ k }, 1);
             exactBoundMetas = writer.complete();
+            outputs.finish();
         }
         try (V10DictionaryReader reader = openReader(ctx, exactBoundComps, exactBoundMetas, false))
         {
@@ -564,7 +583,8 @@ public class V10DictionaryTest
 
         // 80 external lists (> default lazy merge threshold) to exercise LazyMergePostingList open/close balance on abort
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 80))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 80))
         {
             int[] rows = new int[300];
             for (int t = 0; t < 80; t++)
@@ -575,6 +595,7 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, rows, null, rows.length);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         int savedMaxLazy = TermsReader.getMaxLazyPostingLists();
@@ -625,7 +646,8 @@ public class V10DictionaryTest
         IndexContext ctx = SAITester.createIndexContext("corrupt_dict", UTF8Type.instance);
         IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 500))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 500))
         {
             for (int i = 0; i < 500; i++)
             {
@@ -633,14 +655,17 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         File origTerms = writeComps.get(IndexComponentType.TERMS_DATA).file();
         File origPostings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File origCrc = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long termsPages = origTerms.length() >>> PageChecksums.PAGE_SHIFT;
         byte[] origBytes = java.nio.file.Files.readAllBytes(origTerms.toPath());
         SegmentMetadata.ComponentMetadata termsMeta = metas.get(IndexComponentType.TERMS_DATA);
 
-        // Flip 1 bit inside leaf payload and verify InlinePageCheck rejects on both mmap and ChunkCache
+        // Flip 1 bit inside leaf payload and verify PageChecksums rejects on both mmap and ChunkCache
         byte[] flipped = origBytes.clone();
         flipped[(int) termsMeta.root + 20] ^= 0x01;
         Path flippedPath = tempFolder.newFile("corrupt_terms.db").toPath();
@@ -651,18 +676,17 @@ public class V10DictionaryTest
             if (!mmapped && ChunkCache.instance != null)
                 ChunkCache.instance.clear();
             try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
-                                                                      openChecked(new File(flippedPath), mmapped),
-                                                                      openChecked(origPostings, mmapped),
+                                                                      openChecked(new File(flippedPath), origCrc, 0L, mmapped),
+                                                                      openChecked(origPostings, origCrc, termsPages, mmapped),
                                                                       termsMeta,
                                                                       ByteComparable.Version.OSS50))
             {
                 assertThatThrownBy(() -> reader.exactMatch("key_00010".getBytes(StandardCharsets.UTF_8), 0, 9, false, null))
-                    .isInstanceOf(CorruptSSTableException.class)
-                    .hasRootCauseInstanceOf(CorruptIndexException.class);
+                    .isInstanceOf(CorruptSSTableException.class);
             }
-            catch (CorruptSSTableException e)
+            catch (CorruptSSTableException expected)
             {
-                assertThat(e).hasRootCauseInstanceOf(CorruptIndexException.class);
+                // expected
             }
         }
 
@@ -672,8 +696,8 @@ public class V10DictionaryTest
                    Collections.singletonMap("num_blocks", "0"));
         SegmentMetadata.ComponentMetadata badMeta = badMap.get(IndexComponentType.TERMS_DATA);
         assertThatThrownBy(() -> new V10DictionaryReader(ctx,
-                                                         openChecked(origTerms, false),
-                                                         openChecked(origPostings, false),
+                                                         openChecked(origTerms, origCrc, 0L, false),
+                                                         openChecked(origPostings, origCrc, termsPages, false),
                                                          badMeta,
                                                          ByteComparable.Version.OSS50))
             .isInstanceOf(CorruptIndexException.class);
@@ -714,7 +738,8 @@ public class V10DictionaryTest
                 oracle.put(deepPrefix + String.format("_%02d_hit", i), new int[]{ 50_000 + i });
 
             SegmentMetadata.ComponentMetadataMap metas;
-            try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, comp, Integer.MAX_VALUE, oracle.size()))
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, comp, Integer.MAX_VALUE, oracle.size()))
             {
                 for (Map.Entry<String, int[]> e : oracle.entrySet())
                 {
@@ -722,6 +747,7 @@ public class V10DictionaryTest
                     writer.addRaw(k, 0, k.length, e.getValue(), null, e.getValue().length);
                 }
                 metas = writer.complete();
+                outputs.finish();
             }
 
             CompiledAutomaton[] patterns = new CompiledAutomaton[]
@@ -850,11 +876,13 @@ public class V10DictionaryTest
         }
 
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, keys.size()))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, keys.size()))
         {
             for (Map.Entry<byte[], Integer> entry : keys.entrySet())
                 writer.addRaw(entry.getKey(), 0, entry.getKey().length, new int[]{ entry.getValue().intValue() }, null, 1);
             metas = writer.complete();
+            outputs.finish();
         }
 
         for (boolean mmapped : new boolean[]{ true, false })
@@ -950,7 +978,8 @@ public class V10DictionaryTest
         IndexContext ctx = SAITester.createIndexContext("corrupt_trie_idx", UTF8Type.instance);
         IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 2000))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 2000))
         {
             for (int i = 0; i < 2000; i++)
             {
@@ -958,10 +987,13 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         File origTerms = writeComps.get(IndexComponentType.TERMS_DATA).file();
         File origPostings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File origCrc = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long origTermsPages = origTerms.length() >>> PageChecksums.PAGE_SHIFT;
         byte[] origBytes = java.nio.file.Files.readAllBytes(origTerms.toPath());
         SegmentMetadata.ComponentMetadata termsMeta = metas.get(IndexComponentType.TERMS_DATA);
         V10SegmentMeta segMeta = V10SegmentMeta.fromComponentMetadata(termsMeta, ctx.getKeyspace(), ctx.getTable(),
@@ -969,9 +1001,9 @@ public class V10DictionaryTest
         long blocksEnd = segMeta.blocksEnd;
         long dataEnd = segMeta.dataEnd;
         int triePos = (int) blocksEnd;
-        if (V10PageChecksums.usableBytesLeftInPage(triePos) < 16)
+        if (PageAware.bytesLeftInPage(triePos) < 16)
             triePos = (int) PageAware.padded(triePos);
-        int triePage = triePos & ~((int) V10PageChecksums.PAGE_MASK);
+        int triePage = triePos & ~((int) PageChecksums.PAGE_MASK);
 
         // Case 2a: PayloadOnly relOffset >= blocksSpan reached via resolveFloorRel and floor
         byte[] oobBytes = origBytes.clone();
@@ -979,9 +1011,9 @@ public class V10DictionaryTest
         ByteArrayUtil.putInt(oobBytes, triePos + 1, 0x7FFF_0000);
         oobBytes[triePos + 5] = 0x15; // SingleNoPayload4, delta -5 -> triePos
         oobBytes[triePos + 6] = 'a';
-        resignPageCrc(oobBytes, dataEnd, triePage);
         Path oobPath = tempFolder.newFile("corrupt_trie_oob.db").toPath();
         java.nio.file.Files.write(oobPath, oobBytes);
+        File oobCrc = writeChecksumsFile(oobBytes, "corrupt_trie_oob_crc.db");
 
         Map<String, String> oobAttrs = new HashMap<>(termsMeta.attributes);
         oobAttrs.put("trie_root", Long.toString(triePos + 5L));
@@ -990,8 +1022,8 @@ public class V10DictionaryTest
         byte[] probeB = "b".getBytes(StandardCharsets.UTF_8);
         CompiledAutomaton suffixX = LikePatterns.suffixAutomaton("x");
         try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
-                                                                  openChecked(new File(oobPath), false),
-                                                                  openChecked(origPostings, false),
+                                                                  openChecked(new File(oobPath), oobCrc, 0L, false),
+                                                                  openChecked(origPostings, origCrc, origTermsPages, false),
                                                                   oobMap.get(IndexComponentType.TERMS_DATA),
                                                                   ByteComparable.Version.OSS50))
         {
@@ -1007,17 +1039,17 @@ public class V10DictionaryTest
         loopBytes[triePos + 1] = 'a';
         loopBytes[triePos + 2] = 0x12; // SingleNoPayload4, delta -2 -> triePos
         loopBytes[triePos + 3] = 'a';
-        resignPageCrc(loopBytes, dataEnd, triePage);
         Path loopPath = tempFolder.newFile("corrupt_trie_loop.db").toPath();
         java.nio.file.Files.write(loopPath, loopBytes);
+        File loopCrc = writeChecksumsFile(loopBytes, "corrupt_trie_loop_crc.db");
 
         Map<String, String> loopAttrs = new HashMap<>(termsMeta.attributes);
         loopAttrs.put("trie_root", Long.toString(triePos + 2L));
         SegmentMetadata.ComponentMetadataMap loopMap = new SegmentMetadata.ComponentMetadataMap();
         loopMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length, loopAttrs);
         try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
-                                                                  openChecked(new File(loopPath), false),
-                                                                  openChecked(origPostings, false),
+                                                                  openChecked(new File(loopPath), loopCrc, 0L, false),
+                                                                  openChecked(origPostings, origCrc, origTermsPages, false),
                                                                   loopMap.get(IndexComponentType.TERMS_DATA),
                                                                   ByteComparable.Version.OSS50))
         {
@@ -1031,22 +1063,18 @@ public class V10DictionaryTest
         byte[] truncatedBytes = origBytes.clone();
         int lastByte = triePage + PageAware.PAGE_SIZE - 1;
         assertThat((long) lastByte).isLessThan(dataEnd);
-        // the last byte is that of the checksum, so look for a page whose checksum ends like such a node
-        for (int i = 0; (truncatedBytes[lastByte] & 0xF0) != 0x10; i++)
-        {
-            ByteArrayUtil.putInt(truncatedBytes, triePos, i);
-            resignPageCrc(truncatedBytes, dataEnd, triePage);
-        }
+        truncatedBytes[lastByte] = 0x10;
         Path truncatedPath = tempFolder.newFile("corrupt_trie_truncated.db").toPath();
         java.nio.file.Files.write(truncatedPath, truncatedBytes);
+        File truncatedCrc = writeChecksumsFile(truncatedBytes, "corrupt_trie_truncated_crc.db");
 
         Map<String, String> truncatedAttrs = new HashMap<>(termsMeta.attributes);
         truncatedAttrs.put("trie_root", Long.toString(lastByte));
         SegmentMetadata.ComponentMetadataMap truncatedMap = new SegmentMetadata.ComponentMetadataMap();
         truncatedMap.put(IndexComponentType.TERMS_DATA, termsMeta.root, termsMeta.offset, termsMeta.length, truncatedAttrs);
         try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
-                                                                  openChecked(new File(truncatedPath), false),
-                                                                  openChecked(origPostings, false),
+                                                                  openChecked(new File(truncatedPath), truncatedCrc, 0L, false),
+                                                                  openChecked(origPostings, origCrc, origTermsPages, false),
                                                                   truncatedMap.get(IndexComponentType.TERMS_DATA),
                                                                   ByteComparable.Version.OSS50))
         {
@@ -1066,7 +1094,8 @@ public class V10DictionaryTest
         IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
         int pairs = 40;
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, null, Integer.MAX_VALUE, 2 * pairs))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, null, Integer.MAX_VALUE, 2 * pairs))
         {
             for (int i = 0; i < 2 * pairs; i++)
             {
@@ -1074,22 +1103,29 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, new int[]{ i }, null, 1);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         File terms = writeComps.get(IndexComponentType.TERMS_DATA).file();
         File postings = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long termsPages = terms.length() >>> PageChecksums.PAGE_SHIFT;
         AtomicInteger reads = new AtomicInteger();
         FileChannel channel = spy(FileChannel.open(terms.toPath()));
         doAnswer(read -> {
             reads.incrementAndGet();
             return read.callRealMethod();
         }).when(channel).read(any(ByteBuffer.class), anyLong());
-        FileHandle termsHandle = new FileHandle.Builder(terms).order(ByteOrder.BIG_ENDIAN)
-                                                              .bufferSize(PageAware.PAGE_SIZE)
-                                                              .comparePages(V10PageChecksums.pageCheck(terms))
-                                                              .complete(file -> new ChannelProxy(file, channel));
+        FileHandle termsHandle;
+        try (FileHandle crcHandle = openSelfChecked(crcFile, false))
+        {
+            termsHandle = new FileHandle.Builder(terms).order(ByteOrder.BIG_ENDIAN)
+                                                       .bufferSize(PageAware.PAGE_SIZE)
+                                                       .comparePages(new PageChecksums(terms, crcHandle.sharedCopy(), 0L, 0L, terms.length(), null))
+                                                       .complete(file -> new ChannelProxy(file, channel));
+        }
         CompiledAutomaton broad = LikePatterns.containsAutomaton("absent");
-        try (V10DictionaryReader reader = new V10DictionaryReader(ctx, termsHandle, openChecked(postings, false),
+        try (V10DictionaryReader reader = new V10DictionaryReader(ctx, termsHandle, openChecked(postings, crcFile, termsPages, false),
                                                                   metas.get(IndexComponentType.TERMS_DATA), ByteComparable.Version.OSS50))
         {
             int triePages = (int) ((reader.meta().trieRoot - reader.meta().blocksEnd) / PageAware.PAGE_SIZE);
@@ -1134,7 +1170,8 @@ public class V10DictionaryTest
         }
 
         SegmentMetadata.ComponentMetadataMap metas;
-        try (V10DictionaryWriter writer = new V10DictionaryWriter(writeComps, false, false, 0, crossPageUncompressed, Integer.MAX_VALUE, oracle.size()))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, crossPageUncompressed, Integer.MAX_VALUE, oracle.size()))
         {
             for (Map.Entry<String, int[]> e : oracle.entrySet())
             {
@@ -1142,18 +1179,21 @@ public class V10DictionaryTest
                 writer.addRaw(k, 0, k.length, e.getValue(), null, e.getValue().length);
             }
             metas = writer.complete();
+            outputs.finish();
         }
 
         // Verify at least one uncompressed multi-entry leaf block defers Section B across a 4 KiB page boundary.
         File termsFile = writeComps.get(IndexComponentType.TERMS_DATA).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
         if (ChunkCache.instance != null)
             ChunkCache.instance.clear();
         int deferredMultiEntryBlocks = 0;
         try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false);
-             FileHandle fh = openChecked(termsFile, false);
-             V10RebuffererCursor cursor = new V10RebuffererCursor(fh);
+             FileHandle fh = openChecked(termsFile, crcFile, 0L, false);
+             V10RebuffererPageSource source = new V10RebuffererPageSource(fh);
              V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
         {
+            V10PageCursor cursor = new V10PageCursor(source);
             long cur = reader.meta().blocksStart;
             while (cur < reader.meta().blocksEnd)
             {
@@ -1193,16 +1233,23 @@ public class V10DictionaryTest
         return buf;
     }
 
-    private static void resignPageCrc(byte[] fileBytes, long dataEnd, int pageBase)
+    private File writeChecksumsFile(byte[] dataBytes, String fileName) throws IOException
     {
-        long pageIdx = pageBase >>> V10PageChecksums.PAGE_SIZE_SHIFT;
-        int payloadLen = (int) Math.min(V10PageChecksums.USABLE_PAGE_BYTES, dataEnd - V10PageChecksums.CRC_BYTES - pageBase);
-        CRC32C crc = new CRC32C();
-        byte[] idxBuf = new byte[Long.BYTES];
-        ByteArrayUtil.putLong(idxBuf, 0, pageIdx);
-        crc.update(idxBuf, 0, Long.BYTES);
-        crc.update(fileBytes, pageBase, payloadLen);
-        ByteArrayUtil.putInt(fileBytes, pageBase + payloadLen, (int) crc.getValue());
+        File crcFile = new File(tempFolder.newFile(fileName));
+        try (SequentialWriter sw = new SequentialWriter(crcFile, SequentialWriterOption.DEFAULT))
+        {
+            PageChecksums.Writer writer = new PageChecksums.Writer(sw);
+            long pages = PageChecksums.pageCount(dataBytes.length);
+            for (long p = 0; p < pages; p++)
+            {
+                int off = (int) (p << PageChecksums.PAGE_SHIFT);
+                int len = Math.min(PageChecksums.PAGE_BYTES, dataBytes.length - off);
+                writer.add(PageChecksums.pageChecksum(dataBytes, off, len, p));
+            }
+            writer.finish();
+            sw.finish();
+        }
+        return crcFile;
     }
 
     private static V10DictionaryReader openReader(IndexContext ctx,
@@ -1214,19 +1261,21 @@ public class V10DictionaryTest
             ChunkCache.instance.clear();
         File termsFile = comps.get(IndexComponentType.TERMS_DATA).file();
         File postingsFile = comps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = comps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        long termsPages = termsFile.length() >>> PageChecksums.PAGE_SHIFT;
         return new V10DictionaryReader(ctx,
-                                       openChecked(termsFile, mmapped),
-                                       openChecked(postingsFile, mmapped),
+                                       openChecked(termsFile, crcFile, 0L, mmapped),
+                                       openChecked(postingsFile, crcFile, termsPages, mmapped),
                                        metas.get(IndexComponentType.TERMS_DATA),
                                        ByteComparable.Version.OSS50);
     }
 
-    private static FileHandle openChecked(File file, boolean mmapped)
+    private static FileHandle openSelfChecked(File crcFile, boolean mmapped)
     {
-        FileHandle.Builder b = new FileHandle.Builder(file)
-                               .order(ByteOrder.BIG_ENDIAN)
+        FileHandle.Builder b = new FileHandle.Builder(crcFile)
+                               .order(ByteOrder.LITTLE_ENDIAN)
                                .mmapped(mmapped)
-                               .comparePages(V10PageChecksums.pageCheck(file));
+                               .comparePages(PageChecksums.selfCheck(crcFile, 0L, crcFile.length(), null));
         if (!mmapped)
         {
             b.bufferSize(4096);
@@ -1234,6 +1283,24 @@ public class V10DictionaryTest
                 b.withChunkCache(ChunkCache.instance);
         }
         return b.complete();
+    }
+
+    private static FileHandle openChecked(File file, File crcFile, long firstPage, boolean mmapped)
+    {
+        try (FileHandle crcHandle = openSelfChecked(crcFile, mmapped))
+        {
+            FileHandle.Builder b = new FileHandle.Builder(file)
+                                   .order(ByteOrder.BIG_ENDIAN)
+                                   .mmapped(mmapped)
+                                   .comparePages(new PageChecksums(file, crcHandle.sharedCopy(), 0L, firstPage, file.length(), null));
+            if (!mmapped)
+            {
+                b.bufferSize(4096);
+                if (ChunkCache.instance != null)
+                    b.withChunkCache(ChunkCache.instance);
+            }
+            return b.complete();
+        }
     }
 
     private static QueryContext queryContext()

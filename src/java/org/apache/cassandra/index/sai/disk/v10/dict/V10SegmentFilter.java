@@ -21,8 +21,8 @@ import java.nio.ByteBuffer;
 
 import net.jpountz.xxhash.XXHash64;
 import net.jpountz.xxhash.XXHashFactory;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.lucene.index.CorruptIndexException;
 
@@ -32,13 +32,13 @@ import org.apache.lucene.index.CorruptIndexException;
  * <p>
  * Block counts are always powers of two so a writer that knows an upper bound on the term count can populate
  * the bitset directly and fold it down in half until it matches the actual term count. Blocks are packed
- * {@value #BLOCKS_PER_PAGE} per 4 KiB page ({@code 63 * 64 = 4032 <= 4092}) so no 64-byte block ever
- * crosses an inline page CRC trailer.
+ * {@value #BLOCKS_PER_PAGE} per 4 KiB page ({@code 64 * 64 = 4096}) so every 64-byte block stays aligned inside
+ * one 4 KiB page.
  */
 public final class V10SegmentFilter
 {
     public static final int BLOCK_BYTES = 64;
-    public static final int BLOCKS_PER_PAGE = V10PageChecksums.USABLE_PAGE_BYTES / BLOCK_BYTES;
+    public static final int BLOCKS_PER_PAGE = PageAware.PAGE_SIZE / BLOCK_BYTES;
     public static final int MIN_BLOCKS_FOR_FILTER = 4;
     public static final int MIN_TERMS_FOR_FILTER = 256;
     // Cap filter at 32 MiB (524,288 blocks). Between ~26.8M terms and MAX_TERMS_FOR_FILTER the capped
@@ -90,12 +90,7 @@ public final class V10SegmentFilter
     public static long blockOffset(long filterStart, int blockCount, long hash64)
     {
         int blockIdx = ((int) hash64) & (blockCount - 1);
-        int pageIdx = blockIdx / BLOCKS_PER_PAGE;
-        int slotInPage = blockIdx - pageIdx * BLOCKS_PER_PAGE;
-        if (pageIdx == 0)
-            return filterStart + ((long) slotInPage << 6);
-        return (((filterStart >>> V10PageChecksums.PAGE_SIZE_SHIFT) + pageIdx) << V10PageChecksums.PAGE_SIZE_SHIFT)
-               + ((long) slotInPage << 6);
+        return filterStart + ((long) blockIdx << 6);
     }
 
     /**
@@ -103,16 +98,7 @@ public final class V10SegmentFilter
      */
     public static long endOffset(long filterStart, int blockCount)
     {
-        if (blockCount <= 0)
-            return filterStart;
-        int lastIdx = blockCount - 1;
-        int pageIdx = lastIdx / BLOCKS_PER_PAGE;
-        int slotInPage = lastIdx - pageIdx * BLOCKS_PER_PAGE;
-        long lastBlockPos = pageIdx == 0
-                            ? filterStart + ((long) slotInPage << 6)
-                            : (((filterStart >>> V10PageChecksums.PAGE_SIZE_SHIFT) + pageIdx) << V10PageChecksums.PAGE_SIZE_SHIFT)
-                              + ((long) slotInPage << 6);
-        return lastBlockPos + BLOCK_BYTES;
+        return blockCount <= 0 ? filterStart : filterStart + ((long) blockCount << 6);
     }
 
     /**
@@ -175,7 +161,7 @@ public final class V10SegmentFilter
             }
         }
 
-        public int writeTo(V10PageChecksums.Writer out) throws IOException
+        public int writeTo(DataOutputPlus out) throws IOException
         {
             byte[] pageBuf = new byte[BLOCKS_PER_PAGE * BLOCK_BYTES];
             int blockIdx = 0;
@@ -192,8 +178,6 @@ public final class V10SegmentFilter
                 }
                 out.write(pageBuf, 0, pos);
                 blockIdx += takeBlocks;
-                if (blockIdx < blockCount)
-                    out.padToPageBoundary();
             }
             return blockCount;
         }
@@ -202,7 +186,7 @@ public final class V10SegmentFilter
     /**
      * Tests whether a key with precomputed hash {@code h} might exist in the segment, touching a single 64-byte block.
      */
-    public static boolean mightContain(V10RebuffererCursor cursor, long filterStart, int blockCount, long h) throws IOException
+    public static boolean mightContain(V10PageCursor cursor, long filterStart, int blockCount, long h) throws IOException
     {
         long blockPos = blockOffset(filterStart, blockCount, h);
         int rel = cursor.contiguousOffset(blockPos, BLOCK_BYTES);

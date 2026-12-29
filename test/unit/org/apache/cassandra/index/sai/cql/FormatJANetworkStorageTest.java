@@ -16,7 +16,11 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,17 +43,24 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
+import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.io.filesystem.NetworkFileSystem;
 import org.apache.cassandra.io.filesystem.StorageReads;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.NetworkStorageProvider;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.Throwables;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -373,6 +384,89 @@ public class FormatJANetworkStorageTest
             }
         }
 
+        @Test
+        public void testCorruptionDetectedThroughChunkCache() throws Throwable
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+            disableCompaction();
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            int rows = V10PostingsWriter.MAX_INLINE_ROWS + 200;
+            for (int i = 0; i < rows; i++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, "shared_net_tok unique_" + String.format("%05d", i) + "_padding");
+            flush();
+
+            // Warm the chunk cache before corrupting storage
+            assertThat(execute("SELECT pk FROM %s WHERE v : 'shared_net_tok'").size()).isEqualTo(rows);
+
+            SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            StorageAttachedIndex index = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).getIndexes().iterator().next();
+            IndexComponents.ForRead comps = IndexDescriptor.load(sstable, Collections.singleton(index.getIndexContext()))
+                                                           .perIndexComponents(index.getIndexContext());
+            IndexComponent.ForRead termsComp = comps.get(IndexComponentType.TERMS_DATA);
+            IndexComponent.ForRead postingsComp = comps.get(IndexComponentType.POSTING_LISTS);
+            IndexComponent.ForRead checksumsComp = comps.get(IndexComponentType.PAGE_CHECKSUMS);
+
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            Path termsLocal = storage.local(termsComp.file().toPath());
+            Path postingsLocal = storage.local(postingsComp.file().toPath());
+            Path checksumsLocal = storage.local(checksumsComp.file().toPath());
+
+            byte[] origTerms = Files.readAllBytes(termsLocal);
+            byte[] origPostings = Files.readAllBytes(postingsLocal);
+            byte[] origChecksums = Files.readAllBytes(checksumsLocal);
+
+            try
+            {
+                // 1. Corrupt TERMS_DATA on storage while ChunkCache is warm: full verification scan must bypass cache and fail
+                byte[] badTerms = origTerms.clone();
+                badTerms[64] ^= 0x55;
+                Files.write(termsLocal, badTerms);
+                storage.emptyFasterLayers();
+                assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(termsComp, true))
+                    .isInstanceOf(UncheckedIOException.class);
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.clear();
+                assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s WHERE v : 'shared_net_tok'"))
+                    .satisfies(t -> assertThat(Throwables.isCausedBy(t, CorruptSSTableException.class::isInstance)).isTrue());
+                Files.write(termsLocal, origTerms);
+
+                // 2. Corrupt POSTING_LISTS on storage and verify chunk-cache read & validation fail
+                byte[] badPostings = origPostings.clone();
+                badPostings[64] ^= 0xAA;
+                Files.write(postingsLocal, badPostings);
+                storage.emptyFasterLayers();
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.clear();
+                assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(postingsComp, true))
+                    .isInstanceOf(UncheckedIOException.class);
+                assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s WHERE v : 'shared_net_tok'"))
+                    .satisfies(t -> assertThat(Throwables.isCausedBy(t, CorruptSSTableException.class::isInstance)).isTrue());
+                Files.write(postingsLocal, origPostings);
+
+                // 3. Corrupt PAGE_CHECKSUMS on storage and verify chunk-cache read & validation fail
+                byte[] badChecksums = origChecksums.clone();
+                badChecksums[16] ^= 0xFF;
+                Files.write(checksumsLocal, badChecksums);
+                storage.emptyFasterLayers();
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.clear();
+                assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(checksumsComp, true))
+                    .isInstanceOf(UncheckedIOException.class);
+                assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s WHERE v : 'shared_net_tok'"))
+                    .satisfies(t -> assertThat(Throwables.isCausedBy(t, CorruptSSTableException.class::isInstance)).isTrue());
+            }
+            finally
+            {
+                Files.write(termsLocal, origTerms);
+                Files.write(postingsLocal, origPostings);
+                Files.write(checksumsLocal, origChecksums);
+                storage.emptyFasterLayers();
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.clear();
+            }
+        }
+
         private Map<SSTableId<?>, ComponentsBuildId> capturePerIndexBuilds(String indexName)
         {
             Map<SSTableId<?>, ComponentsBuildId> result = new HashMap<>();
@@ -421,6 +515,7 @@ public class FormatJANetworkStorageTest
         {
             boolean sawJATerms = false;
             boolean sawJAPostings = false;
+            boolean sawJAChecksums = false;
             for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
             {
                 for (Component component : sstable.components())
@@ -431,10 +526,13 @@ public class FormatJANetworkStorageTest
                         sawJATerms = true;
                     else if (component.name.endsWith("PostingLists.db"))
                         sawJAPostings = true;
+                    else if (component.name.endsWith("PageChecksums.db"))
+                        sawJAChecksums = true;
                 }
             }
             assertThat(sawJATerms).isTrue();
             assertThat(sawJAPostings).isTrue();
+            assertThat(sawJAChecksums).isTrue();
         }
     }
 }

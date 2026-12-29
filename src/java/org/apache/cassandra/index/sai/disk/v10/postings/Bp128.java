@@ -20,13 +20,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.lucene.index.CorruptIndexException;
 
 /**
- * Pure-Java 4-lane striped SIMD-BP128 and PFOR-128 (up to 31 patched exceptions) packer and
- * bit-width-specialized unpacker over big-endian {@link ByteBuffer}s for unsigned 0..31-bit integers.
+ * Four-lane striped BP128 and PFOR-128 (up to 31 patched exceptions) packer and bit-width-specialized
+ * unpacker over big-endian buffers for unsigned 0..31-bit integers.
  */
 public final class Bp128
 {
@@ -35,18 +35,14 @@ public final class Bp128
     public static final int MAX_PFOR_EXCEPTIONS = 31;
 
     public static final int PFOR_FLAG_MIN_DELTA_1 = 0x20;
-    static final int PFOR_FLAG_HAS_EXCEPTIONS = 0x40;
-    static final int PFOR_FLAG_WIDE_EXCEPTIONS = 0x80;
-    static final int PFOR_BW_MASK = 0x1F;
+    public static final int PFOR_FLAG_HAS_EXCEPTIONS = 0x40;
+    public static final int PFOR_FLAG_WIDE_EXCEPTIONS = 0x80;
+    public static final int PFOR_BW_MASK = 0x1F;
 
     private Bp128()
     {
     }
 
-    /**
-     * Packs 128 non-negative values (each using at most {@code bitWidth} bits, {@code 0 <= bitWidth <= 31})
-     * into 4-lane striped big-endian format at {@code dst[dstOff .. dstOff + bitWidth * 16)}.
-     */
     public static void pack(int[] in128, int bitWidth, byte[] dst, int dstOff)
     {
         if (bitWidth == 0)
@@ -85,11 +81,6 @@ public final class Bp128
         assert bits == 0 && outOff == dstOff + (bitWidth << 4) : "bits=" + bits + ", outOff=" + outOff;
     }
 
-    /**
-     * Encodes 128 non-negative values in PFOR-128 format (4-lane BP128 low bits plus up to 31 patched
-     * high-bit exceptions) into {@code dst[dstOff..]}, returning the encoded byte length.
-     * {@code histScratch} must have length {@code >= 32} and {@code lowScratch} length {@code >= 128}.
-     */
     public static int packPfor(int[] vals, int[] histScratch, int[] lowScratch, byte[] dst, int dstOff)
     {
         Arrays.fill(histScratch, 0, 32, 0);
@@ -182,11 +173,7 @@ public final class Bp128
         return p - dstOff;
     }
 
-    /**
-     * Reads and unpacks a PFOR-128 block directly from {@code cursor} into {@code out128}, reusing
-     * caller-provided {@code wordScratch} ({@code length >= 128}) for monomorphic {@code int[]} unpacking.
-     */
-    public static void unpackPfor(V10RebuffererCursor cursor,
+    public static void unpackPfor(V10PageCursor cursor,
                                   int baseVal,
                                   int[] out128,
                                   byte[] scratch,
@@ -200,12 +187,58 @@ public final class Bp128
         }
     }
 
-    /**
-     * Reads and unpacks a PFOR-128 delta-encoded row-ID block from {@code cursor} whose header byte
-     * {@code hdr} was already consumed, reusing caller-provided {@code wordScratch} ({@code length >= 128}).
-     */
+    private static int decodeOne(ByteBuffer buf, int packedOff, int bitWidth, int idx)
+    {
+        int bitPos = (idx >>> 2) * bitWidth;
+        int off = packedOff + ((bitPos >>> 5) << 4) + ((idx & 3) << 2);
+        int shift = bitPos & 31;
+        int mask = -1 >>> (32 - bitWidth);
+        int w0 = buf.getInt(off);
+        if (shift + bitWidth <= 32)
+            return (w0 >>> shift) & mask;
+        return ((w0 >>> shift) | (buf.getInt(off + 16) << (32 - shift))) & mask;
+    }
+
+    public static int decodeOnePfor(ByteBuffer buf, int pforOff, int limit, int baseVal, int idx, String filePath) throws CorruptIndexException
+    {
+        if (idx < 0 || idx >= BLOCK_SIZE)
+            throw new CorruptIndexException("Invalid PFOR-128 slot index " + idx, filePath);
+        if (pforOff < 0 || pforOff >= limit || limit > buf.limit())
+            throw new CorruptIndexException("Truncated PFOR-128 header", filePath);
+        int p = pforOff;
+        int hdr = buf.get(p++) & 0xFF;
+        int bw = hdr & PFOR_BW_MASK;
+        if (bw > MAX_BIT_WIDTH)
+            throw new CorruptIndexException("Invalid PFOR-128 bitWidth " + bw, filePath);
+        boolean wideExc = (hdr & PFOR_FLAG_WIDE_EXCEPTIONS) != 0;
+        int excCount = 0;
+        if ((hdr & PFOR_FLAG_HAS_EXCEPTIONS) != 0)
+        {
+            if (p >= limit)
+                throw new CorruptIndexException("Truncated PFOR-128 exception count", filePath);
+            excCount = buf.get(p++) & 0xFF;
+            if (excCount < 1 || excCount > MAX_PFOR_EXCEPTIONS)
+                throw new CorruptIndexException("Invalid PFOR-128 exception count " + excCount, filePath);
+        }
+        int packedBytes = bw << 4;
+        int excStride = wideExc ? 5 : 2;
+        if (limit - p < packedBytes + excCount * excStride)
+            throw new CorruptIndexException("Truncated PFOR-128 payload", filePath);
+        int val = bw == 0 ? 0 : decodeOne(buf, p, bw, idx);
+        int excOff = p + packedBytes;
+        for (int i = 0; i < excCount; i++, excOff += excStride)
+        {
+            int pos = buf.get(excOff) & 0xFF;
+            if (pos >= BLOCK_SIZE)
+                throw new CorruptIndexException("Invalid PFOR-128 exception index " + pos, filePath);
+            if (pos == idx)
+                val |= (wideExc ? buf.getInt(excOff + 1) : (buf.get(excOff + 1) & 0xFF)) << bw;
+        }
+        return val + baseVal;
+    }
+
     public static void unpackPforDeltaWithHeader(int hdr,
-                                                 V10RebuffererCursor cursor,
+                                                 V10PageCursor cursor,
                                                  int firstRowId,
                                                  int baseDelta,
                                                  int[] out128,
@@ -213,16 +246,9 @@ public final class Bp128
                                                  int[] wordScratch) throws IOException
     {
         unpackPforCoreWithHeader(hdr, cursor, out128, scratch, wordScratch);
-        prefixSumDeltas(firstRowId, baseDelta, out128);
+        prefixSumDeltas(firstRowId, baseDelta, out128, cursor.filePath());
     }
 
-    /**
-     * Unpacks a PFOR-128 delta-encoded row-ID block directly from contiguous big-endian {@code buf}
-     * starting at {@code payloadOff} (immediately after {@code hdr} and {@code excCount}), patching
-     * {@code excCount} exceptions and applying prefix-sum reconstruction in place.
-     *
-     * @return buffer offset immediately after the patched exceptions
-     */
     public static int unpackPforDeltaFromBuffer(ByteBuffer buf,
                                                 int payloadOff,
                                                 int bw,
@@ -235,17 +261,22 @@ public final class Bp128
                                                 String filePath) throws CorruptIndexException
     {
         int p = unpackPforPayloadFromBuffer(buf, payloadOff, bw, excCount, wideExc, out128, wordScratch, filePath);
-        prefixSumDeltas(firstRowId, baseDelta, out128);
+        prefixSumDeltas(firstRowId, baseDelta, out128, filePath);
         return p;
     }
 
-    private static void prefixSumDeltas(int firstRowId, int baseDelta, int[] out128)
+    private static void prefixSumDeltas(int firstRowId, int baseDelta, int[] out128, String filePath) throws CorruptIndexException
     {
+        if (firstRowId < 0 || baseDelta <= 0)
+            throw new CorruptIndexException("Invalid PFOR-128 row delta base: first=" + firstRowId + ", baseDelta=" + baseDelta, filePath);
         int cur = firstRowId;
         out128[0] = cur;
         for (int i = 1; i < BLOCK_SIZE; i++)
         {
-            cur += baseDelta + out128[i];
+            int next = cur + baseDelta + out128[i];
+            if (next <= cur)
+                throw new CorruptIndexException("Non-monotonic PFOR-128 row ID at index " + i, filePath);
+            cur = next;
             out128[i] = cur;
         }
     }
@@ -285,7 +316,7 @@ public final class Bp128
     }
 
     private static void unpackPforCoreWithHeader(int hdr,
-                                                 V10RebuffererCursor cursor,
+                                                 V10PageCursor cursor,
                                                  int[] out128,
                                                  byte[] scratch,
                                                  int[] wordScratch) throws IOException

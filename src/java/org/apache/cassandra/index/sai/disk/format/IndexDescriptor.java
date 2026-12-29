@@ -62,6 +62,7 @@ import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageCheck;
+import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -735,8 +736,8 @@ public class IndexDescriptor
         @Override
         public File tmpFileFor(String componentName)
         {
-            String name = context != null ? String.format("%s_%s_%s", buildId, context.getColumnName(), componentName)
-                                          :  String.format("%s_%s", buildId, componentName);
+            String name = context != null ? String.format("%s_%s_%s", buildId, context.getIndexName(), componentName)
+                                          : String.format("%s_%s", buildId, componentName);
             return descriptor.tmpFileFor(new Component(SSTableFormat.Components.Types.CUSTOM, name));
         }
 
@@ -861,6 +862,12 @@ public class IndexDescriptor
             @Override
             public FileHandle createFileHandle()
             {
+                return createFileHandle(null);
+            }
+
+            @Override
+            public FileHandle createFileHandle(@Nullable PageCheck pageCheck)
+            {
                 FileHandle.Builder builder = StorageProvider.instance.fileHandleBuilderFor(this);
                 if (logger.isTraceEnabled())
                 {
@@ -868,7 +875,6 @@ public class IndexDescriptor
                                  file, FBUtilities.prettyPrintMemory(file.length()));
                 }
                 FileHandle.Builder b = builder.order(byteOrder());
-                PageCheck pageCheck = version().onDiskFormat().pageCheckFor(componentType(), parent().context(), file());
                 if (pageCheck != null)
                     b.comparePages(pageCheck);
                 return b.complete();
@@ -878,11 +884,7 @@ public class IndexDescriptor
             public FileHandle createIndexBuildTimeFileHandle()
             {
                 final FileHandle.Builder builder = StorageProvider.instance.indexBuildTimeFileHandleBuilderFor(this);
-                FileHandle.Builder b = builder.order(byteOrder());
-                PageCheck pageCheck = version().onDiskFormat().pageCheckFor(componentType(), parent().context(), file());
-                if (pageCheck != null)
-                    b.comparePages(pageCheck);
-                return b.complete();
+                return builder.order(byteOrder()).complete();
             }
 
             @Override
@@ -929,6 +931,19 @@ public class IndexDescriptor
                                  file);
 
                 return IndexFileUtils.instance().openOutput(file, byteOrder(), append, buildId.version());
+            }
+
+            @Override
+            public SequentialWriter openUnchecksummedOutput() throws IOException
+            {
+                File file = file();
+
+                if (logger.isTraceEnabled())
+                    logger.trace(this.parent().logMessage("Creating unchecksummed SSTable attached index output for component {} on file {}..."),
+                                 component,
+                                 file);
+
+                return IndexFileUtils.instance().openUnchecksummedOutput(file);
             }
 
             @Override

@@ -50,6 +50,7 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
     private final int maxBufferPoints;
     private final IndexWriterConfig writerConfig;
     private final boolean isFlush;
+    private final V10IndexOutputs.Provider v10OutputsProvider;
     private final long maxAuxMemoryBytes;
     private final byte[] scratchKey;
 
@@ -63,13 +64,15 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
                                     long rowIdOffset,
                                     NamedMemoryLimiter limiter,
                                     IndexWriterConfig writerConfig,
-                                    boolean isFlush)
+                                    boolean isFlush,
+                                    V10IndexOutputs.Provider v10OutputsProvider)
     {
         super(components, rowIdOffset, limiter);
         this.fixedLen = TypeUtil.fixedSizeOf(components.context().getValidator());
         this.maxBufferPoints = Math.min(MAX_BUFFER_POINTS, (Integer.MAX_VALUE - 8) / fixedLen);
         this.writerConfig = writerConfig;
         this.isFlush = isFlush;
+        this.v10OutputsProvider = v10OutputsProvider;
         this.maxAuxMemoryBytes = Math.min(V10DictionaryWriter.DEFAULT_MAX_AUX_MEMORY_BYTES,
                                           Math.max(256L * 1024L, limiter.limitBytes() / 8L));
         this.scratchKey = new byte[fixedLen];
@@ -166,7 +169,8 @@ public final class V10NumericSegmentBuilder extends SegmentBuilder
             distinctAtMost = countDistinctFixedUpTo(order, minLeaves);
         }
 
-        try (V10NumericIndexWriter writer = new V10NumericIndexWriter(components, fixedLen, writerConfig, compression, distinctAtMost, maxAuxMemoryBytes))
+        V10IndexOutputs outputs = v10OutputsProvider.get();
+        try (V10NumericIndexWriter writer = new V10NumericIndexWriter(outputs, fixedLen, writerConfig, compression, distinctAtMost, maxAuxMemoryBytes))
         {
             writer.setPresentRows(presentRows);
             if (keys32 != null)

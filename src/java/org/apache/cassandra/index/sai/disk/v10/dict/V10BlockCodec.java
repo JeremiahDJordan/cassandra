@@ -23,10 +23,9 @@ import java.nio.ByteOrder;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.sai.disk.v1.IndexCompressionOptions;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteArrayUtil;
@@ -36,8 +35,8 @@ import org.apache.lucene.index.CorruptIndexException;
 
 /**
  * Self-framing two-section big-endian leaf block codec with optional key-only Section A compression
- * and zero-copy {@link ByteBuffer} access. Integrity is covered by the inline per-4-KiB-page CRC32C
- * trailers verified on load by {@link org.apache.cassandra.io.util.InlinePageCheck}.
+ * and zero-copy {@link ByteBuffer} access. Integrity is covered by out-of-line per-4-KiB-page CRC32C
+ * checksums verified on load by {@link org.apache.cassandra.io.util.PageChecksums}.
  * <p>
  * Layout on disk:
  * <pre>
@@ -87,7 +86,7 @@ public final class V10BlockCodec
      * Writes one self-framing two-section leaf block to {@code out}, optionally compressing Section A
      * via the shared {@link IndexCompressionOptions.BlockCompressor} without intermediate heap copies.
      */
-    public static void writeBlock(V10PageChecksums.Writer out,
+    public static void writeBlock(DataOutputPlus out,
                                   int entryCount,
                                   int baseFlags,
                                   byte[] secAData,
@@ -290,11 +289,9 @@ public final class V10BlockCodec
         }
     }
 
-    private static int singlePageAvailable(V10RebuffererCursor cursor, long pos, int rel)
+    private static int singlePageAvailable(V10PageCursor cursor, long pos, int rel)
     {
-        int bufAvail = cursor.currentBuffer().limit() - rel;
-        int pageRem = V10PageChecksums.usableBytesLeftInPage(pos);
-        return Math.min(bufAvail, pageRem);
+        return Math.min(cursor.currentBuffer().limit() - rel, cursor.currentPageRemaining(pos));
     }
 
     /**
@@ -350,7 +347,7 @@ public final class V10BlockCodec
         return true;
     }
 
-    private static void parseHeaderFromCursor(V10RebuffererCursor cursor,
+    private static void parseHeaderFromCursor(V10PageCursor cursor,
                                               long blockStart,
                                               long blocksEnd,
                                               BlockView out,
@@ -398,15 +395,16 @@ public final class V10BlockCodec
     {
         long bodyLen = (long) secAStoredLen + secBLen;
         long totalLen = hdrLen + bodyLen;
+        long afterBlock = blockStart + totalLen;
         if (entryCount == 0 || secARawLen < 0 || secAStoredLen < 0 || secBLen < 0 || prevBlockDelta < 0
             || totalLen > Integer.MAX_VALUE
-            || V10PageChecksums.advancePayloadPos(blockStart, totalLen) > blocksEnd)
+            || afterBlock < blockStart
+            || afterBlock > blocksEnd)
         {
             throw new CorruptIndexException("Invalid leaf block header at " + blockStart + ": entryCount=" + entryCount
                                             + ", secARawLen=" + secARawLen + ", secAStoredLen=" + secAStoredLen
                                             + ", secBLen=" + secBLen, path);
         }
-        long afterBlock = V10PageChecksums.advancePayloadPos(blockStart, totalLen);
         out.entryCount = entryCount;
         out.flags = flags;
         out.prevBlockDelta = prevBlockDelta;
@@ -419,16 +417,16 @@ public final class V10BlockCodec
 
     /**
      * Reads one self-framing leaf block starting at {@code blockStart}, using zero-copy slices when
-     * the block sits within a single usable 4 KiB page and copying only payload bytes when it crosses a page.
+     * the block sits within a single loaded page and copying only payload bytes when it crosses a page.
      */
-    public static void readBlock(V10RebuffererCursor cursor,
+    public static void readBlock(V10PageCursor cursor,
                                  long blockStart,
                                  long blocksEnd,
                                  @Nullable CompressionParams compression,
                                  BlockView out) throws IOException
     {
         String path = cursor.filePath();
-        if (blockStart < 0L || V10PageChecksums.advancePayloadPos(blockStart, COMPACT_UNCOMPRESSED_HEADER_BYTES) > blocksEnd
+        if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
 
@@ -455,7 +453,7 @@ public final class V10BlockCodec
         readCrossPageBody(cursor, blockStart, out.parsedSecAStoredLen + out.secBLen, compression, out, path);
     }
 
-    private static void readCrossPageBody(V10RebuffererCursor cursor,
+    private static void readCrossPageBody(V10PageCursor cursor,
                                           long blockStart,
                                           int bodyLen,
                                           @Nullable CompressionParams compression,
@@ -464,10 +462,7 @@ public final class V10BlockCodec
     {
         out.ensureRawCapacity(bodyLen);
         if (bodyLen > 0)
-        {
-            long bodyPos = V10PageChecksums.advancePayloadPos(blockStart, out.parsedHdrLen);
-            cursor.readBytesAt(bodyPos, out.rawBlockBuf, 0, bodyLen);
-        }
+            cursor.readBytesAt(blockStart + out.parsedHdrLen, out.rawBlockBuf, 0, bodyLen);
         out.rawBufView.clear().limit(bodyLen);
         populateBody(out.rawBufView, 0, blockStart, compression, out, path);
     }
@@ -552,16 +547,16 @@ public final class V10BlockCodec
 
     /**
      * Reads Section A of a self-framing leaf block, populating Section B zero-copy when the full block
-     * sits within one usable page and otherwise deferring Section B until {@link #ensureSectionBLoaded}.
+     * sits within one loaded page and otherwise deferring Section B until {@link #ensureSectionBLoaded}.
      */
-    public static void readSectionAOnly(V10RebuffererCursor cursor,
+    public static void readSectionAOnly(V10PageCursor cursor,
                                         long blockStart,
                                         long blocksEnd,
                                         @Nullable CompressionParams compression,
                                         BlockView out) throws IOException
     {
         String path = cursor.filePath();
-        if (blockStart < 0L || V10PageChecksums.advancePayloadPos(blockStart, COMPACT_UNCOMPRESSED_HEADER_BYTES) > blocksEnd
+        if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
 
@@ -609,13 +604,13 @@ public final class V10BlockCodec
      * Loads Section B for a block previously opened with {@link #readSectionAOnly} if it was deferred.
      * Leaves {@code out.secABuf} and {@code out.rawBlockBuf} untouched so ongoing Section A scans stay valid.
      */
-    public static void ensureSectionBLoaded(V10RebuffererCursor cursor,
+    public static void ensureSectionBLoaded(V10PageCursor cursor,
                                             long blockStart,
                                             BlockView out) throws IOException
     {
         if (out.secBBuf != null)
             return;
-        long secBPos = V10PageChecksums.advancePayloadPos(blockStart, out.parsedHdrLen + out.parsedSecAStoredLen);
+        long secBPos = blockStart + out.parsedHdrLen + out.parsedSecAStoredLen;
         int secBOff = cursor.contiguousOffset(secBPos, out.secBLen);
         if (secBOff >= 0)
         {
@@ -631,7 +626,7 @@ public final class V10BlockCodec
         out.secBOff = 0;
     }
 
-    private static void readCrossPageSectionAOnly(V10RebuffererCursor cursor,
+    private static void readCrossPageSectionAOnly(V10PageCursor cursor,
                                                   long blockStart,
                                                   int secAStoredLen,
                                                   @Nullable CompressionParams compression,
@@ -640,10 +635,7 @@ public final class V10BlockCodec
     {
         out.ensureRawCapacity(secAStoredLen);
         if (secAStoredLen > 0)
-        {
-            long bodyPos = V10PageChecksums.advancePayloadPos(blockStart, out.parsedHdrLen);
-            cursor.readBytesAt(bodyPos, out.rawBlockBuf, 0, secAStoredLen);
-        }
+            cursor.readBytesAt(blockStart + out.parsedHdrLen, out.rawBlockBuf, 0, secAStoredLen);
         out.rawBufView.clear().limit(secAStoredLen);
         populateSectionAOnly(out.rawBufView, 0, blockStart, compression, out, path);
     }
@@ -663,13 +655,13 @@ public final class V10BlockCodec
     /**
      * Reads only Section B of a self-framing leaf block without decompressing Section A (used on interior range blocks).
      */
-    public static void readSectionBOnly(V10RebuffererCursor cursor,
+    public static void readSectionBOnly(V10PageCursor cursor,
                                         long blockStart,
                                         long blocksEnd,
                                         BlockView out) throws IOException
     {
         String path = cursor.filePath();
-        if (blockStart < 0L || V10PageChecksums.advancePayloadPos(blockStart, COMPACT_UNCOMPRESSED_HEADER_BYTES) > blocksEnd
+        if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
 
@@ -696,7 +688,7 @@ public final class V10BlockCodec
             return;
         }
 
-        long secBPos = V10PageChecksums.advancePayloadPos(blockStart, secBRel);
+        long secBPos = blockStart + secBRel;
         int secBOff = cursor.contiguousOffset(secBPos, out.secBLen);
         if (secBOff >= 0)
         {

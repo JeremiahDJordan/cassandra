@@ -19,7 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10.postings;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.vint.VIntCoding;
 import org.apache.lucene.index.CorruptIndexException;
@@ -279,7 +279,7 @@ public final class V10Bm25Impacts
      *
      * @return number of decoded Pareto pairs ({@code 1..MAX_PARETO_PAIRS})
      */
-    public static int readFrom(V10RebuffererCursor cursor,
+    public static int readFrom(V10PageCursor cursor,
                                long endLimit,
                                int[] outFreqs,
                                byte[] outNorms) throws IOException
@@ -327,7 +327,7 @@ public final class V10Bm25Impacts
     /**
      * Skips one encoded Pareto impact list on {@code cursor} without populating output arrays.
      */
-    public static void skip(V10RebuffererCursor cursor, long endLimit) throws IOException
+    public static void skip(V10PageCursor cursor, long endLimit) throws IOException
     {
         String path = cursor.filePath();
         if (cursor.position() >= endLimit)
@@ -391,8 +391,8 @@ public final class V10Bm25Impacts
         int prevN = -1;
         for (int i = 0; i < count; i++)
         {
-            int fDelta = V10RebuffererCursor.readVInt(buf, pos, limit, filePath);
-            pos += V10RebuffererCursor.unsignedVIntSize(buf, pos);
+            int fDelta = V10PageCursor.readVInt(buf, pos, limit, filePath);
+            pos += V10PageCursor.unsignedVIntSize(buf, pos);
             long nextF = (long) prevF + fDelta + 1L;
             if (nextF > Integer.MAX_VALUE || pos >= limit)
                 throw new CorruptIndexException("Invalid BM25 impact freq at pair " + i, filePath);
@@ -432,7 +432,7 @@ public final class V10Bm25Impacts
         for (int i = 0; i < count; i++)
         {
             if (pos < limit)
-                pos += V10RebuffererCursor.unsignedVIntSize(buf, pos);
+                pos += V10PageCursor.unsignedVIntSize(buf, pos);
             if (pos >= limit)
                 throw new CorruptIndexException("Truncated BM25 impact pair " + i + " of " + count, filePath);
             pos++;

@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.cql;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
@@ -62,6 +63,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
@@ -76,11 +78,12 @@ import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.compress.ZstdCompressor;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
-import org.apache.lucene.index.CorruptIndexException;
+import org.apache.cassandra.utils.Throwables;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -695,16 +698,9 @@ public class FormatJAParityTest extends SAITester
         assertThatThrownBy(() -> {
             for (int t = 0; t < numSharedTokens; t++)
                 executeInternal("SELECT pk FROM %s WHERE v : ?", "sharedtok" + t);
-        }).hasRootCauseInstanceOf(CorruptIndexException.class);
-        try
-        {
-            V10OnDiskFormat.instance.validateIndexComponent(postingsComponent, true);
-            fail("Expected validation failure on corrupted POSTING_LISTS");
-        }
-        catch (RuntimeException expected)
-        {
-            // expected
-        }
+        }).satisfies(t -> assertThat(Throwables.isCausedBy(t, CorruptSSTableException.class::isInstance)).isTrue());
+        assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(postingsComponent, true))
+            .isInstanceOf(UncheckedIOException.class);
 
         // Corrupt interior page 1 of TERMS_DATA on a fresh table and verify both live query and validation fail
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
@@ -732,16 +728,9 @@ public class FormatJAParityTest extends SAITester
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(freshTerms.file());
         assertThatThrownBy(() -> executeInternal("SELECT pk FROM %s WHERE v >= 'https://tenant-00' AND v <= 'https://tenant-99'"))
-            .hasRootCauseInstanceOf(CorruptIndexException.class);
-        try
-        {
-            V10OnDiskFormat.instance.validateIndexComponent(freshTerms, true);
-            fail("Expected validation failure on corrupted TERMS_DATA");
-        }
-        catch (RuntimeException expected)
-        {
-            // expected
-        }
+            .satisfies(t -> assertThat(Throwables.isCausedBy(t, CorruptSSTableException.class::isInstance)).isTrue());
+        assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(freshTerms, true))
+            .isInstanceOf(UncheckedIOException.class);
     }
 
     @Test
@@ -918,5 +907,193 @@ public class FormatJAParityTest extends SAITester
         }
         QueryContext.Snapshot read = queryContext.snapshot();
         return List.of(read.triePostingsDecodes, read.bkdPostingsDecodes, read.triePostingsSkips, read.bkdPostingsSkips);
+    }
+
+    @Test
+    public void testPageChecksumsCorruptionAndTruncationModes() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        Config.DiskAccessMode origAccess = DatabaseDescriptor.getDiskAccessMode();
+        try
+        {
+            for (Config.DiskAccessMode accessMode : new Config.DiskAccessMode[]{ Config.DiskAccessMode.mmap, Config.DiskAccessMode.standard })
+            {
+                DatabaseDescriptor.setDiskAccessMode(accessMode);
+                createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+                createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+                int rows = V10PostingsWriter.MAX_INLINE_ROWS + 300;
+                for (int i = 0; i < rows; i++)
+                {
+                    execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i,
+                            "shared_ext_tok unique_" + String.format("%05d", i) + "_padding_value_for_pages");
+                }
+                flush();
+
+                ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+                SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+                IndexContext ctx = StorageAttachedIndexGroup.getIndexGroup(cfs).getIndexes().iterator().next().getIndexContext();
+                IndexComponents.ForRead comps = IndexDescriptor.load(sstable, Collections.singleton(ctx)).perIndexComponents(ctx);
+                IndexComponent.ForRead termsComp = comps.get(IndexComponentType.TERMS_DATA);
+                IndexComponent.ForRead postingsComp = comps.get(IndexComponentType.POSTING_LISTS);
+                IndexComponent.ForRead checksumsComp = comps.get(IndexComponentType.PAGE_CHECKSUMS);
+
+                assertThat(termsComp.file().length()).isGreaterThan(4096L);
+                assertThat(postingsComp.file().length()).isGreaterThanOrEqualTo(4096L);
+                assertThat(checksumsComp.file().length()).isGreaterThanOrEqualTo(4096L);
+
+                // Clean validation succeeds for both checksum=false and checksum=true
+                for (IndexComponent.ForRead c : List.of(termsComp, postingsComp, checksumsComp))
+                {
+                    V10OnDiskFormat.instance.validateIndexComponent(c, false);
+                    V10OnDiskFormat.instance.validateIndexComponent(c, true);
+                }
+
+                // Interior page corruption in TERMS_DATA: checksum=false skips data scan, checksum=true catches it
+                byte[] origTerms = java.nio.file.Files.readAllBytes(termsComp.file().toPath());
+                byte[] origPostings = java.nio.file.Files.readAllBytes(postingsComp.file().toPath());
+                byte[] origChecksums = java.nio.file.Files.readAllBytes(checksumsComp.file().toPath());
+
+                try
+                {
+                    // 1. Interior TERMS_DATA corruption
+                    byte[] badTerms = origTerms.clone();
+                    badTerms[4096 + 64] ^= 0x55;
+                    java.nio.file.Files.write(termsComp.file().toPath(), badTerms);
+                    if (ChunkCache.instance != null)
+                        ChunkCache.instance.invalidateFileNow(termsComp.file());
+                    V10OnDiskFormat.instance.validateIndexComponent(termsComp, false);
+                    assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(termsComp, true))
+                        .isInstanceOf(UncheckedIOException.class);
+                    java.nio.file.Files.write(termsComp.file().toPath(), origTerms);
+
+                    // 2. PAGE_CHECKSUMS corruption in both mmap and standard modes (validation + fresh open/read)
+                    byte[] badChecksums = origChecksums.clone();
+                    badChecksums[16] ^= 0xFF;
+                    java.nio.file.Files.write(checksumsComp.file().toPath(), badChecksums);
+                    if (ChunkCache.instance != null)
+                    {
+                        ChunkCache.instance.invalidateFileNow(checksumsComp.file());
+                        ChunkCache.instance.invalidateFileNow(termsComp.file());
+                    }
+                    assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(checksumsComp, true))
+                        .isInstanceOf(UncheckedIOException.class);
+                    assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(termsComp, true))
+                        .isInstanceOf(UncheckedIOException.class);
+                    try (org.apache.cassandra.index.sai.disk.v1.PerIndexFiles pif = new org.apache.cassandra.index.sai.disk.v1.PerIndexFiles(comps);
+                         org.apache.cassandra.io.util.FileHandle tfh = pif.termsData())
+                    {
+                        org.apache.cassandra.io.util.Rebufferer rebuf = tfh.instantiateRebufferer(null, org.apache.cassandra.io.util.ReadPattern.RANDOM);
+                        try
+                        {
+                            assertThatThrownBy(() -> rebuf.rebuffer(0L))
+                                .isInstanceOf(CorruptSSTableException.class);
+                        }
+                        finally
+                        {
+                            rebuf.closeReader();
+                        }
+                    }
+                    java.nio.file.Files.write(checksumsComp.file().toPath(), origChecksums);
+
+                    // 3. Sub-page zero-tail truncation and whole-page truncation on all 3 components
+                    for (IndexComponent.ForRead target : List.of(termsComp, postingsComp, checksumsComp))
+                    {
+                        byte[] orig = target == termsComp ? origTerms : (target == postingsComp ? origPostings : origChecksums);
+                        // Sub-page truncation (-17 bytes)
+                        java.nio.file.Files.write(target.file().toPath(), Arrays.copyOf(orig, orig.length - 17));
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(target, false))
+                            .isInstanceOf(UncheckedIOException.class);
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(comps, null))
+                            .isInstanceOf(UncheckedIOException.class);
+
+                        // Whole-page truncation (-4096 bytes)
+                        java.nio.file.Files.write(target.file().toPath(), Arrays.copyOf(orig, orig.length - 4096));
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(target, false))
+                            .isInstanceOf(UncheckedIOException.class);
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(comps, null))
+                            .isInstanceOf(UncheckedIOException.class);
+
+                        java.nio.file.Files.write(target.file().toPath(), orig);
+                    }
+
+                    // 4. Missing META must fail cleanly with UncheckedIOException (never NPE)
+                    IndexComponent.ForRead metaComp = comps.get(IndexComponentType.META);
+                    byte[] origMeta = java.nio.file.Files.readAllBytes(metaComp.file().toPath());
+                    try
+                    {
+                        assertThat(metaComp.file().tryDelete()).isTrue();
+                        IndexComponents.ForRead missingMetaComps = IndexDescriptor.load(sstable, Collections.singleton(ctx)).perIndexComponents(ctx);
+                        assertThat(missingMetaComps.has(IndexComponentType.TERMS_DATA)).isTrue();
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(missingMetaComps.get(IndexComponentType.TERMS_DATA), false))
+                            .isInstanceOf(UncheckedIOException.class);
+                        assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(missingMetaComps, null))
+                            .isInstanceOf(UncheckedIOException.class);
+                    }
+                    finally
+                    {
+                        java.nio.file.Files.write(metaComp.file().toPath(), origMeta);
+                    }
+                }
+                finally
+                {
+                    java.nio.file.Files.write(termsComp.file().toPath(), origTerms);
+                    java.nio.file.Files.write(postingsComp.file().toPath(), origPostings);
+                    java.nio.file.Files.write(checksumsComp.file().toPath(), origChecksums);
+                    if (ChunkCache.instance != null)
+                        ChunkCache.instance.clear();
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setDiskAccessMode(origAccess);
+        }
+    }
+
+    @Test
+    public void testEmptyAndZeroPostingIndexesAndOpenFileCounts() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, empty_col text, singleton_col text, bm25_col text, vec vector<float, 2>)");
+        String emptyIdx = createIndex("CREATE CUSTOM INDEX ON %s(empty_col) USING 'StorageAttachedIndex'");
+        String singletonIdx = createIndex("CREATE CUSTOM INDEX ON %s(singleton_col) USING 'StorageAttachedIndex'");
+        String bm25Idx = createIndex("CREATE CUSTOM INDEX ON %s(bm25_col) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String vecIdx = createIndex("CREATE CUSTOM INDEX ON %s(vec) USING 'StorageAttachedIndex'");
+
+        // Verify openFilesPerIndex counts: 3 for ordinary JA, 4 for BM25, vector unchanged
+        IndexContext emptyCtx = getIndexContext(emptyIdx);
+        IndexContext singletonCtx = getIndexContext(singletonIdx);
+        IndexContext bm25Ctx = getIndexContext(bm25Idx);
+        IndexContext vecCtx = getIndexContext(vecIdx);
+        assertThat(V10OnDiskFormat.instance.openFilesPerIndex(emptyCtx)).isEqualTo(3);
+        assertThat(V10OnDiskFormat.instance.openFilesPerIndex(singletonCtx)).isEqualTo(3);
+        assertThat(V10OnDiskFormat.instance.openFilesPerIndex(bm25Ctx)).isEqualTo(4);
+        assertThat(V10OnDiskFormat.instance.perIndexComponentTypes(vecCtx)).doesNotContain(IndexComponentType.PAGE_CHECKSUMS);
+        assertThat(V10OnDiskFormat.instance.perIndexComponentTypes(vecCtx.getValidator())).doesNotContain(IndexComponentType.PAGE_CHECKSUMS);
+
+        // Insert rows where empty_col is always null and singleton_col has unique non-null values (0 external postings)
+        for (int i = 0; i < 50; i++)
+            execute("INSERT INTO %s (pk, singleton_col, bm25_col, vec) VALUES (?, ?, ?, ?)",
+                    i, "uniq_" + i, "word_" + i, vector(i + 1.0f, i + 2.0f));
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        IndexDescriptor desc = IndexDescriptor.load(sstable, Set.of(emptyCtx, singletonCtx, bm25Ctx, vecCtx));
+
+        // Empty 0-row index is marker-only with NO PAGE_CHECKSUMS
+        IndexComponents.ForRead emptyComps = desc.perIndexComponents(emptyCtx);
+        assertThat(emptyComps.isEmpty()).isTrue();
+        assertThat(emptyComps.has(IndexComponentType.PAGE_CHECKSUMS)).isFalse();
+        assertThat(emptyComps.isValid(true, c -> fail("Unexpected invalid component: " + c))).isTrue();
+
+        // All-singleton dense index has 0-byte POSTING_LISTS and valid PAGE_CHECKSUMS
+        IndexComponents.ForRead singletonComps = desc.perIndexComponents(singletonCtx);
+        assertThat(singletonComps.has(IndexComponentType.PAGE_CHECKSUMS)).isTrue();
+        assertThat(singletonComps.get(IndexComponentType.POSTING_LISTS).file().length()).isEqualTo(0L);
+        assertThat(singletonComps.get(IndexComponentType.TERMS_DATA).file().length()).isGreaterThan(0L);
+        assertThat(singletonComps.isValid(true, c -> fail("Unexpected invalid component: " + c))).isTrue();
+        assertRows(execute("SELECT pk FROM %s WHERE singleton_col = 'uniq_25'"), row(25));
     }
 }

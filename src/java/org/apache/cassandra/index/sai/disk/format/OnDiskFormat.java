@@ -22,6 +22,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -36,14 +39,14 @@ import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
+import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.PageCheck;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
@@ -203,13 +206,27 @@ public interface OnDiskFormat
     public ByteOrder byteOrderFor(IndexComponentType component, IndexContext context);
 
     /**
-     * Returns an optional {@link PageCheck} to verify pages on load via
-     * {@link org.apache.cassandra.io.util.FileHandle.Builder#comparePages(PageCheck)}, or {@code null} if none.
+     * Opens the per-index component file handles for a generation-scoped {@link IndexComponents.ForRead}.
      */
-    @Nullable
-    default PageCheck pageCheckFor(IndexComponentType component, @Nullable IndexContext context, File file)
+    default Map<IndexComponentType, FileHandle> openPerIndexFiles(IndexComponents.ForRead perIndexComponents,
+                                                                  @Nullable MetadataSource metadataSource)
     {
-        return null;
+        Map<IndexComponentType, FileHandle> files = new EnumMap<>(IndexComponentType.class);
+        Set<IndexComponentType> toOpen = new HashSet<>(perIndexComponents.expectedComponentsForVersion());
+        toOpen.remove(IndexComponentType.META);
+        toOpen.remove(IndexComponentType.COLUMN_COMPLETION_MARKER);
+        for (IndexComponentType component : toOpen)
+        {
+            try
+            {
+                files.put(component, perIndexComponents.get(component).createFileHandle());
+            }
+            catch (UncheckedIOException e)
+            {
+                // leave logging until we're done
+            }
+        }
+        return files;
     }
 
     /**

@@ -116,6 +116,13 @@ public class IndexFileUtils
         return new IndexOutputWriter(checksumWriter, order, version);
     }
 
+    public SequentialWriter openUnchecksummedOutput(File file) throws IOException
+    {
+        assert writerOption.finishOnClose() : "SequentialWriter relies on close() to sync with disk.";
+        file.deleteIfExists();
+        return new SequentialWriter(file, writerOption);
+    }
+
     public BufferedRandomAccessWriter openRandomAccessOutput(File file, boolean append) throws IOException
     {
         assert writerOption.finishOnClose() : "IndexOutputWriter relies on close() to sync with disk.";

@@ -52,13 +52,14 @@ public final class V10LiteralIndexWriter implements Closeable
     private byte[] termScratch = new byte[256];
     private long postingsAdded;
 
-    public V10LiteralIndexWriter(IndexComponents.ForWrite components,
+    public V10LiteralIndexWriter(V10IndexOutputs outputs,
                                  boolean writeBM25Data,
                                  @Nullable CompressionParams compression,
                                  long expectedTermCount) throws IOException
     {
+        IndexComponents.ForWrite components = outputs.components();
         this.encodingVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
-        this.dictionaryWriter = new V10DictionaryWriter(components, false, writeBM25Data, 0, compression,
+        this.dictionaryWriter = new V10DictionaryWriter(outputs, false, writeBM25Data, 0, compression,
                                                         Integer.MAX_VALUE, expectedTermCount);
         DocLengthsWriter dlWriter = null;
         if (writeBM25Data)

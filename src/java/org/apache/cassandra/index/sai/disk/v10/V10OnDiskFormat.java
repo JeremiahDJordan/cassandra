@@ -17,11 +17,18 @@
 package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -30,38 +37,53 @@ import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
+import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageCheck;
+import org.apache.cassandra.io.util.PageChecksums;
+import org.apache.cassandra.io.util.Rebufferer;
+import org.apache.cassandra.io.util.RebuffererFactory;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.apache.lucene.index.CorruptIndexException;
 
 /**
  * SAI on-disk format version JA. Extends {@link V9OnDiskFormat} to preserve primary key maps,
  * vector graphs, and BM25 document lengths on BM25-eligible literal indexes while replacing literal
  * tries and 1D numeric BKD trees with a unified page-aligned trie over self-framing two-section leaf
- * blocks and streaming PFOR-128 postings with inline per-page CRC32C verification.
+ * blocks and streaming PFOR-128 postings protected by out-of-line per-page {@link PageChecksums}.
  */
 public class V10OnDiskFormat extends V9OnDiskFormat
 {
+    private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
+
     private static final Set<IndexComponentType> CORE_COMPONENTS = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER,
                                                                               IndexComponentType.META,
                                                                               IndexComponentType.TERMS_DATA,
-                                                                              IndexComponentType.POSTING_LISTS);
+                                                                              IndexComponentType.POSTING_LISTS,
+                                                                              IndexComponentType.PAGE_CHECKSUMS);
 
     private static final Set<IndexComponentType> LITERAL_BM25_COMPONENTS = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER,
                                                                                       IndexComponentType.META,
                                                                                       IndexComponentType.TERMS_DATA,
                                                                                       IndexComponentType.POSTING_LISTS,
+                                                                                      IndexComponentType.PAGE_CHECKSUMS,
                                                                                       IndexComponentType.DOC_LENGTHS);
 
     public static final V10OnDiskFormat instance = new V10OnDiskFormat();
@@ -121,27 +143,235 @@ public class V10OnDiskFormat extends V9OnDiskFormat
     {
         if (indexContext.isVector())
             return super.openFilesPerIndex(indexContext);
-        return supportsBM25(indexContext) ? 3 : 2;
+        return supportsBM25(indexContext) ? 4 : 3;
     }
 
     @Override
     public ByteOrder byteOrderFor(IndexComponentType indexComponentType, IndexContext context)
     {
-        if ((context == null || !context.isVector())
-            && (indexComponentType == IndexComponentType.TERMS_DATA || indexComponentType == IndexComponentType.POSTING_LISTS))
-            return ByteOrder.BIG_ENDIAN;
+        if (context == null || !context.isVector())
+        {
+            if (indexComponentType == IndexComponentType.TERMS_DATA || indexComponentType == IndexComponentType.POSTING_LISTS)
+                return ByteOrder.BIG_ENDIAN;
+            if (indexComponentType == IndexComponentType.PAGE_CHECKSUMS)
+                return ByteOrder.LITTLE_ENDIAN;
+        }
         return super.byteOrderFor(indexComponentType, context);
     }
 
     @Override
-    @Nullable
-    public PageCheck pageCheckFor(IndexComponentType component, @Nullable IndexContext context, File file)
+    public Map<IndexComponentType, FileHandle> openPerIndexFiles(IndexComponents.ForRead perIndexComponents,
+                                                                 @Nullable MetadataSource metadataSource)
     {
-        if (context != null && context.isVector())
-            return null;
-        if (component == IndexComponentType.TERMS_DATA || component == IndexComponentType.POSTING_LISTS)
-            return V10PageChecksums.pageCheck(file);
-        return null;
+        IndexContext context = perIndexComponents.context();
+        if (context == null || context.isVector())
+            return super.openPerIndexFiles(perIndexComponents, metadataSource);
+
+        Map<IndexComponentType, FileHandle> files = new EnumMap<>(IndexComponentType.class);
+        try
+        {
+            if (metadataSource == null)
+                requireComponent(perIndexComponents, IndexComponentType.META);
+            MetadataSource source = metadataSource != null ? metadataSource : MetadataSource.loadMetadata(perIndexComponents);
+            V10IndexOutputs.FileLengths lengths = loadAndValidateLengths(perIndexComponents, source);
+            long termsPages = lengths.termsLength >>> PageChecksums.PAGE_SHIFT;
+            long postingsPages = lengths.postingsLength >>> PageChecksums.PAGE_SHIFT;
+            long expectedChecksumsLen = PageChecksums.Writer.bytes(termsPages + postingsPages);
+
+            IndexComponent.ForRead checksumsComp = requireComponent(perIndexComponents, IndexComponentType.PAGE_CHECKSUMS);
+            IndexComponent.ForRead termsComp = requireComponent(perIndexComponents, IndexComponentType.TERMS_DATA);
+            IndexComponent.ForRead postingsComp = requireComponent(perIndexComponents, IndexComponentType.POSTING_LISTS);
+
+            PageCheck selfCheck = PageChecksums.selfCheck(checksumsComp.file(), 0L, expectedChecksumsLen, null);
+            FileHandle checksumsHandle = checksumsComp.createFileHandle(selfCheck);
+            files.put(IndexComponentType.PAGE_CHECKSUMS, checksumsHandle);
+            verifyFileLength(checksumsComp, checksumsHandle.dataLength(), expectedChecksumsLen);
+
+            PageCheck termsCheck = new PageChecksums(termsComp.file(), checksumsHandle.sharedCopy(), 0L, 0L, lengths.termsLength, null);
+            FileHandle termsHandle = termsComp.createFileHandle(termsCheck);
+            files.put(IndexComponentType.TERMS_DATA, termsHandle);
+            verifyFileLength(termsComp, termsHandle.dataLength(), lengths.termsLength);
+
+            PageCheck postingsCheck = new PageChecksums(postingsComp.file(), checksumsHandle.sharedCopy(), 0L, termsPages, lengths.postingsLength, null);
+            FileHandle postingsHandle = postingsComp.createFileHandle(postingsCheck);
+            files.put(IndexComponentType.POSTING_LISTS, postingsHandle);
+            verifyFileLength(postingsComp, postingsHandle.dataLength(), lengths.postingsLength);
+
+            if (supportsBM25(context))
+            {
+                IndexComponent.ForRead docLengthsComp = requireComponent(perIndexComponents, IndexComponentType.DOC_LENGTHS);
+                files.put(IndexComponentType.DOC_LENGTHS, docLengthsComp.createFileHandle());
+            }
+            return files;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(files.values());
+            if (t instanceof IOException)
+                throw new UncheckedIOException((IOException) t);
+            throw Throwables.unchecked(t);
+        }
+    }
+
+    @Override
+    public void validateIndexComponent(IndexComponent.ForRead component, boolean checksum)
+    {
+        if (component.isCompletionMarker())
+            return;
+
+        IndexContext context = component.parent().context();
+        if (context == null || context.isVector())
+        {
+            super.validateIndexComponent(component, checksum);
+            return;
+        }
+
+        IndexComponentType type = component.componentType();
+        if (type != IndexComponentType.PAGE_CHECKSUMS
+            && type != IndexComponentType.TERMS_DATA
+            && type != IndexComponentType.POSTING_LISTS)
+        {
+            super.validateIndexComponent(component, checksum);
+            return;
+        }
+
+        IndexComponents.ForRead parent = component.parent();
+        try
+        {
+            requireComponent(parent, IndexComponentType.META);
+            MetadataSource source = MetadataSource.loadMetadata(parent);
+            V10IndexOutputs.FileLengths lengths = loadAndValidateLengths(parent, source);
+            long termsPages = lengths.termsLength >>> PageChecksums.PAGE_SHIFT;
+            long postingsPages = lengths.postingsLength >>> PageChecksums.PAGE_SHIFT;
+            long expectedChecksumsLen = PageChecksums.Writer.bytes(termsPages + postingsPages);
+
+            IndexComponent.ForRead checksumsComp = requireComponent(parent, IndexComponentType.PAGE_CHECKSUMS);
+            PageCheck selfCheck = PageChecksums.selfCheck(checksumsComp.file(), 0L, expectedChecksumsLen, null);
+            try (FileHandle checksumsHandle = checksumsComp.createFileHandle(selfCheck))
+            {
+                verifyFileLength(checksumsComp, checksumsHandle.dataLength(), expectedChecksumsLen);
+
+                if (type == IndexComponentType.PAGE_CHECKSUMS)
+                {
+                    if (checksum)
+                        scanAllPages(checksumsHandle);
+                    return;
+                }
+
+                RebuffererFactory checksumReader = checksum ? checksumsHandle.rebuffererFactory().verifying()
+                                                            : checksumsHandle.rebuffererFactory();
+                long firstPage = type == IndexComponentType.TERMS_DATA ? 0L : termsPages;
+                long expectedLen = type == IndexComponentType.TERMS_DATA ? lengths.termsLength : lengths.postingsLength;
+
+                PageCheck pageCheck = new PageChecksums(component.file(), checksumsHandle.sharedCopy(), checksumReader,
+                                                        0L, firstPage, expectedLen, null);
+                try (FileHandle handle = component.createFileHandle(pageCheck))
+                {
+                    verifyFileLength(component, handle.dataLength(), expectedLen);
+                    if (expectedLen > 0L)
+                    {
+                        validateHeader(handle, parent.version());
+                        if (checksum)
+                            scanAllPages(handle);
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            logger.warn(parent.logMessage("{} failed for index component {} on SSTable {}"),
+                        (checksum ? "Checksum validation" : "Validation"),
+                        component,
+                        parent.descriptor(),
+                        e);
+            if (e instanceof UncheckedIOException)
+                throw (UncheckedIOException) e;
+            if (e instanceof IOException)
+                throw new UncheckedIOException((IOException) e);
+            if (e.getCause() instanceof IOException)
+                throw new UncheckedIOException((IOException) e.getCause());
+            throw Throwables.unchecked(e);
+        }
+    }
+
+    private static IndexComponent.ForRead requireComponent(IndexComponents.ForRead components, IndexComponentType type) throws CorruptIndexException
+    {
+        IndexComponent.ForRead component = components.has(type) ? components.get(type) : null;
+        if (component == null)
+            throw new CorruptIndexException("Missing JA index component " + type, components.descriptor().toString());
+        return component;
+    }
+
+    private static V10IndexOutputs.FileLengths loadAndValidateLengths(IndexComponents.ForRead components, MetadataSource source) throws IOException
+    {
+        String metaPath = components.has(IndexComponentType.META)
+                          ? components.get(IndexComponentType.META).file().path()
+                          : components.descriptor().toString();
+        V10IndexOutputs.FileLengths lengths = V10IndexOutputs.readFileLengths(source, metaPath);
+        if (lengths.termsLength <= 0L || (lengths.termsLength & PageChecksums.PAGE_MASK) != 0L)
+        {
+            throw new CorruptIndexException("Invalid JA TERMS_DATA length in META: " + lengths.termsLength, metaPath);
+        }
+        if (lengths.postingsLength < 0L || (lengths.postingsLength & PageChecksums.PAGE_MASK) != 0L)
+        {
+            throw new CorruptIndexException("Invalid JA POSTING_LISTS length in META: " + lengths.postingsLength, metaPath);
+        }
+        return lengths;
+    }
+
+    private static void verifyFileLength(IndexComponent.ForRead component, long actualLen, long expectedLen) throws CorruptIndexException
+    {
+        if ((actualLen & PageChecksums.PAGE_MASK) != 0L || actualLen != expectedLen)
+        {
+            throw new CorruptIndexException("Invalid length for JA component " + component.componentType()
+                                            + ": actual=" + actualLen + ", expected=" + expectedLen,
+                                            component.file().path());
+        }
+    }
+
+    private static void validateHeader(FileHandle handle, Version expectedVersion) throws IOException
+    {
+        try (IndexInput input = IndexFileUtils.instance().openInput(handle))
+        {
+            Version actual = SAICodecUtils.checkHeader(input, Version.JA);
+            if (!actual.equals(expectedVersion))
+                throw new CorruptIndexException("Unexpected header version " + actual + ", expected " + expectedVersion, handle.path());
+        }
+    }
+
+    private static void scanAllPages(FileHandle handle)
+    {
+        long len = handle.dataLength();
+        if (len == 0L)
+            return;
+        Rebufferer rebufferer = handle.rebuffererFactory().verifying().instantiateUncachedRebufferer();
+        try
+        {
+            long pos = 0L;
+            while (pos < len)
+            {
+                Rebufferer.BufferHolder holder = rebufferer.rebuffer(pos);
+                try
+                {
+                    long end = holder.offset() + holder.buffer().limit();
+                    if (end <= pos)
+                    {
+                        throw new CorruptSSTableException(
+                            new CorruptIndexException("Unexpected EOF during page verification at " + pos, handle.path()),
+                            handle.file());
+                    }
+                    pos = end;
+                }
+                finally
+                {
+                    holder.release();
+                }
+            }
+        }
+        finally
+        {
+            rebufferer.closeReader();
+        }
     }
 
     @Override

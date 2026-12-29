@@ -69,6 +69,13 @@ public enum IndexComponentType
      */
     POSTING_LISTS("PostingLists"),
     /**
+     * Stores per-4-KiB-page CRC32C checksums for format JA {@code TERMS_DATA} and {@code POSTING_LISTS}.
+     * <p>
+     * V10
+     */
+    PAGE_CHECKSUMS("PageChecksums"),
+
+    /**
      * If present indicates that the column index build completed successfully
      *
      * V1

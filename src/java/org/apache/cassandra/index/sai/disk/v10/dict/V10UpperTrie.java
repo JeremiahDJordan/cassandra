@@ -27,8 +27,6 @@ import javax.annotation.Nullable;
 
 import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.index.sai.QueryContext;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
 import org.apache.cassandra.io.tries.IncrementalTrieWriter;
 import org.apache.cassandra.io.tries.SerializationNode;
 import org.apache.cassandra.io.tries.TrieNode;
@@ -36,6 +34,7 @@ import org.apache.cassandra.io.tries.TrieSerializer;
 import org.apache.cassandra.io.tries.Walker;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SizedInts;
@@ -146,7 +145,7 @@ public final class V10UpperTrie
     /**
      * Writes the page-aligned shortest-prefix separator trie into {@code out} and returns the root file offset.
      */
-    public static long write(V10PageChecksums.Writer out,
+    public static long write(DataOutputPlus out,
                              List<byte[]> separators,
                              long[] blockStartRelOffsets,
                              int numBlocks,
@@ -168,11 +167,11 @@ public final class V10UpperTrie
 
     /**
      * Finds the greatest leaf separator {@code <= key[off .. off + len)} and populates {@code out}, without allocations
-     * on the caller's attached {@link V10RebuffererCursor}.
+     * on the caller's {@link V10PageCursor}.
      * Specializes contiguous 2-byte {@code SingleNoPayload4} unary runs (header {@code 0x12}, backward delta -2)
      * 4 bytes at a time within the current page and returns immediately at {@code PayloadOnly} leaf nodes.
      */
-    public static void floor(V10RebuffererCursor cursor,
+    public static void floor(V10PageCursor cursor,
                              long trieRoot,
                              boolean includeBlockIdx,
                              byte[] key,
@@ -185,12 +184,11 @@ public final class V10UpperTrie
         long lesserNode = TrieNode.NONE;
         long prefixNodePos = TrieNode.NONE;
 
-        cursor.ensureLoaded(pos);
+        int p = cursor.contiguousOffset(pos, 1);
         ByteBuffer buf = cursor.currentBuffer();
-        long bufStart = cursor.currentBufferStart();
-        long bufEnd = cursor.currentBufferEnd();
+        long bufStart = pos - p;
         int bufLimit = buf.limit();
-        int p = (int) (pos - bufStart);
+        long bufEnd = bufStart + bufLimit;
         boolean bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
 
         int i = off;
@@ -200,7 +198,7 @@ public final class V10UpperTrie
             if (bigEndian
                 && i + 4 <= end
                 && p >= 8
-                && (pos & V10PageChecksums.PAGE_MASK) >= 8L
+                && (pos & PageChecksums.PAGE_MASK) >= 8L
                 && p + 2 <= bufLimit)
             {
                 long word = buf.getLong(p - 6);
@@ -245,14 +243,17 @@ public final class V10UpperTrie
                     pos = childPos;
                     if (pos < bufStart || pos >= bufEnd)
                     {
-                        cursor.ensureLoaded(pos);
+                        p = cursor.contiguousOffset(pos, 1);
                         buf = cursor.currentBuffer();
-                        bufStart = cursor.currentBufferStart();
-                        bufEnd = cursor.currentBufferEnd();
+                        bufStart = pos - p;
                         bufLimit = buf.limit();
+                        bufEnd = bufStart + bufLimit;
                         bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
                     }
-                    p = (int) (pos - bufStart);
+                    else
+                    {
+                        p = (int) (pos - bufStart);
+                    }
                     i++;
                     continue;
                 }
@@ -288,14 +289,17 @@ public final class V10UpperTrie
             pos = nextPos;
             if (pos < bufStart || pos >= bufEnd)
             {
-                cursor.ensureLoaded(pos);
+                p = cursor.contiguousOffset(pos, 1);
                 buf = cursor.currentBuffer();
-                bufStart = cursor.currentBufferStart();
-                bufEnd = cursor.currentBufferEnd();
+                bufStart = pos - p;
                 bufLimit = buf.limit();
+                bufEnd = bufStart + bufLimit;
                 bigEndian = buf.order() == ByteOrder.BIG_ENDIAN;
             }
-            p = (int) (pos - bufStart);
+            else
+            {
+                p = (int) (pos - bufStart);
+            }
             i++;
         }
 
@@ -322,7 +326,7 @@ public final class V10UpperTrie
         resolveFloorTarget(cursor, buf, bufStart, bufEnd, lesserNode, prefixNodePos, includeBlockIdx, filePath, out);
     }
 
-    private static void resolveFloorTarget(V10RebuffererCursor cursor,
+    private static void resolveFloorTarget(V10PageCursor cursor,
                                            ByteBuffer buf,
                                            long bufStart,
                                            long bufEnd,
@@ -337,14 +341,18 @@ public final class V10UpperTrie
             long pos = lesserNode;
             while (true)
             {
+                int p;
                 if (pos < bufStart || pos >= bufEnd)
                 {
-                    cursor.ensureLoaded(pos);
+                    p = cursor.contiguousOffset(pos, 1);
                     buf = cursor.currentBuffer();
-                    bufStart = cursor.currentBufferStart();
-                    bufEnd = cursor.currentBufferEnd();
+                    bufStart = pos - p;
+                    bufEnd = bufStart + buf.limit();
                 }
-                int p = (int) (pos - bufStart);
+                else
+                {
+                    p = (int) (pos - bufStart);
+                }
                 int header = buf.get(p) & 0xFF;
                 if ((header & NODE_TYPE_MASK) == 0)
                 {
@@ -365,13 +373,16 @@ public final class V10UpperTrie
         }
         if (prefixNodePos == TrieNode.NONE)
             throw new CorruptIndexException("Upper trie floor walk reached node without predecessor payload", filePath);
+        int p;
         if (prefixNodePos < bufStart || prefixNodePos >= bufEnd)
         {
-            cursor.ensureLoaded(prefixNodePos);
+            p = cursor.contiguousOffset(prefixNodePos, 1);
             buf = cursor.currentBuffer();
-            bufStart = cursor.currentBufferStart();
         }
-        int p = (int) (prefixNodePos - bufStart);
+        else
+        {
+            p = (int) (prefixNodePos - bufStart);
+        }
         TrieNode node = TrieNode.at(buf, p);
         readPayloadAt(buf, node.payloadPosition(buf, p), node.payloadFlags(buf, p), prefixNodePos, includeBlockIdx, filePath, out);
     }
@@ -391,7 +402,7 @@ public final class V10UpperTrie
         long relOffset = SizedInts.read(buf, pPos, flags);
         int blockIdx = 0;
         if (includeBlockIdx)
-            blockIdx = V10RebuffererCursor.readVInt(buf, pPos + flags, buf.limit(), filePath);
+            blockIdx = V10PageCursor.readVInt(buf, pPos + flags, buf.limit(), filePath);
         out.set(blockIdx, relOffset);
     }
 

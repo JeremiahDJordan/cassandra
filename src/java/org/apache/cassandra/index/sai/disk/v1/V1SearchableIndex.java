@@ -85,11 +85,10 @@ public class V1SearchableIndex implements SearchableIndex
         this.indexContext = perIndexComponents.context();
         try
         {
-            this.indexFiles = new PerIndexFiles(perIndexComponents);
+            final MetadataSource source = MetadataSource.loadMetadata(perIndexComponents);
+            this.indexFiles = new PerIndexFiles(perIndexComponents, source);
 
             ImmutableList.Builder<Segment> segmentsBuilder = ImmutableList.builder();
-
-            final MetadataSource source = MetadataSource.loadMetadata(perIndexComponents);
 
             metadatas = SegmentMetadata.load(source, indexContext, sstableContext);
 

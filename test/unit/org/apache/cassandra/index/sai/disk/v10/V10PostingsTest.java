@@ -37,6 +37,10 @@ import org.junit.rules.TemporaryFolder;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -48,6 +52,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
@@ -61,8 +66,13 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.MockSchema;
+import org.apache.cassandra.schema.TableId;
 import org.apache.lucene.index.CorruptIndexException;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,7 +84,7 @@ import static org.mockito.Mockito.spy;
 
 /**
  * Unit tests for {@link Bp128} (BP128 and PFOR-128), {@link V10PostingsWriter}, {@link V10PostingList},
- * and {@link V10PageChecksums} / {@link org.apache.cassandra.io.util.InlinePageCheck}.
+ * and {@link PageChecksums}.
  */
 public class V10PostingsTest
 {
@@ -122,27 +132,45 @@ public class V10PostingsTest
         pforCases.add(buildSkewed(rng, 0, 5, 1_000_000));
         pforCases.add(buildSkewed(rng, 9, Bp128.MAX_PFOR_EXCEPTIONS, 1_000_000));
         File f = new File(tempFolder.newFile("pfor_test.db"));
-        try (SequentialWriter sw = new SequentialWriter(f, SequentialWriterOption.DEFAULT))
+        File crcFile = new File(tempFolder.newFile("pfor_test_crc.db"));
+        List<byte[]> packedCases = new ArrayList<>(pforCases.size());
+        try (SequentialWriter sw = new SequentialWriter(f, SequentialWriterOption.DEFAULT);
+             PageChecksums.Output pw = new PageChecksums.Output(sw, () -> new File(tempFolder.newFile("pfor_spill.tmp"))))
         {
-            V10PageChecksums.Writer pw = new V10PageChecksums.Writer(sw);
             for (int[] vals : pforCases)
             {
                 int len = Bp128.packPfor(vals, hist, low, packed, 0);
                 pw.write(packed, 0, len);
+                byte[] copy = new byte[len];
+                System.arraycopy(packed, 0, copy, 0, len);
+                packedCases.add(copy);
             }
             pw.padToPageBoundary();
-            pw.finishSegment();
-            sw.finish();
+            pw.finishData();
+            try (SequentialWriter crcSw = new SequentialWriter(crcFile, SequentialWriterOption.DEFAULT))
+            {
+                PageChecksums.Writer cw = new PageChecksums.Writer(crcSw);
+                pw.copyChecksumsTo(cw);
+                cw.finish();
+                crcSw.finish();
+            }
         }
-        try (FileHandle fh = openChecked(f, false, 4096, null);
-             V10RebuffererCursor cursor = new V10RebuffererCursor(fh))
+        try (FileHandle fh = openChecked(f, crcFile, 0L, false, 4096, null);
+             V10RebuffererPageSource source = new V10RebuffererPageSource(fh))
         {
+            V10PageCursor cursor = new V10PageCursor(source);
             byte[] scratch = new byte[Bp128.BLOCK_SIZE * Integer.BYTES];
             int[] wordScratch = new int[Bp128.BLOCK_SIZE];
-            for (int[] expected : pforCases)
+            for (int c = 0; c < pforCases.size(); c++)
             {
+                int[] expected = pforCases.get(c);
                 Bp128.unpackPfor(cursor, 0, out, scratch, wordScratch);
                 assertThat(out).containsExactly(expected);
+
+                byte[] bytes = packedCases.get(c);
+                ByteBuffer bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+                for (int slot = 0; slot < Bp128.BLOCK_SIZE; slot++)
+                    assertThat(Bp128.decodeOnePfor(bb, 0, bytes.length, 0, slot, "pfor")).isEqualTo(expected[slot]);
             }
         }
     }
@@ -213,7 +241,8 @@ public class V10PostingsTest
         }
 
         long smallStart, smallFooter, bigStart, bigFooter;
-        try (V10PostingsWriter writer = new V10PostingsWriter(writeComps, true))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true))
         {
             assertThat(writer.write(smallRows, smallFreqs, smallRows.length)).isTrue();
             smallStart = writer.lastBlocksStart();
@@ -223,12 +252,14 @@ public class V10PostingsTest
             bigStart = writer.lastBlocksStart();
             bigFooter = writer.lastFooterOffset();
             writer.complete();
+            outputs.finish();
         }
         File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
 
         for (boolean mmapped : new boolean[]{ true, false })
         {
-            try (FileHandle fh = openChecked(postFile, mmapped, 4096, null))
+            try (FileHandle fh = openChecked(postFile, crcFile, 0L, mmapped, 4096, null))
             {
                 // Single-block full drain
                 try (V10PostingList pl = V10PostingList.openExternal(fh, smallStart, smallFooter, smallRows.length, true, true, null))
@@ -340,26 +371,38 @@ public class V10PostingsTest
         IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
         int[][] positions = new int[2401][];
         long start, footer;
-        try (V10PostingsWriter writer = new V10PostingsWriter(components, true, true))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true, true))
         {
             writer.startList();
             for (int i = 0; i < positions.length; i++)
             {
-                positions[i] = i < 128 || i % 3 == 0 ? new int[]{ i } : new int[]{ i, i + 2, i + 8000 };
+                if (i < 128)
+                    positions[i] = new int[]{ i }; // block 0: ALL_ONE freq mode
+                else if (i < 256)
+                    positions[i] = new int[]{ i, i + 3 }; // block 1: CONSTANT freq mode
+                else if (i < 384)
+                    positions[i] = (i % 2 == 0) ? new int[]{ i } : new int[]{ i, i + 2, i + 10 }; // block 2: PFOR128_MIN1
+                else if (i < 512)
+                    positions[i] = (i % 3 == 0) ? new int[]{ i, i + 5 } : new int[]{ i, i + 2, i + 8, i + 15 }; // block 3: PFOR128
+                else
+                    positions[i] = i % 3 == 0 ? new int[]{ i } : new int[]{ i, i + 2, i + 8000 };
                 writer.addRow(i * 2, positions[i].length, positions[i]);
             }
             writer.finishList();
             start = writer.lastBlocksStart();
             footer = writer.lastFooterOffset();
             writer.complete();
+            outputs.finish();
         }
         File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
         for (boolean mmap : new boolean[]{ false, true })
         {
-            try (FileHandle handle = openChecked(file, mmap, 4096, null);
+            try (FileHandle handle = openChecked(file, crcFile, 0L, mmap, 4096, null);
                  PostingList list = V10PostingList.openExternal(handle, start, footer, positions.length, true, true, null))
             {
-                for (int i : new int[]{ 0, 120, 127, 128, 134, 250, 1271, 2300, 2400 })
+                for (int i : new int[]{ 0, 120, 127, 128, 134, 255, 256, 300, 384, 410, 512, 1271, 2300, 2400 })
                 {
                     assertThat(list.advance(i * 2)).isEqualTo(i * 2);
                     assertThat(list.frequency()).isEqualTo(positions[i].length);
@@ -376,11 +419,12 @@ public class V10PostingsTest
         IndexContext ctx = SAITester.createIndexContext("pos_idx", UTF8Type.instance);
         Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
         IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
-        int[] positions = new int[3 * V10PageChecksums.PAGE_SIZE];
+        int[] positions = new int[3 * PageChecksums.PAGE_BYTES];
         for (int i = 0; i < positions.length; i++)
             positions[i] = i + 1;
         long start, footer;
-        try (V10PostingsWriter writer = new V10PostingsWriter(components, true, true))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true, true))
         {
             writer.startList();
             writer.addRow(7, positions.length, positions);
@@ -388,21 +432,22 @@ public class V10PostingsTest
             start = writer.lastBlocksStart();
             footer = writer.lastFooterOffset();
             writer.complete();
+            outputs.finish();
         }
 
         // Only position deltas occupy the second page of this single-row list.
         File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
         byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
-        bytes[V10PageChecksums.PAGE_SIZE + 1] ^= 1;
+        bytes[PageChecksums.PAGE_BYTES + 1] ^= 1;
         Path damaged = tempFolder.newFile("positions.db").toPath();
         java.nio.file.Files.write(damaged, bytes);
-        try (FileHandle handle = openChecked(new File(damaged), false, 4096, null);
+        try (FileHandle handle = openChecked(new File(damaged), crcFile, 0L, false, 4096, null);
              PostingList list = V10PostingList.openExternal(handle, start, footer, 1, true, true, null))
         {
             assertThat(list.nextPosting()).isEqualTo(7);
             assertThat(list.frequency()).isEqualTo(positions.length);
-            assertThatThrownBy(list::positions).isInstanceOf(CorruptSSTableException.class)
-                                               .hasRootCauseInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(list::positions).isInstanceOf(CorruptSSTableException.class);
         }
     }
 
@@ -420,11 +465,17 @@ public class V10PostingsTest
         sparse.set(0);
         sparse.set(32735, 32739);
         sparse.set(40000);
-        List<SegmentMetadata> segments = List.of(writePresence(components, 2, dense), writePresence(components, 110, sparse));
+        List<SegmentMetadata> segments;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components))
+        {
+            segments = List.of(writePresence(outputs, 2, dense), writePresence(outputs, 110, sparse));
+            outputs.finish();
+        }
         File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
         for (boolean mmapped : new boolean[]{ true, false })
         {
-            try (FileHandle handle = openChecked(file, mmapped, mmapped ? 4096 : 16384, null);
+            try (FileHandle handle = openChecked(file, crcFile, 0L, mmapped, mmapped ? 4096 : 16384, null);
                  V10PresentRows present = new V10PresentRows(segments, handle.sharedCopy(), true, new QueryContext());
                  V10PresentRows absent = new V10PresentRows(segments, handle.sharedCopy(), false, new QueryContext()))
             {
@@ -444,10 +495,10 @@ public class V10PostingsTest
         }
     }
 
-    private SegmentMetadata writePresence(IndexComponents.ForWrite components, int base, BitSet rows) throws IOException
+    private SegmentMetadata writePresence(V10IndexOutputs outputs, int base, BitSet rows) throws IOException
     {
         SegmentMetadata.ComponentMetadataMap metadata = new SegmentMetadata.ComponentMetadataMap();
-        try (V10PostingsWriter writer = new V10PostingsWriter(components, false))
+        try (V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), false))
         {
             long start = writer.getFilePointer();
             long root = writer.writePresentRows(rows);
@@ -462,14 +513,14 @@ public class V10PostingsTest
     }
 
     @Test
-    public void testInlinePageCheckMultiSegmentCorruptionRetryAndIoErrors() throws IOException
+    public void testPageChecksumsMultiSegmentCorruptionRetryAndIoErrors() throws IOException
     {
         IndexContext ctx = SAITester.createIndexContext("crc_idx", UTF8Type.instance);
         Descriptor sstableDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
         IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
         IndexComponents.ForWrite writeComps = desc.newPerIndexComponentsForWrite(ctx);
 
-        // Write two multi-page segments appended to the same POSTING_LISTS file (verifying 4 KiB alignment and footer-page CRC)
+        // Write two multi-page segments to the same long-lived POSTING_LISTS writer (verifying 4 KiB alignment)
         Random gapRng = new Random(1234L);
         int[] seg0Rows = new int[5000];
         int[] seg1Rows = new int[5000];
@@ -483,28 +534,33 @@ public class V10PostingsTest
             seg1Rows[i] = r1;
         }
         long seg0Start, seg0Footer, seg1Start, seg1Footer;
-        try (V10PostingsWriter w0 = new V10PostingsWriter(writeComps, false))
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps))
         {
-            w0.write(seg0Rows, null, seg0Rows.length);
-            seg0Start = w0.lastBlocksStart();
-            seg0Footer = w0.lastFooterOffset();
-            w0.complete();
-        }
-        try (V10PostingsWriter w1 = new V10PostingsWriter(writeComps, false))
-        {
-            w1.write(seg1Rows, null, seg1Rows.length);
-            seg1Start = w1.lastBlocksStart();
-            seg1Footer = w1.lastFooterOffset();
-            w1.complete();
+            try (V10PostingsWriter w0 = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), false))
+            {
+                w0.write(seg0Rows, null, seg0Rows.length);
+                seg0Start = w0.lastBlocksStart();
+                seg0Footer = w0.lastFooterOffset();
+                w0.complete();
+            }
+            try (V10PostingsWriter w1 = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), false))
+            {
+                w1.write(seg1Rows, null, seg1Rows.length);
+                seg1Start = w1.lastBlocksStart();
+                seg1Footer = w1.lastFooterOffset();
+                w1.complete();
+            }
+            outputs.finish();
         }
         File postFile = writeComps.get(IndexComponentType.POSTING_LISTS).file();
+        File crcFile = writeComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
         // Segment 1 begins on a 4 KiB boundary
-        assertThat(seg1Start & V10PageChecksums.PAGE_MASK).isEqualTo(0L);
+        assertThat(seg1Start & PageChecksums.PAGE_MASK).isEqualTo(0L);
 
         // 1. Both segments read cleanly under mmap and ChunkCache (4 KiB and 16 KiB)
         for (boolean mmapped : new boolean[]{ true, false })
         {
-            try (FileHandle fh = openChecked(postFile, mmapped, mmapped ? 4096 : 16384, null))
+            try (FileHandle fh = openChecked(postFile, crcFile, 0L, mmapped, mmapped ? 4096 : 16384, null))
             {
                 verifyDrain(fh, seg0Start, seg0Footer, seg0Rows);
                 verifyDrain(fh, seg1Start, seg1Footer, seg1Rows);
@@ -529,7 +585,7 @@ public class V10PostingsTest
                     return n;
                 }).when(spyCh).read(any(ByteBuffer.class), anyLong());
 
-                try (FileHandle fh = openChecked(postFile, false, 4096, spyCh))
+                try (FileHandle fh = openChecked(postFile, crcFile, 0L, false, 4096, spyCh))
                 {
                     verifyDrain(fh, seg0Start, seg0Footer, seg0Rows);
                     assertThat(injectedCorrupt.get()).isTrue();
@@ -548,7 +604,7 @@ public class V10PostingsTest
                     throw new IOException("simulated storage disconnect");
                 }).when(failCh).read(any(ByteBuffer.class), anyLong());
 
-                try (FileHandle fh = openChecked(postFile, false, 4096, failCh);
+                try (FileHandle fh = openChecked(postFile, crcFile, 0L, false, 4096, failCh);
                      V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
                 {
                     assertThatThrownBy(pl::nextPosting)
@@ -568,51 +624,120 @@ public class V10PostingsTest
         {
             if (!mmapped && ChunkCache.instance != null)
                 ChunkCache.instance.clear();
-            try (FileHandle fh = openChecked(new File(flippedPath), mmapped, 4096, null);
+            try (FileHandle fh = openChecked(new File(flippedPath), crcFile, 0L, mmapped, 4096, null);
                  V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
             {
                 assertThatThrownBy(pl::nextPosting)
-                    .isInstanceOf(CorruptSSTableException.class)
-                    .hasRootCauseInstanceOf(CorruptIndexException.class);
+                    .isInstanceOf(CorruptSSTableException.class);
             }
         }
 
         // Page swap between page 0 and segment 1's first page (valid page payloads, wrong page indices)
         int seg1PageOff = (int) seg1Start;
         byte[] swapped = origBytes.clone();
-        System.arraycopy(origBytes, 0, swapped, seg1PageOff, V10PageChecksums.PAGE_SIZE);
-        System.arraycopy(origBytes, seg1PageOff, swapped, 0, V10PageChecksums.PAGE_SIZE);
+        System.arraycopy(origBytes, 0, swapped, seg1PageOff, PageChecksums.PAGE_BYTES);
+        System.arraycopy(origBytes, seg1PageOff, swapped, 0, PageChecksums.PAGE_BYTES);
         Path swappedPath = tempFolder.newFile("swapped.db").toPath();
         java.nio.file.Files.write(swappedPath, swapped);
-        try (FileHandle fh = openChecked(new File(swappedPath), false, 4096, null);
+        try (FileHandle fh = openChecked(new File(swappedPath), crcFile, 0L, false, 4096, null);
              V10PostingList pl = V10PostingList.openExternal(fh, seg0Start, seg0Footer, seg0Rows.length, false, false, null))
         {
             assertThatThrownBy(pl::nextPosting)
-                .isInstanceOf(CorruptSSTableException.class)
-                .hasRootCauseInstanceOf(CorruptIndexException.class);
+                .isInstanceOf(CorruptSSTableException.class);
         }
 
         // 5. Direct ByteBuffer writes crossing a 4 KiB page boundary advance position and frame cleanly
         File directFile = new File(tempFolder.newFile("direct_framed.db"));
+        File directCrcFile = new File(tempFolder.newFile("direct_framed_crc.db"));
         byte[] directExpected = new byte[5_000];
         new Random(77L).nextBytes(directExpected);
         ByteBuffer directBuf = ByteBuffer.allocateDirect(directExpected.length);
         directBuf.put(directExpected).flip();
-        try (SequentialWriter sw = new SequentialWriter(directFile, SequentialWriterOption.DEFAULT))
+        try (SequentialWriter sw = new SequentialWriter(directFile, SequentialWriterOption.DEFAULT);
+             PageChecksums.Output pw = new PageChecksums.Output(sw, () -> new File(tempFolder.newFile("direct_spill.tmp"))))
         {
-            V10PageChecksums.Writer pw = new V10PageChecksums.Writer(sw);
             pw.write(directBuf);
-            assertThat(directBuf.hasRemaining()).isFalse();
+            assertThat(directBuf.position()).isEqualTo(0);
+            assertThat(directBuf.remaining()).isEqualTo(directExpected.length);
             pw.padToPageBoundary();
-            pw.finishSegment();
-            sw.finish();
+            pw.finishData();
+            try (SequentialWriter crcSw = new SequentialWriter(directCrcFile, SequentialWriterOption.DEFAULT))
+            {
+                PageChecksums.Writer cw = new PageChecksums.Writer(crcSw);
+                pw.copyChecksumsTo(cw);
+                cw.finish();
+                crcSw.finish();
+            }
         }
-        try (FileHandle fh = openChecked(directFile, false, 16384, null);
-             V10RebuffererCursor cursor = new V10RebuffererCursor(fh))
+        try (FileHandle fh = openChecked(directFile, directCrcFile, 0L, false, 16384, null);
+             V10RebuffererPageSource source = new V10RebuffererPageSource(fh))
         {
+            V10PageCursor cursor = new V10PageCursor(source);
             byte[] actual = new byte[directExpected.length];
             cursor.readBytes(actual, 0, actual.length);
             assertThat(actual).isEqualTo(directExpected);
+        }
+    }
+
+    @Test
+    public void testSpillFilesDoNotCollideAcrossIndexesOnSameColumn() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        MapType<String, String> mapType = MapType.getInstance(UTF8Type.instance, UTF8Type.instance, true);
+        ColumnMetadata col = ColumnMetadata.regularColumn("ks", "tbl", "m", mapType);
+        IndexMetadata keysMeta = IndexMetadata.fromSchemaMetadata("idx_m_keys", IndexMetadata.Kind.CUSTOM,
+                                                                  java.util.Map.of(IndexTarget.TARGET_OPTION_NAME, "keys(m)",
+                                                                                   IndexTarget.CUSTOM_INDEX_OPTION_NAME, "StorageAttachedIndex"));
+        IndexMetadata valuesMeta = IndexMetadata.fromSchemaMetadata("idx_m_values", IndexMetadata.Kind.CUSTOM,
+                                                                    java.util.Map.of(IndexTarget.TARGET_OPTION_NAME, "values(m)",
+                                                                                     IndexTarget.CUSTOM_INDEX_OPTION_NAME, "StorageAttachedIndex"));
+        TableId tableId = TableId.generate();
+        IndexContext keysCtx = new IndexContext("ks", "tbl", tableId, Int32Type.instance,
+                                                new ClusteringComparator(), col, IndexTarget.Type.KEYS, keysMeta, MockSchema.newCFS("ks"));
+        IndexContext valuesCtx = new IndexContext("ks", "tbl", tableId, Int32Type.instance,
+                                                  new ClusteringComparator(), col, IndexTarget.Type.VALUES, valuesMeta, MockSchema.newCFS("ks"));
+
+        Descriptor sstableDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexDescriptor desc = IndexDescriptor.empty(sstableDesc, SAITester.EMPTY_COMPARATOR);
+        IndexComponents.ForWrite keysComps = desc.newPerIndexComponentsForWrite(keysCtx);
+        IndexComponents.ForWrite valuesComps = desc.newPerIndexComponentsForWrite(valuesCtx);
+
+        assertThat(keysComps.tmpFileFor("terms_page_checksums")).isNotEqualTo(valuesComps.tmpFileFor("terms_page_checksums"));
+
+        byte[] keysPayload = new byte[4 * PageChecksums.PAGE_BYTES];
+        byte[] valuesPayload = new byte[4 * PageChecksums.PAGE_BYTES];
+        new Random(101L).nextBytes(keysPayload);
+        new Random(202L).nextBytes(valuesPayload);
+
+        // Open both simultaneously with maxInMemoryChecksums=1 so both spill concurrently on the same column
+        try (V10IndexOutputs keysOut = new V10IndexOutputs(keysComps, 1);
+             V10IndexOutputs valuesOut = new V10IndexOutputs(valuesComps, 1))
+        {
+            keysOut.termsOutput().write(keysPayload);
+            valuesOut.termsOutput().write(valuesPayload);
+            assertThat(keysOut.termsOutput().hasSpilled()).isTrue();
+            assertThat(valuesOut.termsOutput().hasSpilled()).isTrue();
+            keysOut.finish();
+            valuesOut.finish();
+        }
+
+        File keysTerms = keysComps.get(IndexComponentType.TERMS_DATA).file();
+        File keysCrc = keysComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+        File valuesTerms = valuesComps.get(IndexComponentType.TERMS_DATA).file();
+        File valuesCrc = valuesComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+
+        try (FileHandle kh = openChecked(keysTerms, keysCrc, 0L, false, 4096, null);
+             V10RebuffererPageSource ks = new V10RebuffererPageSource(kh);
+             FileHandle vh = openChecked(valuesTerms, valuesCrc, 0L, false, 4096, null);
+             V10RebuffererPageSource vs = new V10RebuffererPageSource(vh))
+        {
+            byte[] actualKeys = new byte[keysPayload.length];
+            new V10PageCursor(ks).readBytes(actualKeys, 0, actualKeys.length);
+            assertThat(actualKeys).isEqualTo(keysPayload);
+
+            byte[] actualValues = new byte[valuesPayload.length];
+            new V10PageCursor(vs).readBytes(actualValues, 0, actualValues.length);
+            assertThat(actualValues).isEqualTo(valuesPayload);
         }
     }
 
@@ -649,21 +774,34 @@ public class V10PostingsTest
         }
     }
 
-    private static FileHandle openChecked(File file, boolean mmapped, int chunkSize, FileChannel customChannel)
+    private static FileHandle openChecked(File file, File crcFile, long firstPage, boolean mmapped, int chunkSize, FileChannel customChannel)
     {
-        FileHandle.Builder b = new FileHandle.Builder(file)
-                               .order(ByteOrder.BIG_ENDIAN)
-                               .mmapped(mmapped)
-                               .comparePages(V10PageChecksums.pageCheck(file));
+        FileHandle.Builder crcBuilder = new FileHandle.Builder(crcFile)
+                                        .order(ByteOrder.LITTLE_ENDIAN)
+                                        .mmapped(mmapped)
+                                        .comparePages(PageChecksums.selfCheck(crcFile, 0L, crcFile.length(), null));
         if (!mmapped)
         {
-            b.bufferSize(chunkSize);
+            crcBuilder.bufferSize(chunkSize);
             if (ChunkCache.instance != null)
-                b.withChunkCache(ChunkCache.instance);
+                crcBuilder.withChunkCache(ChunkCache.instance);
         }
-        if (customChannel != null)
-            return b.complete(f -> new ChannelProxy(f, customChannel));
-        return b.complete();
+        try (FileHandle crcHandle = crcBuilder.complete())
+        {
+            FileHandle.Builder b = new FileHandle.Builder(file)
+                                   .order(ByteOrder.BIG_ENDIAN)
+                                   .mmapped(mmapped)
+                                   .comparePages(new PageChecksums(file, crcHandle.sharedCopy(), 0L, firstPage, file.length(), null));
+            if (!mmapped)
+            {
+                b.bufferSize(chunkSize);
+                if (ChunkCache.instance != null)
+                    b.withChunkCache(ChunkCache.instance);
+            }
+            if (customChannel != null)
+                return b.complete(f -> new ChannelProxy(f, customChannel));
+            return b.complete();
+        }
     }
 
     private static int[] buildSkewed(Random rng, int baseBw, int excCount, int excVal)

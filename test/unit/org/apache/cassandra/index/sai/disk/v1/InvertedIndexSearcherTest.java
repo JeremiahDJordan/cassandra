@@ -50,6 +50,7 @@ import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.TrackingIndexFileUtils;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.KDTreeIndexBuilder;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
@@ -300,13 +301,16 @@ public class InvertedIndexSearcherTest extends SaiRandomizedTest
         Int2IntHashMap docLengths = createMockDocLengths(termsEnum);
         MemtableTermsIterator termsIterator = new MemtableTermsIterator(null, null, iter);
         SegmentMetadata.ComponentMetadataMap indexMetas;
+        V10IndexOutputs v10Outputs = null;
         if (version.onOrAfter(Version.JA))
         {
             boolean writeBM25 = V10OnDiskFormat.supportsBM25(indexContext);
-            try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(components, writeBM25, null, terms))
+            v10Outputs = new V10IndexOutputs(components);
+            try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10Outputs, writeBM25, null, terms))
             {
                 indexMetas = writer.writeAll(metadataBuilder.intercept(termsIterator), writeBM25 ? docLengths : null);
             }
+            v10Outputs.finish();
         }
         else
         {
@@ -319,6 +323,13 @@ public class InvertedIndexSearcherTest extends SaiRandomizedTest
         metadataBuilder.setNumRows(docLengths.values().stream().mapToInt(i -> i).sum());
 
         final SegmentMetadata segmentMetadata = metadataBuilder.build();
+        if (v10Outputs != null)
+        {
+            try (MetadataWriter metadataWriter = new MetadataWriter(components))
+            {
+                v10Outputs.writeMetadata(metadataWriter);
+            }
+        }
 
         try (PerIndexFiles indexFiles = new PerIndexFiles(components))
         {

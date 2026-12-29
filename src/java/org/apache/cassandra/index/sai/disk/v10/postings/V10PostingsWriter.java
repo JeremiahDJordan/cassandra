@@ -24,13 +24,11 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.agrona.collections.Int2IntHashMap;
-import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
-import org.apache.cassandra.index.sai.disk.format.IndexComponents;
-import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -75,11 +73,10 @@ public final class V10PostingsWriter implements Closeable
     public static final int INLINE_FREQ_VINT = 2;
     public static final int INLINE_FREQ_SPARSE = 3;
 
-    private final IndexOutputWriter output;
-    private final V10PageChecksums.Writer out;
+    private final PageChecksums.Output out;
+    private final Version version;
     private final long startOffset;
     private final boolean writeFrequencies;
-    private long dataEnd;
 
     // Constant-space 128-row staging buffers; frequency buffers allocated only on scoring writers
     private final int[] blockRows = new int[BP128_SIZE];
@@ -138,41 +135,37 @@ public final class V10PostingsWriter implements Closeable
     @Nullable
     private int[] coarseNodeCounts;
 
-    public V10PostingsWriter(IndexComponents.ForWrite components, boolean writeFrequencies) throws IOException
+    public V10PostingsWriter(PageChecksums.Output out, Version version, boolean writeFrequencies) throws IOException
     {
-        this(components, writeFrequencies, false);
+        this(out, version, writeFrequencies, false);
     }
 
-    public V10PostingsWriter(IndexComponents.ForWrite components, boolean writeFrequencies, boolean writePositions) throws IOException
+    public V10PostingsWriter(PageChecksums.Output out, Version version, boolean writeFrequencies, boolean writePositions) throws IOException
     {
         this.blockPositions = writePositions ? new int[BP128_SIZE][] : null;
-        this.output = components.addOrGet(IndexComponentType.POSTING_LISTS).openOutput(true);
-        try
+        this.out = out;
+        this.version = version;
+        this.startOffset = out.position();
+        assert (startOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned postings segment start: " + startOffset;
+        this.writeFrequencies = writeFrequencies;
+        if (writeFrequencies)
         {
-            this.startOffset = output.getFilePointer();
-            this.out = new V10PageChecksums.Writer(output.asSequentialWriter());
-            this.dataEnd = out.segmentStart();
-            this.writeFrequencies = writeFrequencies;
-            if (writeFrequencies)
-            {
-                this.blockFreqs = new int[BP128_SIZE];
-                this.freqScratch = new int[BP128_SIZE];
-                this.freqBuf = new DataOutputBuffer(256);
-            }
-            else
-            {
-                this.blockFreqs = null;
-                this.freqScratch = null;
-                this.freqBuf = null;
-            }
-            if (out.segmentStart() == 0L)
-                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(out), output.version());
+            this.blockFreqs = new int[BP128_SIZE];
+            this.freqScratch = new int[BP128_SIZE];
+            this.freqBuf = new DataOutputBuffer(256);
         }
-        catch (Throwable t)
+        else
         {
-            Throwables.closeNonNullAndAddSuppressed(t, output);
-            throw t;
+            this.blockFreqs = null;
+            this.freqScratch = null;
+            this.freqBuf = null;
         }
+    }
+
+    private void ensureHeaderWritten() throws IOException
+    {
+        if (out.position() == 0L)
+            SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(out), version);
     }
 
     public long getStartOffset()
@@ -182,7 +175,7 @@ public final class V10PostingsWriter implements Closeable
 
     public long getFilePointer()
     {
-        return output.getFilePointer();
+        return out.position();
     }
 
     public long lastBlocksStart()
@@ -392,11 +385,7 @@ public final class V10PostingsWriter implements Closeable
                 {
                     out.alignInPage(Long.BYTES);
                     for (int g = 1; g < groupCount; g++)
-                    {
-                        if (out.bytesLeftInPage() < Long.BYTES)
-                            out.padToPageBoundary();
                         out.writeLong(groupFirstBlockRels[g]);
-                    }
                 }
                 else
                 {
@@ -517,6 +506,7 @@ public final class V10PostingsWriter implements Closeable
 
     private void flushBlockBuf(int maxRowId) throws IOException
     {
+        ensureHeaderWritten();
         long pos = out.position();
         if (blockCount == 0)
             blocksStartPos = pos;
@@ -697,13 +687,14 @@ public final class V10PostingsWriter implements Closeable
 
     public long writePresentRows(BitSet rows) throws IOException
     {
+        if (rows != null && !rows.isEmpty() && rows.nextClearBit(0) != rows.length())
+            ensureHeaderWritten();
         return V10PresentRows.write(out, rows);
     }
 
     public void complete() throws IOException
     {
-        this.dataEnd = out.finishSegment();
-        SAICodecUtils.writeFooter(output);
+        out.padToPageBoundary();
     }
 
     @Override
@@ -716,7 +707,6 @@ public final class V10PostingsWriter implements Closeable
             for (int c = 0; c < coarseImpactBufs.length; c++)
                 fail = Throwables.close(fail, coarseImpactBufs[c]);
         }
-        fail = Throwables.close(fail, output);
         Throwables.maybeFail(fail, IOException.class);
     }
 

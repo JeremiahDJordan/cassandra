@@ -45,29 +45,30 @@ public final class V10NumericIndexWriter implements Closeable
     private final ByteComparable.Version encodingVersion;
     private long pointCount;
 
-    public V10NumericIndexWriter(IndexComponents.ForWrite components,
+    public V10NumericIndexWriter(V10IndexOutputs outputs,
                                  int fixedValueLength,
                                  IndexWriterConfig writerConfig,
                                  @Nullable CompressionParams compression,
                                  long expectedDistinctCount) throws IOException
     {
-        this(components, fixedValueLength, writerConfig, compression, expectedDistinctCount, V10DictionaryWriter.DEFAULT_MAX_AUX_MEMORY_BYTES);
+        this(outputs, fixedValueLength, writerConfig, compression, expectedDistinctCount, V10DictionaryWriter.DEFAULT_MAX_AUX_MEMORY_BYTES);
     }
 
-    public V10NumericIndexWriter(IndexComponents.ForWrite components,
+    public V10NumericIndexWriter(V10IndexOutputs outputs,
                                  int fixedValueLength,
                                  IndexWriterConfig writerConfig,
                                  @Nullable CompressionParams compression,
                                  long expectedDistinctCount,
                                  long maxAuxMemoryBytes) throws IOException
     {
+        IndexComponents.ForWrite components = outputs.components();
         this.fixedValueLength = fixedValueLength;
         this.encodingVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         int minLeaves = writerConfig.getBkdPostingsMinLeaves();
         int auxMinBlocks = (expectedDistinctCount >= 0L && expectedDistinctCount < minLeaves)
                            ? Integer.MAX_VALUE
                            : minLeaves;
-        this.dictionaryWriter = new V10DictionaryWriter(components,
+        this.dictionaryWriter = new V10DictionaryWriter(outputs,
                                                         true,
                                                         false,
                                                         fixedValueLength,

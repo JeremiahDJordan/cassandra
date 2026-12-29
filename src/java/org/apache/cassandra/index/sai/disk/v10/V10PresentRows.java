@@ -27,7 +27,9 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageChecksums;
 
 /**
  * The unused root of the JA postings component holds the position of the segment's present bits.
@@ -40,7 +42,8 @@ public final class V10PresentRows implements Closeable
 
     private final List<SegmentMetadata> segments;
     private final FileHandle file;
-    private final V10RebuffererCursor cursor;
+    private final V10RebuffererPageSource source;
+    private final V10PageCursor cursor;
     private final boolean present;
     private final QueryContext context;
     private int segment;
@@ -51,7 +54,8 @@ public final class V10PresentRows implements Closeable
         this.file = file;
         try
         {
-            this.cursor = new V10RebuffererCursor(file);
+            this.source = new V10RebuffererPageSource(file);
+            this.cursor = new V10PageCursor(source);
         }
         catch (Throwable t)
         {
@@ -75,7 +79,7 @@ public final class V10PresentRows implements Closeable
         components.put(IndexComponentType.POSTING_LISTS, UNKNOWN, postings.offset, postings.length, postings.attributes);
     }
 
-    public static long write(V10PageChecksums.Writer out, BitSet rows) throws IOException
+    public static long write(PageChecksums.Output out, BitSet rows) throws IOException
     {
         if (rows == null || rows.isEmpty())
             return UNKNOWN;
@@ -131,12 +135,12 @@ public final class V10PresentRows implements Closeable
     {
         long base = metadata.segmentRowIdOffset;
         long index = (rowId - base) >>> 3;
-        cursor.seek(V10PageChecksums.advancePayloadPos(root, index));
+        cursor.seek(root + index);
         long first = base + (index << 3);
         int mask = 0xff << (int) (rowId - first);
         while (first <= metadata.maxSSTableRowId)
         {
-            if ((cursor.position() & V10PageChecksums.PAGE_MASK) == 0)
+            if ((cursor.position() & PageChecksums.PAGE_MASK) == 0L)
                 context.checkpoint();
             int bits = cursor.readUnsignedByte() ^ (present ? 0 : 0xff);
             if ((bits & mask) != 0)
@@ -152,7 +156,7 @@ public final class V10PresentRows implements Closeable
     {
         try
         {
-            cursor.close();
+            source.close();
         }
         finally
         {

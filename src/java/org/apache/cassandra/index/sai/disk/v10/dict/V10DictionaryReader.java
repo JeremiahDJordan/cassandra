@@ -29,18 +29,14 @@ import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
-import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
-import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
-import org.apache.cassandra.index.sai.disk.v10.V10PageChecksums;
-import org.apache.cassandra.index.sai.disk.v10.V10RebuffererCursor;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
-import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
@@ -53,7 +49,7 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
 /**
  * Unified SAI format JA dictionary reader serving both literal (string/composite) and 1D numeric segments.
  * Reads self-framing leaf blocks, upper trie, and segment filter through {@link FileHandle}'s checked
- * {@link org.apache.cassandra.io.util.Rebufferer} ({@link org.apache.cassandra.io.util.InlinePageCheck}).
+ * {@link org.apache.cassandra.io.util.Rebufferer} ({@link org.apache.cassandra.io.util.PageChecksums}).
  */
 public final class V10DictionaryReader implements Closeable
 {
@@ -64,7 +60,7 @@ public final class V10DictionaryReader implements Closeable
 
     private static final class ExactMatchState
     {
-        final V10RebuffererCursor cursor = new V10RebuffererCursor();
+        final V10RebuffererPageSource source = new V10RebuffererPageSource();
         final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
         final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
     }
@@ -113,20 +109,12 @@ public final class V10DictionaryReader implements Closeable
             long fileLen = termsFile.dataLength();
             this.meta = V10SegmentMeta.fromComponentMetadata(termsMeta, indexContext.getKeyspace(), indexContext.getTable(), fileLen, termsPath);
 
-            try (IndexInput termsInput = IndexFileUtils.instance().openInput(termsFile))
-            {
-                SAICodecUtils.validate(termsInput, meta.dataEnd);
-            }
-            try (IndexInput postingsInput = IndexFileUtils.instance().openInput(postingsFile))
-            {
-                SAICodecUtils.validate(postingsInput);
-            }
-
             if (meta.hasAuxPyramid())
             {
-                try (V10RebuffererCursor cursor = new V10RebuffererCursor(termsFile))
+                try (V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile))
                 {
-                    if (V10PageChecksums.advancePayloadPos(meta.auxDirStart, 8L) > meta.dataEnd)
+                    V10PageCursor cursor = new V10PageCursor(source);
+                    if (meta.auxDirStart + 8L > meta.dataEnd)
                         throw new CorruptIndexException("Invalid aux pyramid directory offset " + meta.auxDirStart, termsPath);
                     cursor.seek(meta.auxDirStart);
                     int levelCount = cursor.readUnsignedByte();
@@ -139,11 +127,10 @@ public final class V10DictionaryReader implements Closeable
                         throw new CorruptIndexException("Invalid aux pyramid header: levels=" + levelCount
                                                         + ", baseGroup=" + auxBaseGroup + ", fanout=" + auxFanout, termsPath);
                     }
-                    cursor.alignInPage(Long.BYTES);
+                    cursor.seek((cursor.position() + 7L) & ~7L);
                     this.auxGroupEndOffsets = new long[groupEndCount];
                     for (int i = 0; i < groupEndCount; i++)
                     {
-                        cursor.alignForEntryInPage(Long.BYTES);
                         long endOff = cursor.readLong();
                         if (endOff < meta.blocksStart || endOff > meta.blocksEnd)
                             throw new CorruptIndexException("Invalid aux group end offset " + endOff, termsPath);
@@ -154,7 +141,7 @@ public final class V10DictionaryReader implements Closeable
                     this.auxLevelCounts = new int[levelCount][];
                     for (int l = 0; l < levelCount; l++)
                     {
-                        cursor.alignInPage(Integer.BYTES);
+                        cursor.seek((cursor.position() + 3L) & ~3L);
                         int nodeCount = cursor.readInt();
                         if (nodeCount < 0 || (long) nodeCount * V10SectionB.EXT_ENTRY_BYTES > meta.dataEnd - cursor.position())
                             throw new CorruptIndexException("Invalid aux pyramid level " + l + " nodeCount=" + nodeCount, termsPath);
@@ -163,7 +150,6 @@ public final class V10DictionaryReader implements Closeable
                         int[] counts = new int[nodeCount];
                         for (int i = 0; i < nodeCount; i++)
                         {
-                            cursor.alignForEntryInPage(V10SectionB.EXT_ENTRY_BYTES);
                             starts[i] = cursor.readLong();
                             footers[i] = cursor.readLong();
                             counts[i] = cursor.readInt();
@@ -207,7 +193,7 @@ public final class V10DictionaryReader implements Closeable
         return bytes;
     }
 
-    private void floorBlock(V10RebuffererCursor cursor, byte[] key, int off, int len, V10UpperTrie.BlockLocation loc) throws IOException
+    private void floorBlock(V10PageCursor cursor, byte[] key, int off, int len, V10UpperTrie.BlockLocation loc) throws IOException
     {
         if (meta.numBlocks == 1)
         {
@@ -245,11 +231,12 @@ public final class V10DictionaryReader implements Closeable
         long termHash = checkFilter ? V10SegmentFilter.hash64(term, termOff, termLen) : 0L;
 
         ExactMatchState state = EXACT_MATCH_STATE.get();
-        V10RebuffererCursor cursor = state.cursor;
+        V10RebuffererPageSource source = state.source;
         V10BlockCodec.BlockView view = state.view;
-        cursor.attach(termsFile);
+        source.attach(termsFile);
         try
         {
+            V10PageCursor cursor = new V10PageCursor(source);
             if (checkFilter && !V10SegmentFilter.mightContain(cursor, meta.filterStart, meta.filterBlockCount, termHash))
                 return null;
 
@@ -271,12 +258,12 @@ public final class V10DictionaryReader implements Closeable
             view.clearBuffers();
             view.releaseDirectDecomp();
             view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
-            cursor.detach();
+            source.detach();
         }
     }
 
     @Nullable
-    private PostingList exactMatchInBlock(V10RebuffererCursor cursor,
+    private PostingList exactMatchInBlock(V10PageCursor cursor,
                                           V10BlockCodec.BlockView view,
                                           long bStart,
                                           byte[] term,
@@ -305,7 +292,7 @@ public final class V10DictionaryReader implements Closeable
 
     private static final class PooledLeafVisitor implements V10StringLeafBlock.EntryIndexVisitor
     {
-        private V10RebuffererCursor cursor;
+        private V10PageCursor cursor;
         private V10BlockCodec.BlockView view;
         private V10SectionB.BlockCursor secBCursor;
         private V10SectionB.EntryDescriptor entry;
@@ -314,7 +301,7 @@ public final class V10DictionaryReader implements Closeable
         private long curBlockPos;
         private boolean secBReady;
 
-        void init(V10RebuffererCursor cursor,
+        void init(V10PageCursor cursor,
                   V10BlockCodec.BlockView view,
                   V10SectionB.BlockCursor secBCursor,
                   V10SectionB.EntryDescriptor entry,
@@ -366,7 +353,7 @@ public final class V10DictionaryReader implements Closeable
         final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
         final V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
         final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
-        final V10RebuffererCursor cursor = new V10RebuffererCursor();
+        final V10RebuffererPageSource source = new V10RebuffererPageSource();
         final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         final PooledLeafVisitor leafVisitor = new PooledLeafVisitor();
         boolean inUse;
@@ -382,7 +369,7 @@ public final class V10DictionaryReader implements Closeable
             scanState.trimIfOversized(MAX_RETAINED_SCAN_ARRAY_BYTES, MAX_RETAINED_BLOCK_VIEW_BYTES);
             collector.reset();
             collector.trimIfOversized(MAX_RETAINED_SCAN_ARRAY_BYTES);
-            cursor.detach();
+            source.detach();
         }
     }
 
@@ -416,13 +403,12 @@ public final class V10DictionaryReader implements Closeable
         if (acquiredPool)
             pooled.inUse = true;
 
-        state.leafVisitor.init(state.cursor, state.view, state.secBCursor, state.entry, collector, termsPath);
         try
         {
             if (dfaTable != null)
-                collectAutomatonDfa(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, state);
+                collectAutomatonDfa(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, collector, state);
             else
-                collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, context, state);
+                collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, context, collector, state);
         }
         finally
         {
@@ -430,7 +416,7 @@ public final class V10DictionaryReader implements Closeable
             if (acquiredPool)
                 pooled.inUse = false;
             else
-                FileUtils.closeQuietly(state.view, state.cursor);
+                FileUtils.closeQuietly(state.view, state.source);
         }
     }
 
@@ -441,6 +427,7 @@ public final class V10DictionaryReader implements Closeable
                                      CompiledAutomaton automaton,
                                      V10UpperTrie.DfaLiveTable dfaTable,
                                      QueryContext context,
+                                     V10SectionB.RowCollector rowCollector,
                                      AutomatonScanPool state) throws IOException
     {
         context.checkpoint();
@@ -456,12 +443,13 @@ public final class V10DictionaryReader implements Closeable
         long startPos = meta.blocksStart + collector.startRel;
         long endPos = meta.blocksStart + collector.endRel;
         long[] rels = collector.offsets;
-        V10RebuffererCursor cursor = state.cursor;
         V10BlockCodec.BlockView view = state.view;
         V10StringLeafBlock.ScanState scanState = state.scanState;
         PooledLeafVisitor leafVisitor = state.leafVisitor;
 
-        cursor.attach(termsFile);
+        state.source.attach(termsFile);
+        V10PageCursor cursor = new V10PageCursor(state.source);
+        leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
         for (int i = 0; i < count; i++)
         {
             context.checkpoint();
@@ -492,15 +480,17 @@ public final class V10DictionaryReader implements Closeable
                                             boolean upperInclusive,
                                             CompiledAutomaton automaton,
                                             QueryContext context,
+                                            V10SectionB.RowCollector rowCollector,
                                             AutomatonScanPool state) throws IOException
     {
         V10UpperTrie.BlockLocation loc = state.loc;
-        V10RebuffererCursor cursor = state.cursor;
         V10BlockCodec.BlockView view = state.view;
         V10StringLeafBlock.ScanState scanState = state.scanState;
         PooledLeafVisitor leafVisitor = state.leafVisitor;
 
-        cursor.attach(termsFile);
+        state.source.attach(termsFile);
+        V10PageCursor cursor = new V10PageCursor(state.source);
+        leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
         long startRel;
         if (lower == null)
         {
@@ -653,9 +643,10 @@ public final class V10DictionaryReader implements Closeable
                               QueryContext context,
                               RangeVisitor collector) throws IOException
     {
-        try (V10RebuffererCursor cursor = new V10RebuffererCursor(termsFile);
+        try (V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
              V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
         {
+            V10PageCursor cursor = new V10PageCursor(source);
             V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
             int startBlock;
             long startPos;
@@ -749,7 +740,7 @@ public final class V10DictionaryReader implements Closeable
         return result == null ? PostingList.EMPTY : result;
     }
 
-    private void collectInteriorWithAuxPyramid(V10RebuffererCursor cursor,
+    private void collectInteriorWithAuxPyramid(V10PageCursor cursor,
                                                int fromBlock,
                                                int toBlockExclusive,
                                                long curPos,
@@ -803,7 +794,7 @@ public final class V10DictionaryReader implements Closeable
         }
     }
 
-    private void collectBoundedBlock(V10RebuffererCursor cursor,
+    private void collectBoundedBlock(V10PageCursor cursor,
                                      long blockPos,
                                      @Nullable byte[] lower,
                                      boolean lowerInclusive,
@@ -1143,7 +1134,9 @@ public final class V10DictionaryReader implements Closeable
         private final QueryContext context;
 
         @Nullable
-        private final V10RebuffererCursor termsCursor;
+        private final V10RebuffererPageSource termsSource;
+        @Nullable
+        private final V10PageCursor termsCursor;
         private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         @Nullable
         private final V10StringLeafBlock.TermCursor stringCursor;
@@ -1203,6 +1196,7 @@ public final class V10DictionaryReader implements Closeable
                 this.candidateOffsets = null;
                 this.nextBlockPos = -1L;
                 this.exhausted = true;
+                this.termsSource = null;
                 this.termsCursor = null;
                 return;
             }
@@ -1217,6 +1211,7 @@ public final class V10DictionaryReader implements Closeable
                     this.candidateOffsets = null;
                     this.nextBlockPos = -1L;
                     this.exhausted = true;
+                    this.termsSource = null;
                     this.termsCursor = null;
                     return;
                 }
@@ -1234,6 +1229,7 @@ public final class V10DictionaryReader implements Closeable
                         this.candidateOffsets = null;
                         this.nextBlockPos = -1L;
                         this.exhausted = true;
+                        this.termsSource = null;
                         this.termsCursor = null;
                         return;
                     }
@@ -1249,6 +1245,7 @@ public final class V10DictionaryReader implements Closeable
                         this.candidateOffsets = null;
                         this.nextBlockPos = -1L;
                         this.exhausted = true;
+                        this.termsSource = null;
                         this.termsCursor = null;
                         return;
                     }
@@ -1258,13 +1255,15 @@ public final class V10DictionaryReader implements Closeable
                     this.candidateIdx = ascending ? 0 : collector.count - 1;
                     this.nextBlockPos = -1L;
                     this.exhausted = false;
-                    this.termsCursor = new V10RebuffererCursor(termsFile);
+                    this.termsSource = new V10RebuffererPageSource(termsFile);
+                    this.termsCursor = new V10PageCursor(this.termsSource);
                     return;
                 }
             }
 
             this.candidateOffsets = null;
-            V10RebuffererCursor initCursor = new V10RebuffererCursor(termsFile);
+            V10RebuffererPageSource initSource = new V10RebuffererPageSource(termsFile);
+            V10PageCursor initCursor = new V10PageCursor(initSource);
             long fPos;
             long lPos;
             try
@@ -1292,7 +1291,7 @@ public final class V10DictionaryReader implements Closeable
             }
             catch (Throwable t)
             {
-                FileUtils.closeQuietly(initCursor);
+                FileUtils.closeQuietly(initSource);
                 throw t;
             }
 
@@ -1301,13 +1300,15 @@ public final class V10DictionaryReader implements Closeable
             this.exhausted = fPos > lPos;
             if (exhausted)
             {
-                initCursor.close();
+                initSource.close();
                 this.nextBlockPos = -1L;
+                this.termsSource = null;
                 this.termsCursor = null;
             }
             else
             {
                 this.nextBlockPos = ascending ? fPos : lPos;
+                this.termsSource = initSource;
                 this.termsCursor = initCursor;
             }
         }
@@ -1482,7 +1483,7 @@ public final class V10DictionaryReader implements Closeable
             if (iterClosed)
                 return;
             iterClosed = true;
-            FileUtils.closeQuietly(currentPostings, view, termsCursor);
+            FileUtils.closeQuietly(currentPostings, view, termsSource);
         }
     }
 }
