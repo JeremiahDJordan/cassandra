@@ -482,6 +482,9 @@ Upgrading
       wrong position. If cassandra.compression_chunk_offsets_type isn't in_memory, the sizes of the chunks are only
       checked when a chunk is read. To rebuild a refused SSTable from the other replicas, remove its files
       while the node is stopped and run a full repair.
+    - The cleanup of chosen SSTables over JMX (forceUserDefinedCleanup) skips the SSTables of a keyspace while the node
+      has pending ranges in it, with a warning in the log. nodetool cleanup is refused then. The cleanup could remove
+      data that the node had received for these ranges. Run it again after the topology change.
     - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
       of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
       To load new SSTables from the data directory of the table itself, use nodetool refresh.
