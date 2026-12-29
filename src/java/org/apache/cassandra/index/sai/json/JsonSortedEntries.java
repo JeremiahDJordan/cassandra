@@ -75,7 +75,7 @@ final class JsonSortedEntries extends BatchedEntries
         this.group = group;
         SortOrder sort = expression.query().sort();
         this.path = sort.path();
-        this.fields = sort.fields().size() > 1 || expression.keyColumns() != null ? sort : null;
+        this.fields = sort.isCompound() ? sort : null;
         this.isDescending = sort.fields().get(0).isDescending;
         this.start = after == null ? null : start(after);
         this.batch = Math.min(MAX_BATCH, Math.max(FIRST_BATCH, conditions.reads(Math.min(limit, FIRST_BATCH))));
@@ -132,7 +132,7 @@ final class JsonSortedEntries extends BatchedEntries
     @Nullable
     private static byte[] typedValue(byte[] sortKey)
     {
-        if (Arrays.equals(sortKey, MISSING))
+        if (Arrays.equals(sortKey, MISSING) || sortKey[0] == Encodings.SORT_MISSING_LAST)
             return null;
         return SegmentKeys.cut(sortKey);
     }
@@ -200,7 +200,7 @@ final class JsonSortedEntries extends BatchedEntries
                 {
                     byte[][] values = fields.split(sortKey);
                     for (int i = 0; i < values.length; i++)
-                        if (fields.fields().get(i).keyColumn == null)
+                        if (fields.fields().get(i).keyColumn == null && fields.fields().get(i).missing == null)
                             known.put(fields.fields().get(i).path, hit.row, values[i]);
                 }
             }

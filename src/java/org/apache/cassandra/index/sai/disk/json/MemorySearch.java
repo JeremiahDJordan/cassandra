@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.Trie;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -777,14 +778,17 @@ public final class MemorySearch
     throws IOException
     {
         boolean startsAtMissing = start != null && start.value == null;
+        SortOrder.Missing missing = fields == null ? null : fields[0].missing();
+        boolean first = missing == null ? !isDescending : missing == SortOrder.Missing.FIRST;
+        boolean withNull = missing != null && keys.hasValue(SortedFields.NULL);
         List<SortedSearch.Hit> hits = new ArrayList<>(limit);
-        if (!keys.isNarrowed() && !isDescending && (start == null || startsAtMissing))
-            addMissing(hits, prefix, matching, start, limit, steps);
-        if (hits.size() < limit && !(isDescending && startsAtMissing)
+        if (first && (start == null || startsAtMissing))
+            addMissing(hits, prefix, matching, start, limit, steps, !keys.isNarrowed(), withNull);
+        if (hits.size() < limit && (first || !startsAtMissing)
             && !walkValues(hits, prefix, keys, isDescending, matching, startsAtMissing ? null : start, limit, budget, steps))
             return null;
-        if (!keys.isNarrowed() && hits.size() < limit && isDescending)
-            addMissing(hits, prefix, matching, startsAtMissing ? start : null, limit, steps);
+        if (hits.size() < limit && !first)
+            addMissing(hits, prefix, matching, startsAtMissing ? start : null, limit, steps, !keys.isNarrowed(), withNull);
         return hits;
     }
 
@@ -799,9 +803,12 @@ public final class MemorySearch
     throws IOException
     {
         Comparator<Place> order = (a, b) -> {
+            if (fields != null)
+                return a.compareTo(b);
             int byValue = SortedKeys.compareValues(a.hit.value, b.hit.value, isDescending);
             return byValue != 0 ? byValue : a.compareTo(b);
         };
+        SortOrder.Missing missing = fields == null ? null : fields[0].missing();
         // the worst one first
         PriorityQueue<Place> best = new PriorityQueue<>(order.reversed());
         for (int i = 0; i < shards.size(); i++)
@@ -819,9 +826,11 @@ public final class MemorySearch
                 byte[] value = values.get(row);
                 if (keys.isNarrowed() && (value == null || !keys.hasValue(value)))
                     continue;
-                if (best.size() == limit && SortedKeys.compareValues(value, best.peek().hit.value, isDescending) > 0)
+                if (missing != null && Arrays.equals(value, SortedFields.NULL))
+                    value = null;
+                if (best.size() == limit && SortedKeys.compareValues(value, best.peek().hit.value, isDescending, missing) > 0)
                     continue;
-                int afterStart = start == null ? 1 : SortedKeys.compareValues(value, start.value, isDescending);
+                int afterStart = start == null ? 1 : SortedKeys.compareValues(value, start.value, isDescending, missing);
                 if (afterStart < 0)
                     continue;
                 keep(best, new SortedSearch.Hit(i, row, value), afterStart == 0 ? start : null, limit);
@@ -855,7 +864,7 @@ public final class MemorySearch
                                @Nullable SortedSearch.Start start, int limit, long budget, StepCounter steps)
     throws IOException
     {
-        byte[] first = keys.from;
+        byte[] first = fields != null && fields[0].missing() != null ? keys.afterNull() : keys.from;
         byte[] end = keys.end;
         byte[] startKey = null;
         if (start != null)
@@ -924,7 +933,7 @@ public final class MemorySearch
                             keep(group, firstHit, null, limit - hits.size());
                             firstHit = null;
                         }
-                        keep(group, hit, isStart ? start : null, limit - hits.size());
+                        keep(group, hit, isStart ? start : null, limit - hits.size(), true);
                     }
                 }
                 while (reader != null && reader.hasNext());
@@ -941,10 +950,16 @@ public final class MemorySearch
 
     private void keep(PriorityQueue<Place> best, SortedSearch.Hit hit, @Nullable SortedSearch.Start start, int limit) throws IOException
     {
-        SortedFields.Rows.Place full = fields == null ? null : fields[hit.input].candidate(hit.row, true, hit.value);
-        if (full != null && candidate == null)
+        keep(best, hit, start, limit, false);
+    }
+
+    private void keep(PriorityQueue<Place> best, SortedSearch.Hit hit, @Nullable SortedSearch.Start start, int limit, boolean inGroup) throws IOException
+    {
+        SortedFields.Rows.Place full = fields == null || inGroup && fields[hit.input].byToken(hit.value)
+                                       ? null : fields[hit.input].candidate(hit.row, true, hit.value);
+        if (fields != null && candidate == null)
             candidate = new Place();
-        Place place = full == null ? new Place() : candidate;
+        Place place = fields == null ? new Place() : candidate;
         place.set(hit, shards.get(hit.input).tableRows, full);
         if (start != null && !(full == null ? start.isBefore(place.token, place.tableRows, hit.row) : full.isAfter(start)))
             return;
@@ -952,28 +967,34 @@ public final class MemorySearch
             return;
         Place replaced = best.size() == limit ? best.poll() : null;
         if (full != null)
-        {
             fields[hit.input].kept(replaced != null && replaced.hit.input == hit.input ? replaced.full : null);
+        if (fields != null)
             candidate = replaced;
-        }
         best.add(place);
     }
 
-    private static void addInOrder(List<SortedSearch.Hit> hits, PriorityQueue<Place> best) throws IOException
+    private void addInOrder(List<SortedSearch.Hit> hits, PriorityQueue<Place> best) throws IOException
     {
         int first = hits.size();
         while (!best.isEmpty())
         {
             Place place = best.poll();
-            hits.add(place.full == null ? place.hit : place.full.hit());
+            SortedSearch.Hit hit = place.hit;
+            if (place.full != null)
+                hit = place.full.hit();
+            else if (fields != null)
+                hit = fields[hit.input].hit(hit.row, hit.value);
+            hits.add(hit);
         }
         Collections.reverse(hits.subList(first, hits.size()));
     }
 
     private void addMissing(List<SortedSearch.Hit> hits, byte[] prefix, List<RowSet> matching, @Nullable SortedSearch.Start start, int limit,
-                            StepCounter steps)
+                            StepCounter steps, boolean withoutPath, boolean withNull)
     throws IOException
     {
+        if (!withoutPath && !withNull)
+            return;
         PriorityQueue<Place> group = new PriorityQueue<>(Comparator.reverseOrder());
         for (int i = 0; i < shards.size(); i++)
         {
@@ -981,10 +1002,18 @@ public final class MemorySearch
             // the walk goes on with those of the filter
             RowSet missing = matching.get(i) != null ? matching.get(i).copy(steps.limit(), shard.segment)
                                                      : shard.matching(Collections.singletonList(SegmentCondition.isDocument()), null, false, steps);
-            missing.removeAll(shard.rows(key(SegmentMatches.withKind(prefix, SegmentKeys.PATH)), steps));
+            if (withoutPath)
+            {
+                RowSet present = shard.rows(key(SegmentMatches.withKind(prefix, SegmentKeys.PATH)), steps);
+                if (withNull)
+                    present.removeAll(shard.rows(key(SegmentKeys.key(prefix, SortedFields.NULL)), steps));
+                missing.removeAll(present);
+            }
+            else
+                missing.retainAll(shard.rows(key(SegmentKeys.key(prefix, SortedFields.NULL)), steps));
             RowIterator rows = missing.iterator();
             for (int row = rows.next(); row != RowIterator.END; row = rows.next())
-                keep(group, new SortedSearch.Hit(i, row, null), start, limit - hits.size());
+                keep(group, new SortedSearch.Hit(i, row, null), start, limit - hits.size(), true);
         }
         addInOrder(hits, group);
     }

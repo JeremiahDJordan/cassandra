@@ -717,7 +717,7 @@ public final class SortedQueryPager implements QueryPager
                     throw invalidState();
             }
             last = SearchBatch.readPlaceOfState(in, command.metadata().comparator);
-            if (expression.query().sort().fields().size() > 1 || expression.keyColumns() != null)
+            if (expression.query().sort().isCompound())
                 expression.query().sort().split(last.sortKey);
             if (in.available() > 0 || last.sortKey.length == 0 || (search != null && !isScore(last.sortKey)))
                 throw invalidState();

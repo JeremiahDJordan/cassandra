@@ -20,6 +20,8 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.query.SortOrder;
+
 /**
  * The keys with the values at the path of a sort that the ranges of its filter leave.
  */
@@ -80,7 +82,7 @@ final class SortedKeys
      */
     boolean hasValue(byte[] value)
     {
-        return compareValue(value, from) >= 0 && compareValue(value, end) < 0;
+        return !isNarrowed() || compareValue(value, from) >= 0 && compareValue(value, end) < 0;
     }
 
     private int compareValue(byte[] value, byte[] key)
@@ -95,6 +97,20 @@ final class SortedKeys
     {
         int order = a == null || b == null ? Boolean.compare(a != null, b != null) : Arrays.compareUnsigned(a, b);
         return isDescending ? -order : order;
+    }
+
+    static int compareValues(@Nullable byte[] a, @Nullable byte[] b, boolean isDescending, @Nullable SortOrder.Missing missing)
+    {
+        if (missing == null || a != null && b != null)
+            return compareValues(a, b, isDescending);
+        return missing == SortOrder.Missing.FIRST ? Boolean.compare(a != null, b != null) : Boolean.compare(b != null, a != null);
+    }
+
+    /** The walk visits null with the rows without the path. */
+    byte[] afterNull()
+    {
+        byte[] key = SegmentKeys.key(prefix, SortedFields.NULL);
+        return greater(from, Arrays.copyOf(key, key.length + 1));
     }
 
     static byte[] greater(byte[] a, byte[] b)

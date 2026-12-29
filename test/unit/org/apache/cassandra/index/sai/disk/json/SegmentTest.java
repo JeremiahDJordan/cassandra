@@ -458,6 +458,33 @@ public class SegmentTest
     }
 
     @Test
+    public void testMissingOptionWithinOneValue() throws Exception
+    {
+        String[] documents = new String[10000];
+        Arrays.fill(documents, "{\"price\":1}");
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            for (String path : List.of("price", "absent"))
+            {
+                long[] steps = new long[2];
+                for (int i = 0; i < 2; i++)
+                {
+                    int j = i;
+                    SearchLimit work = count -> steps[j] += count;
+                    String sort = "\"" + path + "\": {\"missing\": \"_last\"}";
+                    SortedFields fields = i == 0 ? null : new SortedFields(JsonTableModel.byFields(sort), (input, row) -> null, work);
+                    List<SortedSearch.Hit> page = new SortedSearch(inputs, path, false, List.of(), null, 10, work).search(fields);
+                    if (fields != null)
+                        fields.finish();
+                    assertThat(rowsOf(page)).containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+                }
+                assertThat(steps[1]).isLessThanOrEqualTo(steps[0] + SearchSteps.LOOKUP);
+            }
+        }
+    }
+
+    @Test
     public void testColdRanksOfTiedRows() throws Exception
     {
         assumeTrue(isCached);

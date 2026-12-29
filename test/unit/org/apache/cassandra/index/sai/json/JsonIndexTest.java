@@ -821,6 +821,32 @@ public class JsonIndexTest extends JsonIndexTester
     }
 
     @Test
+    public void testMissingAndNullTogether()
+    {
+        createTableWithIndex();
+        insert("b", "{\"price\": null}");
+        insert("c", "{}");
+        insert("low", "{\"price\": 1}");
+        flush();
+        insert("a", "{}");
+        insert("d", "{\"price\": null}");
+        insert("high", "{\"price\": 2}");
+        SortOrder last = JsonTableModel.byFields("\"price\": {\"missing\": \"_last\"}, \"$key.id\": 1");
+        SortOrder first = JsonTableModel.byFields("\"price\": {\"order\": \"desc\", \"missing\": \"_first\"}, \"$key.id\": -1");
+        for (int i = 0; i < 3; i++)
+        {
+            assertThat(ids(last, 1)).containsExactly("low", "high", "a", "b", "c", "d");
+            assertThat(ids(first, 1)).containsExactly("d", "c", "b", "a", "high", "low");
+            assertThat(ids(new Query("{\"price\": {\"$exists\": true}}", first, 0), 2)).containsExactly("d", "b", "high", "low");
+            assertThat(ids(new Query("{\"price\": {\"$gte\": 1}}", last, 0), 1)).containsExactly("low", "high");
+            if (i == 0)
+                flush();
+            else if (i == 1)
+                compact();
+        }
+    }
+
+    @Test
     public void testPriceThenKey()
     {
         createTableWithIndex();
@@ -959,6 +985,29 @@ public class JsonIndexTest extends JsonIndexTester
             Query query = RandomJsonTable.severalFields(random);
             int size = i == 0 ? 1 : i == 1 ? 50 : 1 + random.nextInt(50);
             JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, size));
+        }
+        for (String direction : List.of("asc", "desc"))
+        {
+            for (String missing : List.of("_first", "_last"))
+            {
+                String value = "\"value\": {\"order\": \"" + direction + "\", \"missing\": \"" + missing + "\"}";
+                for (String fields : List.of(value, value + ", \"number\": -1", "\"group\": 1, " + value + ", \"number\": -1"))
+                {
+                    Query query = new Query("{\"number\": {\"$gte\": 7500}}", JsonTableModel.byFields(fields), 0);
+                    for (long tests : new long[]{ 0, 30, -1 })
+                    {
+                        SortedSearch.testsOfWalk = tests;
+                        try
+                        {
+                            JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, 7));
+                        }
+                        finally
+                        {
+                            SortedSearch.testsOfWalk = -1;
+                        }
+                    }
+                }
+            }
         }
         Query few = new Query("{\"number\": {\"$gte\": 9300}}", JsonTableModel.byFields("\"group\": -1, \"value\": 1"), 0);
         for (long tests : new long[]{ 0, 30, -1 })

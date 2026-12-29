@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 
@@ -33,23 +34,36 @@ public final class SortOrder
 
     public static final int MAX_FIELDS = 8;
 
+    public enum Missing { FIRST, LAST }
+
     public static final class Field
     {
         public final String path;
         public final boolean isDescending;
         @Nullable
         public final String keyColumn;
+        @Nullable
+        public final Missing missing;
+        private final byte[] missingKey;
 
         Field(String path, boolean isDescending)
         {
-            this(path, isDescending, null);
+            this(path, isDescending, null, null);
         }
 
-        Field(String path, boolean isDescending, @Nullable String keyColumn)
+        Field(String path, boolean isDescending, @Nullable String keyColumn, @Nullable Missing missing)
         {
             this.keyColumn = keyColumn;
             this.path = path;
             this.isDescending = isDescending;
+            this.missing = missing;
+            missingKey = missing == null ? null : new byte[]{ (missing == Missing.FIRST) == isDescending ? Encodings.SORT_MISSING_LAST : Encodings.SORT_MISSING };
+        }
+
+        /** With a missing option, null and an absent path have the same place, even in a tie. */
+        public byte[] value(byte[] value)
+        {
+            return missingKey != null && (value[0] == Encodings.SORT_MISSING || value[0] == Encodings.SORT_NULL) ? missingKey : value;
         }
     }
 
@@ -150,7 +164,12 @@ public final class SortOrder
      */
     public boolean isDescending()
     {
-        return fields.size() == 1 && fields.get(0).keyColumn == null && fields.get(0).isDescending;
+        return !fields.isEmpty() && !isCompound() && fields.get(0).isDescending;
+    }
+
+    public boolean isCompound()
+    {
+        return fields.size() > 1 || !fields.isEmpty() && (fields.get(0).keyColumn != null || fields.get(0).missing != null);
     }
 
     public List<Field> fields()

@@ -278,9 +278,39 @@ public final class QueryExpressionParser
 
     private SortOrder.Field sortField(String path, JsonValue direction, ValuePath pathPosition) throws InvalidExpressionException
     {
-        Number number = direction.kind() == Kind.NUMBER ? ((NumberValue) direction).canonical() : null;
-        if (!(number instanceof Long) || Math.abs((Long) number) != 1)
-            throw InvalidExpressionException.at(pathPosition, "Neither 1 nor -1");
+        boolean descending = false;
+        SortOrder.Missing missing = null;
+        if (direction.kind() == Kind.OBJECT)
+        {
+            ObjectValue options = (ObjectValue) direction;
+            for (int i = 0; i < options.size(); i++)
+            {
+                String name = options.name(i);
+                JsonValue option = options.value(i);
+                String text = option.kind() == Kind.STRING ? ((TextValue) option).text() : null;
+                if (name.equals("order"))
+                {
+                    if (!"asc".equals(text) && !"desc".equals(text))
+                        throw InvalidExpressionException.at(pathPosition.member(name), "Expected 'asc' or 'desc'");
+                    descending = "desc".equals(text);
+                }
+                else if (name.equals("missing"))
+                {
+                    if (!"_first".equals(text) && !"_last".equals(text))
+                        throw InvalidExpressionException.at(pathPosition.member(name), "Expected '_first' or '_last'");
+                    missing = "_first".equals(text) ? SortOrder.Missing.FIRST : SortOrder.Missing.LAST;
+                }
+                else
+                    throw InvalidExpressionException.at(pathPosition.member(name), "Unknown sort option");
+            }
+        }
+        else
+        {
+            Number number = direction.kind() == Kind.NUMBER ? ((NumberValue) direction).canonical() : null;
+            if (!(number instanceof Long) || Math.abs((Long) number) != 1)
+                throw InvalidExpressionException.at(pathPosition, "Neither 1 nor -1");
+            descending = (Long) number < 0;
+        }
         if (path.startsWith("$key."))
         {
             if (columns != null)
@@ -288,14 +318,16 @@ public final class QueryExpressionParser
             List<String> parts = segments(path, pathPosition);
             if (parts.size() != 2 || parts.get(1).isEmpty())
                 throw InvalidExpressionException.at(pathPosition, "Expected one column name after $key.");
-            return new SortOrder.Field(path, (Long) number < 0, parts.get(1));
+            if (missing != null)
+                throw InvalidExpressionException.at(pathPosition.member("missing"), "A key column always has a value");
+            return new SortOrder.Field(path, descending, parts.get(1), null);
         }
         Field field = parseField(path, pathPosition);
         if (field.isId)
             throw unsupported("a sort on " + SpecialNames.ID, pathPosition);
         if (field.hasOnlyExistence)
             throw InvalidExpressionException.at(pathPosition, "No sort is possible on this path");
-        return new SortOrder.Field(EscapedPaths.join(field.segments), (Long) number < 0);
+        return new SortOrder.Field(EscapedPaths.join(field.segments), descending, null, missing);
     }
 
     /**

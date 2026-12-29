@@ -41,6 +41,7 @@ import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.RowIterator;
@@ -353,6 +354,26 @@ public class MemorySegmentTest
         steps[0] = 0;
         assertEquals(1500, shard.rows(List.of(SegmentCondition.range("group", value("0"), true, value("5"), false)), false, spent -> steps[0] += spent).size());
         assertThat(steps[0]).isBetween(1500L, 10_000L);
+    }
+
+    @Test
+    public void testCutValuesOutsideThePage() throws Exception
+    {
+        MemorySegment memory = new MemorySegment(new OpOrder());
+        memory.add(ByteBufferUtil.bytes("{\"name\":\"c\",\"id\":1}"));
+        for (int i = 0; i < 100; i++)
+            memory.add(ByteBufferUtil.bytes("{\"name\":\"" + (i % 2 == 0 ? "a" : "z").repeat(150) + "\"}"));
+        memory.add(ByteBufferUtil.bytes("{\"name\":null}"));
+        memory.add(ByteBufferUtil.bytes("{}"));
+        MemorySearch.Shard shard = new MemorySearch.Shard(memory, rows(103));
+        byte[] name = SegmentKeys.typedValue(value("\"b\""));
+        SortedSearch.Start start = SortedSearch.Start.afterFields(name, new byte[][]{ name, SegmentKeys.typedValue(number(1)) }, 0, ByteBufferUtil.bytes(0), null);
+        SortedFields fields = new SortedFields(JsonTableModel.byFields("\"name\":{\"missing\":\"_last\"},\"id\":1"), (input, row) -> {
+            throw new AssertionError("Read row " + row + " outside the page");
+        }, steps -> {});
+        MemorySearch search = new MemorySearch(List.of(shard)).withFields(fields);
+        assertThat(rowsOf(search.page("name", false, List.of(SegmentCondition.isDocument()), start, 1, SortedSearch.Way.COLUMN, steps -> {}))).containsExactly(0);
+        fields.finish();
     }
 
     @Test

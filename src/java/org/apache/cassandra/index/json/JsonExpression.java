@@ -512,12 +512,14 @@ public final class JsonExpression extends RowFilter.CustomExpression
         PathLookup[] paths = parsed().sortPaths;
         if (paths != null)
         {
-            if (paths.length == 1 && paths[0] != null)
+            SortOrder sort = query().sort();
+            if (!sort.isCompound())
                 return Encodings.sortKey(paths[0].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
             byte[][] values = new byte[paths.length][];
             for (int i = 0; i < paths.length; i++)
-                values[i] = paths[i] == null ? keyColumns().value(i, key) : Encodings.sortKey(paths[i].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES);
-            return query().sort().join(values);
+                values[i] = paths[i] == null ? keyColumns().value(i, key)
+                                             : sort.fields().get(i).value(Encodings.sortKey(paths[i].find(document.root()), AbstractJsonIndex.SORT_KEY_BYTES));
+            return sort.join(values);
         }
         if (scorer == null)
             throw new IllegalStateException("The words of the search have no weights yet");

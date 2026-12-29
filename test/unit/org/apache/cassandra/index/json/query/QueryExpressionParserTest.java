@@ -118,6 +118,23 @@ public class QueryExpressionParserTest
     }
 
     @Test
+    public void testSortOptions() throws Exception
+    {
+        assertSort("{\"sort\": {\"a\": {}}}", "a", false);
+        assertSort("{\"sort\": {\"a\": {\"order\": \"desc\"}}}", "a", true);
+        SortOrder.Field field = parse("{\"sort\": {\"a\": {\"missing\": \"_last\"}}}").sort().fields().get(0);
+        assertInvalid("{\"sort\": {\"$key.id\": {\"missing\": \"_first\"}}}", "A key column always has a value, at path 'sort.$key&.id.missing'");
+        assertThat(field.missing).isEqualTo(SortOrder.Missing.LAST);
+        assertThat(field.isDescending).isFalse();
+        for (String value : List.of("1", "-1", "true", "null", "\"last\"", "[]", "{}"))
+        {
+            assertInvalid("{\"sort\": {\"a\": {\"order\": " + value + "}}}", "Expected 'asc' or 'desc', at path 'sort.a.order'");
+            assertInvalid("{\"sort\": {\"a\": {\"missing\": " + value + "}}}", "Expected '_first' or '_last', at path 'sort.a.missing'");
+        }
+        assertInvalid("{\"sort\": {\"a\": {\"other\": 1}}}", "Unknown sort option, at path 'sort.a.other'");
+    }
+
+    @Test
     public void testSortByVector() throws InvalidExpressionException
     {
         assertThat(parse("{\"sort\": {\"$vector\": [1, -0.5, 2e3]}}").sort().vector()).containsExactly(1f, -0.5f, 2000f);

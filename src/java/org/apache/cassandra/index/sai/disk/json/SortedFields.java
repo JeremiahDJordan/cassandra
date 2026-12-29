@@ -44,6 +44,7 @@ import org.apache.cassandra.io.util.FileUtils;
  */
 public final class SortedFields
 {
+    static final byte[] NULL = { Encodings.SORT_NULL };
     private static final byte[] MISSING = Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES);
 
     public interface Documents
@@ -85,9 +86,25 @@ public final class SortedFields
                 prefixes[i] = SegmentKeys.prefix(order.fields().get(i).path, SegmentKeys.VALUE);
     }
 
+    private static boolean isMissing(byte[] value)
+    {
+        return value[0] == Encodings.SORT_MISSING || value[0] == Encodings.SORT_MISSING_LAST;
+    }
+
+    boolean byToken(@Nullable byte[] value)
+    {
+        return prefixes.length == 1 && !isKey(0) && (value == null || !SegmentKeys.isCut(value));
+    }
+
     boolean isKey(int i)
     {
         return keyColumns != null && keyColumns.isKey(i);
+    }
+
+    @Nullable
+    SortOrder.Missing missing()
+    {
+        return order.fields().get(0).missing;
     }
 
     public void finish()
@@ -116,6 +133,17 @@ public final class SortedFields
             this.memory = memory;
         }
 
+        @Nullable
+        SortOrder.Missing missing()
+        {
+            return SortedFields.this.missing();
+        }
+
+        boolean byToken(@Nullable byte[] value)
+        {
+            return SortedFields.this.byToken(value);
+        }
+
         boolean startsWithKey()
         {
             return isKey(0);
@@ -125,7 +153,7 @@ public final class SortedFields
         {
             if (columns[field] == null)
             {
-                Column column = new Column(prefixes[field]);
+                Column column = new Column(field);
                 columns[field] = column;
                 column.open();
             }
@@ -160,8 +188,8 @@ public final class SortedFields
             {
                 // Leave ties with the boundary or the worst row for one read of the second column.
                 int rank = ranks[i];
-                if (!best.isEmpty() && rank == best.peek().rank(0) ||
-                    start != null && start.fields != null && first.compareToStart(rank, start.fields[0]) == 0)
+                if (prefixes.length > 1 && (!best.isEmpty() && first.compare(rank, best.peek().rank(0)) == 0 ||
+                                            start != null && start.fields != null && first.compareToStart(rank, start.fields[0]) == 0))
                 {
                     rows[ties] = rows[i];
                     ranks[ties++] = rank;
@@ -181,7 +209,7 @@ public final class SortedFields
             if (count == 0)
                 return;
             int[] ranks = null;
-            if (isKey(1))
+            if (prefixes.length > 1 && isKey(1))
             {
                 if (disk.isAsking())
                 {
@@ -191,7 +219,7 @@ public final class SortedFields
                     disk.startAsked();
                 }
             }
-            else
+            else if (prefixes.length > 1)
             {
                 Column second = column(1);
                 int asked = 0;
@@ -394,7 +422,7 @@ public final class SortedFields
                     if (Arrays.equals(SegmentKeys.cut(value), values[i]))
                         values[i] = value;
                 }
-                return values[i];
+                return order.fields().get(i).value(values[i]);
             }
 
             private byte[] whole(int i) throws IOException
@@ -452,7 +480,7 @@ public final class SortedFields
                         else if (disk != null && (i != 0 || !walked) && !isKey(i))
                         {
                             int rank = rank(i);
-                            c = Integer.compare(rank, other.rank(i));
+                            c = column(i).compare(rank, other.rank(i));
                             if (c == 0 && !column(i).isCut(rank))
                                 continue;
                             if (c == 0)
@@ -478,7 +506,7 @@ public final class SortedFields
             private byte[] first() throws IOException
             {
                 byte[] value = value(0);
-                return isKey(0) ? value : Arrays.equals(value, MISSING) ? null : SegmentKeys.cut(value);
+                return isKey(0) ? value : isMissing(value) ? null : SegmentKeys.cut(value);
             }
 
             SortedSearch.Hit hit() throws IOException
@@ -492,6 +520,7 @@ public final class SortedFields
         private final class Column implements Closeable
         {
             private final byte[] prefix;
+            private final SortOrder.Field field;
             private SegmentReader.RankColumn column;
             private SegmentCursor cursor;
             private ValuesByRow byRow;
@@ -502,12 +531,39 @@ public final class SortedFields
             private int startRank;
             private boolean atStart;
             private boolean cutStart;
+            private Boolean hasNull;
             private int lastRank;
             private byte[] last;
 
-            private Column(byte[] prefix)
+            private Column(int i)
             {
-                this.prefix = prefix;
+                this.prefix = prefixes[i];
+                this.field = order.fields().get(i);
+            }
+
+            private boolean isMissingRank(int rank) throws IOException
+            {
+                // Null, if present, is the first value of a path.
+                if (rank != 1)
+                    return rank == 0;
+                if (hasNull == null)
+                    hasNull = Arrays.equals(value(rank), NULL);
+                return hasNull;
+            }
+
+            private int compare(int left, int right) throws IOException
+            {
+                if (field.missing == null || left == right || left > 1 && right > 1)
+                    return Integer.compare(left, right);
+                boolean a = isMissingRank(left);
+                boolean b = isMissingRank(right);
+                return a || b ? compareMissing(a, b) : Integer.compare(left, right);
+            }
+
+            private int compareMissing(boolean left, boolean right)
+            {
+                int c = Boolean.compare(left, right);
+                return (field.missing == SortOrder.Missing.FIRST) == field.isDescending ? c : -c;
             }
 
             private void open() throws IOException
@@ -558,6 +614,8 @@ public final class SortedFields
             /** Find the page boundary once, even if all rows have the same first field. */
             private int compareToStart(int rank, byte[] start) throws IOException
             {
+                if (field.missing != null && (isMissing(start) || isMissingRank(rank)))
+                    return compareMissing(isMissingRank(rank), isMissing(start));
                 if (boundary != start)
                 {
                     boundary = start;

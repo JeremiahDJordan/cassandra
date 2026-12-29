@@ -216,7 +216,13 @@ public final class JsonTableModel
             {
                 List<String> fields = new ArrayList<>();
                 for (SortOrder.Field field : sort.fields())
-                    fields.add("\"" + field.path + "\": " + (field.isDescending ? -1 : 1));
+                {
+                    String direction = field.isDescending ? "-1" : "1";
+                    if (field.missing != null)
+                        direction = "{\"order\": \"" + (field.isDescending ? "desc" : "asc") + "\", \"missing\": \"" +
+                                    (field.missing == SortOrder.Missing.FIRST ? "_first" : "_last") + "\"}";
+                    fields.add("\"" + field.path + "\": " + direction);
+                }
                 members.add("\"sort\": {" + String.join(", ", fields) + '}');
             }
             return '{' + String.join(", ", members) + '}';
@@ -312,7 +318,22 @@ public final class JsonTableModel
                 byValue = Comparator.comparingInt(row -> ReferenceExample.rank(row.doc));
             else
                 byValue = (left, right) -> Arrays.compareUnsigned(sortKey(left, field.path), sortKey(right, field.path));
-            order = (field.isDescending ? byValue.reversed() : byValue).thenComparing(order);
+            if (field.isDescending)
+                byValue = byValue.reversed();
+            if (field.missing != null)
+            {
+                Comparator<Row> values = byValue;
+                byValue = (left, right) -> {
+                    boolean a = absent(left, field.path);
+                    boolean b = absent(right, field.path);
+                    if (a && b)
+                        return 0;
+                    if (a || b)
+                        return a == (field.missing == SortOrder.Missing.FIRST) ? -1 : 1;
+                    return values.compare(left, right);
+                };
+            }
+            order = byValue.thenComparing(order);
         }
         return order;
     }
@@ -376,6 +397,12 @@ public final class JsonTableModel
         {
             throw new AssertionError(fields, e);
         }
+    }
+
+    private static boolean absent(Row row, String path)
+    {
+        byte kind = sortKey(row, path)[0];
+        return kind == Encodings.SORT_MISSING || kind == Encodings.SORT_NULL;
     }
 
     static byte[] sortKey(Row row, SortOrder sort)

@@ -36,8 +36,8 @@ public final class Encodings
     /** The bytes of a hash: the first ones of the SHA-256. */
     public static final int HASH_LENGTH = 16;
 
-    private static final byte SORT_MISSING = 0x10;
-    private static final byte SORT_NULL = 0x18;
+    public static final byte SORT_MISSING = 0x10;
+    public static final byte SORT_NULL = 0x18;
     private static final byte SORT_NUMBER = 0x20;
     private static final byte SORT_STRING = 0x28;
     private static final byte SORT_OBJECT = 0x30;
@@ -46,6 +46,7 @@ public final class Encodings
     private static final byte SORT_OBJECT_ID = 0x3E;
     private static final byte SORT_BOOLEAN = 0x40;
     private static final byte SORT_DATE = 0x48;
+    public static final byte SORT_MISSING_LAST = 0x50;
     /** In the place of the number, above that of every {@code double}. */
     private static final long SORT_UNREPRESENTABLE = -1L;
 

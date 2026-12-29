@@ -60,6 +60,7 @@ final class SortKeys
             values[i] = get(order.fields().get(i).path, row);
             if (values[i] == null || values[i] == NOT_VALID)
                 return values[i];
+            values[i] = order.fields().get(i).value(values[i]);
         }
         // A key alone does not tell us whether the document is valid.
         return hasPath ? order.join(values) : null;

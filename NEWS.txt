@@ -890,7 +890,11 @@ New features
       "$key.id": 1}}. On an index of rows, use the name of the column itself, without "$key.".
       A key column sorts in the order of its CQL type. For a clustering column,
       1 means ascending even when its storage order is descending. To sort first by a key column, name the partitions
-      with = or IN. Ties are in token and primary key order. A write is refused if its document
+      with = or IN. Ties are in token and primary key order. To put missing values and null together, use
+      {"sort": {"price": {"order": "asc", "missing": "_last"}}}. The order is "asc" (the default) or "desc".
+      With "_first" or "_last", missing values and null come first or last in either direction. Without "missing",
+      absent paths come first in ascending order and last in descending order, with null a separate value next to
+      them. Elasticsearch defaults to last in both directions. A write is refused if its document
       has more than 1,000,000 different words and pieces of strings for patterns, or more than 32,000,000 bytes of
       them, which an ngram analyzer can make of a text of a few hundred KB. With a custom analyzer a document of less
       than 20,000 bytes isn't checked, or one of fewer bytes if paths have sources, as below.

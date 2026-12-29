@@ -379,7 +379,13 @@ public final class RandomJsonTable
         Collections.shuffle(paths, random);
         List<String> sort = new ArrayList<>();
         for (String path : paths)
-            sort.add(quote(path) + (random.nextBoolean() ? ": 1" : ": -1"));
+        {
+            if (path.equals("value") && random.nextBoolean())
+                sort.add(quote(path) + ": {\"order\": \"" + (random.nextBoolean() ? "asc" : "desc") +
+                         "\", \"missing\": \"" + (random.nextBoolean() ? "_first" : "_last") + "\"}");
+            else
+                sort.add(quote(path) + (random.nextBoolean() ? ": 1" : ": -1"));
+        }
         return new Query(null, JsonTableModel.byFields(String.join(", ", sort)), 0);
     }
 
