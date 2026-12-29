@@ -121,7 +121,10 @@ public interface SingleNodeSequences
         if (ClusterMetadata.current().directory.peerState(self) == NodeState.LEFT)
             SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
         if (!skipAccordWait)
+        {
             AccordDecommission.markStale(self);
+            AccordDecommission.notifyReady();
+        }
         Gossiper.instance.unsafeBroadcastLeftStatus(FBUtilities.getBroadcastAddressAndPort(),
                                                     tokens,
                                                     ClusterMetadata.current().directory.allJoinedEndpoints());

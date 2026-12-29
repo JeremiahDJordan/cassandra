@@ -165,4 +165,20 @@ public abstract class AccordDecommissionTestBase extends TestBaseImpl
         InetAddressAndPort endpoint = InetAddressAndPort.getByAddress(peer.broadcastAddress());
         instance.runOnInstance(() -> spinUntilTrue(() -> FailureDetector.instance.isAlive(endpoint) == alive, WAIT_SECONDS));
     }
+
+    static void stop(Cluster cluster, int node) throws Throwable
+    {
+        cluster.get(node).shutdown(false).get();
+        for (int i = 1; i <= cluster.size(); i++)
+        {
+            if (!cluster.get(i).isShutdown())
+                awaitAlive(cluster.get(i), cluster.get(node), false);
+        }
+    }
+
+    static void write(Cluster cluster, int node, int value)
+    {
+        for (int k = 0; k < KEYS; k++)
+            cluster.coordinator(node).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, value);
+    }
 }
