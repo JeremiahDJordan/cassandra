@@ -2204,6 +2204,12 @@ Upgrading
     - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
       CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
       and none. Views that have a mode in the schema work as with off.
+    - A node that started without data at the address of a node that had left the cluster, by nodetool decommission,
+      removenode or assassinate, ran Accord with the id of the old node. Reads of tables that use Accord missed existing
+      rows, and transactions with conditions on several rows could overwrite them. New nodes get their own id now. This
+      doesn't correct a node that has already run with the wrong id. Stop such a node and don't start it again. Rows that
+      were overwritten meanwhile can only be restored from a backup. A replacement at the same address with
+      cassandra.replace_address or cassandra.replace_address_first_boot isn't affected.
     - A transaction that is running while a node joins, leaves or moves only rarely fails because the cluster metadata
       has changed. The coordinator runs it again instead, up to three times in total and within its timeout. It only
       does so once no node runs an earlier release, as replicas could otherwise agree that a transaction is cancelled
