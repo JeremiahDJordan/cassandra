@@ -143,14 +143,15 @@ public final class StringPattern
 
     /**
      * @param normalizer of the parts between the wildcards
+     * @param before the characters that all strings begin with, before those of the pattern
      * @throws IllegalArgumentException as {@link #like(String, String)}
      */
-    public static StringPattern like(String pattern, @Nullable String escape, UnaryOperator<String> normalizer)
+    public static StringPattern like(String pattern, @Nullable String escape, UnaryOperator<String> normalizer, String before)
     {
         String internal = UTF8Type.instance.compose(LikePatterns.normalize(ByteBufferUtil.bytes(checkedForm(pattern, escape)), normalizer));
         if (CharMatcher.is('%').matchesAllOf(internal))
             throw new IllegalArgumentException("The analyzer leaves no letter of the pattern");
-        return like(internal);
+        return like(LikePatterns.escape(before) + internal);
     }
 
     private static String checkedForm(String pattern, @Nullable String escape)
@@ -268,13 +269,14 @@ public final class StringPattern
      */
     public static StringPattern fuzzy(String word, int maxEdits, int prefixLength)
     {
-        return fuzzy(word, maxEdits, prefixLength, true);
+        return fuzzy(word, maxEdits, prefixLength, true, "");
     }
 
     /**
      * @param withDistance whether {@link #distance(byte[])} will be called on the pattern
+     * @param before the characters that all strings begin with, before those of the word
      */
-    public static StringPattern fuzzy(String word, int maxEdits, int prefixLength, boolean withDistance)
+    public static StringPattern fuzzy(String word, int maxEdits, int prefixLength, boolean withDistance, String before)
     {
         int[] characters = characters(word);
         if (characters.length == 0 || characters.length > MAX_WORD_CHARACTERS)
@@ -286,16 +288,16 @@ public final class StringPattern
 
         int edits = Math.min(maxEdits, characters.length < CHARACTERS_FOR_ONE_EDIT ? 0 : characters.length < CHARACTERS_FOR_TWO_EDITS ? 1 : 2);
         int same = Math.min(prefixLength, characters.length);
-        String prefix = new String(characters, 0, same);
+        String prefix = before + new String(characters, 0, same);
         LevenshteinAutomata automata = new LevenshteinAutomata(Arrays.copyOfRange(characters, same, characters.length), Character.MAX_CODE_POINT, true);
         StringPattern[] nearer = null;
         if (withDistance)
         {
             nearer = new StringPattern[edits];
             for (int i = 0; i < edits; i++)
-                nearer[i] = new StringPattern(definition(word, i, same), compile(automata.toAutomaton(i, prefix)), Collections.emptyList(), NO_PART);
+                nearer[i] = new StringPattern(definition(before + word, i, before.length() + same), compile(automata.toAutomaton(i, prefix)), Collections.emptyList(), NO_PART);
         }
-        return new StringPattern(definition(word, edits, same), compile(automata.toAutomaton(edits, prefix)), Collections.emptyList(), NO_PART, nearer);
+        return new StringPattern(definition(before + word, edits, before.length() + same), compile(automata.toAutomaton(edits, prefix)), Collections.emptyList(), NO_PART, nearer);
     }
 
     private static String definition(String word, int edits, int same)

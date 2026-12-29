@@ -530,7 +530,7 @@ public final class MemoryText implements TextSource, RowText
      */
     public RowIterator rows(TextQuery query, SearchLimit work) throws IOException
     {
-        return query.isAnyWord() ? new RowsWithText(query, this::lengths, rows, work) : new MemoryMatches(this, query, work);
+        return query.isAnyWord() ? new RowsWithText(query, this, rows, work) : new MemoryMatches(this, query, work);
     }
 
     @Override
@@ -557,6 +557,12 @@ public final class MemoryText implements TextSource, RowText
     {
         Rows found = rowsOf(path, word, rows);
         return found == null ? TextSearch.NO_ROWS : found;
+    }
+
+    @Override
+    public RowIterator rowsWithText(int path)
+    {
+        return lengths(path);
     }
 
     @Override

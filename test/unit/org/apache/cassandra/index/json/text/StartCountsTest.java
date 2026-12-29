@@ -26,6 +26,8 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import com.google.common.primitives.Bytes;
+
 import org.junit.Test;
 
 import org.apache.lucene.store.ByteBuffersDirectory;
@@ -51,7 +53,7 @@ public class StartCountsTest
                 for (Map.Entry<String, Integer> word : inOrder(paths.get(path)))
                 {
                     byte[] bytes = ("--" + word.getKey() + "-").getBytes(StandardCharsets.UTF_8);
-                    writer.add(path, bytes, 2, bytes.length - 3, word.getValue());
+                    writer.add(path, bytes, 2, 2, bytes.length - 3, word.getValue());
                 }
             }
             writer.finish();
@@ -101,6 +103,36 @@ public class StartCountsTest
                                                       .limit(StartCounts.WORDS)
                                                       .map(Map.Entry::getKey)
                                                       .collect(Collectors.toList()));
+        }
+    }
+
+    @Test
+    public void testWordsOfMembers() throws Exception
+    {
+        ByteBuffersDirectory directory = new ByteBuffersDirectory();
+        try (IndexOutput output = directory.createOutput("starts", IOContext.DEFAULT); IndexOutput meta = directory.createOutput("meta", IOContext.DEFAULT))
+        {
+            StartCounts.Writer writer = new StartCounts.Writer(output);
+            for (String member : new String[]{ "color", "colors", "x".repeat(300) })
+            {
+                byte[] key = MemberWords.key(member);
+                writer.add(0, key, 0, key.length, key.length, 100_000);
+                for (String word : new String[]{ "red", "rose" })
+                {
+                    byte[] bytes = Bytes.concat(key, word.getBytes(StandardCharsets.UTF_8));
+                    writer.add(0, bytes, 0, key.length, bytes.length, 1000 * member.length());
+                }
+            }
+            writer.finish();
+            writer.writeFirstKeys(meta);
+        }
+        try (IndexInput meta = directory.openInput("meta", IOContext.DEFAULT);
+             StartCounts counts = new StartCounts(directory.openInput("starts", IOContext.DEFAULT), StartCounts.readFirstKeys(meta)))
+        {
+            assertThat(counts.find(0, Bytes.concat(MemberWords.key("color"), new byte[]{ 'r' })).documents).containsExactly(5000, 5000);
+            assertThat(counts.find(0, Bytes.concat(MemberWords.key("colors"), new byte[]{ 'r', 'e' })).documents).containsExactly(6000);
+            assertThat(counts.find(0, new byte[]{ 'c' })).isNull();
+            assertThat(counts.find(0, Bytes.concat(MemberWords.key("x".repeat(300)), new byte[]{ 'r' }))).isNull();
         }
     }
 
@@ -391,8 +423,8 @@ public class StartCountsTest
     public void testStartsThatAreStored()
     {
         for (String start : List.of("a", "字", "ab", "字字", "abc", "\uD83D\uDE00é\uD83D\uDE00"))
-            assertThat(StartCounts.canHave(utf8(start))).as(start).isTrue();
+            assertThat(StartCounts.canHave(utf8(start), 0)).as(start).isTrue();
         for (String start : List.of("", "abcd"))
-            assertThat(StartCounts.canHave(utf8(start))).as(start).isFalse();
+            assertThat(StartCounts.canHave(utf8(start), 0)).as(start).isFalse();
     }
 }

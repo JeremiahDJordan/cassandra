@@ -795,6 +795,94 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    private void assertFound(String path, String operand, String... ids)
+    {
+        assertThat(ids("{\"filter\": {\"" + path + "\": " + operand + "}}", 0)).as(path + ' ' + operand).containsExactlyInAnyOrder(ids);
+    }
+
+    /**
+     * The words of all members are in one field, and each search looks at those of one member.
+     */
+    @Test
+    public void testMembersOfAnObject() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'attr.*, attr.own, title', 'index_analyzer.attr.*': 'english', 'typing_paths': 'attr.*', 'index_analyzer.attr.own': 'whitespace'}");
+        createRows(Map.of("color", "{\"attr\": {\"color\": \"dark red shoes\", \"color2\": \"blue\"}, \"n\": 1}",
+                          "other", "{\"attr\": {\"color2\": \"red\", \"colo\": \"r red\", \"\": \"red\"}, \"n\": 2}",
+                          "names", "{\"attr\": {\"a.b\": \"red\", \"color\\u0000red\": \"red\", \"co\\u0001lor\": \"green\", \"7\": \"seven\"}, \"n\": 3}",
+                          "own", "{\"attr\": {\"own\": \"Running\", \"list\": [\"red\", 7, \"dark blue\"], \"color\": \"the\"}, \"n\": 4}",
+                          "none", "{\"attr\": \"red\", \"title\": \"red\", \"n\": 5}",
+                          "deep", "{\"attr\": {\"color\": {\"x\": \"red\"}, \"size\": 7, \"7%_\": \"red\"}, \"n\": 6}"));
+        runThenFlushThenCompact(() -> {
+            assertFound("attr.color", "{\"$match\": \"red\"}", "color");
+            assertFound("attr.color2", "{\"$match\": \"red\"}", "other");
+            assertFound("attr.colo", "{\"$match\": \"red\"}", "other");
+            assertFound("attr.", "{\"$match\": \"red\"}", "other");
+            assertFound("attr.a&.b", "{\"$match\": \"red\"}", "names");
+            assertFound("attr.color\\u0000red", "{\"$match\": \"red\"}", "names");
+            assertFound("attr.co\\u0001lor", "{\"$match\": \"red\"}");
+            assertFound("attr.co\\u0001lor", "{\"$match\": {\"like\": \"%\"}}", "names");
+            assertFound("attr.7", "{\"$match\": \"seven\"}", "names");
+            assertFound("attr.list", "{\"$match\": \"red blue\"}", "own");
+            assertFound("attr.nobody", "{\"$match\": \"red\"}");
+
+            // the analyzer of the path, and no edit of the name
+            assertFound("attr.color", "{\"$match\": \"shoe\"}", "color");
+            assertFound("attr.color", "{\"$match\": {\"query\": \"shoos\", \"fuzzy\": {\"maxEdits\": 1}}}", "color");
+            assertFound("attr.color3", "{\"$match\": {\"query\": \"blue\", \"fuzzy\": {\"prefixLength\": 0}}}");
+            assertFound("attr.color2", "{\"$match\": {\"query\": \"glue\", \"fuzzy\": {\"prefixLength\": 0}}}", "color");
+            assertFound("attr.color", "{\"$match\": {\"query\": \"red sho\", \"prefix\": true}}", "color");
+            assertFound("attr.color", "{\"$match\": {\"query\": \"d\", \"prefix\": true}}", "color");
+            assertFound("attr.color", "{\"$match\": {\"like\": \"%a_k\"}}", "color");
+            assertFound("attr.colo", "{\"$match\": {\"like\": \"%2%\"}}");
+            assertFound("attr.color", "{\"$match\": {\"like\": \"%\"}}", "color");
+            assertFound("attr.color", "{\"$phrase\": \"red shoes\"}", "color");
+            assertFound("attr.color", "{\"$phrase\": \"dark shoes\"}");
+            assertFound("attr.list", "{\"$phrase\": \"dark blue\"}", "own");
+
+            // only the field for typing has the whole word
+            assertFound("attr.color", "{\"$match\": {\"query\": \"shoes\", \"prefix\": true}}", "color");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"shoes\", \"path\": \"attr.color\", \"prefix\": true}}}", 10)).containsExactly("color");
+            // letters that mean something in a pattern
+            assertFound("attr.7%_", "{\"$match\": {\"like\": \"%e_\"}}", "deep");
+            assertFound("attr.7ab", "{\"$match\": {\"like\": \"%e_\"}}");
+
+            // a path by itself has its own analyzer
+            assertFound("attr.own", "{\"$match\": \"Running\"}", "own");
+            assertFound("attr.own", "{\"$match\": \"run\"}");
+            assertFound("title, attr.color, attr.color2, attr.own", "{\"$match\": \"red\"}", "color", "other", "none");
+            assertFound("attr.color, attr.color2", "{\"$match\": \"red blue\"}", "color");
+            assertFound("title, attr.color2", "{\"$match\": {\"like\": \"%\"}}", "color", "other", "none");
+            assertThat(ids("{\"filter\": {\"$not\": {\"attr.color\": {\"$match\": \"red\"}}}}", 0)).containsExactlyInAnyOrder("other", "names", "own", "none", "deep");
+            assertThat(ids("{\"filter\": {\"$not\": {\"attr.color\": {\"$match\": {\"like\": \"%\"}}}}}", 0)).containsExactlyInAnyOrder("other", "names", "own", "none", "deep");
+
+            assertThat(ids("{\"sort\": {\"attr.color2\": \"red blue\"}}", 10)).containsExactlyInAnyOrder("color", "other");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": {\"attr.color\": 5, \"attr.color2\": 1, \"title\": 0.1}}}}", 10)).containsExactly("color", "other", "none");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"blu\", \"path\": \"attr.color2\", \"prefix\": true}}}", 10)).containsExactly("color");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"shoos\", \"path\": \"attr.color\", \"fuzzy\": {\"maxEdits\": 1}}}}", 10)).containsExactly("color");
+        });
+    }
+
+    @Test
+    public void testLongestWordsOfMembers() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'a.*', 'index_analyzer': '{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"2000\"}}}'}");
+        String name = "n".repeat(100);
+        String longest = "x".repeat(1024 - 101);
+        String longName = "\u6F22".repeat(400);
+        createRows(Map.of("fits", "{\"a\": {\"" + name + "\": \"" + longest + "\"}}", "long", "{\"a\": {\"" + name + "\": \"" + longest + "x\"}}",
+                          "name", "{\"a\": {\"" + longName + "\": \"x\"}}"));
+        runThenFlushThenCompact(() -> {
+            assertFound("a." + name, "{\"$match\": \"" + longest + "\"}", "fits");
+            assertFound("a." + name, "{\"$match\": {\"like\": \"xx%\"}}", "fits");
+            assertFound("a." + name, "{\"$match\": {\"like\": \"%\"}}", "fits");
+            assertFound("a." + longName, "{\"$match\": {\"like\": \"%\"}}");
+            for (String operand : new String[]{ "{\"query\": \"shoes\", \"fuzzy\": {}}", "{\"like\": \"%x\"}" })
+                assertRefused("{\"filter\": {\"a." + "n".repeat(990) + "\": {\"$match\": " + operand + "}}}", 0, "The name of the member is too long");
+            assertRefused("{\"filter\": {\"a." + name + "\": {\"$match\": \"" + longest + "x\"}}}", 0, "more than 1024 bytes");
+        });
+    }
+
     @Test
     public void testMostWordsWithDifferentAnalyzers()
     {
@@ -976,13 +1064,14 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     public void testAsteriskInAPath()
     {
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
-        for (String options : new String[]{ "{'text_paths': '*'}", "{'text_paths': 'a.*'}", "{'text_paths': 'a.*.b, c'}", "{'text_paths': 'a', 'typing_paths': 'a.*'}",
+        for (String options : new String[]{ "{'text_paths': '*'}", "{'text_paths': 'a.*.*'}", "{'text_paths': 'a.*.b, c'}", "{'pattern_paths': 'a.*'}",
                                             "{'pattern_paths': '*.a'}" })
             assertOptionsRefused(options, "wildcard");
         createProducts();
         for (String expression : new String[]{ "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"*\"}}}", "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": {\"title.*\": 2}}}}",
                                                "{\"filter\": {\"title, *\": {\"$match\": \"red\"}}}" })
             assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining("wildcard");
+        assertOptionsRefused("{'text_paths': 'a', 'typing_paths': 'a.*'}", "must be in");
         // a part of a name
         createTableWithIndex("{'text_paths': 'a*'}");
         execute("INSERT INTO %s (id, doc) VALUES ('k', '{\"a*\": \"red\"}')");

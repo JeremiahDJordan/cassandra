@@ -341,7 +341,7 @@ public final class SortedQueryPager implements QueryPager
 
     private static String text(TextQuery.Word word)
     {
-        return new String(word.terms().get(0), StandardCharsets.UTF_8);
+        return word.text();
     }
 
     private void tellOfMissingRows()

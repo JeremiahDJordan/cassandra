@@ -55,6 +55,7 @@ public class KeyCountTest
         }
         assertThat(KeyCount.minBytesToCount(paths("english", true), false)).isEqualTo(500_000);
         assertThat(KeyCount.minBytesToCount(paths("english", true), true)).isEqualTo(333_333);
+        assertThat(KeyCount.minBytesToCount(new TextPaths(List.of(new TextPaths.Definition("m.*", null, null))), false)).isEqualTo(20_000);
         assertThat(KeyCount.minBytesToCount(null, true)).isEqualTo(1_000_000);
         assertThat(KeyCount.minBytesToCount(null, false)).isEqualTo(Integer.MAX_VALUE);
         String custom = " {\"tokenizer\": {\"name\": \"whitespace\"}, \"filters\": [{\"name\": \"synonym\", \"args\": {\"synonyms\": \"a, b, c\"}}]}";

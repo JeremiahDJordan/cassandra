@@ -63,7 +63,7 @@ public class ExpensiveSearchTest extends JsonCQLTester
     {
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() +
-                            "' WITH OPTIONS = {'text_paths': 'title, brand', 'pattern_paths': 'code'}");
+                            "' WITH OPTIONS = {'text_paths': 'title, brand, attr.*', 'pattern_paths': 'code'}");
         execute("INSERT INTO %s (id, doc) VALUES ('secret', '{\"title\": \"hidden shoes\", \"code\": \"hidden\", \"tenant\": 1}')");
     }
 
@@ -152,6 +152,9 @@ public class ExpensiveSearchTest extends JsonCQLTester
                       "The words that begin with 'sho' at 'title, brand' may be too many. Give more letters" + CONDITION);
         assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%hoe%\"}}}}", "a pattern of a word",
                       "The words like '%hoe%' at 'title' may be too many. Give more letters, best at the beginning" + CONDITION);
+        assertRefused("{\"filter\": {\"title, attr.color\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title, attr.color' may be too many" + CONDITION);
+        assertRefused("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"attr.color\", \"attr.a&.b\"]}}}", "frequent words",
+                      "The search for 'red' at 'attr.color, attr.a&.b' may find too many rows. Add a rarer word.");
         assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title' may be too many" + CONDITION);
         assertRefused("{\"filter\": {\"title\": {\"$match\": {\"query\": \"shoos\", \"fuzzy\": {}}}}}", "a fuzzy word",
                       "The words near to 'shoos' at 'title' may be too many. Allow fewer edits, or give a longer prefixLength" + CONDITION);

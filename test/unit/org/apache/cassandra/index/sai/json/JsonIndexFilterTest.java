@@ -72,7 +72,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RunWith(Parameterized.class)
 public class JsonIndexFilterTest extends JsonCQLTester
 {
-    private static final String ALL_PATHS = "{'text_paths': 'title', 'pattern_paths': 'sku'}";
+    private static final String ALL_PATHS = "{'text_paths': 'title, b.*', 'pattern_paths': 'sku'}";
 
     @Parameterized.Parameter
     public String options;
@@ -93,7 +93,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
         if (config != null && config.endsWith("cassandra.latest.yaml"))
             return List.<Object[]>of(new Object[]{ ALL_PATHS, -1L, true });
         return List.of(new Object[]{ ALL_PATHS, -1L, true },
-                       new Object[]{ "{'text_paths': 'title'}", -1L, false },
+                       new Object[]{ "{'text_paths': 'title, b.*'}", -1L, false },
                        new Object[]{ ALL_PATHS, 25L, false });
     }
 
@@ -302,11 +302,16 @@ public class JsonIndexFilterTest extends JsonCQLTester
                                "{\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%e%\"}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%\"}}}",
+                               "{\"b.c\": {\"$match\": \"red\"}}",
+                               "{\"title, b.c\": {\"$match\": {\"query\": \"blue sho\", \"prefix\": true}}}",
+                               "{\"title, b.c\": {\"$match\": {\"like\": \"%\"}}}",
+                               "{\"$not\": {\"b.c\": {\"$match\": {\"like\": \"%e%\"}}}}",
                                "{\"$not\": {\"title\": {\"$match\": {\"like\": \"_ED\"}}}}",
                                "{\"$not\": {\"title\": {\"$match\": \"red\"}}}",
                                "{\"$not\": {\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}}");
             case PHRASE:
                 return List.of("{\"title\": {\"$phrase\": \"blue shoes\"}}",
+                               "{\"b.c\": {\"$phrase\": \"blue shoes\"}}",
                                "{\"title\": {\"$phrase\": \"shoes blue\"}}",
                                "{\"title\": {\"$phrase\": {\"query\": \"shoes blue\", \"slop\": 2}}}",
                                "{\"title\": {\"$phrase\": \"red word7\"}}",

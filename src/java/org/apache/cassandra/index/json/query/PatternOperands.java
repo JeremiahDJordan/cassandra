@@ -97,7 +97,7 @@ final class PatternOperands
         String text = text(value, position);
         try
         {
-            return StringPattern.fuzzy(text, maxEdits, prefixLength, false);
+            return StringPattern.fuzzy(text, maxEdits, prefixLength, false, "");
         }
         catch (IllegalArgumentException e)
         {

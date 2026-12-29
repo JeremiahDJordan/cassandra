@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.analyzer.PhraseMatcher;
@@ -35,6 +36,8 @@ public final class TextPhrase
     public static final int MAX_SLOP = 100;
 
     private final int path;
+    @Nullable
+    private final String member;
     private final TextQuery words;
     private final PhraseMatcher matcher;
     /** The numbers of the places that have a word. */
@@ -44,12 +47,15 @@ public final class TextPhrase
 
     /**
      * @param path the place in the {@link TextPaths}
+     * @param member the one of the object there that has the text, or {@code null}
      * @param terms by place, at least one
      * @param offsets of the places in the phrase, ascending from 0
      */
-    TextPhrase(int path, List<TreeSet<byte[]>> terms, IntArrayList offsets, int slop, TextQuery.Options options)
+    TextPhrase(int path, @Nullable String member, List<TreeSet<byte[]>> terms, IntArrayList offsets, int slop, TextQuery.Options options) throws InvalidTextQueryException
     {
         this.path = path;
+        this.member = member;
+        byte[] key = member == null ? null : MemberWords.key(member);
         this.matcher = new PhraseMatcher(slop);
         List<TextQuery.Word> different = new ArrayList<>();
         Map<List<ByteBuffer>, Integer> numbers = new HashMap<>();
@@ -63,9 +69,10 @@ public final class TextPhrase
             {
                 number = numbers.size();
                 numbers.put(ofPlace, number);
-                different.add(TextQuery.Word.of(new ArrayList<>(terms.get(i)), options, false, 1));
+                TextQuery.Word word = TextQuery.Word.of(new ArrayList<>(terms.get(i)), options, false, 1);
+                different.add(key == null ? word : word.ofMember(key, 1));
                 for (ByteBuffer term : ofPlace)
-                    places.computeIfAbsent(term, key -> new IntArrayList()).addInt(number);
+                    places.computeIfAbsent(term, ofTerm -> new IntArrayList()).addInt(number);
             }
             matcher.add(number, offsets.getInt(i));
         }
@@ -80,6 +87,12 @@ public final class TextPhrase
     public int path()
     {
         return path;
+    }
+
+    @Nullable
+    String member()
+    {
+        return member;
     }
 
     /**

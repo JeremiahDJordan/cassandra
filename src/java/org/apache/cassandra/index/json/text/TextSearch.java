@@ -984,9 +984,9 @@ final class TextSearch implements RankedSegment
     {
         if (query.isAnyWord())
         {
-            // one reader for the rows and one for the lengths
-            new HeldTerms(segment, query, work).add(2L * segment.bytesOfReader() * query.pathCount());
-            RowIterator rows = new RowsWithText(query, segment::rowsWithText, segment.rows(), work);
+            // one reader for the rows and one for the lengths, or two for the word and two for its list
+            new HeldTerms(segment, query, work).add(4L * segment.bytesOfReader() * query.pathCount());
+            RowIterator rows = new RowsWithText(query, segment, segment.rows(), work);
             return new RowIterator()
             {
                 @Override

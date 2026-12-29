@@ -36,7 +36,8 @@ import org.apache.lucene.store.IndexOutput;
  * For the first characters of many words, up to three, the most frequent of these words, so that a search for what somebody is typing needn't go through all of them to know
  * how frequent they can be.
  * <p>
- * A record is in one page, and the first key of each page is in memory. A key is the path, in two bytes, and the characters in UTF-8.
+ * A record is in one page, and the first key of each page is in memory. A key is the path, in two bytes, and the characters in UTF-8, after the name of
+ * the member if the path is of members.
  */
 final class StartCounts implements Closeable
 {
@@ -49,6 +50,8 @@ final class StartCounts implements Closeable
     static final int MAX_ROWS_OF_RARE = Bp128.BLOCK_SIZE;
     /** A longer word isn't stored and counts as one of the others, so that a record fits in a page. */
     static final int MAX_WORD_BYTES = 255;
+    /** The words of a member with a longer name are gone through. */
+    private static final int MAX_NAME_BYTES = 200;
     private static final int PAGE = 1 << 12;
     /** After the last record of a page. */
     private static final int END = 0;
@@ -179,15 +182,16 @@ final class StartCounts implements Closeable
         }
 
         /**
+         * @param start of the characters, after the name of a member
          * @param documents with the word
          */
-        void add(int path, byte[] word, int offset, int length, int documents) throws IOException
+        void add(int path, byte[] word, int offset, int start, int length, int documents) throws IOException
         {
             if (path != this.path)
                 endStarts(MIN_CHARACTERS);
             this.path = path;
             int end = offset + length;
-            int place = offset;
+            int place = start - offset <= MAX_NAME_BYTES ? start : end;
             for (int characters = MIN_CHARACTERS; characters <= MAX_CHARACTERS; characters++)
             {
                 place = afterCharacter(word, place, end);
@@ -196,13 +200,13 @@ final class StartCounts implements Closeable
                     endStarts(characters);
                     return;
                 }
-                StoredStart start = starts[characters];
-                if (!start.isOf(word, offset, place))
+                StoredStart stored = starts[characters];
+                if (!stored.isOf(word, offset, place))
                 {
                     endStarts(characters);
-                    start.begin(word, offset, place);
+                    stored.begin(word, offset, place);
                 }
-                start.add(word, offset, length, documents);
+                stored.add(word, offset, length, documents);
             }
         }
 
@@ -275,7 +279,7 @@ final class StartCounts implements Closeable
 
         private final class StoredStart extends Start
         {
-            private final byte[] bytes = new byte[MAX_CHARACTERS * 4];
+            private final byte[] bytes = new byte[MAX_NAME_BYTES + MAX_CHARACTERS * 4];
             private int length = -1;
 
             private boolean isOf(byte[] word, int from, int to)
@@ -366,18 +370,19 @@ final class StartCounts implements Closeable
 
     /**
      * @param start in UTF-8
+     * @param nameBytes of it that are the name of a member
      * @return whether the words that begin so are stored if they have {@link #MIN_ENTRIES}
      */
-    static boolean canHave(byte[] start)
+    static boolean canHave(byte[] start, int nameBytes)
     {
         int characters = 0;
-        for (byte b : start)
-            characters += (b & 0xC0) != 0x80 ? 1 : 0;
-        return characters >= MIN_CHARACTERS && characters <= MAX_CHARACTERS;
+        for (int i = nameBytes; i < start.length; i++)
+            characters += (start[i] & 0xC0) != 0x80 ? 1 : 0;
+        return nameBytes <= MAX_NAME_BYTES && characters >= MIN_CHARACTERS && characters <= MAX_CHARACTERS;
     }
 
     /**
-     * @param start one to three characters in UTF-8
+     * @param start one to three characters in UTF-8, after the name of a member if the path is of members
      * @return {@code null} if the words that begin so have too few rows
      */
     @Nullable

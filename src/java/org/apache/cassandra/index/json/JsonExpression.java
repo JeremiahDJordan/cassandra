@@ -194,7 +194,11 @@ public final class JsonExpression extends RowFilter.CustomExpression
     {
         Set<String> paths = new LinkedHashSet<>();
         for (int i = 0; i < search.pathCount(); i++)
-            paths.add(textPaths.path(search.path(i)));
+        {
+            String path = textPaths.path(search, i);
+            if (path != null)
+                paths.add(path);
+        }
         return String.join(", ", paths);
     }
 

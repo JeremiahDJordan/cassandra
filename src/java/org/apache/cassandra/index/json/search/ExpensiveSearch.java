@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.index.json.search;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -257,7 +256,7 @@ public final class ExpensiveSearch extends InvalidRequestException
         boolean hasPattern = false;
         for (TextQuery.Word word : search.words())
         {
-            String text = EscapedPaths.quote(new String(word.terms().get(0), StandardCharsets.UTF_8));
+            String text = EscapedPaths.quote(word.text());
             if (word.pattern() == null)
             {
                 others.add(text);

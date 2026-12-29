@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.index.json.text;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -269,6 +270,24 @@ public class TextQueryTest
                 paths.put(path, 1f);
             TextQuery query = mixed.query("ab c", paths, options(true, 0, true));
             assertThat(query.matches(document(mixed, "{\"title\": \"ab\"}"))).as(order.toString()).isTrue();
+        }
+    }
+
+    /**
+     * The bytes can come from a client, and a key that isn't one could match the words of other members.
+     */
+    @Test
+    public void testChangedKeyOfAMember() throws Exception
+    {
+        TextQuery query = paths("standard", "m.*").query("shoes", weights("m.color"), options(false, 1, false));
+        DataOutputBuffer out = new DataOutputBuffer();
+        TextQuery.serializer.serialize(query, out, MessagingService.current_version);
+        String bytes = new String(out.toByteArray(), StandardCharsets.ISO_8859_1);
+        for (String key : new String[]{ "colorx", "co\0or\0", "\0olor\0" })
+        {
+            String changed = bytes.replace("color\0", key);
+            assertThat(changed).isNotEqualTo(bytes);
+            assertThatExceptionOfType(IOException.class).isThrownBy(() -> TextQuery.serializer.deserialize(new DataInputBuffer(changed.getBytes(StandardCharsets.ISO_8859_1)), MessagingService.current_version));
         }
     }
 

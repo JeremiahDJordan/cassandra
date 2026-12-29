@@ -17,13 +17,16 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
@@ -39,6 +42,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.PathLookup;
 import org.apache.cassandra.index.json.pattern.StringPattern;
@@ -50,6 +54,7 @@ import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.OffsetAttribute;
 import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 
 /**
@@ -106,6 +111,11 @@ public final class TextPaths implements AutoCloseable
     private static final class Field
     {
         private final Definition definition;
+        private final List<String> segments;
+        /** Whether it has the words of all members of the object at the segments, see {@link MemberWords}. */
+        private final boolean isOfMembers;
+        /** The members that have a path of their own. */
+        private final Set<String> otherMembers = new HashSet<>();
         private final PathLookup lookup;
         private final Analyzer indexAnalyzer;
         private final Analyzer queryAnalyzer;
@@ -113,11 +123,22 @@ public final class TextPaths implements AutoCloseable
         private Field(Definition definition)
         {
             this.definition = definition;
-            this.lookup = new PathLookup(EscapedPaths.split(definition.path));
+            List<String> all = EscapedPaths.split(definition.path);
+            this.isOfMembers = isOfMembers(all);
+            this.segments = isOfMembers ? all.subList(0, all.size() - 1) : all;
+            this.lookup = new PathLookup(segments);
             this.indexAnalyzer = analyzer(definition.indexAnalyzer);
             this.queryAnalyzer = definition.queryAnalyzer.equals(definition.indexAnalyzer) ? indexAnalyzer
                                                                                            : analyzer(definition.queryAnalyzer);
         }
+    }
+
+    /**
+     * @return whether the path stands for all members of an object
+     */
+    public static boolean isOfMembers(List<String> path)
+    {
+        return path.size() > 1 && path.get(path.size() - 1).equals("*");
     }
 
     private static final FastThreadLocal<Words> WORDS = new FastThreadLocal<>();
@@ -179,6 +200,16 @@ public final class TextPaths implements AutoCloseable
             if (typing[i] >= 0)
                 fields.add(new Field(new Definition(definitions.get(i).path, DEFAULT_ANALYZER, null)));
         }
+        for (Definition definition : definitions)
+        {
+            List<String> path = EscapedPaths.split(definition.path);
+            String member = path.get(path.size() - 1);
+            for (Field field : fields)
+            {
+                if (field.isOfMembers && !isOfMembers(path) && field.segments.equals(path.subList(0, path.size() - 1)))
+                    field.otherMembers.add(member);
+            }
+        }
     }
 
     private static Analyzer analyzer(String option)
@@ -206,6 +237,19 @@ public final class TextPaths implements AutoCloseable
         return false;
     }
 
+    /**
+     * @return whether a word can be much longer in the index than in the text
+     */
+    boolean hasMembers()
+    {
+        for (Field field : fields)
+        {
+            if (field.isOfMembers)
+                return true;
+        }
+        return false;
+    }
+
     boolean hasTyping()
     {
         return fields.size() > typing.length;
@@ -225,7 +269,40 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * @return the place of the path, or -1 when it is not analyzed
+     * @param i the number of a path of the query
+     * @return the path as a query names it, {@code null} if it looks for no word there
+     */
+    @Nullable
+    public String path(TextQuery query, int i)
+    {
+        byte[] key = query.key(i);
+        if (key.length == 0 && isOfMembers(query.path(i)))
+            return null;
+        if (key.length == 0)
+            return path(query.path(i));
+        List<String> segments = new ArrayList<>(segments(query.path(i)));
+        segments.add(MemberWords.member(key));
+        return EscapedPaths.join(segments);
+    }
+
+    /**
+     * @return whether the words at the path are those of all members of an object, see {@link MemberWords}
+     */
+    boolean isOfMembers(int path)
+    {
+        return fields.get(path).isOfMembers;
+    }
+
+    /**
+     * @return where the text of the path is in a document, or the object with the texts
+     */
+    public List<String> segments(int path)
+    {
+        return fields.get(path).segments;
+    }
+
+    /**
+     * @return the place of the path, or of the one that stands for it and the other members of its object, or -1 when it is not analyzed
      */
     public int indexOf(String path)
     {
@@ -234,7 +311,27 @@ public final class TextPaths implements AutoCloseable
             if (path(i).equals(path))
                 return i;
         }
+        List<String> segments = EscapedPaths.split(path);
+        for (int i = 0; i < typing.length && segments.size() > 1; i++)
+        {
+            Field field = fields.get(i);
+            if (field.isOfMembers && field.segments.equals(segments.subList(0, segments.size() - 1)))
+                return i;
+        }
         return -1;
+    }
+
+    /**
+     * @param place of the path
+     * @return the member whose words the path has, or {@code null} if it has all words of the field
+     */
+    @Nullable
+    private String member(String path, int place)
+    {
+        if (!fields.get(place).isOfMembers)
+            return null;
+        List<String> segments = EscapedPaths.split(path);
+        return segments.get(segments.size() - 1);
     }
 
     /**
@@ -285,15 +382,18 @@ public final class TextPaths implements AutoCloseable
             if (value == null)
                 continue;
             words.start(i, path(i), count);
-            if (value.kind() == Kind.STRING)
-                analyze(field.indexAnalyzer, ((TextValue) value).text(), words);
-            else if (value.kind() == Kind.ARRAY)
+            if (!field.isOfMembers)
+                analyze(field.indexAnalyzer, value, words);
+            else if (value.kind() == Kind.OBJECT)
             {
-                for (int j = 0; j < value.size(); j++)
+                ObjectValue members = (ObjectValue) value;
+                for (int j = 0; j < members.size(); j++)
                 {
-                    JsonValue element = ((ArrayValue) value).element(j);
-                    if (element.kind() == Kind.STRING)
-                        analyze(field.indexAnalyzer, ((TextValue) element).text(), words);
+                    if (field.otherMembers.contains(members.name(j)))
+                        continue;
+                    words.startMember(MemberWords.key(members.name(j)));
+                    analyze(field.indexAnalyzer, members.value(j), words);
+                    words.endMember();
                 }
             }
             if (words.size == 0)
@@ -325,6 +425,11 @@ public final class TextPaths implements AutoCloseable
         private int size;
         private int length;
         private boolean hasLongWord;
+        /** The key of a member with the word after it, or {@code null}. */
+        @Nullable
+        private BytesRef ofMember;
+        private int keyLength;
+        private boolean hasWordOfMember;
 
         private void start(int path, @Nullable String name, @Nullable KeyCount count)
         {
@@ -333,19 +438,48 @@ public final class TextPaths implements AutoCloseable
             this.count = count;
         }
 
+        private void startMember(byte[] key)
+        {
+            ofMember = new BytesRef(Arrays.copyOf(key, key.length + 32), 0, key.length);
+            keyLength = key.length;
+            hasWordOfMember = false;
+        }
+
+        private void endMember()
+        {
+            ofMember.length = keyLength;
+            if (hasWordOfMember)
+                add(ofMember);
+            ofMember = null;
+        }
+
         /**
          * @param word not empty, and valid during the call
          * @param isNewPlace false for one at the place of the word before it, as a synonym is
          */
         private void add(BytesRef word, boolean isNewPlace)
         {
-            if (word.length > MAX_WORD_BYTES)
+            if ((ofMember == null ? 0 : keyLength) + word.length > MAX_WORD_BYTES)
             {
                 hasLongWord = true;
                 return;
             }
             if (isNewPlace)
                 length++;
+            if (ofMember == null)
+            {
+                add(word);
+                return;
+            }
+            hasWordOfMember = true;
+            ofMember.bytes = ArrayUtil.grow(ofMember.bytes, keyLength + word.length);
+            System.arraycopy(word.bytes, word.offset, ofMember.bytes, keyLength, word.length);
+            ofMember.length = keyLength + word.length;
+            add(ofMember);
+        }
+
+        private void add(BytesRef word)
+        {
             int hash = MemoryText.hash(path, word.bytes, word.offset, word.length);
             int place = place(hash);
             while (table[place] != 0 && !(hashes[table[place] - 1] == hash && isAt(table[place] - 1, word)))
@@ -412,6 +546,21 @@ public final class TextPaths implements AutoCloseable
         }
     }
 
+    /**
+     * @param value a string, or an array that can have strings
+     */
+    private static void analyze(Analyzer analyzer, JsonValue value, Words words)
+    {
+        if (value.kind() == Kind.STRING)
+            analyze(analyzer, ((TextValue) value).text(), words);
+        for (int i = 0; value.kind() == Kind.ARRAY && i < value.size(); i++)
+        {
+            JsonValue element = ((ArrayValue) value).element(i);
+            if (element.kind() == Kind.STRING)
+                analyze(analyzer, ((TextValue) element).text(), words);
+        }
+    }
+
     private static void analyze(Analyzer analyzer, String text, Words words)
     {
         // all fields of an analyzer share its token stream
@@ -446,6 +595,7 @@ public final class TextPaths implements AutoCloseable
     {
         checkCount(weights.size());
         int[] places = new int[TextQuery.MAX_FIELDS];
+        String[] members = new String[places.length];
         float[] weightOf = new float[places.length];
         int size = 0;
         for (Map.Entry<String, Float> entry : weights.entrySet())
@@ -457,6 +607,7 @@ public final class TextPaths implements AutoCloseable
                 throw new InvalidTextQueryException("The weight of the path " + quoted + " must be from " + TextQuery.MIN_WEIGHT +
                                                     " to " + TextQuery.MAX_WEIGHT);
             places[size] = place;
+            members[size] = member(entry.getKey(), place);
             weightOf[size++] = weight;
         }
 
@@ -474,6 +625,7 @@ public final class TextPaths implements AutoCloseable
             form.ofTyping = fields.get(ofTyping).indexAnalyzer;
             form.placesOfTyping |= 1L << size;
             places[size] = ofTyping;
+            members[size] = members[i];
             weightOf[size++] = weightOf[i];
         }
 
@@ -485,7 +637,41 @@ public final class TextPaths implements AutoCloseable
         markTyped(terms);
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), wordsOfQuery(words, options), options.isAll, options.maxExpansions);
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), ofMembers(wordsOfQuery(words, options), members), options.isAll, options.maxExpansions);
+    }
+
+    /**
+     * @param members by path of the query, {@code null} for one whose words are looked for as they are
+     * @return each word in a form for each member that it is looked for in
+     */
+    private static List<TextQuery.Word> ofMembers(List<TextQuery.Word> words, String[] members) throws InvalidTextQueryException
+    {
+        Map<String, Long> places = new LinkedHashMap<>();
+        for (int i = 0; i < members.length; i++)
+        {
+            if (members[i] != null)
+                places.merge(members[i], 1L << i, (some, other) -> some | other);
+        }
+        if (places.isEmpty())
+            return words;
+        List<TextQuery.Word> all = new ArrayList<>(words.size());
+        for (TextQuery.Word word : words)
+        {
+            int first = all.size();
+            long left = word.places();
+            for (Map.Entry<String, Long> member : places.entrySet())
+            {
+                long ofMember = word.places() & member.getValue();
+                left &= ~ofMember;
+                if (ofMember != 0)
+                    all.add(word.ofMember(MemberWords.key(member.getKey()), ofMember));
+            }
+            if (left != 0)
+                all.add(word.at(left));
+            for (int i = first + 1; i < all.size(); i++)
+                all.set(i, all.get(i).asAlternative());
+        }
+        return all;
     }
 
     /**
@@ -521,7 +707,7 @@ public final class TextPaths implements AutoCloseable
                 throw new InvalidTextQueryException("The analyzer has more than " + TextQuery.MAX_TERMS_OF_WORD + " forms of a word of a phrase");
             ofPlace.add(bytesOf(word));
         });
-        return terms.isEmpty() ? null : new TextPhrase(place, terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
+        return terms.isEmpty() ? null : new TextPhrase(place, member(path, place), terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
     }
 
     /**
@@ -532,6 +718,8 @@ public final class TextPaths implements AutoCloseable
     {
         Field field = fields.get(phrase.path());
         JsonValue value = field.lookup.find(document);
+        if (value != null && phrase.member() != null)
+            value = value.kind() == Kind.OBJECT ? ((ObjectValue) value).get(phrase.member()) : null;
         if (value == null)
             return false;
         if (value.kind() == Kind.STRING)
@@ -605,29 +793,39 @@ public final class TextPaths implements AutoCloseable
         int[] places = new int[names.size()];
         float[] weights = new float[places.length];
         Arrays.fill(weights, 1);
-        Map<StringPattern, Long> forms = new LinkedHashMap<>();
+        Map<StringPattern, TextQuery.Word> forms = new LinkedHashMap<>();
+        Map<String, TextQuery.Word> anyWords = new LinkedHashMap<>();
         int i = 0;
         for (String name : names)
         {
             places[i] = placeOf(name);
             Analyzer analyzer = fields.get(places[i]).queryAnalyzer;
+            String member = member(name, places[i]);
+            byte[] key = member == null ? new byte[0] : MemberWords.key(member);
+            String before = new String(key, StandardCharsets.UTF_8);
+            long place = 1L << i++;
+            if (isAnyWord)
+            {
+                TextQuery.Word same = anyWords.get(before);
+                anyWords.put(before, same == null ? TextQuery.Word.any(pattern, key, place) : same.at(same.places() | place));
+                continue;
+            }
+            MemberWords.checkIsShort(key);
             StringPattern normalized;
             try
             {
-                normalized = isAnyWord ? TextQuery.ANY_WORD : StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString());
+                normalized = StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString(), before);
             }
             catch (IllegalArgumentException e)
             {
                 throw new InvalidTextQueryException(e.getMessage());
             }
-            forms.merge(normalized, 1L << i++, (some, other) -> some | other);
+            TextQuery.Word same = forms.get(normalized);
+            forms.put(normalized, same == null ? TextQuery.Word.like(pattern, normalized, key, place) : same.at(same.places() | place));
         }
         List<TextQuery.Word> words = new ArrayList<>(forms.size());
-        for (Map.Entry<StringPattern, Long> form : forms.entrySet())
-        {
-            TextQuery.Word word = TextQuery.Word.like(pattern, form.getKey(), form.getValue());
+        for (TextQuery.Word word : isAnyWord ? anyWords.values() : forms.values())
             words.add(words.isEmpty() ? word : word.asAlternative());
-        }
         return new TextQuery(places, weights, words, true, 0);
     }
 

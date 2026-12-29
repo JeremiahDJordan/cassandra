@@ -26,6 +26,8 @@ import java.util.Map;
 import java.util.TreeSet;
 import javax.annotation.Nullable;
 
+import com.google.common.primitives.Bytes;
+
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.pattern.Expansions;
@@ -60,8 +62,6 @@ public final class TextQuery
     private static final int DEFAULT_EXPANSIONS_OF_FUZZY = 50;
     /** The start of a word matches many more words than one with typing errors. */
     private static final int DEFAULT_EXPANSIONS_OF_PREFIX = 200;
-
-    static final StringPattern ANY_WORD = StringPattern.startingWith("");
 
     public static final IVersionedSerializer<TextQuery> serializer = new Serializer();
 
@@ -123,7 +123,12 @@ public final class TextQuery
      */
     public static final class Word
     {
+        private static final byte[] NO_KEY = new byte[0];
+
+        /** With the {@link #key} before each, but for a pattern of the client. */
         private final List<byte[]> terms;
+        /** What the index has before the words of a member of an object, see {@link MemberWords}. */
+        private final byte[] key;
         private final Kind kind;
         private final int maxEdits;
         private final int prefixLength;
@@ -133,11 +138,12 @@ public final class TextQuery
         /** Made when it is first asked for. */
         private volatile StringPattern pattern;
 
-        private Word(List<byte[]> terms, Kind kind, int maxEdits, int prefixLength, long places, boolean isAlternative)
+        private Word(List<byte[]> terms, byte[] key, Kind kind, int maxEdits, int prefixLength, long places, boolean isAlternative)
         {
             TreeSet<byte[]> sorted = new TreeSet<>(Arrays::compareUnsigned);
             sorted.addAll(terms);
             this.terms = Collections.unmodifiableList(new ArrayList<>(sorted));
+            this.key = key;
             this.kind = kind;
             this.maxEdits = maxEdits;
             this.prefixLength = prefixLength;
@@ -164,9 +170,73 @@ public final class TextQuery
 
         Word asAlternative()
         {
-            Word word = new Word(terms, kind, maxEdits, prefixLength, places, true);
+            Word word = new Word(terms, key, kind, maxEdits, prefixLength, places, true);
             word.pattern = pattern;
             return word;
+        }
+
+        /**
+         * @param key as of {@link MemberWords}
+         * @return the word in a member of an object, at those of the paths
+         */
+        Word ofMember(byte[] key, long places) throws InvalidTextQueryException
+        {
+            if (kind == Kind.FUZZY)
+                MemberWords.checkIsShort(key);
+            List<byte[]> ofMember = new ArrayList<>(terms.size());
+            for (byte[] term : terms)
+            {
+                if (key.length + term.length > TextPaths.MAX_WORD_BYTES)
+                    throw new InvalidTextQueryException("A word of a text search has more than " + TextPaths.MAX_WORD_BYTES + " bytes, with the name of the member before it");
+                ofMember.add(Bytes.concat(key, term));
+            }
+            return new Word(ofMember, key, kind, maxEdits, prefixLength, places, isAlternative);
+        }
+
+        boolean isOfMember()
+        {
+            return key.length > 0;
+        }
+
+        /**
+         * @return the paths that the word is looked for at, a bit for each
+         */
+        long places()
+        {
+            return places;
+        }
+
+        Word at(long places)
+        {
+            Word word = new Word(terms, key, kind, maxEdits, prefixLength, places, isAlternative);
+            word.pattern = pattern;
+            return word;
+        }
+
+        /**
+         * @return the word, one of them if the analyzer gives several, or the pattern as the client has written it
+         */
+        public String text()
+        {
+            byte[] term = terms.get(0);
+            int from = isLike() ? 0 : key.length;
+            return new String(term, from, term.length - from, StandardCharsets.UTF_8);
+        }
+
+        /**
+         * @return the number of characters of a word of the index
+         */
+        int characters(byte[] term)
+        {
+            return RankedText.characters(ByteBuffer.wrap(term, key.length, term.length - key.length));
+        }
+
+        /**
+         * @param characters of a word of the index, with those of the key
+         */
+        int withoutKey(int characters)
+        {
+            return characters - RankedText.characters(ByteBuffer.wrap(key));
         }
 
         /**
@@ -177,7 +247,24 @@ public final class TextQuery
         {
             if (kind == Kind.PREFIX || kind != other.kind || !haveSameTerms(other))
                 return null;
-            return new Word(terms, kind, maxEdits, prefixLength, places | other.places, isAlternative);
+            return new Word(terms, key, kind, maxEdits, prefixLength, places | other.places, isAlternative);
+        }
+
+        /**
+         * @return whether the other one is this word, in any member or none
+         */
+        boolean hasSameText(Word other)
+        {
+            if (kind != other.kind || terms.size() != other.terms.size())
+                return false;
+            for (int i = 0; i < terms.size(); i++)
+            {
+                byte[] term = terms.get(i);
+                byte[] ofOther = other.terms.get(i);
+                if (!Arrays.equals(term, key.length, term.length, ofOther, other.key.length, ofOther.length))
+                    return false;
+            }
+            return true;
         }
 
         private boolean haveSameTerms(Word other)
@@ -196,7 +283,7 @@ public final class TextQuery
         {
             if (places != other.places || isAlternative != other.isAlternative)
                 return false;
-            return kind == other.kind && maxEdits == other.maxEdits && prefixLength == other.prefixLength && haveSameTerms(other);
+            return kind == other.kind && maxEdits == other.maxEdits && prefixLength == other.prefixLength && Arrays.equals(key, other.key) && haveSameTerms(other);
         }
 
         /**
@@ -218,17 +305,28 @@ public final class TextQuery
                 else if (options.maxEdits > 0 && !hasDigit && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS)
                     kind = Kind.FUZZY;
             }
-            return new Word(terms, kind, options.maxEdits, options.prefixLength, places, false);
+            return new Word(terms, NO_KEY, kind, options.maxEdits, options.prefixLength, places, false);
         }
 
         /**
          * Any word that matches the pattern.
+         *
+         * @param key that the pattern begins with
          */
-        static Word like(String written, StringPattern pattern, long places)
+        static Word like(String written, StringPattern pattern, byte[] key, long places)
         {
-            Kind kind = pattern.equals(ANY_WORD) ? Kind.ANY : Kind.LIKE;
-            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), kind, 0, 0, places, false);
+            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), key, Kind.LIKE, 0, 0, places, false);
             word.pattern = pattern;
+            return word;
+        }
+
+        /**
+         * Any word at the paths, or of a member of the objects there.
+         */
+        static Word any(String written, byte[] key, long places)
+        {
+            Word word = new Word(Collections.singletonList(written.getBytes(StandardCharsets.UTF_8)), key, Kind.ANY, 0, 0, places, false);
+            word.pattern = StringPattern.startingWith(new String(key, StandardCharsets.UTF_8));
             return word;
         }
 
@@ -292,8 +390,8 @@ public final class TextQuery
             StringPattern result = pattern;
             if (result == null)
             {
-                String word = new String(terms.get(0), StandardCharsets.UTF_8);
-                result = kind == Kind.PREFIX ? StringPattern.startingWith(word) : StringPattern.fuzzy(word, maxEdits, prefixLength);
+                String before = new String(key, StandardCharsets.UTF_8);
+                result = kind == Kind.PREFIX ? StringPattern.startingWith(before + text()) : StringPattern.fuzzy(text(), maxEdits, prefixLength, true, before);
                 pattern = result;
             }
             return result;
@@ -319,6 +417,7 @@ public final class TextQuery
             out.writeUnsignedVInt(places);
             out.writeUnsignedVInt32(maxEdits);
             out.writeUnsignedVInt32(prefixLength);
+            ByteArrayUtil.writeWithVIntLength(key, out);
             out.writeUnsignedVInt32(terms.size());
             for (byte[] term : terms)
                 ByteArrayUtil.writeWithVIntLength(term, out);
@@ -327,7 +426,7 @@ public final class TextQuery
         long serializedSize()
         {
             long size = 1 + TypeSizes.sizeof(isAlternative) + TypeSizes.sizeofUnsignedVInt(places) + TypeSizes.sizeofUnsignedVInt(maxEdits) + TypeSizes.sizeofUnsignedVInt(prefixLength)
-                        + TypeSizes.sizeofUnsignedVInt(terms.size());
+                        + ByteArrayUtil.serializedSizeWithVIntLength(key) + TypeSizes.sizeofUnsignedVInt(terms.size());
             for (byte[] term : terms)
                 size += ByteArrayUtil.serializedSizeWithVIntLength(term);
             return size;
@@ -345,17 +444,24 @@ public final class TextQuery
             long places = in.readUnsignedVInt();
             int maxEdits = CheckedInput.readNumber(in, StringPattern.MAX_EDITS);
             int prefixLength = CheckedInput.readNumber(in, MAX_PREFIX_LENGTH);
+            byte[] key = readTerm(in);
+            check(MemberWords.isKey(key) && (kind != Kind.FUZZY || key.length <= MemberWords.MAX_KEY_BYTES_OF_PATTERN));
             int count = CheckedInput.readCount(in, MAX_TERMS_OF_WORD);
             check(kind == Kind.EXACT ? count > 0 : count == 1);
             List<byte[]> terms = new ArrayList<>(count);
             for (int i = 0; i < count; i++)
-                terms.add(readTerm(in));
+            {
+                byte[] term = readTerm(in);
+                check(term.length >= key.length && Arrays.equals(term, 0, key.length, key, 0, key.length));
+                terms.add(term);
+            }
+            Word word = new Word(terms, key, kind, maxEdits, prefixLength, places, isAlternative);
             if (kind == Kind.FUZZY)
             {
-                String word = new String(terms.get(0), StandardCharsets.UTF_8);
-                check(!word.isEmpty() && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS);
+                String text = word.text();
+                check(!text.isEmpty() && text.codePointCount(0, text.length()) <= StringPattern.MAX_WORD_CHARACTERS);
             }
-            return new Word(terms, kind, maxEdits, prefixLength, places, isAlternative);
+            return word;
         }
 
         private boolean isIn(TextDocument.Text text)
@@ -521,7 +627,7 @@ public final class TextQuery
             return false;
         for (int i = 0; i < words.size(); i++)
         {
-            if (!StartCounts.canHave(words.get(i).terms().get(0)))
+            if (!StartCounts.canHave(words.get(i).terms().get(0), words.get(i).key.length))
                 return false;
         }
         return true;
@@ -574,13 +680,27 @@ public final class TextQuery
     }
 
     /**
+     * @param i the number of a path
+     * @return what the words that are looked for there begin with, see {@link MemberWords}, empty if the path has no members
+     */
+    byte[] key(int i)
+    {
+        for (Word word : words)
+        {
+            if (word.isAt(i))
+                return word.key;
+        }
+        return Word.NO_KEY;
+    }
+
+    /**
      * @return whether a pattern has to be compared with all words
      */
     public boolean isLongWalk()
     {
         for (Word word : words)
         {
-            if (word.kind == Kind.LIKE && word.pattern().prefix().length == 0)
+            if (word.kind == Kind.LIKE && word.pattern().prefix().length == word.key.length)
                 return true;
         }
         return false;

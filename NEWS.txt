@@ -899,6 +899,11 @@ New features
       character that takes this meaning from the next one. The analyzer changes the letters of the pattern as those of
       the words, such as to lower case, but doesn't take endings off. A pattern that begins with % is compared with all
       words at the path. "%" alone finds the texts that have any word.
+      A path in text_paths can end with a wildcard, as in 'attributes.*', and then has the words of all members of an
+      object, however many names these have. A search names one of them, as "attributes.color". The score of a text takes
+      the length of all of them together, unless the member is in text_paths by itself.
+      A word and the name of its member have at most 1,024 bytes together in the index, and a pattern or a search with
+      typing errors takes a name of up to 499 bytes.
       In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
       or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
       LIMIT, a condition on a clustering column or the path _id.

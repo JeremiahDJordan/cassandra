@@ -105,6 +105,62 @@ public class JsonScoreTest extends JsonTextIndexTester
     }
 
     /**
+     * With one member in each object its texts have the same lengths and words, whether the path is of all members or of this one.
+     */
+    @Test
+    public void testMemberOfAnObject() throws Throwable
+    {
+        Random random = new Random(1);
+        String[] words = { "red", "rad", "reed", "shoe", "shoes", "running", "runing", "\u6F22", "4410", "4411" };
+        Map<String, String> documents = new LinkedHashMap<>();
+        for (int i = 0; i < 60; i++)
+        {
+            StringBuilder text = new StringBuilder();
+            for (int j = random.nextInt(8); j >= 0; j--)
+                text.append(words[random.nextInt(words.length)]).append(' ');
+            documents.put("k" + i, "{\"maker\": {\"long name\": \"" + text + "\"}}");
+        }
+        List<String> searches = new ArrayList<>();
+        for (int i = 0; i < 60; i++)
+        {
+            int edits = random.nextInt(3);
+            boolean isPrefix = random.nextBoolean();
+            searches.add(new TextModel.Search(words[random.nextInt(words.length)] + (random.nextBoolean() ? " sho" : " " + words[random.nextInt(words.length)]), Map.of("maker.long name", 2.0),
+                                              random.nextBoolean(), edits, random.nextInt(2), isPrefix, edits > 0 || isPrefix ? random.nextInt(3) : 0).sort());
+        }
+
+        List<List<Map<String, Float>>> all = new ArrayList<>();
+        for (String path : new String[]{ "maker.long name", "maker.*" })
+        {
+            createTableWithIndex("{'text_paths': '" + path + "'}");
+            documents.forEach((id, document) -> execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, document));
+            beforeAndAfterFlush(() -> all.add(searches.stream().map(search -> scores(select("{\"sort\": " + search + '}', 100), 7)).collect(Collectors.toList())));
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            assertThat(all.get(i)).anySatisfy(scores -> assertThat(scores).hasSizeGreaterThan(20));
+            assertThat(all.get(i + 2)).isEqualTo(all.get(i));
+        }
+    }
+
+    /**
+     * The word that was meant is frequent in one member, and the misspelling rare in the other.
+     */
+    @Test
+    public void testWordInSeveralMembers()
+    {
+        String search = "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"attr.color\", \"attr.color2\"], \"fuzzy\": {\"maxEdits\": 1}}}}";
+        for (String paths : new String[]{ "attr.color, attr.color2", "attr.*" })
+        {
+            createTableWithIndex("{'text_paths': '" + paths + "'}");
+            for (int i = 0; i < 200; i++)
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"attr\": {\"color\": \"" + (i % 2 == 0 ? "red" : "blue") + "\"}}");
+            execute("INSERT INTO %s (id, doc) VALUES ('other', '{\"attr\": {\"color2\": \"rad\"}}')");
+            assertThat(new ArrayList<>(scores(select(search, 200), 200).keySet())).as(paths).hasSize(101).endsWith("other");
+        }
+    }
+
+    /**
      * The rows that have only words that aren't among the best ones follow the others with an order of their own.
      */
     @Test

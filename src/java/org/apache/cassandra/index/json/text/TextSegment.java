@@ -334,7 +334,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
         {
             long withText = 0;
             for (int i = 0; i < query.pathCount(); i++)
-                withText += documents(query.path(i));
+                withText += query.key(i).length == 0 ? documents(query.path(i)) : counts.documents(query.path(i), query.key(i));
             return Math.min(rows, withText);
         }
         long expected = query.isAll() && !query.words().isEmpty() ? rows : 0;
@@ -348,7 +348,8 @@ public final class TextSegment implements TextSource, RowText, Closeable
         return expected;
     }
 
-    RowIterator rowsWithText(int path)
+    @Override
+    public RowIterator rowsWithText(int path)
     {
         return lengths.sourceLengths(path);
     }

@@ -205,8 +205,8 @@ public final class RankedText
         {
             if (isItself(term))
                 return weights[i];
-            double typed = characters(ByteBuffer.wrap(word.terms().get(0)));
-            double found = characters(ByteBuffer.wrap(term));
+            double typed = word.characters(word.terms().get(0));
+            double found = word.characters(term);
             double near = word.pattern().isPrefix() ? typed / found : 1 - word.pattern().distance(term) / Math.min(typed, found);
             return (float) (otherWeights[i] * near);
         }
@@ -216,7 +216,7 @@ public final class RankedText
          */
         private float weight(int i, int found)
         {
-            return found == 0 ? weights[i] : (float) (otherWeights[i] * (characters(ByteBuffer.wrap(word.terms().get(0))) / (double) found));
+            return found == 0 ? weights[i] : (float) (otherWeights[i] * (word.characters(word.terms().get(0)) / (double) word.withoutKey(found)));
         }
 
         private static long hash(byte[] term)
@@ -289,9 +289,13 @@ public final class RankedText
         // fewer of the words that were chosen for a pattern if they are so long that they don't fit
         for (int maxChosen = TextQuery.MAX_EXPANSIONS; maxChosen > 0; maxChosen /= 2)
         {
-            List<Word> words = new ArrayList<>(query.words().size());
+            List<Found> found = new ArrayList<>(query.words().size());
             for (int i = 0; i < query.words().size(); i++)
-                words.add(weighted(query, query.words().get(i), paths, statistics.terms(i), statistics.isCut(i), documents, isNarrow, maxChosen));
+                found.add(new Found(query, query.words().get(i), statistics.terms(i), statistics.isCut(i), isNarrow, maxChosen));
+            shareCounts(found);
+            List<Word> words = new ArrayList<>(found.size());
+            for (Found word : found)
+                words.add(weighted(query, word, paths, documents));
             RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll());
             if (serializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES
                 && stateSerializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES)
@@ -300,12 +304,74 @@ public final class RankedText
         throw new InvalidTextQueryException("The text search is too large. Use fewer words or paths");
     }
 
-    private static Word weighted(TextQuery query, TextQuery.Word word, int[] paths, Map<byte[], long[]> counts, boolean isCut, long documents,
-                                 boolean isNarrow, int maxChosen)
+    /**
+     * The terms for a word of a query, and how many documents have them.
+     */
+    private static final class Found
     {
-        long count = 0;
-        for (byte[] term : word.terms())
-            count = Math.max(count, largest(counts.get(term)));
+        private final TextQuery.Word word;
+        /** Those that match the pattern, with the word itself. */
+        private final List<Expansion> terms;
+        private final boolean isChosen;
+        /** Of the word itself, and of the most frequent one of all. */
+        private long count;
+        private long most;
+
+        private Found(TextQuery query, TextQuery.Word word, Map<byte[], long[]> counts, boolean isCut, boolean isNarrow, int maxChosen)
+        {
+            this.word = word;
+            for (byte[] term : word.terms())
+                count = Math.max(count, largest(counts.get(term)));
+            most = count;
+            List<Expansion> found = word.pattern() == null ? Collections.emptyList() : found(word, counts);
+            isChosen = word.pattern() != null && !isNarrow && (isCut || found.size() > query.maxExpansions(word));
+            int limit = Math.min(maxChosen, query.maxExpansions(word));
+            if (isChosen && found.size() > limit)
+            {
+                Collections.sort(found);
+                found = found.subList(0, limit);
+            }
+            terms = found;
+            for (Expansion expansion : terms)
+                most = Math.max(most, largest(counts.get(expansion.word)));
+        }
+    }
+
+    /**
+     * A word that is looked for in several members of objects is one word, as it is at several paths.
+     */
+    private static void shareCounts(List<Found> all)
+    {
+        boolean hasMember = false;
+        for (Found found : all)
+            hasMember |= found.word.isOfMember();
+        if (!hasMember)
+            return;
+        for (int i = 0; i < all.size(); i++)
+        {
+            Found first = all.get(i);
+            List<Found> same = new ArrayList<>();
+            for (int j = i + 1; j < all.size() && all.get(j).word.isAlternative(); j++)
+            {
+                if (first.word.hasSameText(all.get(j).word))
+                    same.add(all.get(j));
+            }
+            for (Found other : same)
+            {
+                first.count = Math.max(first.count, other.count);
+                first.most = Math.max(first.most, other.most);
+            }
+            for (Found other : same)
+            {
+                other.count = first.count;
+                other.most = first.most;
+            }
+        }
+    }
+
+    private static Word weighted(TextQuery query, Found found, int[] paths, long documents)
+    {
+        TextQuery.Word word = found.word;
         int[] places = new int[paths.length];
         int size = 0;
         for (int i = 0; i < paths.length; i++)
@@ -318,36 +384,23 @@ public final class RankedText
         for (int i = 0; i < size; i++)
         {
             pathsOf[i] = paths[places[i]];
-            weights[i] = (float) (idf(count, documents) * query.weight(places[i]));
+            weights[i] = (float) (idf(found.count, documents) * query.weight(places[i]));
         }
         if (word.pattern() == null)
             return new Word(word, pathsOf, weights, new float[0], null, null);
 
-        List<Expansion> found = found(word, counts);
-        boolean isChosen = !isNarrow && (isCut || found.size() > query.maxExpansions(word));
-        if (isChosen)
-        {
-            int limit = Math.min(maxChosen, query.maxExpansions(word));
-            if (found.size() > limit)
-            {
-                Collections.sort(found);
-                found = found.subList(0, limit);
-            }
-        }
-        List<byte[]> others = new ArrayList<>(found.size());
-        long most = count;
-        for (Expansion expansion : found)
+        List<byte[]> others = new ArrayList<>(found.terms.size());
+        for (Expansion expansion : found.terms)
         {
             if (!Arrays.equals(expansion.word, word.terms().get(0)))
                 others.add(expansion.word);
-            most = Math.max(most, largest(counts.get(expansion.word)));
         }
         others.sort(Arrays::compareUnsigned);
-        boolean isUsual = count > 0 && MUCH_RARER * count >= most;
+        boolean isUsual = found.count > 0 && MUCH_RARER * found.count >= found.most;
         float[] otherWeights = new float[size];
         for (int i = 0; i < size; i++)
-            otherWeights[i] = (float) (idf(most, documents) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
-        return new Word(word, pathsOf, weights, otherWeights, isChosen ? others : null, null);
+            otherWeights[i] = (float) (idf(found.most, documents) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
+        return new Word(word, pathsOf, weights, otherWeights, found.isChosen ? others : null, null);
     }
 
     private static double idf(long count, long documents)

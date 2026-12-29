@@ -42,6 +42,11 @@ public interface RowText extends TextIndex
     RowIterator rowsWith(int path, byte[] word) throws IOException;
 
     /**
+     * @return the rows that have any word at the path
+     */
+    RowIterator rowsWithText(int path) throws IOException;
+
+    /**
      * @return the lengths of the texts at the path, for rows in ascending order
      */
     RowLengths lengthsOf(int path) throws IOException;

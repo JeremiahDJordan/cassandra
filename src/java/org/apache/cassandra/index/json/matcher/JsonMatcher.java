@@ -75,7 +75,7 @@ public final class JsonMatcher
     private void addPaths(TextQuery query)
     {
         for (int i = 0; i < query.pathCount(); i++)
-            paths.add(EscapedPaths.split(textPaths.path(query.path(i))));
+            paths.add(textPaths.segments(query.path(i)));
     }
 
     /** Keeps the values for the filter and the order, or returns {@code null} for an invalid document. */

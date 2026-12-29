@@ -222,7 +222,7 @@ public final class TextSegmentWriter
                 rows.end = output.end;
                 rows.given = 0;
                 output.words.add(path, word.bytes, word.offset, word.length, rows);
-                output.starts.add(path, word.bytes, word.offset, word.length, rows.given);
+                output.starts.add(path, word.bytes, word.offset, paths.isOfMembers(path) ? MemberWords.startOfWord(word.bytes, word.offset, word.offset + word.length) : word.offset, word.length, rows.given);
             }
         }
     }

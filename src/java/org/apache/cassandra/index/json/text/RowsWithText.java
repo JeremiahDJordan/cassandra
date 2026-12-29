@@ -27,14 +27,6 @@ final class RowsWithText implements RowIterator
     /** Of the rows without a text. */
     private static final int ROWS_PASSED_IN_A_STEP = 8;
 
-    interface Path
-    {
-        /**
-         * @return the rows with a word at the path
-         */
-        RowIterator rows(int path) throws IOException;
-    }
-
     private final RowIterator[] paths;
     /** By path, the next one that is at or after {@link #row}. */
     private final int[] rows;
@@ -44,7 +36,7 @@ final class RowsWithText implements RowIterator
     private int unspent;
     private int row = -1;
 
-    RowsWithText(TextQuery query, Path path, int end, SearchLimit work) throws IOException
+    RowsWithText(TextQuery query, RowText text, int end, SearchLimit work) throws IOException
     {
         this.end = end;
         this.work = work;
@@ -52,7 +44,10 @@ final class RowsWithText implements RowIterator
         rows = new int[paths.length];
         Arrays.fill(rows, -1);
         for (int i = 0; i < paths.length; i++)
-            paths[i] = path.rows(query.path(i));
+        {
+            byte[] key = query.key(i);
+            paths[i] = key.length == 0 ? text.rowsWithText(query.path(i)) : text.rowsWith(query.path(i), key);
+        }
     }
 
     @Override
