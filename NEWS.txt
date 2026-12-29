@@ -196,13 +196,14 @@ Upgrading
       epochs are retired. It can then be resumed with nodetool move --resume or aborted with nodetool abortmove. A
       replica that will not return can be marked with nodetool accord mark_stale, but not with a replication factor of 2.
     - ALTER KEYSPACE waits in the same way if it returns ranges of tables that use Accord transactions to nodes that
-      lost them, for example if the replication factor is decreased and soon increased again, and Accord has not retired
-      their earlier ownership yet. It waits up to accord.expire_epoch_wait (10 seconds by default), and is refused if a
-      replica of these ranges is down or has not applied all earlier transactions in time. Before, the change was made,
-      and transactions on these ranges could time out until all replicas had responded. Try again later, restart the
-      replica, or mark it with nodetool accord mark_stale if it will not return. Every change that adds replicas for
-      such tables waits up to 2 seconds for the other nodes to confirm which epochs are retired, and is refused if
-      Accord has not caught up with the cluster metadata within accord.expire_epoch_wait. A node that is started with
+      lost them, for example if the replication factor is decreased and soon increased again, and Accord still keeps an
+      epoch from before they lost them. It waits up to accord.expire_epoch_wait (10 seconds by default), and is refused
+      if any replica of a table that uses Accord transactions is down, also one that doesn't replicate these ranges, or
+      if one has not applied all earlier transactions in time. Before, the change was made, and transactions on these
+      ranges could time out until all replicas had responded. Try again later, restart the replica, or mark it with
+      nodetool accord mark_stale if it will not return. Every change that adds replicas for such tables waits up to 2
+      seconds for the other nodes to confirm which epochs are retired, and is refused if Accord has not caught up with
+      the cluster metadata within accord.expire_epoch_wait. A node that is started with
       -Dcassandra.allow_alter_rf_during_range_movement=true makes the change without waiting.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
