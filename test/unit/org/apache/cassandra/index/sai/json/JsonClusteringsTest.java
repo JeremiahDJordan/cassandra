@@ -25,7 +25,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +42,7 @@ import com.datastax.driver.core.exceptions.DriverException;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -568,6 +571,21 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         assertThatThrownBy(() -> executeNet(query)).as(query).isInstanceOf(InvalidQueryException.class).hasMessageContaining(message);
     }
 
+    private void assertClausesRefused(String select, String filtering)
+    {
+        assertRefused(select + " AND doc = 'd'" + filtering, "a restriction of the clustering columns");
+        assertRefused(select + " AND doc = 'd' AND chunk = 1" + filtering, "a restriction of the clustering columns");
+        assertRefused(select + " AND doc IN ('d', 'e')" + filtering, "a restriction of the clustering columns");
+        assertRefused(select + " AND doc > 'a'" + filtering, "a restriction of the clustering columns");
+        assertRefused(select + " AND note = 'x' ALLOW FILTERING", select.contains(" IN ") ? "with IN clause for the PRIMARY KEY" : "another restriction beside the expression");
+        assertRefused(select + " OR doc = 'd' ALLOW FILTERING", "");
+        assertRefused(select + " ORDER BY doc", "ORDER BY");
+        assertRefused(select + " ORDER BY doc DESC", "ORDER BY");
+        assertRefused(select + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
+        assertRefused(select.replace("note", "tenant, bucket, doc, COUNT(*)") + " GROUP BY tenant, bucket, doc", "GROUP BY");
+        assertRefused(select.replace("note", "DISTINCT tenant, bucket"), "DISTINCT");
+    }
+
     @Test
     public void testClausesThatAreRefused()
     {
@@ -576,24 +594,16 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         String partition = "tenant = 't' AND bucket = 0";
         for (String expression : new String[]{ BY_PRICE, PRICE_1, "{}" })
         {
-            String names = "has to name its partitions, with = or IN for each column of the partition key";
-            assertRefused(select("tenant = 't'", expression) + " ALLOW FILTERING", names);
-            assertRefused(select("bucket = 0", expression) + " ALLOW FILTERING", names);
-            assertRefused("SELECT note FROM %s WHERE expr(" + index + ", '" + expression + "')", names);
-            assertRefused(select("token(tenant, bucket) > 0", expression), "The token function can't be used here");
-            String select = select(partition, expression);
-            assertRefused(select + " AND doc = 'd'", "a restriction of the clustering columns");
-            assertRefused(select + " AND doc = 'd' AND chunk = 1", "a restriction of the clustering columns");
-            assertRefused(select + " AND doc > 'a'", "a restriction of the clustering columns");
-            assertRefused(select + " AND note = 'x' ALLOW FILTERING", "another restriction beside the expression");
-            assertRefused(select + " OR doc = 'd' ALLOW FILTERING", "");
-            assertRefused(select + " ORDER BY doc", "ORDER BY");
-            assertRefused(select + " ORDER BY doc DESC", "ORDER BY");
-            assertRefused(select + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
-            assertRefused(select.replace("note", "tenant, bucket, doc, COUNT(*)") + " GROUP BY tenant, bucket, doc", "GROUP BY");
-            assertRefused(select.replace("note", "DISTINCT tenant, bucket"), "DISTINCT");
+            assertRefused(select("tenant = 't'", expression) + " ALLOW FILTERING", "another restriction beside the expression");
+            assertRefused(select("bucket = 0", expression) + " ALLOW FILTERING", "another restriction beside the expression");
+            assertClausesRefused(select(partition, expression), "");
+            assertClausesRefused(select("tenant = 't' AND bucket IN (0, 1)", expression), "");
+            // CQL has its own message for these without it
+            assertClausesRefused(selectAll(expression), " ALLOW FILTERING");
+            assertClausesRefused(select("token(tenant, bucket) > 0", expression), " ALLOW FILTERING");
         }
         assertRefused(select(partition, "{\"filter\": {\"_id\": \"t\"}}"), "_id");
+        assertRefused(selectAll("{\"filter\": {\"_id\": \"t\"}}"), "_id");
 
         assertRefused("ALTER TABLE %s ADD s text static", "without static columns");
         createTable("CREATE TABLE %s (k int, c int, body text, s text static, PRIMARY KEY (k, c))");
@@ -602,6 +612,156 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "not supported on compact value column");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, body text) WITH COMPACT STORAGE");
         assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "without static columns");
+    }
+
+    /**
+     * Each page goes on inside of the partition and reads about as many rows as it returns, or as many as the index finds.
+     */
+    @Test
+    public void testPagesOfALargePartition()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, note text, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC)");
+        disableCompaction();
+        createTenantsIndex();
+        int rows = 12_000;
+        for (int c = 0; c < rows; c++)
+        {
+            execute("INSERT INTO %s (k, c, body, note) VALUES (1, ?, ?, ?)", c, "{\"open\": " + (c % 10 != 0) + ", \"rare\": " + (c % 400 == 7) + '}', "n" + c);
+            if (c % 5000 == 4999)
+                flush();
+        }
+        for (int k = 2; k < 40; k++)
+            execute("INSERT INTO %s (k, c, body, note) VALUES (?, 0, '{\"open\": true, \"rare\": true}', ?)", k, "k" + k);
+
+        // about 2,000 rows can be read by a page
+        try (WithProperties limit = withStepLimit(10_000_000))
+        {
+            for (String sort : new String[]{ "", ", \"sort\": {\"open\": 1}" })
+            {
+                assertThat(notesOfPages(selectAll("{\"filter\": {\"open\": true}" + sort + '}'), 1000)).doesNotHaveDuplicates().hasSize(rows - rows / 10 + 38);
+                assertThat(notesOfPages(selectAll("{\"filter\": {\"rare\": true}" + sort + '}'), 10)).doesNotHaveDuplicates().hasSize(rows / 400 + 38);
+                assertThat(notesOfPages(selectAll("{\"filter\": {\"open\": true, \"rare\": true}" + sort + '}'), 10)).doesNotHaveDuplicates().hasSize(rows / 400 + 38);
+            }
+        }
+    }
+
+    /**
+     * The rows that are left come once, whatever is deleted behind and before the place where a page has ended.
+     */
+    @Test
+    public void testDeletionsBetweenPages()
+    {
+        for (String expression : new String[]{ "{\"filter\": {\"price\": 1}}", "{\"sort\": {\"price\": 1}}" })
+        {
+            createTenants();
+            Set<String> left = new TreeSet<>();
+            for (int i = 0; i < 300; i++)
+            {
+                execute("INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES (?, 0, 'd', ?, '{\"price\": 1}', ?)", "t" + i % 3, new BigDecimal(i), "n" + i);
+                if (i == 100 || i == 200)
+                    flush();
+            }
+            String query = selectAll(expression);
+            byte[] state = null;
+            List<String> found = new ArrayList<>();
+            for (int page = 0; page == 0 || state != null; page++)
+            {
+                com.datastax.driver.core.ResultSet result = executeNet(new SimpleStatement(formatQuery(query)).setFetchSize(7).setPagingStateUnsafe(state));
+                for (int i = result.getAvailableWithoutFetching(); i > 0; i--)
+                    found.add(result.one().getString("note"));
+                state = result.getExecutionInfo().getPagingStateUnsafe();
+                if (page < 20)
+                {
+                    int chunk = 10 * page;
+                    execute("DELETE FROM %s WHERE tenant = ? AND bucket = 0 AND doc = 'd' AND chunk >= ? AND chunk < ?", "t" + page % 3, new BigDecimal(chunk), new BigDecimal(chunk + 10));
+                    if (page % 6 == 5)
+                        flush();
+                }
+            }
+            for (UntypedResultSet.Row row : execute("SELECT note FROM %s"))
+                left.add(row.getString("note"));
+            assertThat(found).doesNotHaveDuplicates().containsAll(left);
+        }
+    }
+
+    @Test
+    public void testTokenRanges()
+    {
+        createTenants();
+        for (int i = 0; i < 60; i++)
+            execute("INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES (?, ?, 'd', ?, '{\"price\": 1}', ?)", "t" + i % 5, i % 4, new BigDecimal(i), "n" + i);
+        flush();
+        for (int i = 60; i < 80; i++)
+            execute("INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES (?, ?, 'd', ?, '{\"price\": 1}', ?)", "t" + i % 5, i % 4, new BigDecimal(i), "n" + i);
+        for (String expression : new String[]{ PRICE_1, BY_PRICE })
+        {
+            List<String> all = notesOfPages(selectAll(expression), 5);
+            assertThat(all).doesNotHaveDuplicates().hasSize(80);
+            long middle = execute("SELECT token(tenant, bucket) AS t FROM %s WHERE tenant = 't1' AND bucket = 1 LIMIT 1").one().getLong("t");
+            List<String> parts = notesOfPages(select("token(tenant, bucket) <= " + middle, expression), 5);
+            assertThat(parts).isNotEmpty();
+            parts.addAll(notesOfPages(select("token(tenant, bucket) > " + middle, expression), 5));
+            assertThat(parts).isEqualTo(all);
+        }
+    }
+
+    /**
+     * The filter leaves so few rows that all words that begin so are looked for in them.
+     */
+    @Test
+    public void testStartsOfWordsInFewRows()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, note text, PRIMARY KEY (k, c))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 1500; i++)
+        {
+            String word = "zz" + (char) ('a' + i / 26 % 26) + (char) ('a' + i % 26) + (char) ('a' + i / 676);
+            execute("INSERT INTO %s (k, c, body, note) VALUES (?, ?, ?, ?)", i % 3, i, "{\"rare\": " + (i % 500 == 499) + ", \"title\": \"" + word + "\"}", "n" + i);
+            if (i == 1000)
+                flush();
+        }
+        String query = selectAll("{\"filter\": {\"rare\": true}, \"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}") + " LIMIT 10";
+        assertThat(notesOfPages(query, 2)).containsExactlyInAnyOrder("n499", "n999", "n1499");
+    }
+
+    /**
+     * A word is as rare as the rows that have it are few, not their partitions, so the scores are those of a table with one row for each partition.
+     */
+    @Test
+    public void testScoresCountRows()
+    {
+        String options = " (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}";
+        List<List<Object>> scores = new ArrayList<>();
+        for (String key : new String[]{ "k, c", "(k, c)" })
+        {
+            createTable("CREATE TABLE %s (k int, c int, body text, note text, PRIMARY KEY (" + key + "))");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s" + options);
+            // "often" is in many rows of one partition, and "seldom" in one row of each of the others
+            for (int i = 0; i < 60; i++)
+                execute("INSERT INTO %s (k, c, body, note) VALUES (?, ?, ?, ?)", i < 50 ? 0 : i, i, "{\"title\": \"" + (i < 50 ? "often" : "seldom") + "\"}", "n" + i);
+            flush();
+            List<Object> found = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNet("SELECT note, score() FROM %s WHERE expr(" + index + ", '{\"sort\": {\"title\": \"often seldom\"}}') LIMIT 60"))
+                found.add((Integer.parseInt(row.getString(0).substring(1)) < 50 ? "often " : "seldom ") + row.getFloat(1));
+            assertThat(found.subList(0, 10)).allMatch(score -> ((String) score).startsWith("seldom"));
+            scores.add(found);
+        }
+        assertThat(scores.get(0)).isEqualTo(scores.get(1));
+    }
+
+    private List<String> notesOfPages(String query, int pageSize)
+    {
+        List<String> notes = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+            notes.add(row.getString("note"));
+        return notes;
+    }
+
+    private String selectAll(String expression)
+    {
+        return "SELECT note FROM %s WHERE expr(" + index + ", '" + expression + "')";
     }
 
     /**

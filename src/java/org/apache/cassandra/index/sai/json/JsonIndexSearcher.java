@@ -220,9 +220,10 @@ final class JsonIndexSearcher implements Index.Searcher
         @Nullable
         private RowKey beforeFirst()
         {
-            DecoratedKey key = metadata().comparator.size() == 0 || ranges.size() > 1 ? null : NamedPartitions.key(ranges.get(0));
-            if (key == null)
+            PartitionPosition first = ranges.get(0).left;
+            if (metadata().comparator.size() == 0 || !(first instanceof DecoratedKey) || !ranges.get(0).inclusiveLeft())
                 return null;
+            DecoratedKey key = (DecoratedKey) first;
             Slices slices = command.clusteringIndexFilter(key).getSlices(metadata());
             ClusteringBound<?> start = slices.isEmpty() ? ClusteringBound.BOTTOM : slices.get(0).start();
             return start.isBottom() ? null : RowKey.ofBytes(key, RowKey.bytesOf(start, metadata().comparator));

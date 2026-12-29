@@ -471,6 +471,48 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
         }
     }
 
+    /**
+     * The pages of the whole table end inside of partitions, and each one is asked for by another node.
+     */
+    @Test
+    public void testPagesOfAllPartitions()
+    {
+        createClusteringsTable("all_partitions", "NONE", indexClass());
+        for (int k = 0; k < 12; k++)
+        {
+            for (int c = 0; c < 2 * k; c++)
+                cluster.get(1).coordinator().execute(write(k, c, c % 3, "x", 1), ConsistencyLevel.ALL);
+            if (k == 6)
+                cluster.forEach(node -> node.flush(KEYSPACE));
+        }
+        cluster.get(1).coordinator().execute("DELETE FROM " + table + " USING TIMESTAMP 2 WHERE k = 11 AND c > 3 AND c < 12", ConsistencyLevel.ALL);
+        List<Integer> rows = new ArrayList<>();
+        for (Object[] row : cluster.get(1).coordinator().execute("SELECT k, c FROM " + table, ConsistencyLevel.ALL))
+        {
+            if ((Integer) row[1] % 3 == 1)
+                rows.add((Integer) row[1]);
+        }
+
+        for (String sort : new String[]{ "", ", \"sort\": {\"price\": 1}" })
+        {
+            String query = "SELECT c FROM " + table + " WHERE expr(" + table.substring(KEYSPACE.length() + 1) + "_idx, '{\"filter\": {\"price\": 1}" + sort + "}')";
+            for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.LOCAL_ONE, ConsistencyLevel.QUORUM })
+            {
+                List<Integer> found = new ArrayList<>();
+                byte[] state = null;
+                for (int i = 0; i == 0 || state != null; i++)
+                {
+                    Object[] page = page(1 + i % NODES, query, consistency, state);
+                    ((List<String>) page[0]).forEach(c -> found.add(Integer.parseInt(c)));
+                    state = (byte[]) page[1];
+                }
+                // in the order of the table in both cases, as all have the same price
+                assertThat(found).as("%s, %s", consistency, sort).isEqualTo(rows);
+                assertThat(cluster.get(2).coordinator().execute(query.replace("SELECT c ", "SELECT COUNT(*) "), consistency)[0][0]).isEqualTo((long) rows.size());
+            }
+        }
+    }
+
     private String select(String selected, String expression)
     {
         return "SELECT " + selected + " FROM " + table + " WHERE k = 0 AND expr(" + table.substring(KEYSPACE.length() + 1) + "_idx, '" + expression + "')";

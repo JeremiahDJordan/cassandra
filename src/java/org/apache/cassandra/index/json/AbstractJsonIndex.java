@@ -92,7 +92,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * What a JSON index is to its clients, however it stores its entries: the options, the documents and the queries it
- * accepts, and the test of a row. The index of a table with one row per partition, on a column of type {@code text}.
+ * accepts, and the test of a row. The index is on a column of type {@code text}.
  */
 public abstract class AbstractJsonIndex implements Index
 {
@@ -444,7 +444,7 @@ public abstract class AbstractJsonIndex implements Index
             clause = "GROUP BY";
         else if (limits.perPartitionCount() != DataLimits.NO_LIMIT)
             clause = "PER PARTITION LIMIT";
-        else if (!command.clusteringIndexFilter(((SinglePartitionReadCommand) command).partitionKey()).selectsAllPartition())
+        else if (!command.dataRange().selectsAllPartition())
             clause = "a restriction of the clustering columns";
         if (clause != null)
             throw new InvalidRequestException("A query on the JSON index of a table with clustering columns can't have " + clause);
@@ -458,12 +458,6 @@ public abstract class AbstractJsonIndex implements Index
         boolean hasClusterings = command.metadata().comparator.size() > 0;
         if (hasClusterings && !allowsPartitions)
             throw new InvalidRequestException("A query on the JSON index of a table with clustering columns needs " + CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS.getKey() + " on this node");
-        if (hasClusterings && !(command instanceof SinglePartitionReadCommand))
-        {
-            boolean isWholeRing = command.dataRange().keyRange().left.isMinimum() && command.dataRange().keyRange().right.isMinimum();
-            throw new InvalidRequestException((isWholeRing ? "" : "The token function can't be used here. ") +
-                                              "A query on the JSON index of a table with clustering columns has to name its partitions, with = or IN for each column of the partition key");
-        }
         boolean namesPartition = command instanceof SinglePartitionReadCommand && allowsPartitions;
         boolean isOfRange = command instanceof PartitionRangeReadCommand && !command.isSinglePartition();
         // rows are found by their documents alone: another replica could have the other column that makes a row match

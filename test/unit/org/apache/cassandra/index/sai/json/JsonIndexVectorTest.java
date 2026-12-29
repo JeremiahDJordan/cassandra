@@ -1174,6 +1174,9 @@ public class JsonIndexVectorTest extends JsonCQLTester
                 {
                     List<String> expected = nearest(row -> filter == null || row.kind < kinds, query, model.size()).stream().filter(isWanted).limit(limit).collect(Collectors.toList());
                     assertThat(searchTenants(filter, query, limit, tenants)).as("step %d, tenants %s, %s", step, tenants, filter).isEqualTo(expected);
+                    // without the partitions in the query
+                    List<String> ofAll = nearest(row -> filter == null || row.kind < kinds, query, limit);
+                    assertThat(searchTenants(filter, query, limit, Set.of())).as("step %d, %s", step, filter).isEqualTo(ofAll);
                 }
             }
         }
@@ -1291,7 +1294,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
     private List<String> searchTenants(String filter, float[] query, int limit, Collection<Integer> tenants)
     {
-        String partitions = " WHERE tenant IN (" + tenants.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ") AND ";
+        String partitions = tenants.isEmpty() ? " WHERE " : " WHERE tenant IN (" + tenants.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ") AND ";
         String statement = query("tenant, chunk", filter, binary(query), limit).replaceFirst(" WHERE ", partitions);
         List<String> found = rowsOfTenants(executeNet(statement));
         assertThat(rowsOfTenants(executeNet(withOrderBy(statement, "embedding")))).isEqualTo(found);

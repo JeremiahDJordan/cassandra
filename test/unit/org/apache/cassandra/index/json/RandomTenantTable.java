@@ -106,6 +106,8 @@ public final class RandomTenantTable
         /** @return the statement for {@link String#format}, with the table as the argument */
         public String cql(String index)
         {
+            if (tenants.isEmpty())
+                return query.cql(index).replace("id, doc, note", docs.selected());
             String restriction = (tenants.size() == 1 ? "tenant = " : "tenant IN (") + tenants.stream().map(tenant -> '\'' + tenant + '\'').collect(Collectors.joining(", ")) + (tenants.size() == 1 ? "" : ")")
                                  + (buckets.size() == 1 ? " AND bucket = " : " AND bucket IN (") + buckets.stream().map(String::valueOf).collect(Collectors.joining(", ")) + (buckets.size() == 1 ? "" : ")");
             return query.cql(index).replace("id, doc, note", docs.selected()).replaceFirst(" WHERE ", " WHERE " + restriction + " AND ");
@@ -114,7 +116,7 @@ public final class RandomTenantTable
         @Override
         public String toString()
         {
-            return tenants + ", " + buckets + ", " + query;
+            return (tenants.isEmpty() ? "all" : tenants + ", " + buckets) + ", " + query;
         }
     }
 
@@ -239,6 +241,8 @@ public final class RandomTenantTable
         Set<String> tenants = new TreeSet<>();
         for (int i = random.nextInt(4) == 0 ? 2 : 1; i > 0; i--)
             tenants.add(tenant());
+        if (random.nextInt(3) == 0)
+            return new Query(docs, query, Set.of(), Set.of());
         Set<Integer> buckets = new TreeSet<>();
         // one of them has no partition
         for (int i = 1 + random.nextInt(BUCKETS); i > 0; i--)
@@ -268,7 +272,7 @@ public final class RandomTenantTable
     {
         List<Row> found = new ArrayList<>();
         rows.forEach((key, state) -> {
-            if (query.tenants.contains(key.get(0)) && query.buckets.contains(key.get(1)))
+            if (query.tenants.isEmpty() || query.tenants.contains(key.get(0)) && query.buckets.contains(key.get(1)))
                 found.add(new Row(id(key), state.body, state.note));
         });
         return found;
@@ -281,7 +285,7 @@ public final class RandomTenantTable
     {
         List<String> ids = rows.keySet().stream().map(RandomTenantTable::id).collect(Collectors.toList());
         Comparator<Row> inTable = Comparator.comparingInt(row -> ids.indexOf(row.id));
-        return JsonTableModel.select(rows(query), query.query, query.query.sort == null ? inTable : Comparator.<Row>comparingLong(row -> token(row.id)).thenComparing(inTable));
+        return JsonTableModel.select(rows(query), query.query, query.query.sort == null && !query.tenants.isEmpty() ? inTable : Comparator.<Row>comparingLong(row -> token(row.id)).thenComparing(inTable));
     }
 
     private static long token(String id)
