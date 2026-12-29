@@ -84,7 +84,7 @@ options {
             listeners.get(i).syntaxError(this, msg);
     }
 
-    public Map<String, String> convertPropertyMap(Maps.Literal map)
+    public Map<String, String> convertPropertyMap(Maps.Literal map, Map<String, AbstractMarker.Raw> markers)
     {
         if (map == null || map.entries == null || map.entries.isEmpty())
             return Collections.<String, String>emptyMap();
@@ -107,7 +107,8 @@ options {
                 addRecognitionError(msg);
                 break;
             }
-            if (!(entry.right instanceof Constants.Literal))
+            boolean isMarker = markers != null && entry.right instanceof AbstractMarker.Raw;
+            if (!isMarker && !(entry.right instanceof Constants.Literal))
             {
                 String msg = "Invalid property value: " + entry.right + " for property: " + entry.left;
                 if (entry.right instanceof AbstractMarker.Raw)
@@ -116,13 +117,28 @@ options {
                 break;
             }
 
-            if (res.put(((Constants.Literal)entry.left).getRawText(), ((Constants.Literal)entry.right).getRawText()) != null)
-            {
-                addRecognitionError(String.format("Multiple definition for property " + ((Constants.Literal)entry.left).getRawText()));
-            }
+            String name = ((Constants.Literal)entry.left).getRawText();
+            if (res.containsKey(name) || (markers != null && markers.containsKey(name)))
+                addRecognitionError("Multiple definition for property " + name);
+
+            if (isMarker)
+                markers.put(name, (AbstractMarker.Raw)entry.right);
+            else
+                res.put(name, ((Constants.Literal)entry.right).getRawText());
         }
 
         return res;
+    }
+
+    private void addMapProperty(PropertyDefinitions props, String name, Maps.Literal map)
+    {
+        if (props instanceof SelectOptions && SelectOptions.ANN_OPTIONS.equals(name))
+        {
+            Map<String, AbstractMarker.Raw> markers = new HashMap<>();
+            ((SelectOptions)props).addANNOptions(convertPropertyMap(map, markers), markers);
+        }
+        else
+            props.addProperty(name, convertPropertyMap(map, null));
     }
 
     public void addRawUpdate(List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, Operation.RawUpdate update)
@@ -1475,7 +1491,7 @@ roleOptions[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Bui
 roleOption[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Builder cidrperms]
     :  K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.PASSWORD, $v.text); }
     |  K_HASHED K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.HASHED_PASSWORD, $v.text); }
-    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m)); }
+    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m, null)); }
     |  K_SUPERUSER '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.SUPERUSER, Boolean.valueOf($b.text)); }
     |  K_LOGIN '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.LOGIN, Boolean.valueOf($b.text)); }
     |  K_ACCESS K_TO K_ALL K_DATACENTERS { dcperms.all(); }
@@ -1861,7 +1877,7 @@ properties[PropertyDefinitions props]
 
 property[PropertyDefinitions props]
     : k=noncol_ident '=' simple=propertyValue { try { $props.addProperty(k.toString(), simple); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
-    | k=noncol_ident '=' map=fullMapLiteral { try { $props.addProperty(k.toString(), convertPropertyMap(map)); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
+    | k=noncol_ident '=' map=fullMapLiteral { try { addMapProperty($props, k.toString(), map); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     | k=noncol_ident '=' names=indexNames { try { $props.addProperty(k.toString(), names); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     ;
 

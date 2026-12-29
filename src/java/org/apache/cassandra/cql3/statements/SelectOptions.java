@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.cql3.statements;
 
+import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
@@ -23,12 +24,21 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
 
+import org.apache.cassandra.cql3.AbstractMarker;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.Term;
+import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.OptimizerOptions;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
@@ -37,6 +47,10 @@ import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.apache.cassandra.db.filter.ANNOptions.RERANK_K_OPTION_NAME;
+import static org.apache.cassandra.db.filter.ANNOptions.USE_PRUNING_OPTION_NAME;
 
 /**
  * {@code WITH option1=... AND option2=...} options for SELECT statements.
@@ -60,6 +74,71 @@ public class SelectOptions extends PropertyDefinitions
     public static final String CONFLICTING_OPTIMIZER_OPTIONS_AND_INDEX_HINTS_ERROR =
             "Cannot combine 'included_indexes' with a non-'auto' 'hybrid_sort_order' optimizer option: " +
             "the index hint forces a specific sort index, but the optimizer option overrides the sort order.";
+
+    private Map<String, AbstractMarker.Raw> annMarkers = Collections.emptyMap();
+    private Term rerankK;
+    private Term usePruning;
+    private ANNOptions annOptions;
+
+    public void addANNOptions(Map<String, String> literals, Map<String, AbstractMarker.Raw> markers)
+    {
+        addProperty(ANN_OPTIONS, literals);
+        annMarkers = markers;
+    }
+
+    SelectOptions prepare(TableMetadata table, VariableSpecifications boundNames)
+    {
+        if (annMarkers.isEmpty())
+            return this;
+
+        SelectOptions prepared = new SelectOptions();
+        prepared.properties.putAll(properties);
+        for (Map.Entry<String, AbstractMarker.Raw> entry : annMarkers.entrySet())
+        {
+            String name = entry.getKey();
+            if (name.equals(RERANK_K_OPTION_NAME))
+                prepared.rerankK = prepareMarker(table, boundNames, name, Int32Type.instance, entry.getValue());
+            else if (name.equals(USE_PRUNING_OPTION_NAME))
+                prepared.usePruning = prepareMarker(table, boundNames, name, BooleanType.instance, entry.getValue());
+            else
+                throw new InvalidRequestException("Unknown ANN option: " + name);
+        }
+        return prepared;
+    }
+
+    private static Term prepareMarker(TableMetadata table, VariableSpecifications boundNames, String name, AbstractType<?> type, Term.Raw raw)
+    {
+        ColumnSpecification receiver = new ColumnSpecification(table.keyspace, table.name, new ColumnIdentifier('[' + name + ']', true), type);
+        Term marker = raw.prepare(table.keyspace, receiver);
+        marker.collectMarkerSpecification(boundNames);
+        return marker;
+    }
+
+    SelectOptions bind(QueryOptions options)
+    {
+        if (rerankK == null && usePruning == null)
+            return this;
+
+        ANNOptions literals = parseANNOptions();
+        SelectOptions bound = new SelectOptions();
+        bound.properties.putAll(properties);
+        bound.annOptions = ANNOptions.create(bind(rerankK, options, Int32Type.instance, RERANK_K_OPTION_NAME, literals.rerankK),
+                                             bind(usePruning, options, BooleanType.instance, USE_PRUNING_OPTION_NAME, literals.usePruning));
+        return bound;
+    }
+
+    private static <T> T bind(Term marker, QueryOptions options, AbstractType<T> type, String name, T literal)
+    {
+        if (marker == null)
+            return literal;
+
+        ByteBuffer value = marker.bindAndGet(options);
+        if (value == ByteBufferUtil.UNSET_BYTE_BUFFER)
+            return null;
+        if (value == null || !value.hasRemaining())
+            throw new InvalidRequestException("Invalid null value of " + name);
+        return type.compose(value);
+    }
 
     /**
      * Validates all the {@code SELECT} options.
@@ -104,6 +183,9 @@ public class SelectOptions extends PropertyDefinitions
      */
     public ANNOptions parseANNOptions() throws RequestValidationException
     {
+        if (annOptions != null)
+            return annOptions;
+
         Map<String, String> options = getMap(ANN_OPTIONS);
 
         return options == null

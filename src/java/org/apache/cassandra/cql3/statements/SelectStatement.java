@@ -688,7 +688,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
             checkOrderingWithoutIndex(query);
-            query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
+            query.validateSelectOptions(selectOptions.bind(options), state.getClientState(), options.getConsistency());
             checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
@@ -934,10 +934,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                @Nullable Facets.Counts facetCounts)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
+        SelectOptions boundOptions = selectOptions.bind(options);
         // The filters of a query with facets are guarded together with the conditions of the facets. A read of facets does
         // that when it binds them. The read of their rows does it here, as it is the first of the two.
         boolean guardFilters = facets == null && facetCounts == null;
-        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions, guardFilters);
+        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
         if (facets == null && facetCounts != null)
         {
             facetCounts.guardFilters(restrictionsFilter, state);
@@ -1052,7 +1053,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         guardIntersectFiltering(rowFilter, state);
 
-        query.validateSelectOptions(selectOptions, state, options.getConsistency());
+        query.validateSelectOptions(boundOptions, state, options.getConsistency());
         checkGroupByFunctionPeers(query, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
@@ -2052,7 +2053,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options));
         guardIntersectFiltering(filter, state);
         return SystemKeyspacesFiltering.filter(filter, table, state);
     }
@@ -2467,7 +2468,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        prepareLimit(bindVariables, limit, ks, limitReceiver()),
                                        prepareLimit(bindVariables, perPartitionLimit, ks, perPartitionLimitReceiver()),
                                        prepareLimit(bindVariables, offset, ks, offsetReceiver()),
-                                       options,
+                                       options.prepare(table, bindVariables),
                                        null,
                                        facets.isEmpty() ? null : prepareFacetsOfRows(state, table, indexHints));
         }
