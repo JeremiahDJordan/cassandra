@@ -24,14 +24,17 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.spi.FileSystemProvider;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -44,6 +47,7 @@ import com.google.common.collect.Sets;
 import org.apache.cassandra.db.streaming.ComponentContext;
 import com.google.common.util.concurrent.Runnables;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -63,6 +67,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -77,10 +82,12 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -88,6 +95,10 @@ import org.apache.cassandra.utils.concurrent.AbstractTransactionalTest;
 import org.apache.cassandra.utils.concurrent.Transactional;
 import org.mockito.Mockito;
 
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -1175,6 +1186,306 @@ public class LogTransactionTest extends AbstractTransactionalTest
                                   });
     }
 
+    private static final Component INDEX_FILE = new Component(SSTableFormat.Components.Types.CUSTOM, "SAI+aa+GroupMeta.db");
+
+    /**
+     * An index build goes on after the sstable was obsoleted, and lists its files in the TOC.
+     */
+    @Test
+    public void testIndexFilesWrittenAfterTheRecord() throws IOException
+    {
+        testLeftoversWithIndexFiles(sstable -> {},
+                                    sstable -> write(sstable, 60, INDEX_FILE, Components.TOC),
+                                    false, true);
+        // the build had written some of its files before
+        for (boolean isOldRecord : new boolean[]{ false, true })
+        {
+            testLeftoversWithIndexFiles(sstable -> write(sstable, -60, INDEX_FILE),
+                                        sstable -> write(sstable, 60, INDEX_FILE, Components.TOC),
+                                        isOldRecord, true);
+        }
+    }
+
+    /**
+     * A build that is stopped deletes its files, which were the newest ones.
+     */
+    @Test
+    public void testIndexFilesDeletedAfterTheRecord() throws IOException
+    {
+        assumeNoTimeOfIndexFiles();
+        testLeftoversWithIndexFiles(sstable -> write(sstable, -60, INDEX_FILE),
+                                    sstable -> assertTrue(sstable.descriptor.fileFor(INDEX_FILE).tryDelete()),
+                                    false, true);
+    }
+
+    @Test
+    public void testUnknownFileWrittenAfterTheRecord() throws IOException
+    {
+        testLeftoversWithIndexFiles(sstable -> {},
+                                    sstable -> write(sstable, 60, new Component(SSTableFormat.Components.Types.CUSTOM, "Data.db.bak")),
+                                    false, false);
+    }
+
+    /**
+     * The deletion was cut off, but somebody has put a copy there since.
+     */
+    @Test
+    public void testUnknownFileWithoutTheDataFile() throws IOException
+    {
+        testLeftoversWithIndexFiles(sstable -> {},
+                                    sstable ->
+                                    {
+                                        assertTrue(sstable.descriptor.fileFor(Components.DATA).tryDelete());
+                                        write(sstable, 60, new Component(SSTableFormat.Components.Types.CUSTOM, "Data.db.bak"));
+                                    },
+                                    false, false);
+    }
+
+    @Test
+    public void testOlderSSTableRestoredAfterTheRecord() throws IOException
+    {
+        testLeftoversWithIndexFiles(sstable -> {},
+                                    sstable ->
+                                    {
+                                        for (Component component : sstable.components())
+                                            write(sstable, -7200, component);
+                                    },
+                                    false, false);
+    }
+
+    /**
+     * Another sstable with the same number, of which the TOC is newer than the record.
+     */
+    @Test
+    public void testOtherSSTableRestoredAfterTheRecord() throws IOException
+    {
+        testLeftoversWithIndexFiles(new SequenceBasedSSTableId(0),
+                                    sstable -> {},
+                                    sstable ->
+                                    {
+                                        for (Component component : sstable.components())
+                                            write(sstable, -7200, component);
+                                        write(sstable, 60, INDEX_FILE, Components.TOC);
+                                    },
+                                    false, false);
+    }
+
+    /**
+     * An import can be from a directory with any name.
+     */
+    @Test
+    public void testNewerFileInDirectoryWithAnyName() throws IOException
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new File(Files.createTempDirectory("new-import")).toCanonical();
+        SSTableReader sstable = sstable(dataFolder, cfs, 0, 128);
+
+        LogTransaction log = createLogTransaction(OperationType.COMPACTION, cfs.metadata);
+        AbstractLogTransaction.ReaderTidier tidier = log.obsoleted(sstable);
+        write(sstable, 60, Components.DATA);
+
+        assertFiles(getAllFilePaths(sstable), getFinalFiles(dataFolder));
+
+        sstable.selfRef().release();
+        assertNull(tidier.abort(null));
+        assertNull(log.abort(null));
+    }
+
+    /**
+     * Earlier releases based the time of a record on all files but the stats file, of which the TOC is written last.
+     */
+    @Test
+    public void testRecordWithTheTimeOfTheTOC() throws IOException
+    {
+        testLeftoversWithIndexFiles(sstable -> write(sstable, -60, Components.TOC), sstable -> {}, true, true);
+    }
+
+    /**
+     * An earlier major version compares the time of all files but the stats file. Here an index file is the newest of
+     * them, so a node that can go back to that version writes its time. Every mode reads the records of all the others.
+     */
+    @Test
+    public void testTimeOfARecordByCompatibilityMode() throws IOException
+    {
+        StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ CASSANDRA_4, HCD_1, UPGRADING, NONE })
+            {
+                boolean canGoBack = mode != UPGRADING && mode != NONE;
+                for (StorageCompatibilityMode modeOfStart : StorageCompatibilityMode.values())
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                    testLeftoversWithIndexFiles(sstable ->
+                                                {
+                                                    write(sstable, -120, Components.DATA);
+                                                    write(sstable, -60, Components.TOC);
+                                                    write(sstable, -45, INDEX_FILE);
+                                                    write(sstable, -30, Components.STATS);
+                                                    assertEquals(sstable.descriptor.fileFor(canGoBack ? INDEX_FILE : Components.DATA).lastModified(),
+                                                                 LogRecord.make(LogRecord.Type.REMOVE, sstable).updateTime);
+                                                },
+                                                sstable -> DatabaseDescriptor.setStorageCompatibilityMode(modeOfStart),
+                                                false, true);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        }
+    }
+
+    /**
+     * In a mode from which the node can go back to an earlier major version, a record has the time of an index file or
+     * the TOC if that is the newest file.
+     */
+    private static void assumeNoTimeOfIndexFiles()
+    {
+        Assume.assumeFalse(StorageCompatibilityMode.onDisk().isBefore(6));
+    }
+
+    private static void write(SSTableReader sstable, int secondsFromNow, Component... components)
+    {
+        for (Component component : components)
+        {
+            File file = sstable.descriptor.fileFor(component);
+            file.createFileIfNotExists();
+            assertTrue(file.trySetLastModified(System.currentTimeMillis() + secondsFromNow * 1000L));
+        }
+    }
+
+    /**
+     * @param isOldRecord whether the record has the time that earlier releases gave it
+     * @param isAccepted whether the files of the obsoleted sstable are removed, and otherwise all files stay
+     */
+    private static void testLeftoversWithIndexFiles(Consumer<SSTableReader> beforeTheRecord, Consumer<SSTableReader> afterTheRecord, boolean isOldRecord, boolean isAccepted) throws IOException
+    {
+        testLeftoversWithIndexFiles(new UUIDBasedSSTableId(TimeUUID.Generator.nextTimeUUID()), beforeTheRecord, afterTheRecord, isOldRecord, isAccepted);
+    }
+
+    private static void testLeftoversWithIndexFiles(SSTableId id, Consumer<SSTableReader> beforeTheRecord, Consumer<SSTableReader> afterTheRecord, boolean isOldRecord, boolean isAccepted) throws IOException
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables().toCanonical();
+        SSTableReader sstableOld = sstable(dataFolder, cfs, id, 0, 128);
+        SSTableReader sstableNew = sstable(dataFolder, cfs, 1, 128);
+        for (Component component : sstableOld.components())
+            write(sstableOld, -3600, component);
+        beforeTheRecord.accept(sstableOld);
+
+        LogTransaction log = createLogTransaction(OperationType.COMPACTION, cfs.metadata);
+        log.trackNew(sstableNew);
+        LogRecord record = LogRecord.make(LogRecord.Type.REMOVE, sstableOld);
+        if (isOldRecord)
+        {
+            List<File> files = LogRecord.getExistingFiles(record.absolutePath());
+            record = LogRecord.make(LogRecord.Type.REMOVE, files, files.size(), record.absolutePath(), false);
+        }
+        AbstractLogTransaction.ReaderTidier tidier = log.obsoleted(sstableOld, record, null);
+        afterTheRecord.accept(sstableOld);
+        log.txnFile().commit();
+
+        Set<File> before = Sets.newHashSet(dataFolder.tryList());
+        assertEquals(isAccepted, LifecycleTransaction.removeUnfinishedLeftovers(cfs.metadata()));
+        assertEquals(isAccepted ? new HashSet<>(getAllFilePaths(sstableNew)) : before, Sets.newHashSet(dataFolder.tryList()));
+
+        sstableOld.selfRef().release();
+        sstableNew.selfRef().release();
+        tidier.commit();
+        assertNull(log.complete(null));
+    }
+
+    /**
+     * The node can stop after each file that a start deletes, from the oldest to the newest.
+     */
+    @Test
+    public void testStopWhileLeftoversAreRemoved() throws IOException
+    {
+        testStopWhileFilesAreDeleted(files -> files.sort(Comparator.comparingLong(File::lastModified)));
+    }
+
+    /**
+     * Or after each one that the tidier of an sstable deletes, of which the first ones are the newest here.
+     */
+    @Test
+    public void testStopWhileAnObsoletedSSTableIsDeleted() throws IOException
+    {
+        testStopWhileFilesAreDeleted(files ->
+                                     {
+                                         List<String> order = namesInOrderOfDeletion();
+                                         files.sort(Comparator.comparingInt(file -> order.contains(nameOfComponent(file)) ? order.indexOf(nameOfComponent(file)) : order.size()));
+                                         for (int i = 0; i < files.size(); i++)
+                                         {
+                                             if (order.contains(nameOfComponent(files.get(i))) && !files.get(i).name().endsWith("TOC.txt"))
+                                                 assertTrue(files.get(i).trySetLastModified(System.currentTimeMillis() - (3600 + i * 60) * 1000L));
+                                         }
+                                     });
+    }
+
+    /**
+     * @return the names of the components of an sstable as its format deletes them
+     */
+    private static List<String> namesInOrderOfDeletion()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        List<String> names = new ArrayList<>();
+        try
+        {
+            SSTableReader sstable = sstable(new Directories(cfs.metadata()).getDirectoryForNewSSTables(), cfs, 0, 128);
+            PathUtils.setDeletionListener(path -> names.add(nameOfComponent(new File(path))));
+            sstable.descriptor.getFormat().delete(sstable.descriptor);
+            sstable.selfRef().release();
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        finally
+        {
+            PathUtils.setDeletionListener(path -> {});
+        }
+        assertEquals("Data.db", names.get(0));
+        return names;
+    }
+
+    private static String nameOfComponent(File file)
+    {
+        return Descriptor.componentFromFile(file).name;
+    }
+
+    /**
+     * @param order sorts the files of the sstable in the order of their deletion, and can set their times before the record is made
+     */
+    private static void testStopWhileFilesAreDeleted(Consumer<List<File>> order) throws IOException
+    {
+        int deleted = 0;
+        AtomicInteger left = new AtomicInteger(1);
+        for (; left.get() > 0; deleted++)
+        {
+            int count = deleted;
+            List<File> files = new ArrayList<>();
+            testLeftoversWithIndexFiles(sstable ->
+                                        {
+                                            int seconds = -1800;
+                                            for (Component component : sstable.components())
+                                                write(sstable, seconds += 60, component);
+                                            write(sstable, -600, INDEX_FILE, Components.TOC);
+                                            files.addAll(LogRecord.getExistingFiles(sstable.descriptor.baseFileUri() + Component.SEPARATOR));
+                                            order.accept(files);
+                                        },
+                                        sstable ->
+                                        {
+                                            write(sstable, 60, INDEX_FILE, Components.TOC);
+                                            for (File file : files.subList(0, count))
+                                                assertTrue(file.tryDelete());
+                                            left.set(files.size() - count);
+                                        },
+                                        false, true);
+        }
+        assertTrue(deleted > 5);
+    }
+
     private static void testObsoletedFilesChanged(Consumer<SSTableReader> modifier) throws IOException
     {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
@@ -1489,7 +1800,12 @@ public class LogTransactionTest extends AbstractTransactionalTest
 
     private static SSTableReader sstable(File dataFolder, ColumnFamilyStore cfs, int generation, int size) throws IOException
     {
-        Descriptor descriptor = new Descriptor(dataFolder, cfs.getKeyspaceName(), cfs.getTableName(), new SequenceBasedSSTableId(generation), DatabaseDescriptor.getSelectedSSTableFormat());
+        return sstable(dataFolder, cfs, new SequenceBasedSSTableId(generation), generation, size);
+    }
+
+    private static SSTableReader sstable(File dataFolder, ColumnFamilyStore cfs, SSTableId id, int generation, int size) throws IOException
+    {
+        Descriptor descriptor = new Descriptor(dataFolder, cfs.getKeyspaceName(), cfs.getTableName(), id, DatabaseDescriptor.getSelectedSSTableFormat());
         if (BigFormat.isSelected())
         {
             Set<Component> components = ImmutableSet.of(Components.DATA, Components.PRIMARY_INDEX, Components.FILTER, Components.TOC, Components.STATS);
