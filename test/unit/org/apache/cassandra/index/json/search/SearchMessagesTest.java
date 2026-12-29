@@ -170,6 +170,7 @@ public class SearchMessagesTest extends JsonCQLTester
                     out.writeUnsignedVInt(1L);
                     out.writeUnsignedVInt32(isFuzzy ? 2 : 0);
                     out.writeUnsignedVInt32(0);
+                    out.writeUnsignedVInt32(0); // no member key
                     int terms = isFuzzy ? 1 : 1024;
                     out.writeUnsignedVInt32(terms);
                     for (int term = 0; term < terms; term++)
