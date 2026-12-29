@@ -27,6 +27,7 @@ import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
 
+import com.google.common.base.Preconditions;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.LongArrayList;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -1282,7 +1283,7 @@ public final class V10DictionaryReader implements Closeable
     /** Visits each term in order. */
     public void visitTerms(TermVisitor visitor, QueryContext context) throws IOException
     {
-        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context, null, 0, null))
+        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context, null, 0, null, Long.MAX_VALUE))
         {
             while (terms.advanceToNextTerm())
                 visitor.visit(terms.currentTermBytes, terms.currentPostings);
@@ -1518,22 +1519,53 @@ public final class V10DictionaryReader implements Closeable
     }
 
     /**
+     * Ordered stream of segment row IDs and sort terms with an optional walk-budget stop indicator.
+     */
+    public interface OrderedPostings extends CloseableIterator<RowIdWithByteComparable>
+    {
+        boolean isBudgetExceeded();
+    }
+
+    /**
      * Returns an ordered stream of {@link RowIdWithByteComparable} over {@code [lower, upper]} (ASC or DESC),
      * restricting emitted segment row IDs to {@code matchingRows} when non-null.
      *
      * @param matchingRows optional bitset of accepted segment row IDs, or {@code null} for all rows
      */
-    public CloseableIterator<RowIdWithByteComparable> orderedPostings(@Nullable byte[] lower,
-                                                                      boolean lowerInclusive,
-                                                                      @Nullable byte[] upper,
-                                                                      boolean upperInclusive,
-                                                                      @Nullable CompiledAutomaton automaton,
-                                                                      boolean ascending,
-                                                                      @Nullable QueryContext context,
-                                                                      @Nullable byte[] resumeTerm,
-                                                                      int resumeRow,
-                                                                      @Nullable BitSet matchingRows) throws IOException
+    public OrderedPostings orderedPostings(@Nullable byte[] lower,
+                                           boolean lowerInclusive,
+                                           @Nullable byte[] upper,
+                                           boolean upperInclusive,
+                                           @Nullable CompiledAutomaton automaton,
+                                           boolean ascending,
+                                           @Nullable QueryContext context,
+                                           @Nullable byte[] resumeTerm,
+                                           int resumeRow,
+                                           @Nullable BitSet matchingRows) throws IOException
     {
+        return orderedPostings(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context,
+                               resumeTerm, resumeRow, matchingRows, Long.MAX_VALUE);
+    }
+
+    /**
+     * Returns an ordered stream of {@link RowIdWithByteComparable} over {@code [lower, upper]} (ASC or DESC),
+     * restricting emitted segment row IDs to {@code matchingRows} when non-null and stopping with
+     * {@link OrderedPostings#isBudgetExceeded()} once walked postings reach {@code maxWalkedPostings}.
+     */
+    public OrderedPostings orderedPostings(@Nullable byte[] lower,
+                                           boolean lowerInclusive,
+                                           @Nullable byte[] upper,
+                                           boolean upperInclusive,
+                                           @Nullable CompiledAutomaton automaton,
+                                           boolean ascending,
+                                           @Nullable QueryContext context,
+                                           @Nullable byte[] resumeTerm,
+                                           int resumeRow,
+                                           @Nullable BitSet matchingRows,
+                                           long maxWalkedPostings) throws IOException
+    {
+        Preconditions.checkArgument(matchingRows != null || maxWalkedPostings == Long.MAX_VALUE,
+                                    "maxWalkedPostings requires matchingRows");
         if (resumeTerm != null)
         {
             if (ascending && (lower == null || Arrays.compareUnsigned(resumeTerm, lower) > 0))
@@ -1548,7 +1580,7 @@ public final class V10DictionaryReader implements Closeable
             }
         }
         return new OrderedPostingsIterator(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context,
-                                           resumeTerm, resumeRow, matchingRows);
+                                           resumeTerm, resumeRow, matchingRows, maxWalkedPostings);
     }
 
     @Override
@@ -1792,7 +1824,7 @@ public final class V10DictionaryReader implements Closeable
         }
     }
 
-    private final class OrderedPostingsIterator extends AbstractIterator<RowIdWithByteComparable>
+    private final class OrderedPostingsIterator extends AbstractIterator<RowIdWithByteComparable> implements OrderedPostings
     {
         @Nullable
         private final byte[] lower;
@@ -1836,6 +1868,7 @@ public final class V10DictionaryReader implements Closeable
         private final BitSet matchingRows;
         private final int minMatchingRow;
         private final int maxMatchingRow;
+        private final long maxWalkedPostings;
         @Nullable
         private final V10SectionB.BlockCursor secBCursor;
         @Nullable
@@ -1851,6 +1884,8 @@ public final class V10DictionaryReader implements Closeable
         private int pendingRowId = -1;
         private int lastExternalRowId = -1;
         private int skipped;
+        private long walkedPostings;
+        private boolean budgetExceeded;
 
         private int skipTo;
         private byte[] currentTermBytes;
@@ -1866,11 +1901,13 @@ public final class V10DictionaryReader implements Closeable
                                 @Nullable QueryContext context,
                                 @Nullable byte[] resumeTerm,
                                 int resumeRow,
-                                @Nullable BitSet matchingRows) throws IOException
+                                @Nullable BitSet matchingRows,
+                                long maxWalkedPostings) throws IOException
         {
             this.resumeTerm = resumeTerm;
             this.resumeRow = resumeRow;
             this.resumePending = resumeTerm != null && resumeRow > 0;
+            this.maxWalkedPostings = maxWalkedPostings;
             this.lower = lower;
             this.lowerInclusive = lowerInclusive;
             this.upper = upper;
@@ -2100,6 +2137,11 @@ public final class V10DictionaryReader implements Closeable
                     }
                     FileUtils.closeQuietly(currentPostings);
                     currentPostings = PostingList.EMPTY;
+                    if (budgetExceeded)
+                    {
+                        exhausted = true;
+                        return endOfData();
+                    }
                 }
                 if (exhausted)
                     return endOfData();
@@ -2115,6 +2157,11 @@ public final class V10DictionaryReader implements Closeable
         {
             while (true)
             {
+                if (walkedPostings >= maxWalkedPostings)
+                {
+                    budgetExceeded = true;
+                    return false;
+                }
                 if (blockLoaded)
                 {
                     if (!meta.isNumeric && automaton != null)
@@ -2131,6 +2178,11 @@ public final class V10DictionaryReader implements Closeable
                             }
                             if (matchEntry(stringCursor.currentEntryIdx(), stringCursor.currentTerm()))
                                 return true;
+                            if (walkedPostings >= maxWalkedPostings)
+                            {
+                                budgetExceeded = true;
+                                return false;
+                            }
                         }
                     }
                     else
@@ -2143,6 +2195,11 @@ public final class V10DictionaryReader implements Closeable
                                 context.checkpointPeriodically(++skipped);
                             if (matchEntry(idx, null))
                                 return true;
+                            if (walkedPostings >= maxWalkedPostings)
+                            {
+                                budgetExceeded = true;
+                                return false;
+                            }
                         }
                     }
                     blockLoaded = false;
@@ -2161,6 +2218,7 @@ public final class V10DictionaryReader implements Closeable
 
             if (tag == V10SectionB.TAG_SINGLETON_FREQ1)
             {
+                walkedPostings++;
                 int rowId = secBEntry.singletonRowId;
                 if (rowId < minMatchingRow || rowId > maxMatchingRow || !matchingRows.get(rowId))
                     return false;
@@ -2175,6 +2233,7 @@ public final class V10DictionaryReader implements Closeable
 
             if (tag == V10SectionB.TAG_INLINE_LIST)
             {
+                walkedPostings += secBEntry.docFreq();
                 int count = secBEntry.collectInlineFiltered(minMatchingRow, maxMatchingRow, matchingRows, inlineMatchedRows);
                 if (count == 0)
                     return false;
@@ -2196,6 +2255,7 @@ public final class V10DictionaryReader implements Closeable
 
             if (tag == V10SectionB.TAG_EXTERNAL_LIST)
             {
+                walkedPostings++;
                 int startTarget = minMatchingRow;
                 byte[] term = predecodedTerm;
                 if (checkResume)
@@ -2269,8 +2329,14 @@ public final class V10DictionaryReader implements Closeable
             int target = startTarget <= minMatchingRow ? minMatchingRow : matchingRows.nextSetBit(startTarget);
             if (target > maxMatchingRow)
                 return PostingList.END_OF_STREAM;
+            if (walkedPostings >= maxWalkedPostings)
+            {
+                budgetExceeded = true;
+                return PostingList.END_OF_STREAM;
+            }
             if (context != null)
                 context.checkpoint();
+            walkedPostings++;
             int rowId = postings.advance(target);
             while (rowId != PostingList.END_OF_STREAM)
             {
@@ -2284,11 +2350,23 @@ public final class V10DictionaryReader implements Closeable
                 target = matchingRows.nextSetBit(next);
                 if (target > maxMatchingRow)
                     return PostingList.END_OF_STREAM;
+                if (walkedPostings >= maxWalkedPostings)
+                {
+                    budgetExceeded = true;
+                    return PostingList.END_OF_STREAM;
+                }
                 if (context != null)
                     context.checkpoint();
+                walkedPostings++;
                 rowId = postings.advance(target);
             }
             return PostingList.END_OF_STREAM;
+        }
+
+        @Override
+        public boolean isBudgetExceeded()
+        {
+            return budgetExceeded;
         }
 
         private boolean advanceToNextTerm() throws IOException

@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 import com.datastax.driver.core.exceptions.ReadTimeoutException;
@@ -129,6 +130,48 @@ public class FormatJAFilteredOrderByNetworkStorageTest
                 DatabaseDescriptor.setReadRpcTimeout(readTimeout);
                 DatabaseDescriptor.setRangeRpcTimeout(rangeTimeout);
             }
+        }
+
+        @Test
+        public void testFilteredOrderByStopsWalkOnceAllCandidatesEmitted() throws Throwable
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, tag text, title text)");
+            disableCompaction();
+            createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(title) USING 'sai'");
+
+            // 100 matching rows sit at the top of DESC while 1,500 non-matching rows with incompressible 512-byte
+            // titles span many TermsData.db chunks below them. LIMIT 150 forces exhausting the iterator past the
+            // 100 matches so the walk must stop once remainingCount reaches zero instead of scanning the tail.
+            Random rng = new Random(42L);
+            char[] noise = new char[512];
+            for (int i = 0; i < 1600; i++)
+            {
+                for (int c = 0; c < noise.length; c++)
+                    noise[c] = (char) ('a' + rng.nextInt(26));
+                String tag = i >= 1500 ? "head" : "tail";
+                execute("INSERT INTO %s (id, tag, title) VALUES (?, ?, ?)", i, tag, String.format("%04d_%s", i, new String(noise)));
+            }
+            flush();
+
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            StorageReads.Recording headReads = NetworkStorageProvider.readsOf(() -> {
+                assertThat(execute("SELECT id FROM %s WHERE tag = 'head' ORDER BY title DESC LIMIT 150" + FILTER_THEN_SORT).size()).isEqualTo(100);
+                return null;
+            });
+
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            StorageReads.Recording fullDictReads = NetworkStorageProvider.readsOf(() -> {
+                assertThat(execute("SELECT id FROM %s ORDER BY title DESC LIMIT 1000").size()).isEqualTo(1000);
+                return null;
+            });
+
+            long headTermsReads = headReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).count();
+            long fullTermsReads = fullDictReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).count();
+            assertThat(fullTermsReads).isGreaterThan(8L);
+            assertThat(headTermsReads).isLessThan(fullTermsReads / 2);
         }
     }
 }

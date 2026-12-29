@@ -1577,6 +1577,42 @@ public class V10DictionaryTest
                     assertFilteredOrderedMatchesOracle(reader, lo, true, hi, false, null, asc, null, 0, sparse);
                     assertFilteredOrderedMatchesOracle(reader, lo, false, hi, true, null, asc, resume, resumeRow, sparse);
                     assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, resume, Integer.MAX_VALUE, sparse);
+
+                    // Tight walk budget must stop early and report isBudgetExceeded() == true.
+                    try (V10DictionaryReader.OrderedPostings bounded = reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, single, 10L))
+                    {
+                        while (bounded.hasNext())
+                            bounded.next();
+                        assertThat(bounded.isBudgetExceeded()).isTrue();
+                    }
+                    // Unlimited budget must complete with isBudgetExceeded() == false.
+                    try (V10DictionaryReader.OrderedPostings unbounded = reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, single, Long.MAX_VALUE))
+                    {
+                        assertThat(drainOrdered(unbounded)).containsExactly(singleRow);
+                        assertThat(unbounded.isBudgetExceeded()).isFalse();
+                    }
+                    // Finite budget without matchingRows must be rejected.
+                    assertThatThrownBy(() -> reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, null, 10L))
+                        .isInstanceOf(IllegalArgumentException.class);
+                }
+
+                // Budget exhaustion mid-term inside an external posting list (term 150L has > MAX_INLINE_ROWS postings).
+                int[] extRows = oracle.get(150L);
+                SparseFixedBitSet extMatches = new SparseFixedBitSet(maxRow);
+                List<Integer> expectedExtRows = new ArrayList<>();
+                for (int j = 0; j < extRows.length; j += 10)
+                {
+                    extMatches.set(extRows[j]);
+                    expectedExtRows.add(extRows[j]);
+                }
+                assertThat(expectedExtRows.size()).isGreaterThan(10);
+                try (V10DictionaryReader.OrderedPostings midExt = reader.orderedPostings(resume, true, resume, true, null, true, queryContext(), null, 0, extMatches, 5L))
+                {
+                    List<Integer> emitted = drainOrdered(midExt);
+                    assertThat(emitted).isNotEmpty();
+                    assertThat(emitted.size()).isLessThan(expectedExtRows.size());
+                    assertThat(emitted).isEqualTo(expectedExtRows.subList(0, emitted.size()));
+                    assertThat(midExt.isBudgetExceeded()).isTrue();
                 }
             }
         }

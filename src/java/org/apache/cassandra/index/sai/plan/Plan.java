@@ -126,7 +126,7 @@ abstract public class Plan
     }
 
     @VisibleForTesting
-    static DoubleSupplier hitRateSupplier = () -> {
+    public static DoubleSupplier hitRateSupplier = () -> {
         // cache hit rate with reasonable defaults if we have no data
         double hitRate = ChunkCache.instance == null ? 1.0 : ChunkCache.instance.metrics.hitRate();
         return Double.isFinite(hitRate) ? hitRate : 1.0;

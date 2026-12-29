@@ -722,8 +722,32 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         BitSet rows = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
         for (int i = 0; i < rowsOfSegment.size(); i++)
             rows.set(rowsOfSegment.getInt(i));
-        return toMetaSortedIterator(reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
-                                                           queryContext, orderer.resumeTerm, resumeRow(orderer), rows), queryContext);
+        long maxWalked = V10FilteredOrderIterator.maxWalkedPostings(keysOfSegment.size());
+        V10DictionaryReader.OrderedPostings walkIterator = null;
+        PrimaryKeyMap pkm = null;
+        try
+        {
+            walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
+                                                  queryContext, orderer.resumeTerm, resumeRow(orderer), rows, maxWalked);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            return new V10FilteredOrderIterator(indexContext,
+                                                pkm.getSSTableId(),
+                                                metadata.segmentRowIdOffset,
+                                                queryContext,
+                                                orderer,
+                                                keysOfSegment,
+                                                rowsOfSegment,
+                                                rows,
+                                                pkm,
+                                                walkIterator,
+                                                remainingKeys -> super.orderResultsBy(sstableReader, queryContext, remainingKeys, orderer, limit));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(walkIterator);
+            FileUtils.closeQuietly(pkm);
+            throw t;
+        }
     }
 
     private boolean isOrderedWalkCheaper(int rows, int limit)

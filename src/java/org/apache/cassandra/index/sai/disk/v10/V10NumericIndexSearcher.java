@@ -64,6 +64,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
@@ -497,8 +498,32 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             return super.orderResultsBy(sstable, context, keysOfSegment, orderer, limit);
 
         BitSet rows = toSegmentBitSet(rowsOfSegment);
-        return toMetaSortedIterator(reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
-                                                           context, orderer.resumeTerm, resumeRow(orderer), rows), context);
+        long maxWalked = V10FilteredOrderIterator.maxWalkedPostings(keysOfSegment.size());
+        V10DictionaryReader.OrderedPostings walkIterator = null;
+        PrimaryKeyMap pkm = null;
+        try
+        {
+            walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
+                                                  context, orderer.resumeTerm, resumeRow(orderer), rows, maxWalked);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            return new V10FilteredOrderIterator(indexContext,
+                                                pkm.getSSTableId(),
+                                                metadata.segmentRowIdOffset,
+                                                context,
+                                                orderer,
+                                                keysOfSegment,
+                                                rowsOfSegment,
+                                                rows,
+                                                pkm,
+                                                walkIterator,
+                                                remainingKeys -> super.orderResultsBy(sstable, context, remainingKeys, orderer, limit));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(walkIterator);
+            FileUtils.closeQuietly(pkm);
+            throw t;
+        }
     }
 
     private BitSet toSegmentBitSet(IntArrayList rowsOfSegment)

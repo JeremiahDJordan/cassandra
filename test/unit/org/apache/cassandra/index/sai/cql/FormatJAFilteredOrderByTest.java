@@ -21,6 +21,7 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -47,6 +48,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
@@ -696,6 +698,294 @@ public class FormatJAFilteredOrderByTest extends SAITester
                 }
             }
         }
+    }
+
+    @Test
+    public void testWalkBudgetFallbackSingleAndMultiPageParity() throws Throwable
+    {
+        DoubleSupplier savedHitRate = Plan.hitRateSupplier;
+        Plan.hitRateSupplier = () -> 1.0;
+        try
+        {
+            runWalkBudgetFallbackSingleAndMultiPageParity();
+        }
+        finally
+        {
+            Plan.hitRateSupplier = savedHitRate;
+        }
+    }
+
+    private void runWalkBudgetFallbackSingleAndMultiPageParity() throws Throwable
+    {
+        properties.set(SAI_ENABLE_DEEP_PAGING, true);
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, votes int, title text, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(votes) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(title) USING 'sai'");
+
+        // 12,000 rows in SSTable 1 with 40 candidates per tag. At hitRate=1.0, orderedReadCost(40) = 4,000 exceeds
+        // v10OrderedWalkCost(40, 5..10, 12000, 1) = 2,330..3,080 so every query starts the dictionary walk, while
+        // maxWalkedPostings(40) = 7,840 < 11,960 guarantees tail walks exceed the budget.
+        int total = 12_000;
+        int extListSize = V10PostingsWriter.MAX_INLINE_ROWS + 45; // 300 > 255 -> external posting list
+        int extFillerBefore = 7704; // 126 higher-value non-filler rows + 7,704 filler = 7,830 walked before entering external list
+        String table = KEYSPACE + "." + currentTable();
+        StringBuilder batch = new StringBuilder();
+        int inBatch = 0;
+        int fillerIdx = 0;
+        for (int i = 0; i < total; i++)
+        {
+            String tag;
+            Integer votes;
+            String title;
+            if (i < 40)
+            {
+                // All 40 rows sit at the far tail of DESC (with ties) -> fallback before emitting any row.
+                tag = "desc_tail";
+                votes = i / 4;
+                title = String.format("a_%02d", i / 4);
+            }
+            else if (i < 80)
+            {
+                // All 40 rows sit at the far tail of ASC (with ties) -> fallback before emitting any row.
+                int off = i - 40;
+                tag = "asc_tail";
+                votes = 500_000 + off / 4;
+                title = String.format("z_%02d", off / 4);
+            }
+            else if (i < 86)
+            {
+                // 6 head rows of DESC paired with 34 tail rows below -> emits 6 rows then falls back for 34.
+                int off = i - 80;
+                tag = "split_desc";
+                votes = 490_000 + off / 2;
+                title = String.format("y_%02d", off / 2);
+            }
+            else if (i < 120)
+            {
+                int off = i - 86;
+                tag = "split_desc";
+                votes = 20 + off / 4;
+                title = String.format("b_%02d", off / 4);
+            }
+            else if (i < 160)
+            {
+                // All 40 rows sit near the head of DESC -> completes without fallback.
+                int off = i - 120;
+                tag = "head_only";
+                votes = 480_000 + off;
+                title = String.format("x_%03d", off);
+            }
+            else if (i < 200)
+            {
+                // 10 null ordered cells + 30 tail rows for NULLS FIRST / NULLS LAST parity under fallback.
+                int off = i - 160;
+                tag = "null_tail";
+                if (off < 10)
+                {
+                    votes = null;
+                    title = null;
+                }
+                else
+                {
+                    votes = 40 + (off - 10);
+                    title = String.format("c_%02d", off - 10);
+                }
+            }
+            else if (i < 240)
+            {
+                // 40 head rows in SSTable 1 paired with 40 tail rows in SSTable 2 for multi-segment cursor resume.
+                int off = i - 200;
+                tag = "multi_seg_tail";
+                votes = 470_000 + off / 2;
+                title = String.format("w_%02d", off / 2);
+            }
+            else if (i < 240 + extListSize)
+            {
+                // 300-row external posting list containing 40 interleaved ext_tie_desc rows sharing one sort value.
+                int off = i - 240;
+                tag = (off % 7 == 0 && off / 7 < 40) ? "ext_tie_desc" : "filler";
+                votes = 100_000;
+                title = "k_ext_tie";
+            }
+            else
+            {
+                tag = "filler";
+                int f = fillerIdx++;
+                if (f < extFillerBefore)
+                {
+                    // Strictly above ext_tie_desc (100_000 / k_ext_tie) and below head tags.
+                    votes = 200_000 + f;
+                    title = String.format("m_%05d", f);
+                }
+                else
+                {
+                    // Strictly below ext_tie_desc and above tail tags.
+                    votes = 1_000 + (f - extFillerBefore);
+                    title = String.format("e_%05d", f - extFillerBefore);
+                }
+            }
+            if (inBatch == 0)
+                batch.append("BEGIN UNLOGGED BATCH ");
+            if (votes == null)
+                batch.append("INSERT INTO ").append(table).append(" (pk, ck, tag) VALUES (").append(i % 100).append(',').append(i).append(",'").append(tag).append("'); ");
+            else
+                batch.append("INSERT INTO ").append(table).append(" (pk, ck, tag, votes, title) VALUES (").append(i % 100).append(',').append(i)
+                     .append(",'").append(tag).append("',").append(votes).append(",'").append(title).append("'); ");
+            if (++inBatch == 50 || i == total - 1)
+            {
+                batch.append("APPLY BATCH");
+                execute(batch.toString());
+                batch.setLength(0);
+                inBatch = 0;
+            }
+        }
+        flush();
+
+        // Observable fallback checks: tail-only falls back with all 40 keys, split falls back with 34 remaining keys,
+        // mid-term external list falls back after emitting >= 1 row (< 40 remaining), head-only never falls back.
+        assertThat(getSingleTraceStatement(sessionNet(),
+                                           "SELECT ck FROM %s WHERE tag = 'desc_tail' ORDER BY votes DESC LIMIT 5" + FILTER_THEN_SORT,
+                                           "falling back to cell reads for 40 remaining keys")).isNotNull();
+        assertThat(getSingleTraceStatement(sessionNet(),
+                                           "SELECT ck FROM %s WHERE tag = 'split_desc' ORDER BY votes DESC LIMIT 10" + FILTER_THEN_SORT,
+                                           "falling back to cell reads for 34 remaining keys")).isNotNull();
+        assertThat(getSingleTraceStatement(sessionNet(),
+                                           "SELECT ck FROM %s WHERE tag = 'split_desc' ORDER BY title DESC LIMIT 10" + FILTER_THEN_SORT,
+                                           "falling back to cell reads for 34 remaining keys")).isNotNull();
+        String extTrace = getSingleTraceStatement(sessionNet(),
+                                                  "SELECT ck FROM %s WHERE tag = 'ext_tie_desc' ORDER BY votes DESC LIMIT 10" + FILTER_THEN_SORT,
+                                                  "falling back to cell reads for ");
+        assertThat(extTrace).isNotNull();
+        assertThat(extTrace).doesNotContain("for 40 remaining keys");
+        assertThat(getSingleTraceStatement(sessionNet(),
+                                           "SELECT ck FROM %s WHERE tag = 'head_only' ORDER BY votes DESC LIMIT 5" + FILTER_THEN_SORT,
+                                           "falling back to cell reads")).isNull();
+
+        List<UntypedResultSet.Row> allRows = new ArrayList<>();
+        execute("SELECT pk, ck, tag, votes, title FROM %s").forEach(allRows::add);
+
+        String[][] cases = new String[][]{
+            { "desc_tail",    "DESC" },
+            { "asc_tail",     "ASC"  },
+            { "split_desc",   "DESC" },
+            { "split_desc",   "ASC"  },
+            { "ext_tie_desc", "DESC" }
+        };
+
+        for (String[] tc : cases)
+        {
+            String tag = tc[0];
+            String dir = tc[1];
+            boolean asc = "ASC".equals(dir);
+            Comparator<UntypedResultSet.Row> votesCmp = Comparator.comparingInt(r -> r.getInt("votes"));
+            Comparator<UntypedResultSet.Row> titleCmp = Comparator.comparing(r -> r.getString("title"));
+
+            List<Integer> expectedVotes = new ArrayList<>();
+            allRows.stream()
+                   .filter(r -> tag.equals(r.getString("tag")))
+                   .sorted(asc ? votesCmp : votesCmp.reversed())
+                   .forEach(r -> expectedVotes.add(r.getInt("ck")));
+
+            List<Integer> expectedTitles = new ArrayList<>();
+            allRows.stream()
+                   .filter(r -> tag.equals(r.getString("tag")))
+                   .sorted(asc ? titleCmp : titleCmp.reversed())
+                   .forEach(r -> expectedTitles.add(r.getInt("ck")));
+
+            // Single-page LIMIT 10 (checkFilteredOrder compares default, FILTER_THEN_SORT, and SORT_THEN_FILTER)
+            checkFilteredOrder(allRows, "pk, ck, tag, votes, title", "WHERE tag = '" + tag + "'",
+                               r -> tag.equals(r.getString("tag")), "votes", r -> r.getInt("votes"), dir, 10);
+            checkFilteredOrder(allRows, "pk, ck, tag, votes, title", "WHERE tag = '" + tag + "'",
+                               r -> tag.equals(r.getString("tag")), "title", r -> r.getString("title"), dir, 10);
+
+            for (String plan : new String[]{ "", FILTER_THEN_SORT })
+            {
+                // Multi-page traversal with small fetch sizes (4, 7) crossing both head and tail boundaries
+                assertPagedCks("SELECT ck FROM %s WHERE tag = '" + tag + "' ORDER BY votes " + dir + " LIMIT 100" + plan, 4, expectedVotes);
+                assertPagedCks("SELECT ck FROM %s WHERE tag = '" + tag + "' ORDER BY title " + dir + " LIMIT 100" + plan, 4, expectedTitles);
+                assertPagedCks("SELECT ck FROM %s WHERE tag = '" + tag + "' ORDER BY votes " + dir + " LIMIT 100" + plan, 7, expectedVotes);
+                assertPagedCks("SELECT ck FROM %s WHERE tag = '" + tag + "' ORDER BY title " + dir + " LIMIT 100" + plan, 7, expectedTitles);
+            }
+        }
+
+        // Null ordered cells under fallback across default, NULLS FIRST, and NULLS LAST.
+        for (String col : new String[]{ "votes", "title" })
+        {
+            for (String dir : new String[]{ "ASC", "DESC" })
+            {
+                for (String nulls : new String[]{ "", " NULLS FIRST", " NULLS LAST" })
+                {
+                    for (int lim : new int[]{ 10, 50 })
+                    {
+                        String base = "SELECT ck FROM %s WHERE tag = 'null_tail' ORDER BY " + col + " " + dir + nulls + " LIMIT " + lim;
+                        List<Integer> stf = extractCks(execute(base + SORT_THEN_FILTER));
+                        List<Integer> fts = extractCks(execute(base + FILTER_THEN_SORT));
+                        List<Integer> def = extractCks(execute(base));
+                        assertThat(fts).as(base).isEqualTo(stf);
+                        assertThat(def).as(base).isEqualTo(stf);
+                    }
+                }
+            }
+        }
+
+        // Flush SSTable 2 containing 40 multi_seg_tail rows at the far tail of DESC + 11,960 filler rows, so on
+        // page 2+ SSTable 2 resumes with resumeTerm != null and lastEmitted == null and falls back cleanly.
+        for (int i = 0; i < total; i++)
+        {
+            int ck = total + i;
+            String tag;
+            int votes;
+            String title;
+            if (i < 40)
+            {
+                tag = "multi_seg_tail";
+                votes = 5 + i / 4;
+                title = String.format("a_%02d", i / 4);
+            }
+            else
+            {
+                tag = "filler2";
+                votes = 10_000 + i;
+                title = String.format("f_%05d", i);
+            }
+            if (inBatch == 0)
+                batch.append("BEGIN UNLOGGED BATCH ");
+            batch.append("INSERT INTO ").append(table).append(" (pk, ck, tag, votes, title) VALUES (").append(ck % 100).append(',').append(ck)
+                 .append(",'").append(tag).append("',").append(votes).append(",'").append(title).append("'); ");
+            if (++inBatch == 50 || i == total - 1)
+            {
+                batch.append("APPLY BATCH");
+                execute(batch.toString());
+                batch.setLength(0);
+                inBatch = 0;
+            }
+        }
+        flush();
+
+        List<UntypedResultSet.Row> multiRows = new ArrayList<>();
+        execute("SELECT pk, ck, tag, votes, title FROM %s WHERE tag = 'multi_seg_tail'").forEach(multiRows::add);
+        Comparator<UntypedResultSet.Row> votesDesc = Comparator.<UntypedResultSet.Row>comparingInt(r -> r.getInt("votes")).reversed();
+        Comparator<UntypedResultSet.Row> titleDesc = Comparator.<UntypedResultSet.Row, String>comparing(r -> r.getString("title")).reversed();
+        List<Integer> expectedMultiVotes = new ArrayList<>();
+        multiRows.stream().filter(r -> "multi_seg_tail".equals(r.getString("tag"))).sorted(votesDesc).forEach(r -> expectedMultiVotes.add(r.getInt("ck")));
+        List<Integer> expectedMultiTitles = new ArrayList<>();
+        multiRows.stream().filter(r -> "multi_seg_tail".equals(r.getString("tag"))).sorted(titleDesc).forEach(r -> expectedMultiTitles.add(r.getInt("ck")));
+
+        for (String plan : new String[]{ "", FILTER_THEN_SORT })
+        {
+            assertPagedCks("SELECT ck FROM %s WHERE tag = 'multi_seg_tail' ORDER BY votes DESC LIMIT 100" + plan, 5, expectedMultiVotes);
+            assertPagedCks("SELECT ck FROM %s WHERE tag = 'multi_seg_tail' ORDER BY title DESC LIMIT 100" + plan, 5, expectedMultiTitles);
+        }
+    }
+
+    private static List<Integer> extractCks(UntypedResultSet rs)
+    {
+        List<Integer> cks = new ArrayList<>();
+        for (UntypedResultSet.Row row : rs)
+            cks.add(row.getInt("ck"));
+        return cks;
     }
 
     private static List<Integer> extractPks(UntypedResultSet rs)
