@@ -25,11 +25,14 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -86,6 +89,24 @@ public class SlowRowsTest extends JsonCQLTester
         ids("{\"sort\": {\"price\": 1}}", 1);
         SlowRows.forget();
         assertThat(ids("{\"sort\": {\"price\": 1}}", 25)).isEqualTo(keys(0, 25));
+        assertThat(SlowRows.most()).isGreaterThan(1);
+        assertThat(SlowRows.count()).isEqualTo(25);
+    }
+
+    /**
+     * The index has two entries of each row, which is read once.
+     */
+    @Test
+    public void testLimitOfStepsWithSeveralEntriesOfARow()
+    {
+        for (int i = 0; i < 100; i++)
+            write(i, i, "a");
+        ids("{\"sort\": {\"price\": 1}}", 1);
+        SlowRows.forget();
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 30 * SearchSteps.ROW_READ))
+        {
+            assertThat(ids("{\"sort\": {\"price\": 1}}", 25)).isEqualTo(keys(0, 25));
+        }
         assertThat(SlowRows.most()).isGreaterThan(1);
         assertThat(SlowRows.count()).isEqualTo(25);
     }

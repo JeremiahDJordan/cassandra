@@ -425,8 +425,8 @@ final class ReplicaSearch
                     work.spendOnRows(SearchSteps.ROW_TESTED);
                     continue;
                 }
-                work.spendOnRows(SearchSteps.ROW_READ);
                 SinglePartitionReadCommand read = key.equals(lastKey) ? null : readByKey(command, key);
+                work.spendOnRows(read == null ? SearchSteps.ROW_TESTED : SearchSteps.ROW_READ);
                 lastKey = key;
                 asked.add(new Asked(next, read));
                 if (read != null)
