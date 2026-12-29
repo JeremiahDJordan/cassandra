@@ -18,8 +18,8 @@
 
 package org.apache.cassandra.locator;
 
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -86,7 +86,8 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         protected final E liveAndDown;
 
         protected final Function<ClusterMetadata, P> recompute;
-        protected List<InetAddressAndPort> contacted = new CopyOnWriteArrayList<>();
+        // a set, as a retry can use the same plan again
+        protected Set<InetAddressAndPort> contacted = new CopyOnWriteArraySet<>();
 
         AbstractReplicaPlan(Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, ConsistencyLevel consistencyLevel, E contacts, E liveAndDown, Function<ClusterMetadata, P> recompute, Epoch epoch)
         {

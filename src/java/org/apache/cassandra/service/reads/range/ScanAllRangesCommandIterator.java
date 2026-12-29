@@ -29,6 +29,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -93,6 +94,28 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
             return EmptyIterators.partition();
 
         ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, totalRangeCount);
+        rangesQueried += plan.vnodeCount();
+        batchesRequested++;
+
+        while (true)
+        {
+            SingleRangeResponse response = sendRequests(plan, replicasToQuery);
+            try
+            {
+                // waits for the nodes
+                response.hasNext();
+                return response;
+            }
+            catch (ReadFailureException e)
+            {
+                if (!schemaRetry.pauseBeforeRetry(e, command, schemaRetry.pauses()))
+                    throw e;
+            }
+        }
+    }
+
+    private SingleRangeResponse sendRequests(ReplicaPlan.ForRangeRead plan, Set<InetAddressAndPort> replicasToQuery)
+    {
         ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(plan);
         DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver = new DataResolver<>(ReadCoordinator.DEFAULT, command, sharedReplicaPlan, NoopReadRepair.instance, requestTime, false);
         ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler = new ReadCallback<>(resolver, command, sharedReplicaPlan, requestTime);
@@ -105,9 +128,6 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
             MessagingService.instance().sendWithCallback(message, endpoint, handler);
             nodes++;
         }
-
-        rangesQueried += plan.vnodeCount();
-        batchesRequested++;
 
         Tracing.trace("Submitted scanning all ranges requests to {} nodes", nodes);
 
