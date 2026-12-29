@@ -57,6 +57,7 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.DseReadGuard;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
@@ -486,8 +487,10 @@ public final class TrieReadPlan
             {
                 if (isSingle)
                 {
+                    SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
+                    DseReadGuard.checkReadCommands(group.queries);
                     SinglePartitionReadCommand trimmed = trimUnprojectedScoredSortColumn(
-                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projection.columns);
+                        group.queries.get(0), projection.columns);
                     SinglePartitionPlan sp = planSinglePartition(trimmed, cl);
                     if (sp == null)
                         return null;
@@ -495,7 +498,9 @@ public final class TrieReadPlan
                                           true, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                           effectiveLimits, sp, null, null, null, null);
                 }
-                PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn((PartitionRangeReadCommand) query, projection.columns);
+                PartitionRangeReadCommand rangeCmd = (PartitionRangeReadCommand) query;
+                DseReadGuard.checkReadCommand(rangeCmd);
+                PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn(rangeCmd, projection.columns);
                 TopKRangePlan tp = planTopKRange(trimmed, cl);
                 if (tp == null)
                     return null;
@@ -506,8 +511,10 @@ public final class TrieReadPlan
 
             if (isSingle)
             {
+                SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
+                DseReadGuard.checkReadCommands(group.queries);
                 List<SinglePartitionPlan> singlePlans = planNativeSinglePartitionGroup(
-                    (SinglePartitionReadCommand.Group) query, table, baseLimits, effectiveLimits,
+                    group, table, baseLimits, effectiveLimits,
                     pageSize, remainingGlobal, userPerPartitionLimit, incomingPaging, cl);
                 if (singlePlans == null)
                     return null;
@@ -530,6 +537,7 @@ public final class TrieReadPlan
                                       effectiveLimits, null, null, null, null, null);
             }
 
+            DseReadGuard.checkReadCommand(effectiveRange);
             Iterator<ReplicaPlan.ForRangeRead> planIter = RangeCommands.rangePlans(effectiveRange, cl);
             List<ReplicaPlan.ForRangeRead> rangePlans = new ArrayList<>();
             boolean trackRepairedCfg = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled();
@@ -590,6 +598,7 @@ public final class TrieReadPlan
 
         PageSize pageSize = DatabaseDescriptor.getAggregationSubPageSize();
         DataLimits limits = query.limits().forPaging(pageSize);
+        DseReadGuard.checkReadCommands(group.queries);
         try
         {
             List<SinglePartitionPlan> plans = planNativeSinglePartitionGroup(group, table, query.limits(), limits, pageSize, DataLimits.NO_LIMIT,

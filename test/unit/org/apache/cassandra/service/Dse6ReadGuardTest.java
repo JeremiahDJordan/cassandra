@@ -505,50 +505,70 @@ public class Dse6ReadGuardTest extends CQLTester
     @Test
     public void guardRefusesOptimizerOptionsWithAPoolToADsePeer() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
-        execute("INSERT INTO %s (k, v) VALUES (1, 'one')");
-        String optimized = "SELECT k FROM %s WHERE v = 'one' WITH optimizer_options = {'query_optimization_level': '0'}";
+        guardRefusesOptimizerOptionsWithAPoolToADsePeer(false);
+    }
 
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-        InetAddressAndPort dsePeer = InetAddressAndPort.getByName("127.0.0.77:1");
-        MessagingService messaging = MessagingService.instance();
-        TokenMetadata ring = StorageService.instance.getTokenMetadata();
-        int minClusterVersionBefore = messaging.versions.minClusterVersion;
+    @Test
+    public void guardRefusesOptimizerOptionsWithAPoolToADsePeerWithTrieReads() throws Throwable
+    {
+        guardRefusesOptimizerOptionsWithAPoolToADsePeer(true);
+    }
+
+    private void guardRefusesOptimizerOptionsWithAPoolToADsePeer(boolean trieReadPath) throws Throwable
+    {
+        boolean trieReadBefore = DatabaseDescriptor.isTrieReadPathEnabled();
+        DatabaseDescriptor.setTrieReadPathEnabled(trieReadPath);
         try
         {
-            messaging.versions.set(dsePeer, MessagingService.VERSION_3014);
-            ring.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), dsePeer);
-            ring.updateHostId(UUID.randomUUID(), dsePeer); // the ring's endpoints are those with a host id
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)" + (trieReadPath ? " WITH memtable = 'trie'" : ""));
+            createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+            execute("INSERT INTO %s (k, v) VALUES (1, 'one')");
+            String optimized = "SELECT k FROM %s WHERE v = 'one' WITH optimizer_options = {'query_optimization_level': '0'}";
 
-            // an ECHO, a verb of the dialect, opens the pool; it expires soon, so that the pool can close
-            messaging.send(Message.out(Verb.ECHO_REQ, NoPayload.noPayload, approxTime.now() + TimeUnit.SECONDS.toNanos(1)), dsePeer);
-            OutboundConnections pool = messaging.channelManagers.get(dsePeer);
-            assertNotNull(pool);
-            assertFalse(pool.small.isConnected() || pool.large.isConnected() || pool.urgent.isConnected());
-
-            assertInvalidMessageNet(REFUSED + "an SAI optimizer option" + REFUSAL_SUFFIX, optimized);
-            assertEquals(1, DseCompatRefusals.count("read with an SAI optimizer option"));
-        }
-        finally
-        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            InetAddressAndPort dsePeer = InetAddressAndPort.getByName("127.0.0.77:1");
+            MessagingService messaging = MessagingService.instance();
+            TokenMetadata ring = StorageService.instance.getTokenMetadata();
+            int minClusterVersionBefore = messaging.versions.minClusterVersion;
             try
             {
-                messaging.closeOutboundNow(dsePeer);
-                Util.spinAssertEquals(false, () -> messaging.channelManagers.containsKey(dsePeer), 30);
+                messaging.versions.set(dsePeer, MessagingService.VERSION_3014);
+                ring.updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), dsePeer);
+                ring.updateHostId(UUID.randomUUID(), dsePeer); // the ring's endpoints are those with a host id
+
+                // an ECHO, a verb of the dialect, opens the pool; it expires soon, so that the pool can close
+                messaging.send(Message.out(Verb.ECHO_REQ, NoPayload.noPayload, approxTime.now() + TimeUnit.SECONDS.toNanos(1)), dsePeer);
+                OutboundConnections pool = messaging.channelManagers.get(dsePeer);
+                assertNotNull(pool);
+                assertFalse(pool.small.isConnected() || pool.large.isConnected() || pool.urgent.isConnected());
+
+                assertInvalidMessageNet(REFUSED + "an SAI optimizer option" + REFUSAL_SUFFIX, optimized);
+                assertEquals(1, DseCompatRefusals.count("read with an SAI optimizer option"));
             }
             finally
             {
                 try
                 {
-                    messaging.versions.reset(dsePeer);
-                    assertEquals(minClusterVersionBefore, messaging.versions.minClusterVersion);
+                    messaging.closeOutboundNow(dsePeer);
+                    Util.spinAssertEquals(false, () -> messaging.channelManagers.containsKey(dsePeer), 30);
                 }
                 finally
                 {
-                    ring.removeEndpoint(dsePeer);
+                    try
+                    {
+                        messaging.versions.reset(dsePeer);
+                        assertEquals(minClusterVersionBefore, messaging.versions.minClusterVersion);
+                    }
+                    finally
+                    {
+                        ring.removeEndpoint(dsePeer);
+                    }
                 }
             }
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(trieReadBefore);
         }
     }
 
