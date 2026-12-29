@@ -104,6 +104,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * What a {@link JsonIndex} has of its table: a segment for each sstable, and the documents of each memtable.
@@ -119,6 +120,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     /** The number of the last mark in {@link DeadRows}. */
     private final AtomicLong clock = new AtomicLong();
+    final ComparedRows.Comparisons comparisons = new ComparedRows.Comparisons(VersionRule::documents);
     private final Map<Memtable, MemtableDocuments> memtables = new ConcurrentHashMap<>();
     /** Its monitor also guards the rows that are marked as replaced, by sstables and memtables. */
     final SSTableSegments segments;
@@ -153,7 +155,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         this.index = index;
         this.name = index.getIndexMetadata().name;
         this.components = new JsonComponents(index, cfs.getKeyspaceName(), cfs.metadata().comparator);
-        this.segments = new SSTableSegments(cfs, index, components, this::buildInBackground);
+        this.segments = new SSTableSegments(cfs, index, components, this::buildInBackground, this::forgetSegment);
     }
 
     @Override
@@ -186,7 +188,12 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (queryMetrics != null)
             queryMetrics.release();
         segments.close();
-        memtables.clear();
+        synchronized (segments)
+        {
+            for (MemtableDocuments documents : memtables.values())
+                documents.discard();
+            memtables.clear();
+        }
     }
 
     void onSearchEnd(SearchCounts search)
@@ -720,14 +727,29 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         }
     }
 
+    private void forgetSegment(Descriptor descriptor)
+    {
+        for (MemtableDocuments documents : memtables.values())
+            documents.forget(descriptor);
+    }
+
     private void discard(Memtable memtable)
     {
         synchronized (segments)
         {
-            memtables.remove(memtable);
+            MemtableDocuments discarded = memtables.remove(memtable);
+            if (discarded != null)
+                discarded.discard();
             segments.forget(memtable);
             for (MemtableDocuments documents : memtables.values())
+            {
                 documents.forget(memtable);
+                if (discarded != null)
+                {
+                    for (MemtableDocuments.Shard shard : discarded.shards)
+                        documents.forget(shard);
+                }
+            }
         }
     }
 
@@ -836,6 +858,31 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         return view(ranges, JsonIndexView.Mode.VALUES, work, newPrefetches);
+    }
+
+    /**
+     * At a switch a write can still reach the old memtable. Wait for its write barrier before
+     * treating that memtable as immutable, then take a view including those last writes.
+     */
+    @Nullable
+    JsonIndexView viewForComparison(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work)
+    {
+        long start = nanoTime();
+        long wait = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 20;
+        while (true)
+        {
+            if (cfs.getTracker().getView().liveMemtables.size() <= 1)
+            {
+                JsonIndexView view = view(ranges, readsValues, work);
+                if (view.canCompareMemtables())
+                    return view;
+                view.close();
+            }
+            work.spend(0);
+            if (nanoTime() - start >= wait)
+                return null;
+            sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
+        }
     }
 
     private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
@@ -1099,6 +1146,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     private boolean addMemtables(JsonIndexView view, Iterable<Memtable> all, JsonIndexView.Mode mode)
     {
+        // A flush exchanges the memtable and its sstables in one tracker view. Retry if its index was discarded.
         for (Memtable memtable : all)
         {
             MemtableDocuments documents = memtables.get(memtable);

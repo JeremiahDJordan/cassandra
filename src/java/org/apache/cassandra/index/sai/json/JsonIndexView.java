@@ -144,11 +144,12 @@ final class JsonIndexView implements Closeable
                 checkNotWhole(documentsOfShard.notWhole(), "a memtable");
                 continue;
             }
-            Shard shard = new Shard(documentsOfShard);
+            Shard shard = new Shard(memtable, documentsOfShard);
             shards.add(shard);
             SearchedTexts part = partCount == 0 ? null : parts[MemtableTexts.part(i, shardCount, partCount)];
             MemorySearch.Shard searchedShard = documentsOfShard.forSearch(ranges, shard::isLeftOut, part);
             searchedShards.add(searchedShard);
+            shard.end = searchedShard.rowCount();
             if (part != null)
                 part.add(i, shard, searchedShard);
             // after the number of the rows that are searched
@@ -174,6 +175,44 @@ final class JsonIndexView implements Closeable
         takeReplaced();
         for (Shard shard : shards)
             shard.takeReplaced();
+    }
+
+    /**
+     * Use {@link JsonIndexGroup#viewForComparison} to wait out a memtable switch.
+     * Returns null when it is unsafe to leave out rows without a read.
+     */
+    @Nullable
+    ComparedRows compare(SearchLimit work) throws IOException
+    {
+        return compare(new VersionPairs.Budget(work, Long.MAX_VALUE));
+    }
+
+    @Nullable
+    ComparedRows compare(VersionPairs.Budget budget) throws IOException
+    {
+        for (Shard shard : shards)
+            if (shard.documents.hasFailed)
+                return null;
+        if (group.cfs.metadata().comparator.size() != 0 || !snapshot.covers(fragment.sstables))
+            return null;
+        return group.comparisons.compare(this, snapshot, budget);
+    }
+
+    /** During a switch the old memtable can still have writes in flight. */
+    boolean canCompareMemtables()
+    {
+        if (documents.size() <= 1)
+            return true;
+        List<Memtable> live = group.cfs.getTracker().getView().liveMemtables;
+        Memtable newest = shards.get(shards.size() - 1).memtable;
+        for (Shard shard : shards)
+        {
+            if (shard.memtable == newest)
+                break;
+            if (live.contains(shard.memtable) || shard.end != shard.documents.rowCount())
+                return false;
+        }
+        return true;
     }
 
     private void takeReplaced()
@@ -846,6 +885,16 @@ final class JsonIndexView implements Closeable
             return runs;
         }
 
+        int[] rowsIn(SearchLimit work) throws IOException
+        {
+            return rowsIn(group.cfs, work);
+        }
+
+        boolean mayHavePurgedDeletions()
+        {
+            return group.isCompacted(segment.descriptor) || sstable.isMarkedCompacted();
+        }
+
         void spendOnKeyPages(SearchLimit work)
         {
             int opened = keys.takeOpenedPages();
@@ -1126,7 +1175,9 @@ final class JsonIndexView implements Closeable
      */
     final class Shard implements Source
     {
+        final Memtable memtable;
         final MemtableDocuments.Shard documents;
+        int end;
         private final List<DeadRows> replaced = new ArrayList<>();
         private int[] notWhole = new int[0];
 
@@ -1136,8 +1187,9 @@ final class JsonIndexView implements Closeable
             return documents.hash(row);
         }
 
-        private Shard(MemtableDocuments.Shard documents)
+        private Shard(Memtable memtable, MemtableDocuments.Shard documents)
         {
+            this.memtable = memtable;
             this.documents = documents;
         }
 
@@ -1156,6 +1208,29 @@ final class JsonIndexView implements Closeable
                     rows[size++] = row;
             }
             return Arrays.copyOf(rows, size);
+        }
+
+        boolean overlaps(Shard other)
+        {
+            AbstractBounds<PartitionPosition> a = documents.bounds;
+            AbstractBounds<PartitionPosition> b = other.documents.bounds;
+            return (a.right.isMinimum() || b.left.compareTo(a.right) < 0) && (b.right.isMinimum() || a.left.compareTo(b.right) < 0);
+        }
+
+        VersionPairs.InMemory comparison(Source other, Object key)
+        {
+            VersionPairs.InMemory pair = documents.comparisons.get(key);
+            // A segment that was built again has the same key, so ask after the pair is there.
+            if (pair != null && !(other instanceof Segment && ((Segment) other).segment.isRemoved))
+                return pair;
+            synchronized (group.segments)
+            {
+                // A view can still be using a discarded source. Nobody would forget it later.
+                if (group.existingDocuments(memtable) == null ||
+                    (other instanceof Shard ? group.existingDocuments(((Shard) other).memtable) == null : ((Segment) other).segment.isRemoved || !group.segments.has(key)))
+                    return new VersionPairs.InMemory(null);
+                return documents.comparisons.computeIfAbsent(key, k -> new VersionPairs.InMemory(memtable));
+            }
         }
 
         private boolean isLeftOut(int row)
@@ -1185,7 +1260,7 @@ final class JsonIndexView implements Closeable
          */
         private boolean isReplaced(int row)
         {
-            if (documents.isFailed(row))
+            if (documents.isFailed(row) || documents.isDeletion(row))
                 return true;
             for (int i = 0; i < replaced.size(); i++)
             {

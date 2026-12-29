@@ -479,6 +479,40 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         assertThat(files()).isEmpty();
     }
 
+    @Test
+    public void testComparisonAfterARebuild() throws Throwable
+    {
+        createTableWithSegments(1);
+        write(0, ROWS);
+        DataRange range = DataRange.allData(getCurrentColumnFamilyStore().getPartitioner());
+        // A lookup on the damaged segment missed the older version of k0.
+        Injections.inject(Injections.newCustom("missed_old_document")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexView.Segment.class).onMethod("find"))
+                                    .add(ActionBuilder.newActionBuilder().actions().doReturn("-1"))
+                                    .build());
+        try (JsonIndexView view = group().view(range.keyRange()))
+        {
+            assertThat(view.compare(steps -> {})).isNotNull();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        damageBlocks("RowKeys.db");
+        assertThatThrownBy(this::sorted).isInstanceOf(DriverException.class);
+        assertAnswersInTheEnd("after the build");
+        try (JsonIndexView view = group().view(range.keyRange()))
+        {
+            ComparedRows compared = view.compare(steps -> {});
+            JsonIndexView.Segment segment = view.segments().get(0);
+            int replaced = 0;
+            for (int row = 0; row < segment.rowCount(); row++)
+                if (compared.replaced(segment, row))
+                    replaced++;
+            assertThat(replaced).isOne();
+        }
+    }
+
     /**
      * The files of a damaged segment stay until the next one is there, so a node that stops before that finds the damage again.
      */

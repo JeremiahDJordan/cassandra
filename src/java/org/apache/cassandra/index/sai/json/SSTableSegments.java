@@ -105,13 +105,16 @@ final class SSTableSegments
     /** How often the segment of an sstable of the table was replaced, if it was. */
     private final Map<Descriptor, Integer> changes = new HashMap<>();
 
-    SSTableSegments(ColumnFamilyStore cfs, JsonIndex index, JsonComponents components, Consumer<SSTableReader> onDamage)
+    private final Consumer<Descriptor> onRebuild;
+
+    SSTableSegments(ColumnFamilyStore cfs, JsonIndex index, JsonComponents components, Consumer<SSTableReader> onDamage, Consumer<Descriptor> onRebuild)
     {
         this.cfs = cfs;
         this.index = index;
         this.components = components;
         this.name = index.getIndexMetadata().name;
         this.onDamage = onDamage;
+        this.onRebuild = onRebuild;
         this.saved = new SavedDeadRows(savedDeadRows(), this::liveIdentifiers);
     }
 
@@ -127,7 +130,7 @@ final class SSTableSegments
     private File savedDeadRows()
     {
         File directory = DatabaseDescriptor.getSavedCachesLocation();
-        return directory == null ? null : new File(directory, cfs.metadata().id.toHexString() + '-' + name + "-DeadRows.db");
+        return directory == null ? null : new File(directory, cfs.metadata().id.toHexString() + '-' + name + "-DeadRows2.db");
     }
 
     /**
@@ -152,6 +155,7 @@ final class SSTableSegments
         }
 
         private final Map<Descriptor, Entry> entries;
+        volatile ComparedRows.OnDisk compared;
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()
@@ -211,6 +215,25 @@ final class SSTableSegments
         Entry get(Descriptor descriptor)
         {
             return entries.get(descriptor);
+        }
+
+        List<SSTableSegment> all()
+        {
+            List<SSTableSegment> all = new ArrayList<>(entries.size());
+            for (Entry entry : entries.values())
+                if (!entry.segment.keys.isEmpty())
+                    all.add(entry.segment);
+            return all;
+        }
+
+        boolean covers(List<SSTableReader> sstables)
+        {
+            if (entries.size() != sstables.size())
+                return false;
+            for (SSTableReader sstable : sstables)
+                if (!contains(sstable.descriptor))
+                    return false;
+            return true;
         }
 
         boolean contains(Object descriptor)
@@ -1244,6 +1267,8 @@ final class SSTableSegments
         countChange(sstable);
         SSTableSegment damagedOne = noLongerDamaged(sstable.descriptor);
         SSTableSegment old = isOf(segments.get(sstable.descriptor), build) ? null : segments.remove(sstable.descriptor);
+        if (old != null)
+            forgetBuild(old);
         if (old == null && damagedOne == null && isClosed && !isOf(atClose.get(sstable.descriptor), build))
             old = atClose.get(sstable.descriptor);
         if (opened != null && needsSegment(sstable) && !segments.containsKey(sstable.descriptor))
@@ -1266,6 +1291,15 @@ final class SSTableSegments
         return damagedSegments.remove(descriptor);
     }
 
+    /** No comparison of an old build can be continued with row numbers of a new one. */
+    private void forgetBuild(SSTableSegment segment)
+    {
+        segment.markRemoved();
+        for (SSTableSegment other : segments.values())
+            other.forget(segment.descriptor);
+        onRebuild.accept(segment.descriptor);
+    }
+
     /**
      * Called when somebody has found out that a segment isn't as it was written.
      */
@@ -1277,6 +1311,7 @@ final class SSTableSegments
             if (segments.get(segment.descriptor) != segment)
                 return;
             segments.remove(segment.descriptor);
+            forgetBuild(segment);
             addDamaged(segment.descriptor, damage);
             damagedSegments.put(segment.descriptor, segment);
             hide();
@@ -1347,10 +1382,22 @@ final class SSTableSegments
                 hasReplacedRows |= source.hasReplacedRows();
             for (SSTableSegment other : others)
             {
-                if (other.hasReplacedRows())
-                    other.compareWith(segment);
-                if (hasReplacedRows)
-                    segment.compareWith(other);
+                if (cfs.metadata().comparator.size() == 0)
+                {
+                    if (hasReplacedRows || other.hasReplacedRows())
+                    {
+                        boolean smaller = other.keys.rowCount() < segment.keys.rowCount();
+                        new VersionPairs().compare(smaller ? other : segment, smaller ? segment : other,
+                                                   VersionRule::documents, new VersionPairs.Budget(steps -> {}, Long.MAX_VALUE));
+                    }
+                }
+                else
+                {
+                    if (other.hasReplacedRows())
+                        other.compareWith(segment);
+                    if (hasReplacedRows)
+                        segment.compareWith(other);
+                }
             }
         }
         catch (IOException | RuntimeException | FSError e)

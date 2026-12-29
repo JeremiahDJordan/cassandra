@@ -27,9 +27,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
+import com.carrotsearch.hppc.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
@@ -178,18 +181,26 @@ final class SavedDeadRows implements Closeable
             openOnce();
         // a search asks this for all pairs that nobody has compared, and must not wait for the file
         Map<String, Place> ofSegment = places.get(segment.id());
-        return ofSegment == null || !ofSegment.containsKey(newer.id()) ? null : readSaved(segment, newer);
+        return ofSegment == null || !ofSegment.containsKey(newer.id()) ? null : readSaved(segment, newer, null, null);
     }
 
     @Nullable
-    private synchronized SparseFixedBitSet readSaved(SSTableSegment segment, SSTableSegment newer)
+    synchronized SparseFixedBitSet readSaved(SSTableSegment segment, SSTableSegment newer, @Nullable VersionPairs.Side side, @Nullable SearchLimit work)
     {
+        IntArrayList divided = side == null ? null : side.divided;
+        if (!isOpened)
+            openOnce();
         Map<String, Place> ofSegment = places.get(segment.id());
         Place place = ofSegment == null ? null : ofSegment.get(newer.id());
         if (place == null || channel == null)
             return null;
         try
         {
+            if (work != null)
+            {
+                work.spend(SearchSteps.PAGE_READ);
+                work.hold(divided, this, place.length);
+            }
             ByteBuffer entry = read(place.start, place.length);
             int content = place.length - Integer.BYTES;
             if (entry.getInt(content) != (int) ChecksumType.CRC32.of(entry.array(), 0, content))
@@ -205,15 +216,36 @@ final class SavedDeadRows implements Closeable
                 // identifiers can be used again
                 if (input.readLong() != segment.checksum() || input.readLong() != newer.checksum())
                     return null;
+                if (!input.readUTF().equals(segment.files.indexComponents().buildId().toString()) ||
+                    !input.readUTF().equals(newer.files.indexComponents().buildId().toString()))
+                    return null;
                 int count = input.readInt();
-                if (count == 0)
-                    return SSTableSegment.NO_ROWS;
-                SparseFixedBitSet rows = new SparseFixedBitSet(segment.keys.rowCount());
+                SparseFixedBitSet rows = count == 0 ? SSTableSegment.NO_ROWS : new SparseFixedBitSet(segment.keys.rowCount());
                 int row = -1;
-                for (int left = count; left > 0; left--)
+                for (int i = 0; i < count; i++)
                 {
+                    if (work != null && (i & 1023) == 0)
+                        work.spend(Math.min(1024, count - i) * SearchSteps.ENTRY);
                     row += input.readUnsignedVInt32() + 1;
                     rows.set(row);
+                }
+                if (divided != null)
+                {
+                    row = -1;
+                    int ties = input.readInt();
+                    if (ties < 0)
+                        return null;
+                    work.hold(divided, this, place.length + 8L * ties);
+                    for (int i = 0; i < ties; i++)
+                    {
+                        if ((i & 1023) == 0)
+                            work.spend(Math.min(1024, ties - i) * SearchSteps.ENTRY);
+                        row += input.readUnsignedVInt32() + 1;
+                        divided.add(row);
+                    }
+                    if (input.available() != Integer.BYTES + 1)
+                        return null;
+                    side.deleted = input.readBoolean();
                 }
                 return rows;
             }
@@ -223,10 +255,24 @@ final class SavedDeadRows implements Closeable
             fail(e);
             return null;
         }
+        finally
+        {
+            if (work != null)
+                work.release(divided, this);
+        }
     }
 
-    synchronized void save(SSTableSegment segment, SSTableSegment newer, SparseFixedBitSet rows, int count)
+    void save(SSTableSegment segment, SSTableSegment newer, SparseFixedBitSet rows, int count)
     {
+        save(segment, newer, rows, count, null, null);
+    }
+
+    synchronized void save(SSTableSegment segment, SSTableSegment newer, SparseFixedBitSet rows, int count,
+                           @Nullable VersionPairs.Side side, @Nullable SearchLimit work)
+    {
+        if (segment.isRemoved || newer.isRemoved)
+            return;
+        IntArrayList divided = side == null ? null : side.divided;
         if (!isOpened && file != null && file.exists())
             openOnce();
         if (channel == null)
@@ -238,14 +284,36 @@ final class SavedDeadRows implements Closeable
             output.writeUTF(newer.id());
             output.writeLong(segment.checksum());
             output.writeLong(newer.checksum());
+            output.writeUTF(segment.files.indexComponents().buildId().toString());
+            output.writeUTF(newer.files.indexComponents().buildId().toString());
             output.writeInt(count);
             BitSetIterator iterator = new BitSetIterator(rows, 0);
             int last = -1;
+            int written = 0;
             for (int row = iterator.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = iterator.nextDoc())
             {
+                if (work != null && (written++ & 1023) == 0)
+                    work.spend(Math.min(1024, count - written + 1) * SearchSteps.ENTRY);
                 output.writeUnsignedVInt32(row - last - 1);
                 last = row;
             }
+            if (divided != null)
+            {
+                output.writeInt(divided.size());
+                last = -1;
+                for (int i = 0; i < divided.size(); i++)
+                {
+                    if ((i & 1023) == 0)
+                        work.spend(Math.min(1024, divided.size() - i) * SearchSteps.ENTRY);
+                    int row = divided.get(i);
+                    output.writeUnsignedVInt32(row - last - 1);
+                    last = row;
+                }
+                output.writeBoolean(side.deleted);
+                work.spend(SearchSteps.PAGE_READ);
+            }
+            else
+                output.writeInt(-1); // A search that compared only one direction does not know the ties.
             output.writeInt(0);
             ByteBuffer entry = output.buffer();
             int length = entry.remaining();

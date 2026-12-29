@@ -87,7 +87,7 @@ final class SSTableSegment
     final int[] notWhole;
     /** Of these rows. */
     final SortKeys sortKeys = new SortKeys();
-    private final SavedDeadRows saved;
+    final SavedDeadRows saved;
     private final BiConsumer<SSTableSegment, CorruptSSTableException> onDamage;
     private final long firstToken;
     private final long lastToken;
@@ -98,7 +98,7 @@ final class SSTableSegment
     @Nullable
     private volatile Set<Descriptor> compactedAtArrival;
 
-    private volatile boolean isRemoved;
+    volatile boolean isRemoved;
     /** Called when the last user has released it. */
     private final AtomicReference<Runnable> onClosed = new AtomicReference<>();
     private final AtomicBoolean isDamageKnown = new AtomicBoolean();
@@ -111,6 +111,7 @@ final class SSTableSegment
     final Map<Memtable, DeadRows> replacedByMemtable = new ConcurrentHashMap<>();
     /** By sstables that may have newer documents, until they are compared. */
     private final Map<Descriptor, Pair> pairs = new ConcurrentHashMap<>();
+    private final Map<Descriptor, VersionPairs> versions = new ConcurrentHashMap<>();
 
     /**
      * What searches know of two segments that weren't compared.
@@ -337,14 +338,16 @@ final class SSTableSegment
         return comparisons.get();
     }
 
-    private void remember(SSTableSegment other, SparseFixedBitSet replaced)
+    void remember(SSTableSegment other, SparseFixedBitSet replaced)
     {
+        if (other.isRemoved)
+            return;
         replacedBySSTable.put(other.descriptor, replaced);
         comparisons.incrementAndGet();
         pairs.remove(other.descriptor);
         // nobody else would forget it
         if (other.isRemoved)
-            replacedBySSTable.remove(other.descriptor);
+            replacedBySSTable.remove(other.descriptor, replaced);
     }
 
     String id()
@@ -355,6 +358,16 @@ final class SSTableSegment
     long checksum()
     {
         return keys.checksum();
+    }
+
+    VersionPairs versionsWith(SSTableSegment other)
+    {
+        if (other.isRemoved)
+            return new VersionPairs();
+        VersionPairs pair = versions.computeIfAbsent(other.descriptor, descriptor -> new VersionPairs());
+        if (other.isRemoved)
+            versions.remove(other.descriptor, pair);
+        return pair;
     }
 
     Pair pairWith(SSTableSegment other)
@@ -507,6 +520,7 @@ final class SSTableSegment
     void forget(Descriptor other)
     {
         pairs.remove(other);
+        versions.remove(other);
         if (replacedBySSTable.remove(other) != null)
             combined = null;
     }

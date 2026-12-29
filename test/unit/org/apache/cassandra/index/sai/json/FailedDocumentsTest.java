@@ -252,6 +252,45 @@ public class FailedDocumentsTest extends JsonSAITester
     }
 
     @Test
+    public void testLastWriteFailed() throws Throwable
+    {
+        createDocuments("skiplist", "{'text_paths': 'title'}");
+        write("a", OLD, OLD_TIME);
+        flush();
+        isFlushHeld = true;
+        Injections.inject(Injections.newCustom("last_write_failed")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(MemorySegment.class).onMethod("add", "byte[]", "int", "int"))
+                                    .add(when("isLastStep").actions().doThrow(IllegalStateException.class, Expression.quote("no space")))
+                                    .build());
+        stepsLeft = 0;
+        assertThatThrownBy(() -> write("a", NEW, NEW_TIME)).isInstanceOf(WriteFailureException.class);
+        withView(view -> assertThat(view.compare(steps -> {})).isNull());
+        // The older document on disk is still the only way to find this key.
+        for (int i = 0; i < 2; i++)
+            assertThat(ids("{\"filter\": {\"title\": {\"$match\": \"common\"}}}")).containsExactly("a");
+        isFlushHeld = false;
+        flush();
+        withView(view -> assertThat(view.compare(steps -> {})).isNotNull());
+    }
+
+    @Test
+    public void testFailedDeletionBeforeAddingItsRow() throws Throwable
+    {
+        createDocuments("skiplist", "{'text_paths': 'title'}");
+        write("a", OLD, OLD_TIME);
+        flush();
+        isFlushHeld = true;
+        Injections.inject(Injections.newCustom("deletion_failed")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(MemtableDocuments.Shard.class).onMethod("deletePartition"))
+                                    .add(when("isLastStep").actions().doThrow(IllegalStateException.class, Expression.quote("no space")))
+                                    .build());
+        stepsLeft = 0;
+        assertThatThrownBy(() -> execute("DELETE FROM %s WHERE id = 'a'")).isInstanceOf(WriteFailureException.class);
+        withView(view -> assertThat(view.compare(steps -> {})).isNull());
+        isFlushHeld = false;
+    }
+
+    @Test
     public void testFailureAtEachStep() throws Throwable
     {
         for (String memtable : new String[]{ "skiplist", "trie" })

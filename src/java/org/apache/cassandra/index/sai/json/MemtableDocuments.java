@@ -49,6 +49,7 @@ import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextSource;
 import org.apache.cassandra.index.sai.disk.json.KeySource;
+import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.MemorySegment;
 import org.apache.cassandra.index.sai.disk.json.RowNumbers;
@@ -100,7 +101,12 @@ final class MemtableDocuments
     void forget(Object newer)
     {
         for (Shard shard : shards)
+        {
             shard.replaced.remove(newer);
+            VersionPairs.InMemory pair = shard.comparisons.remove(newer);
+            if (pair != null)
+                pair.forget();
+        }
     }
 
     /**
@@ -134,11 +140,25 @@ final class MemtableDocuments
         return true;
     }
 
+    void discard()
+    {
+        for (Shard shard : shards)
+        {
+            for (VersionPairs.InMemory pair : shard.comparisons.values())
+                pair.forget();
+            shard.comparisons.clear();
+        }
+    }
+
     long bytesOnHeap()
     {
         long bytes = 0;
         for (Shard shard : shards)
+        {
             bytes += shard.markedOnHeap;
+            for (VersionPairs.InMemory pair : shard.comparisons.values())
+                bytes += pair.bytes;
+        }
         return bytes;
     }
 
@@ -176,6 +196,9 @@ final class MemtableDocuments
         private volatile Chunk[] chunks = new Chunk[4];
         /** By the memtable or the descriptor of the sstable that has the newer document or deletion. */
         final Map<Object, DeadRows> replaced = new ConcurrentHashMap<>();
+        final Map<Object, VersionPairs.InMemory> comparisons = new ConcurrentHashMap<>();
+        /** A write reached the table but might not have an index row. Only a flush can repair that. */
+        volatile boolean hasFailed;
         /** The updates of the memtable that aren't completely in the index yet. */
         private final AtomicInteger unfinished = new AtomicInteger();
         /** The rows of each partition, {@code null} without clustering columns. */
@@ -218,15 +241,7 @@ final class MemtableDocuments
          */
         boolean isComplete()
         {
-            return unfinished.get() == 0;
-        }
-
-        /**
-         * To be called when a document of the memtable isn't here.
-         */
-        void onMissingDocument()
-        {
-            needsRows = true;
+            return unfinished.get() == 0 && !hasFailed;
         }
 
         /**
@@ -278,12 +293,22 @@ final class MemtableDocuments
             // for the key of the row
             if (2 * (keyCount + 1) > lastRows.length)
                 growLastRows();
+            int keyPlace = placeOf(key, clustering);
+            if (partitions == null && lastRows[keyPlace] != 0)
+            {
+                if (chunk.previous == null)
+                {
+                    chunk.previous = new int[CHUNK_ROWS];
+                    rowBytes += CHUNK_ROWS * Integer.BYTES;
+                }
+                chunk.previous[place] = lastRows[keyPlace];
+            }
             try
             {
                 // makes the row visible, as its last step
                 segment.add(prepared.document);
                 // until here the document before is the valid one
-                markReplaced(key, clustering, row, memtable);
+                markReplaced(keyPlace, row, memtable);
             }
             finally
             {
@@ -329,9 +354,8 @@ final class MemtableDocuments
         /**
          * Marks the older one of the document and the one that the memtable had before.
          */
-        private void markReplaced(DecoratedKey key, @Nullable byte[] clustering, int row, Memtable memtable)
+        private void markReplaced(int place, int row, Memtable memtable)
         {
-            int place = placeOf(key, clustering);
             int last = lastRows[place] - 1;
             if (last < 0)
             {
@@ -340,17 +364,19 @@ final class MemtableDocuments
                 return;
             }
             // the read of the row decides between two with the same write time
-            if (timestamp(last) < timestamp(row))
-                mark(last, memtable);
-            else if (timestamp(last) > timestamp(row))
+            if (KeyedRows.hides(timestamp(last), hash(last), timestamp(row)))
+            {
                 mark(row, memtable);
+                return;
+            }
+            if (KeyedRows.hides(timestamp(row), hash(row), timestamp(last)))
+                mark(last, memtable);
             else
             {
                 hasEqualTimes = true;
                 needsRows = true;
             }
-            if (timestamp(last) <= timestamp(row))
-                lastRows[place] = row + 1;
+            lastRows[place] = row + 1;
         }
 
         /**
@@ -358,7 +384,10 @@ final class MemtableDocuments
          */
         boolean hasDocument(RowKey key)
         {
-            return lastRow(key) >= 0;
+            int row = lastRow(key);
+            while (row >= 0 && isDeletion(row))
+                row = previousVersion(row);
+            return row >= 0;
         }
 
         /**
@@ -372,23 +401,29 @@ final class MemtableDocuments
         /**
          * @param clustering {@code null} without clustering columns
          */
-        synchronized void delete(DecoratedKey key, @Nullable byte[] clustering, long timestamp, Memtable memtable)
+        synchronized void delete(DecoratedKey key, @Nullable byte[] clustering, long timestamp, Memtable memtable, OpOrder.Group group)
         {
             needsRows = true;
             int last = lastRows[placeOf(key, clustering)] - 1;
-            if (last >= 0 && timestamp(last) <= timestamp)
+            if (partitions == null)
+            {
+                // Also when the only document it deletes is in an sstable or comes later.
+                if (last < 0 || timestamp(last) < timestamp || timestamp(last) == timestamp && !isDeletion(last))
+                    add(key, null, timestamp, JsonIndex.PreparedRow.DELETION, memtable, group);
+            }
+            else if (last >= 0 && timestamp(last) <= timestamp)
                 mark(last, memtable);
         }
 
         /**
          * Goes through the rows of the partition that weren't deleted with it before.
          */
-        synchronized void deletePartition(DecoratedKey key, long timestamp, Memtable memtable)
+        synchronized void deletePartition(DecoratedKey key, long timestamp, Memtable memtable, OpOrder.Group group)
         {
             needsRows = true;
             if (partitions == null)
             {
-                delete(key, null, timestamp, memtable);
+                delete(key, null, timestamp, memtable, group);
                 return;
             }
             int partition = partitions.placeOf(key);
@@ -455,6 +490,13 @@ final class MemtableDocuments
             return current[index];
         }
 
+        /** Without clustering columns, as it was just before this row was written. */
+        int previousVersion(int row)
+        {
+            int[] previous = chunks[row >>> CHUNK_SHIFT].previous;
+            return previous == null ? -1 : previous[row & CHUNK_ROWS - 1] - 1;
+        }
+
         int rowCount()
         {
             return segment.rows();
@@ -517,6 +559,11 @@ final class MemtableDocuments
         long timestamp(int row)
         {
             return chunks[row >>> CHUNK_SHIFT].timestamps[row & CHUNK_ROWS - 1];
+        }
+
+        boolean isDeletion(int row)
+        {
+            return hash(row) == KeyedRows.DELETION;
         }
 
         long hash(int row)
@@ -969,8 +1016,8 @@ final class MemtableDocuments
         private final long[] hashes = new long[Shard.CHUNK_ROWS];
         /** Byte-comparable, {@code null} without clustering columns, as the next ones. */
         private final byte[][] clusterings;
-        /** For each row the one of its partition that was written before it, or -1. */
-        private final int[] previous;
+        /** With clusterings, the previous row of the partition or -1. Otherwise, 1 plus the previous newest version, or 0. */
+        private int[] previous;
         /** {@code null} if no path is analyzed. Written before the row is visible. */
         private int[] textRows;
 

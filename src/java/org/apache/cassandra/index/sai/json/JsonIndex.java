@@ -74,6 +74,7 @@ import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -437,6 +438,8 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      */
     static final class PreparedRow
     {
+        static final PreparedRow DELETION = new PreparedRow(Clustering.EMPTY, new PreparedDocument(null, Set.of(), null), KeyedRows.DELETION);
+
         private final Clustering<?> clustering;
         final PreparedDocument document;
         final long hash;
@@ -507,28 +510,28 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             @Override
             public void insertRow(Row row)
             {
-                byte[] clustering = comparator.size() == 0 ? null : RowKey.bytesOf(row.clustering(), comparator);
-                if (!row.deletion().isLive())
-                    shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable);
-                // a document that isn't the newest one does no harm, because searches read the row of each hit
-                Cell<?> document = row.getCell(column);
-                if (document == null)
-                    return;
-                if (document.isTombstone())
-                {
-                    shard.delete(key, clustering, document.timestamp(), memtable);
-                    return;
-                }
                 try
                 {
+                    byte[] clustering = comparator.size() == 0 ? null : RowKey.bytesOf(row.clustering(), comparator);
+                    if (!row.deletion().isLive())
+                        shard.delete(key, clustering, row.deletion().time().markedForDeleteAt(), memtable, write);
+                    // a document that isn't the newest one does no harm, because searches read the row of each hit
+                    Cell<?> document = row.getCell(column);
+                    if (document == null)
+                        return;
+                    if (document.isTombstone())
+                    {
+                        shard.delete(key, clustering, document.timestamp(), memtable, write);
+                        return;
+                    }
                     shard.add(key, clustering, document.timestamp(), prepared(row.clustering(), document.buffer()), memtable, write);
                     needsFlush |= shard.isNearlyFull();
                 }
                 catch (Throwable t)
                 {
                     // the table has the document, and a flush reads it there
+                    shard.hasFailed = true;
                     needsFlush = true;
-                    shard.onMissingDocument();
                     throw t;
                 }
             }
@@ -544,7 +547,16 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             @Override
             public void partitionDelete(DeletionTime deletionTime)
             {
-                shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable);
+                try
+                {
+                    shard.deletePartition(key, deletionTime.markedForDeleteAt(), memtable, write);
+                }
+                catch (Throwable t)
+                {
+                    shard.hasFailed = true;
+                    needsFlush = true;
+                    throw t;
+                }
             }
 
             @Override
