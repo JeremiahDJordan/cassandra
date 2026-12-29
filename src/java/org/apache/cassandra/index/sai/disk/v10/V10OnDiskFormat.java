@@ -43,6 +43,7 @@ import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageCheck;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 /**
  * SAI on-disk format version JA. Extends {@link V9OnDiskFormat} to preserve primary key maps,
@@ -154,6 +155,14 @@ public class V10OnDiskFormat extends V9OnDiskFormat
         if (indexContext.isLiteral())
             return new V10LiteralIndexSearcher(sstableContext, indexFiles, segmentMetadata, indexContext);
         return new V10NumericIndexSearcher(sstableContext.primaryKeyMapFactory(), indexFiles, segmentMetadata, indexContext);
+    }
+
+    @Override
+    public ByteBuffer decodeFromTrie(ByteComparable value, AbstractType<?> type)
+    {
+        return TypeUtil.isLiteral(type) && !TypeUtil.isComposite(type)
+               ? ByteBuffer.wrap(ByteSourceInverse.readBytes(value.asComparableBytes(ByteComparable.Version.OSS50)))
+               : TypeUtil.fromComparableBytes(value, type, ByteComparable.Version.OSS50);
     }
 
     /**

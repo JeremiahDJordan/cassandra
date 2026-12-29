@@ -27,7 +27,6 @@ import org.apache.cassandra.index.sai.disk.v1.LongArray;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.MonotonicBlockPackedReader;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesMeta;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
-import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FastByteOperations;
@@ -70,17 +69,7 @@ public class KeyLookup
      * @param keysBlockOffsets    handle to the file containing an encoded sequence of the file offsets pointing to the blocks
      * @param keyLookupMeta       metadata object created earlier by the writer
      * @param keyBlockOffsetsMeta metadata object for the block offsets
-     */
-    public KeyLookup(@Nonnull FileHandle keysFileHandle,
-                     @Nonnull FileHandle keysBlockOffsets,
-                     @Nonnull KeyLookupMeta keyLookupMeta,
-                     @Nonnull NumericValuesMeta keyBlockOffsetsMeta) throws IOException
-    {
-        this(keysFileHandle, keysBlockOffsets, keyLookupMeta, keyBlockOffsetsMeta, TypeUtil.BYTE_COMPARABLE_VERSION);
-    }
-
-    /**
-     * Same as above, for keys written with the provided byte-comparable version.
+     * @param byteComparableVersion the byte-comparable version the keys were written with
      */
     public KeyLookup(@Nonnull FileHandle keysFileHandle,
                      @Nonnull FileHandle keysBlockOffsets,

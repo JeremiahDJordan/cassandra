@@ -60,6 +60,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Writes all on-disk index structures attached to a given SSTable.
@@ -143,7 +144,9 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         this.primaryKeyFactory = onDiskFormat.newPrimaryKeyFactory(tableMetadata.comparator);
         this.indices = indices;
         this.opType = lifecycleNewTracker.opType();
-        this.rowMapping = RowMapping.create(opType, primaryKeyFactory);
+        ByteComparable.Version rowMappingVersion = version.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS,
+                                                                                    indexDescriptor.descriptor.version);
+        this.rowMapping = RowMapping.create(opType, primaryKeyFactory, rowMappingVersion);
         this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
                                                                                         indexDescriptor,
                                                                                         lifecycleNewTracker,

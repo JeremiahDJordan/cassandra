@@ -42,7 +42,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
  */
 public class RowMapping
 {
-    public static final RowMapping DUMMY = new RowMapping(null)
+    public static final RowMapping DUMMY = new RowMapping(null, TypeUtil.BYTE_COMPARABLE_VERSION)
     {
         @Override
         public Iterator<Pair<ByteComparable.Preencoded, List<RowIdWithFrequency>>> merge(MemtableIndex index) { return Collections.emptyIterator(); }
@@ -67,7 +67,7 @@ public class RowMapping
     };
 
     private final PrimaryKey.Factory keyFactory;
-    private final InMemoryTrie<Integer> rowMapping = InMemoryTrie.shortLivedOrdered(TypeUtil.BYTE_COMPARABLE_VERSION);
+    private final InMemoryTrie<Integer> rowMapping;
 
     private volatile boolean complete = false;
 
@@ -78,20 +78,22 @@ public class RowMapping
 
     public int count;
 
-    private RowMapping(PrimaryKey.Factory keyFactory)
+    private RowMapping(PrimaryKey.Factory keyFactory, ByteComparable.Version byteComparableVersion)
     {
         this.keyFactory = keyFactory;
+        this.rowMapping = InMemoryTrie.shortLivedOrdered(byteComparableVersion);
     }
 
     /**
      * Create row mapping for FLUSH operation only.
      *
      * @param keyFactory the factory of the keys added to the mapping
+     * @param byteComparableVersion the byte-comparable version used for the flush
      */
-    public static RowMapping create(OperationType opType, PrimaryKey.Factory keyFactory)
+    public static RowMapping create(OperationType opType, PrimaryKey.Factory keyFactory, ByteComparable.Version byteComparableVersion)
     {
         if (opType == OperationType.FLUSH)
-            return new RowMapping(keyFactory);
+            return new RowMapping(keyFactory, byteComparableVersion);
         return DUMMY;
     }
 

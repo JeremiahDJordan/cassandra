@@ -618,8 +618,8 @@ public class Version implements Comparable<Version>
 
     public ByteComparable.Version byteComparableVersionFor(IndexComponentType component, org.apache.cassandra.io.sstable.format.Version sstableFormatVersion)
     {
-        // Apache Cassandra 5.0 encodes its keys and terms in OSS50.
-        if (apache)
+        // Apache Cassandra 5.0 and format JA encode their keys and terms in OSS50.
+        if (apache || onOrAfter(JA))
             return ByteComparable.Version.OSS50;
         return this == AA && component == IndexComponentType.TERMS_DATA
                ? sstableFormatVersion.getByteComparableVersion()

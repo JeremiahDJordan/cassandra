@@ -276,7 +276,7 @@ public class TrieMemoryIndex extends MemoryIndex
         ByteBuffer rowValue = value;
         // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
         // in memtables and sstables.
-        value = indexContext.asIndexTerm(value, indexContext.version());
+        value = indexContext.asIndexTerm(value, version);
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && transformer == primaryKeysAccumulator ? new HashMap<>() : null;
         List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
         boolean warn = row != null && transformer == primaryKeysAccumulator;
@@ -290,7 +290,7 @@ public class TrieMemoryIndex extends MemoryIndex
         boolean termNotIndexed = false;
         for (ByteBuffer term : terms)
         {
-            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term, indexContext.version()))
+            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term, version))
             {
                 termNotIndexed = true;
                 continue;
@@ -1227,7 +1227,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private BigDecimal toBigDecimal(ByteComparable term)
     {
         AbstractType<?> type = indexContext.getValidator();
-        return TermsDistribution.toBigDecimal(term, type, version, TypeUtil.BYTE_COMPARABLE_VERSION);
+        return TermsDistribution.toBigDecimal(term, type, version, data.byteComparableVersion());
     }
 
     /**
@@ -1237,7 +1237,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private BigDecimal toBigDecimalRoundingUp(ByteComparable term)
     {
         AbstractType<?> type = indexContext.getValidator();
-        return TermsDistribution.toBigDecimalRoundingUp(term, type, version, TypeUtil.BYTE_COMPARABLE_VERSION);
+        return TermsDistribution.toBigDecimalRoundingUp(term, type, version, data.byteComparableVersion());
     }
 
     private Trie<PrimaryKeys> getSubtrie(@Nullable Expression expression)

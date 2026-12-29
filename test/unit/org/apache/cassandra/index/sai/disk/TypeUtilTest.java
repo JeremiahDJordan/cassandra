@@ -42,6 +42,7 @@ import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.SetType;
@@ -51,12 +52,14 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 public class TypeUtilTest extends SaiRandomizedTest
 {
@@ -392,5 +395,49 @@ public class TypeUtilTest extends SaiRandomizedTest
         buffer.limit(buffer.position()).position(16);
         assertEquals(16, buffer.arrayOffset());
         return buffer;
+    }
+
+    @Test
+    public void testOss50LongAndCompositeRoundTrip()
+    {
+        AbstractType<?> reversedLong = ReversedType.getInstance(LongType.instance);
+        long[] values = new long[]{ Long.MIN_VALUE, -129L, -1L, 0L, 1L, 128L, 1L << 56, Long.MAX_VALUE };
+
+        for (long value : values)
+        {
+            ByteBuffer raw = LongType.instance.decompose(value);
+
+            byte[] ascBytes = ByteSourceInverse.readBytes(TypeUtil.asComparableBytes(raw, LongType.instance, ByteComparable.Version.OSS50));
+            assertEquals(Long.BYTES, ascBytes.length);
+            ByteComparable ascPreencoded = ByteComparable.preencoded(ByteComparable.Version.OSS50, ascBytes);
+            assertEquals(raw, TypeUtil.fromComparableBytes(ascPreencoded, LongType.instance, ByteComparable.Version.OSS50));
+            assertEquals(raw, V10OnDiskFormat.instance.decodeFromTrie(ascPreencoded, LongType.instance));
+
+            byte[] descBytes = ByteSourceInverse.readBytes(TypeUtil.asComparableBytes(raw, reversedLong, ByteComparable.Version.OSS50));
+            assertEquals(Long.BYTES, descBytes.length);
+            ByteComparable descPreencoded = ByteComparable.preencoded(ByteComparable.Version.OSS50, descBytes);
+            assertEquals(raw, TypeUtil.fromComparableBytes(descPreencoded, reversedLong, ByteComparable.Version.OSS50));
+            assertEquals(raw, V10OnDiskFormat.instance.decodeFromTrie(descPreencoded, reversedLong));
+        }
+
+        // Nested bigint inside CompositeType encodes and decodes natively in OSS50
+        CompositeType compositeType = CompositeType.getInstance(UTF8Type.instance, LongType.instance);
+        for (long value : values)
+        {
+            ByteBuffer raw = compositeType.decompose("key", value);
+            ByteComparable encoded = V10OnDiskFormat.instance.encodeForTrie(raw, compositeType);
+            byte[] oss50Bytes = ByteSourceInverse.readBytes(encoded.asComparableBytes(ByteComparable.Version.OSS50));
+            ByteComparable preencoded = ByteComparable.preencoded(ByteComparable.Version.OSS50, oss50Bytes);
+            assertEquals(raw, V10OnDiskFormat.instance.decodeFromTrie(preencoded, compositeType));
+        }
+
+        // Canonicalization under OSS50 handles 9-byte sign-padded varint and tuples with omitted/explicit trailing null
+        ByteBuffer paddedVarint = ByteBuffer.wrap(new byte[]{ 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0x80 });
+        assertEquals(IntegerType.instance.decompose(BigInteger.valueOf(128)), TypeUtil.canonicalize(paddedVarint, IntegerType.instance));
+
+        TupleType tupleType = new TupleType(Arrays.asList(DecimalType.instance, UTF8Type.instance), false);
+        ByteBuffer omitted = TupleType.buildValue(new ByteBuffer[]{ DecimalType.instance.decompose(new BigDecimal("2.5")) });
+        ByteBuffer explicit = TupleType.buildValue(new ByteBuffer[]{ DecimalType.instance.decompose(new BigDecimal("2.50")), null });
+        assertEquals(TypeUtil.canonicalize(explicit, tupleType), TypeUtil.canonicalize(omitted, tupleType));
     }
 }

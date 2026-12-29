@@ -36,6 +36,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.KDTreeIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
@@ -50,6 +51,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /**
@@ -70,6 +72,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
 
     private final V10DictionaryReader reader;
     private final QueryEventListener.BKDIndexEventListener perColumnEventListener;
+    private final ByteComparable.Version encodingVersion;
     private final int fixedValueLength;
     private final int expectedWidth;
 
@@ -80,6 +83,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     {
         super(primaryKeyMapFactory, perIndexFiles, segmentMetadata, indexContext);
         this.reader = V10OnDiskFormat.openDictionaryReader(indexContext, perIndexFiles, segmentMetadata);
+        this.encodingVersion = perIndexFiles.usedPerIndexComponents().byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         this.fixedValueLength = reader.meta().fixedValueLength;
         this.expectedWidth = TypeUtil.fixedSizeOf(indexContext.getValidator());
         this.perColumnEventListener = (QueryEventListener.BKDIndexEventListener) indexContext.getColumnQueryMetrics();
@@ -118,7 +122,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     {
         checkTermsWidth();
         AbstractType<?> type = indexContext.getValidator();
-        reader.visitTerms((term, postings) -> visitor.visit(TypeUtil.fromComparableBytes(ByteSource.preencoded(term), type, TypeUtil.BYTE_COMPARABLE_VERSION),
+        reader.visitTerms((term, postings) -> visitor.visit(TypeUtil.fromComparableBytes(ByteSource.preencoded(term), type, encodingVersion),
                                                             postings), context);
     }
 

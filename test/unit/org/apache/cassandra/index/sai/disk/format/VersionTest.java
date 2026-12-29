@@ -26,7 +26,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -155,6 +157,16 @@ public class VersionTest
         assertTrue(Version.JA.onOrAfter(Version.BM25_EARLIEST));
         assertFileFormatting("nb-1-big-SAI+ja+idx+TermsData.db", Version.JA, 0, IndexComponentType.TERMS_DATA, "idx");
         assertFileFormatting("nb-1-big-SAI+ja+idx+PostingLists.db", Version.JA, 0, IndexComponentType.POSTING_LISTS, "idx");
+
+        org.apache.cassandra.io.sstable.format.Version bigVersion = BigFormat.getInstance().getLatestVersion();
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.PARTITION_KEY_BLOCKS, bigVersion));
+        assertEquals(ByteComparable.Version.OSS50, Version.APACHE_AA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.GA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.GA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
+        assertEquals(bigVersion.getByteComparableVersion(), Version.AA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.AA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
     }
 
     // Specific test for AA because it doesn't use the same file formatter than other versions.

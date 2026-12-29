@@ -48,13 +48,16 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -498,6 +501,50 @@ public class TrieMemoryIndexTest
         long actual = Arrays.stream(allValues).filter(t -> t >= lower && t <= upper).count();
 
         assertTrue(String.format("Estimated %d, actual %d", estimated, actual), (double) Math.abs(estimated - actual) / (actual + 1) < 0.2);
+    }
+
+    @Test
+    public void testRangeEstimatesUnderJA()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            int numRows = 2000;
+            long[] values = new long[numRows];
+            for (int i = 0; i < numRows; i++)
+                values[i] = (i - 1000L) * 1000L;
+
+            for (AbstractType<?> columnType : new AbstractType<?>[]{ LongType.instance, ReversedType.getInstance(LongType.instance) })
+            {
+                IndexContext context = newIndexContext(UTF8Type.instance, columnType);
+                TrieMemoryIndex index = new TrieMemoryIndex(context);
+                for (int i = 0; i < numRows; i++)
+                    index.add(makeKey(table, Integer.toString(i)), Clustering.EMPTY, LongType.instance.decompose(values[i]), allocatedBytes -> {}, allocatedBytes -> {});
+
+                testLongFilterEstimate(context, index, values, -500_000L, 500_000L);
+                testLongFilterEstimate(context, index, values, -900_000L, 0L);
+                testLongFilterEstimate(context, index, values, 0L, 900_000L);
+                testLongFilterEstimate(context, index, values, Long.MIN_VALUE, Long.MAX_VALUE);
+            }
+
+            CompositeType mapEntryType = CompositeType.getInstance(UTF8Type.instance, LongType.instance);
+            IndexContext entryContext = newIndexContext(UTF8Type.instance, mapEntryType);
+            TrieMemoryIndex entryIndex = new TrieMemoryIndex(entryContext);
+            for (int i = 0; i < 1000; i++)
+                entryIndex.add(makeKey(table, Integer.toString(i)), Clustering.EMPTY, mapEntryType.decompose("k", 1000L + i), allocatedBytes -> {}, allocatedBytes -> {});
+
+            Expression entryExpr = new Expression(entryContext);
+            entryExpr.add(Operator.GTE, mapEntryType.decompose("k", 1200L));
+            entryExpr.add(Operator.LTE, mapEntryType.decompose("k", 1700L));
+            long estimated = entryIndex.estimateMatchingRowsCount(entryExpr);
+            long actual = 501L;
+            assertTrue(String.format("Estimated %d, actual %d", estimated, actual),
+                       (double) Math.abs(estimated - actual) / (actual + 1) < 0.15);
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
     }
 
     private void shouldAcceptPrefixValuesForType(AbstractType<?> type, IntFunction<ByteBuffer> decompose)

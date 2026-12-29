@@ -89,8 +89,8 @@ public class TypeUtil
 
     public static final int DEFAULT_FIXED_LENGTH = 16;
     /**
-     * Byte comparable version currently used for all SAI files and structures, with the exception of terms data in
-     * the early AA on-disk format.
+     * Default byte-comparable version used by SAI formats BA through GA. Format AA terms use the SSTable's
+     * byte-comparable version, and format JA and Apache formats use {@link ByteComparable.Version#OSS50}.
      */
     public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS41;
 
@@ -236,6 +236,9 @@ public class TypeUtil
     {
         if (isIndexedUnreversed(type))
             return ByteBuffer.wrap(ByteSourceInverse.readBytes(bytes));
+        // Top-level bigint terms use fixed 8-byte encoding in every version, matching asComparableBytes.
+        if (type.unwrap() instanceof LongType)
+            version = BYTE_COMPARABLE_VERSION;
 
         return type.fromComparableBytes(ByteSource.peekable(bytes), version);
     }
@@ -264,8 +267,8 @@ public class TypeUtil
 
     /**
      * The bytes of an index term. A term read from an index is preencoded in the version of its component, which for
-     * {@link Version#AA} on sstables of a later byte-comparable version isn't {@link #BYTE_COMPARABLE_VERSION}, but
-     * its bytes are those of that version.
+     * {@link Version#JA}, Apache formats, or {@link Version#AA} on sstables of a later byte-comparable version isn't
+     * {@link #BYTE_COMPARABLE_VERSION}, so its bytes are read with its preencoded version.
      */
     public static ByteSource termBytes(ByteComparable term)
     {
@@ -428,12 +431,12 @@ public class TypeUtil
         type = baseType(type);
         try
         {
-            ByteSource bytes = type.asComparableBytes(ByteBufferAccessor.instance, value, BYTE_COMPARABLE_VERSION);
+            ByteSource bytes = type.asComparableBytes(ByteBufferAccessor.instance, value, ByteComparable.Version.OSS50);
             if (bytes == null)
                 return value;
             ByteBuffer canonical = type.fromComparableBytes(ByteBufferAccessor.instance,
                                                             ByteSource.peekable(bytes),
-                                                            BYTE_COMPARABLE_VERSION);
+                                                            ByteComparable.Version.OSS50);
             if (canonical.equals(value))
                 return value;
             // The byte-comparable form of an empty element (e.g. blobAsDecimal(0x)) is that of a null, which a
