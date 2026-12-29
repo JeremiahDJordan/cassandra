@@ -57,7 +57,7 @@ public final class SegmentWriter implements Closeable
 
     private static final int MAX_VINT_BYTES = 5;
     /** Of the head of a block, and of an entry the two lengths, the number of rows and the place of their list. */
-    private static final int MAX_OTHER_BYTES = 10 * MAX_VINT_BYTES;
+    private static final int MAX_OTHER_BYTES = 11 * MAX_VINT_BYTES;
     /** Fewer rows can't fill the blocks of a list that has marks. More have the sum of their hashes beside the place of the list, by which two lists can be compared without reading them. */
     static final int MAX_ROWS_WITHOUT_SUM = 1024;
     /** What the entry of a path has more. */
@@ -84,6 +84,11 @@ public final class SegmentWriter implements Closeable
     private final ByteCollector blockHeader = new ByteCollector(32);
     private int blockEntries;
     private int blockFirstRank;
+    /**
+     * How many rows have a value of a lower rank than the first one of the block. They tell the size of a range. The TermsDistribution of the other indexes has values
+     * of one type, and a path can have several.
+     */
+    private int rowsBeforeBlock;
     private int previousBlockLength;
     private byte[] pathKey;
     /** In the last key. */
@@ -221,7 +226,7 @@ public final class SegmentWriter implements Closeable
             finishBlock();
         if (blockEntries == 0)
         {
-            startBlock(key, length, shared);
+            startBlock(key, length, shared, rows);
             block.putVInt(shared);
             block.putVInt(length);
             block.put(key, 0, length);
@@ -251,12 +256,14 @@ public final class SegmentWriter implements Closeable
         return (Long.SIZE - Long.numberOfLeadingZeros((long) rowCount + blockBytes) + Byte.SIZE - 1) / Byte.SIZE;
     }
 
-    private void startBlock(byte[] key, int length, int shared) throws IOException
+    private void startBlock(byte[] key, int length, int shared, int rows) throws IOException
     {
         // the shortest key that is greater than the last key of the block before
         int separator = Math.min(length, shared + 1);
         blocksWriter.add(ByteComparable.preencoded(MemorySegment.KEY_VERSION, Arrays.copyOf(key, separator)), keyBlocks.position());
         blockFirstRank = key[endOfPath + 1] == SegmentKeys.VALUE ? rank : 0;
+        // the path has the rows of this value already
+        rowsBeforeBlock = blockFirstRank == 0 ? 0 : pathCount - rows;
     }
 
     private void finishBlock() throws IOException
@@ -265,6 +272,7 @@ public final class SegmentWriter implements Closeable
         blockHeader.putVInt(block.length);
         blockHeader.putVInt(previousBlockLength);
         blockHeader.putVInt(blockFirstRank);
+        blockHeader.putVInt(rowsBeforeBlock);
         blockHeader.putVInt(blockEntries);
         blockHeader.putVInt(others.length);
         previousBlockLength = keyBlocks.write(blockHeader, block, blockRows, others);

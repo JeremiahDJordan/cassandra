@@ -82,6 +82,7 @@ public final class SegmentCursor implements KeySource
     private int blockLength;
     private int blockEntries;
     private int blockFirstRank;
+    private int rowsBeforeBlock;
     private byte[] block;
 
     /** For the entries of the block read so far: the shared bytes, where the rest of the key is, and its length. */
@@ -640,6 +641,26 @@ public final class SegmentCursor implements KeySource
             key = Arrays.copyOf(key, size * 2);
     }
 
+    /**
+     * @return how many rows have a value of a lower rank at the path of the current value
+     */
+    long rowsBefore(StepCounter steps)
+    {
+        int current = entry;
+        long rows = 0;
+        for (entry = current - 1; entry >= 0 && rankOf[entry + 1] > 1; entry--)
+        {
+            loadRows();
+            rows += count;
+        }
+        if (entry < 0)
+            rows += rowsBeforeBlock;
+        steps.add((long) (current - entry) * SearchSteps.VALUE_COUNTED);
+        entry = current;
+        loadRows();
+        return rows;
+    }
+
     private void loadRows()
     {
         long number = numberOf(entry);
@@ -740,6 +761,7 @@ public final class SegmentCursor implements KeySource
         blockLength = readVInt(input);
         previousBlockLength = readVInt(input);
         blockFirstRank = readVInt(input);
+        rowsBeforeBlock = readVInt(input);
         blockEntries = readVInt(input);
         int others = readVInt(input);
         long left = segment.endOfKeys() - input.getFilePointer();
@@ -760,6 +782,7 @@ public final class SegmentCursor implements KeySource
         blockLength = chunk.readVInt();
         previousBlockLength = chunk.readVInt();
         blockFirstRank = chunk.readVInt();
+        rowsBeforeBlock = chunk.readVInt();
         blockEntries = chunk.readVInt();
         int others = chunk.readVInt();
         reserveBlock(others);

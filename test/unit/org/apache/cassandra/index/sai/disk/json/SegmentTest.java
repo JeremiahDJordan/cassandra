@@ -74,6 +74,7 @@ import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.util.ChannelProxy;
@@ -1278,9 +1279,14 @@ public class SegmentTest
 
     private static int[] foundRows(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int first, int end) throws IOException
     {
+        return foundRows(segment, tableRows, conditions, first, end, steps -> {});
+    }
+
+    private static int[] foundRows(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int first, int end, SearchLimit work) throws IOException
+    {
         IntStream.Builder all = IntStream.builder();
         int[] found = new int[100];
-        try (RowSearch search = RowSearch.open(segment, tableRows, conditions, new int[]{ first, end }, true, steps -> {}))
+        try (RowSearch search = RowSearch.open(segment, tableRows, conditions, new int[]{ first, end }, true, work))
         {
             for (int count = search.next(found); count > 0; count = search.next(found))
                 Arrays.stream(found, 0, count).forEach(all::add);
@@ -2602,6 +2608,170 @@ public class SegmentTest
     }
 
     /**
+     * Most rows have one of a few low numbers. A range can start among them, in the gap or among the rare numbers.
+     */
+    @Test
+    public void testRangeSizesOfFrequentAndRareNumbers() throws Exception
+    {
+        int[] numbers = new int[30_000];
+        Arrays.setAll(numbers, row -> row < 24_000 ? row % 8 : 1000 + row - 24_000);
+        String[] documents = new String[numbers.length];
+        Arrays.setAll(documents, row -> "{\"a\":" + numbers[row] + '}');
+        SegmentFiles files = new SegmentFiles(write(documents));
+        try (SegmentReader segment = open(files))
+        {
+            assertRangeSize(segment, SegmentCondition.range("a", number(6000), true, number(4), true), row -> false);
+            assertRangeSize(segment, SegmentCondition.range("a", number(4), true, number(4), false), row -> false);
+            assertRangeSize(segment, SegmentCondition.range("a", number(4), false, number(4), true), row -> false);
+            for (int from : new int[]{ 4, 500, 2100 })
+            {
+                for (boolean inclusive : new boolean[]{ false, true })
+                {
+                    SegmentCondition range = SegmentCondition.range("a", number(from), inclusive, number(6000), inclusive);
+                    assertRangeSize(segment, range, row -> inclusive ? numbers[row] >= from && numbers[row] <= 6000
+                                                                    : numbers[row] > from && numbers[row] < 6000);
+                }
+            }
+        }
+        SegmentFiles output = new SegmentFiles(directory());
+        rewrite(files, output);
+        try (SegmentReader segment = open(output))
+        {
+            assertRangeSize(segment, SegmentCondition.range("a", number(2100), true, null, false), row -> numbers[row] >= 2100);
+        }
+    }
+
+    /**
+     * A path with keys for patterns has several types of values. A range of numbers excludes those inside arrays.
+     */
+    @Test
+    public void testRangeSizesOfMixedTypes() throws Exception
+    {
+        List<String> documents = new ArrayList<>();
+        BitSet numbers = new BitSet();
+        BitSet strings = new BitSet();
+        for (int i = 0; i < 4000; i++)
+        {
+            boolean inRange = i >= 1 && i < 3500;
+            numbers.set(documents.size(), inRange);
+            documents.add("{\"a\":" + i + '}');
+            strings.set(documents.size(), inRange);
+            documents.add("{\"a\":" + string(i) + '}');
+            Collections.addAll(documents, "{\"a\":[" + i + ",1]}", "{\"a\":true}", "{\"a\":false}", "{\"a\":null}");
+        }
+        SegmentFiles files = new SegmentFiles(write(compression, 1024, Set.of("a"), documents.toArray(new String[0])));
+        try (SegmentReader segment = open(files))
+        {
+            assertRangeSize(segment, SegmentCondition.range("a", number(1), true, number(3500), false), numbers::get);
+            assertRangeSize(segment, SegmentCondition.range("a", value(string(1)), true, value(string(3500)), false), strings::get);
+        }
+    }
+
+    /**
+     * A path of long strings starts after another path in a block. The ends of the ranges include every block boundary.
+     */
+    @Test
+    public void testRangeSizesOfLongStrings() throws Exception
+    {
+        for (int values : new int[]{ 128, 1024, 4096 })
+        {
+            String suffix = "x".repeat(values == 128 ? 100 : 300);
+            String[] strings = new String[4096];
+            Arrays.setAll(strings, row -> (10_000 + row % values) + suffix);
+            String[] documents = new String[strings.length];
+            Arrays.setAll(documents, row -> "{\"a\":" + row % 256 + ",\"b\":\"" + strings[row] + "\"}");
+            try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+            {
+                SegmentCondition range = SegmentCondition.range("b", value("\"10020\""), true, value("\"10090\""), false);
+                assertRangeSize(segment, range, row -> strings[row].compareTo("10020") >= 0 && strings[row].compareTo("10090") < 0);
+                if (values == 128)
+                {
+                    for (int i = 0; i < values; i++)
+                    {
+                        String end = strings[i];
+                        assertRangeSize(segment, SegmentCondition.range("b", null, false, value('"' + end + '"'), false),
+                                        row -> strings[row].compareTo(end) < 0);
+                        assertRangeSize(segment, SegmentCondition.range("b", value('"' + end + "y\""), true, null, false),
+                                        row -> strings[row].compareTo(end) > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void assertRangeSize(SegmentReader segment, SegmentCondition range, IntPredicate isExpected) throws IOException
+    {
+        int[] expected = IntStream.range(0, segment.rowCount()).filter(isExpected).toArray();
+        try (RowTests tests = new RowTests(segment, rows(segment.rowCount()), List.of(range), null, steps -> {}))
+        {
+            assertEquals(expected.length, tests.count(), 0);
+            int[] rows = IntStream.range(0, segment.rowCount()).toArray();
+            assertArrayEquals(expected, Arrays.copyOf(rows, tests.filter(rows, rows.length)));
+        }
+    }
+
+    /**
+     * A few values have most rows. In either order of the conditions only the rows of the shorter list need to be tested.
+     */
+    @Test
+    public void testWideRangeWithFewCandidates() throws Exception
+    {
+        int inRange = 180_000;
+        String[] documents = new String[200_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = "{\"a\":" + (row < inRange ? row % 500 : row) + (row % 400 == 0 ? ",\"b\":1}" : "}");
+        int[] expected = IntStream.range(0, inRange).filter(row -> row % 400 == 0).toArray();
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            SegmentCondition range = SegmentCondition.range("a", number(0), true, number(500), false);
+            SegmentCondition few = SegmentCondition.exists("b");
+            TableRows rows = rows(documents.length);
+            AtomicLong first = new AtomicLong();
+            AtomicLong last = new AtomicLong();
+            assertArrayEquals(expected, foundRows(segment, rows, List.of(range, few), 0, documents.length, first::addAndGet));
+            assertArrayEquals(expected, foundRows(segment, rows, List.of(few, range), 0, documents.length, last::addAndGet));
+            assertThat(Math.max(first.get(), last.get())).isLessThan(inRange / 10L);
+            assertThat(last.get()).isBetween(first.get() * 9 / 10, first.get() * 11 / 10);
+        }
+    }
+
+    /**
+     * A page takes a few thousand tests of rows from a list, far fewer than there are rows in the range.
+     */
+    @Test
+    public void testPageOfAListAndARange() throws Exception
+    {
+        int inRange = 64_000;
+        String[] documents = new String[8 * inRange];
+        List<Integer> expected = new ArrayList<>();
+        for (int row = 0; row < documents.length; row++)
+        {
+            int a = row % 8 == 0 ? row / 8 % 2000 : 2000;
+            boolean hasB = row % 8 == 1 || row % 800 == 0;
+            documents[row] = "{\"a\":" + a + (hasB ? ",\"b\":1}" : "}");
+            if (hasB && a < 2000 && expected.size() < 25)
+                expected.add(row);
+        }
+        List<SegmentCondition> conditions = List.of(SegmentCondition.exists("b"), SegmentCondition.range("a", number(0), true, number(2000), false));
+        AtomicLong steps = new AtomicLong();
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents)));
+             RowSearch search = RowSearch.open(segment, rows(documents.length), conditions, new int[]{ 0, documents.length }, false, steps::addAndGet))
+        {
+            List<Integer> page = new ArrayList<>();
+            while (page.size() < 25)
+            {
+                int[] found = new int[25 - page.size()];
+                int count = search.next(found);
+                assertThat(count).isPositive();
+                for (int i = 0; i < count; i++)
+                    page.add(found[i]);
+            }
+            assertEquals(expected, page);
+            assertThat(steps.get()).isLessThan(inRange / 3L);
+        }
+    }
+
+    /**
      * A search that takes a few rows of a range isn't stopped by its limit because of all the others.
      */
     @Test
@@ -3339,7 +3509,12 @@ public class SegmentTest
 
     private File write(CompressionParams compression, int blockBytes, String... documents) throws IOException
     {
-        MemorySegment memory = new MemorySegment(new OpOrder());
+        return write(compression, blockBytes, Set.of(), documents);
+    }
+
+    private File write(CompressionParams compression, int blockBytes, Set<String> patternPaths, String... documents) throws IOException
+    {
+        MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, patternPaths, null);
         int[] map = new int[documents.length];
         for (int row = 0; row < documents.length; row++)
             map[row] = memory.add(documents[row] == null ? null : ByteBufferUtil.bytes(documents[row]));

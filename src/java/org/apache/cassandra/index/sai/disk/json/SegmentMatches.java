@@ -91,10 +91,10 @@ final class SegmentMatches implements Closeable
     /** The last one that was found. */
     @Nullable
     private byte[] key;
-    /** The blocks with the first and the last value of a range, and their ranks, or -1 as long as nobody needed them. */
+    /** The blocks with the first and the last value of a range, and their ranks. */
     private long firstBlock;
     private long lastBlock;
-    private int firstRank = -1;
+    private int firstRank;
     private int lastRank;
 
     /** How many rows match at most, in a range about. */
@@ -115,6 +115,8 @@ final class SegmentMatches implements Closeable
     private long tested;
     /** How many rows will be tested in no order, about, 0 if they come in ascending order. */
     private long testsInAnyOrder;
+    /** How many rows a page tests until it is full, about and in ascending order, 0 if that isn't known. */
+    private long testsForPage;
     /** Of a condition with many lists: all rows, or those from the last one that was tested on. */
     @Nullable
     private RowsOfLists testedLists;
@@ -339,61 +341,70 @@ final class SegmentMatches implements Closeable
     {
         firstBlock = segment.blockOf(condition.from, condition.from.length);
         lastBlock = segment.blockOf(condition.to, condition.to.length);
-        boolean isInOneBlock = lastBlock <= segment.endOfBlock(firstBlock);
-        if (isInOneBlock && column() != null)
-            count = countRows(cursor);
-        if (column() == null || isInOneBlock && count <= MAX_ROWS_COLLECTED_AT_ONCE)
+        StepCounter steps = steps();
+        count = countRows(cursor, steps);
+        steps.finish();
+        if (column() == null || lastBlock <= segment.endOfBlock(firstBlock) && count <= MAX_ROWS_COLLECTED_AT_ONCE)
         {
             collect(cursor);
             if (collected != null)
                 count = collected.size();
         }
-        else if (!isInOneBlock)
-            // as if all blocks of the path had as many rows
-            count = Math.max(1, (long) (column.rows * Math.min(1, (double) (lastBlock - firstBlock) / Math.max(1, column.entry.lastBlock))));
     }
 
     /**
-     * A few values can have most rows of the segment, so their lists aren't read.
+     * Finds the ranks of the first and the last value. A few values can have most rows of the segment, so their lists aren't read.
      */
-    private long countRows(SegmentCursor cursor) throws IOException
+    private long countRows(SegmentCursor cursor, StepCounter steps) throws IOException
     {
-        findRanks(cursor);
-        if (firstRank > lastRank || !cursor.seek(firstBlock, condition.from, condition.from.length))
+        firstRank = 1;
+        lastRank = 0;
+        // no value at or after the start, or an end before it
+        if (Arrays.compareUnsigned(condition.from, condition.to) >= 0 || !cursor.seek(firstBlock, condition.from, condition.from.length) || !cursor.hasPrefix(condition.prefix))
             return 0;
-        StepCounter steps = steps();
-        long rows = cursor.count();
-        for (int rank = firstRank; rank < lastRank && cursor.advance(); rank++)
+        firstRank = cursor.rank();
+        boolean isInOneBlock = firstBlock == lastBlock;
+        long before = isInOneBlock ? 0 : cursor.rowsBefore(steps);
+        long rows;
+        if (cursor.seek(lastBlock, condition.to, condition.to.length) && cursor.hasPrefix(condition.prefix))
         {
-            steps.add(SearchSteps.VALUE_COUNTED);
-            rows += cursor.count();
+            lastRank = cursor.rank() - 1;
+            rows = isInOneBlock ? 0 : cursor.rowsBefore(steps) - before;
         }
-        steps.finish();
+        else
+        {
+            SegmentCursor.PathEntry path = pathEntry(cursor);
+            lastRank = path.values;
+            rows = path.rows - before;
+        }
+        if (firstRank > lastRank)
+            return 0;
+        if (isInOneBlock)
+        {
+            cursor.seek(firstBlock, condition.from, condition.from.length);
+            rows = cursor.count();
+            for (int rank = firstRank; rank < lastRank && cursor.advance(); rank++)
+            {
+                steps.add(SearchSteps.VALUE_COUNTED);
+                rows += cursor.count();
+            }
+        }
+        if (rows <= lastRank - firstRank || rows > (column() == null ? segment.documents() : column.rows))
+            throw segment.damagedKeys("A range with " + (lastRank - firstRank + 1) + " values of a path has " + rows + " rows");
         return rows;
     }
 
-    private void findRanks(SegmentCursor cursor) throws IOException
+    private SegmentCursor.PathEntry pathEntry(SegmentCursor cursor) throws IOException
     {
-        // no value at or after the start
-        if (!cursor.seek(firstBlock, condition.from, condition.from.length) || !cursor.hasPrefix(condition.prefix))
-        {
-            firstRank = 1;
-            lastRank = 0;
-            return;
-        }
-        firstRank = cursor.rank();
-        if (cursor.seek(lastBlock, condition.to, condition.to.length) && cursor.hasPrefix(condition.prefix))
-            lastRank = cursor.rank() - 1;
-        else
-        {
-            byte[] path = withKind(condition.prefix, SegmentKeys.PATH);
-            cursor.find(path, path.length);
-            lastRank = cursor.path().values;
-        }
+        if (column() != null)
+            return column.entry;
+        byte[] path = withKind(condition.prefix, SegmentKeys.PATH);
+        cursor.find(path, path.length);
+        return cursor.path();
     }
 
     /**
-     * @return the number of rows, in a range about
+     * @return the number of rows
      */
     long count()
     {
@@ -546,7 +557,6 @@ final class SegmentMatches implements Closeable
                 // a wide range has a row soon wherever one starts
                 if ((collected != null || column() == null || !isScanCheaper(isAll)) && collected() != null)
                     return new RowsInRange(collected);
-                findRanksOnce();
                 return new RowsInRange(segment.column(condition.prefix), firstRank, lastRank);
             case ROWS:
                 return runs.of(segment.documentRows());
@@ -751,9 +761,6 @@ final class SegmentMatches implements Closeable
     private void collect(SegmentCursor cursor) throws IOException
     {
         cursor.expectRunTo(lastBlock);
-        findRanks(cursor);
-        // that has gone to its end
-        cursor.expectRunTo(lastBlock);
         if (firstRank > lastRank || !cursor.seek(firstBlock, condition.from, condition.from.length))
         {
             collected = RowSet.empty();
@@ -783,16 +790,6 @@ final class SegmentMatches implements Closeable
     private boolean fitsInMemory()
     {
         return count <= segment.rowCount() / 8;
-    }
-
-    private void findRanksOnce() throws IOException
-    {
-        if (firstRank >= 0)
-            return;
-        try (SegmentCursor cursor = segment.cursor())
-        {
-            findRanks(cursor);
-        }
     }
 
     /**
@@ -826,7 +823,6 @@ final class SegmentMatches implements Closeable
                 tested += size;
                 if ((column() == null || isCollectingCheaper(candidates)) && collected() != null)
                     return collected.filter(rows, size);
-                findRanksOnce();
                 return filterByRanks(rows, size);
             case ANY_OF:
             case EXISTS:
@@ -860,6 +856,15 @@ final class SegmentMatches implements Closeable
         testsInAnyOrder = tests;
         for (SegmentMatches member : members)
             member.expectTestsInAnyOrder(tests);
+    }
+
+    static void expectTests(List<SegmentMatches> matches, long testsForPage)
+    {
+        for (SegmentMatches match : matches)
+        {
+            match.testsForPage = testsForPage;
+            expectTests(match.members, testsForPage);
+        }
     }
 
     private boolean isTestedByLists(long candidates) throws IOException
@@ -1013,7 +1018,6 @@ final class SegmentMatches implements Closeable
                 if ((collected != null || column() == null || fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_IN_ORDER + 2 < testsThatRead(Math.max(tested, segment.rowCount() / count)))
                     && collected() != null)
                     return collected.contains(row);
-                findRanksOnce();
                 return isWanted(column.rank(row));
             case PATTERN:
                 single[0] = row;
@@ -1242,6 +1246,14 @@ final class SegmentMatches implements Closeable
      */
     private boolean isCollectingCheaper(long candidates)
     {
+        if (collected == null && testsForPage > 0)
+        {
+            // the tests go on through the ranks, and each value with some rows can have a list in a page of its own
+            double rowsLeft = Math.min(1, (double) testsForPage / candidates) * segment.rowCount();
+            double pages = Math.min(testsForPage, rowsLeft * PackedNumbers.bits(column.values) / (PageAware.PAGE_SIZE * Byte.SIZE));
+            long lists = Math.min(lastRank - firstRank + 1, count / SegmentWriter.MAX_ROWS_IN_BLOCK);
+            return testsForPage * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ > count + (double) lists * SearchSteps.PAGE_READ;
+        }
         return collected != null || count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < Math.min(testsThatRead(candidates), Math.max(tested, segment.rowCount() / count));
     }
 

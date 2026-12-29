@@ -58,6 +58,9 @@ public final class RowSearch implements Closeable
     private int untested = -1;
     private int batchSize;
     private final boolean isExact;
+    /** How many rows were tested so far, and how many of them match. */
+    private long tested;
+    private long matching;
     private final SearchLimit work;
 
     private RowSearch(SegmentReader segment, TableRows tableRows, List<SegmentMatches> matches, PostingList rows, PostingList list, int[] runs, boolean isExact, SearchLimit work)
@@ -168,7 +171,13 @@ public final class RowSearch implements Closeable
             kept = untested;
             untested = -1;
             if (isTested())
+            {
+                if (!isExact)
+                    SegmentMatches.expectTests(matches, tested * found.length / (matching + 1));
+                tested += kept;
                 kept = SegmentMatches.filterCandidates(matches, batch, kept);
+                matching += kept;
+            }
         }
         int size = Math.min(found.length, kept - next);
         System.arraycopy(batch, next, found, 0, size);
