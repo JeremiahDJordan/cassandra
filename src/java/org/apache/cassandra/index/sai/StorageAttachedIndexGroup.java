@@ -92,6 +92,7 @@ import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
@@ -1162,7 +1163,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         {
             try
             {
-                sstable.descriptor.fileFor(component).deleteIfExists();
+                File file = sstable.descriptor.fileFor(component);
+                file.deleteIfExists();
+                StorageProvider.instance.invalidateFileSystemCache(file);
             }
             catch (FSError e)
             {
