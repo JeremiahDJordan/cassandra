@@ -527,6 +527,18 @@ Upgrading
       left of the Accord state at once.
       Check the directory before the first start with this version, as a missing journal is only noticed then if a part
       of it had already been compacted.
+    - A replica could miss writes to a table with Accord transactions that it got before it knew the table, if clients
+      wrote right after the table or its keyspace was created. The writes succeeded, but have one copy less, and the
+      next start of that replica can hang in its catch-up. This doesn't happen any more, but the update doesn't bring
+      back rows that are missing already. nodetool repair --full doesn't either, as it fails on such a table. Check the
+      tables that can be affected before the update:
+      - nodetool repair --full --preview <keyspace> <table> only compares the replicas. A node is probably affected if
+        the others would stream data to it, but it has none for them.
+      - Its log can contain Accord task 'Apply' of table ... failed with java.lang.NullPointerException.
+      Update the nodes one at a time. For the first start of an affected node with this version, set
+      accord.journal.replay to REBOOTSTRAP_INCOMPLETE. It then rebuilds its Accord state from the other replicas and
+      gets the rows. This needs a replication factor of at least 3, and the other replicas have to be up. Remove the
+      setting once the node has started, otherwise it does this at each start.
     - nodetool accord mark_rejoining, and accordMarkRejoining by JMX, is refused for a node that is up. A node that
       was marked with mark_stale has to rebuild its Accord state when it starts again, as the other replicas can have
       erased transactions that it has missed. Run mark_rejoining while the node is down, empty its
