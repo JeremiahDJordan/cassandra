@@ -119,8 +119,8 @@ public class CASTest extends CASCommonTestCases
         ParameterizedClass seeds = new ParameterizedClass(SimpleSeedProvider.class.getName(),
                                                           Collections.singletonMap("seeds", "127.0.0.2"));
 
-        // TODO: This currently requires the accord service to be disabled as some tests remove a node from the
-        //  cluster and re-join it using the same broadcast address. See CASSANDRA-21026
+        // The accord service is disabled, as some tests unregister a node and register it again without a restart, after
+        // which Accord would run with its earlier id
         Consumer<IInstanceConfig> conf = config -> config
                                                    .set("paxos_variant", "v2")
                                                    .set("write_request_timeout", REQUEST_TIMEOUT)

@@ -98,7 +98,6 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JMXServerUtils;
@@ -334,9 +333,7 @@ public class CassandraDaemon
             }
         }
 
-        NodeId self = ClusterMetadata.current().myNodeId();
-        if (self != NodeId.UNREGISTERED)
-            AccordService.localStartup(self);
+        AccordService.localStartupBeforeRegistration();
 
         // Clean up system.size_estimates entries left lying around from missed keyspace drops (CASSANDRA-14905)
         SystemKeyspace.clearAllEstimates();

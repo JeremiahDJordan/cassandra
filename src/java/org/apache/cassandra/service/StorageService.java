@@ -862,8 +862,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         Gossiper.waitToSettle();
 
         NodeId self = Register.maybeRegister();
-        if (!AccordService.isSetupOrStarting())
-            AccordService.localStartup(self);
+        AccordService.localStartupAfterRegistration(self);
         AccordService.distributedStartup();
 
         RegistrationStatus.instance.onRegistration();

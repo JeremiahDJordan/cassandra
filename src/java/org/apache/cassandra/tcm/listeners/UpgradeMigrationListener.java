@@ -55,7 +55,8 @@ public class UpgradeMigrationListener implements ChangeListener
         else if (prev.epoch.equals(Epoch.FIRST) && !next.directory.isEmpty())
         {
             NodeId localId = next.myNodeId();
-            if (localId != NodeId.UNREGISTERED)
+            // a new node has no host id yet. It also applies this when it catches up, and can have the address of another node
+            if (localId != NodeId.UNREGISTERED && SystemKeyspace.getLocalHostId() != null)
             {
                 // assigning the local node id is done in Epoch.FIRST in one of two scenarios:
                 // * during an upgrade from gossip, as all pre-existing nodes will have an id assigned
