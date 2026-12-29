@@ -500,7 +500,8 @@ Upgrading
       with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,
       still counts.
     - The intersect_filtering_query guardrail doesn't apply to queries that wait for only one replica although the
-      keyspace has more, such as at LOCAL_QUORUM with one replica in each datacenter.
+      keyspace has more, such as at LOCAL_QUORUM with one replica in each datacenter. Several conditions on one entry
+      of a map that isn't static, as in m['a'] > 1 AND m['a'] < 5, aren't an intersection for it.
     - GRANT ALL and REVOKE ALL by a role that is not a superuser, on any resource, grant or revoke the permissions of
       the resource that the role holds there (directly, through its roles or on a parent resource), instead of failing
       unless it holds them all. A client warning names the permissions left out: REVOKE ALL leaves them to the role it
