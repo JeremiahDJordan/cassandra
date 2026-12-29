@@ -97,6 +97,19 @@ New features
 
 Upgrading
 ---------
+    - A replica could miss writes to a table with Accord transactions that it got before the schema change that they
+      need, if clients wrote right after the table or its keyspace was created, or to a column that was only just added.
+      The writes succeeded, but have one copy less, and the next start of that replica can hang in its catch-up. This
+      doesn't happen any more, but the update doesn't bring back rows that are missing already. nodetool repair --full
+      doesn't either, as it fails on such a table. Check the tables that can be affected before the update:
+      - nodetool repair --full --preview <keyspace> <table> only compares the replicas. A node is probably affected if
+        the others would stream data to it, but it has none for them.
+      - Its log can contain a NullPointerException or an ArrayIndexOutOfBoundsException with
+        UnfilteredRowIteratorSerializer.deserializeHeaderWithoutKey in the stack trace.
+      Update the nodes one at a time. For the first start of an affected node with this version, set
+      accord.journal.replay to REBOOTSTRAP_INCOMPLETE. It then rebuilds its Accord state from the other replicas and
+      gets the rows. This needs a replication factor of at least 3, and the other replicas have to be up. Remove the
+      setting once the node has started, otherwise it does this at each start.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
