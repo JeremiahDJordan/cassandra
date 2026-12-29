@@ -114,6 +114,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.FBUtilities;
@@ -677,18 +678,26 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             logger.info("Cleanup cannot run while node has pending ranges for keyspace {} table {}, wait for node addition/decommission to complete and try again", cfStore.keyspace.getName(), cfStore.getTableName());
             return AllSSTableOpStatus.ABORTED;
         }
-        // if local ranges is empty, it means no data should remain
-        final RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
-        final Set<Range<Token>> allRanges = replicas.ranges();
-        final Set<Range<Token>> transientRanges = replicas.onlyTransient().ranges();
-        final Set<Range<Token>> fullRanges = replicas.onlyFull().ranges();
         final boolean hasIndexes = cfStore.indexManager.hasIndexes();
 
         return parallelAllSSTableOperation(cfStore, new OneSSTableOperation()
         {
+            private Set<Range<Token>> allRanges;
+            private Set<Range<Token>> transientRanges;
+
             @Override
             public Iterable<SSTableReader> filterSSTables(LifecycleTransaction transaction)
             {
+                // The node can get ranges, and flush data of them, until the sstables are marked compacting, which waits
+                // for running compactions to stop. Pending ranges are read first, as they become local ones, and count as
+                // full ones. If all of them are empty, it means no data should remain.
+                PendingRangeCalculatorService.instance.blockUntilFinished();
+                Set<Range<Token>> pendingRanges = StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).ranges();
+                RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
+                allRanges = Sets.union(replicas.ranges(), pendingRanges).immutableCopy();
+                transientRanges = Sets.difference(replicas.onlyTransient().ranges(), pendingRanges).immutableCopy();
+                Set<Range<Token>> fullRanges = Sets.union(replicas.onlyFull().ranges(), pendingRanges).immutableCopy();
+
                 List<SSTableReader> sortedSSTables = Lists.newArrayList(transaction.originals());
                 Iterator<SSTableReader> sstableIter = sortedSSTables.iterator();
                 int totalSSTables = 0;
@@ -725,7 +734,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn) throws IOException
             {
                 CleanupStrategy cleanupStrategy = CleanupStrategy.get(cfStore, allRanges, transientRanges, txn.onlyOne().isRepaired(), FBUtilities.nowInSeconds());
-                doCleanupOne(cfStore, txn, cleanupStrategy, replicas.ranges(), hasIndexes);
+                doCleanupOne(cfStore, txn, cleanupStrategy, allRanges, hasIndexes);
             }
         }, jobs, OperationType.CLEANUP, TableOperation.StopTrigger.CLEANUP);
     }
@@ -1289,6 +1298,13 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         {
             ColumnFamilyStore cfs = entry.getKey();
             Keyspace keyspace = cfs.keyspace;
+            PendingRangeCalculatorService.instance.blockUntilFinished();
+            if (!StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
+            {
+                logger.warn("Will not clean {}, the node has pending ranges for keyspace {}, wait for node addition/decommission to complete and try again", entry.getValue(), keyspace.getName());
+                continue;
+            }
+
             final RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
             final Set<Range<Token>> allRanges = replicas.ranges();
             final Set<Range<Token>> transientRanges = replicas.onlyTransient().ranges();
