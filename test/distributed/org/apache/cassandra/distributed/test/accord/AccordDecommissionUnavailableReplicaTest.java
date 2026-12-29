@@ -68,7 +68,7 @@ public class AccordDecommissionUnavailableReplicaTest extends AccordDecommission
             String removed = Integer.toString(nodeId(cluster, 2));
             cluster.get(2).shutdown(false).get();
             awaitAlive(cluster.get(1), cluster.get(2), false);
-            cluster.get(1).nodetoolResult("removenode", removed, "--force").asserts().success();
+            cluster.get(1).nodetoolResult("removenode", removed, "--force", "--skip-accord-wait").asserts().success();
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
 
             assertRefused(cluster, 3, "mark_stale");
@@ -106,7 +106,7 @@ public class AccordDecommissionUnavailableReplicaTest extends AccordDecommission
             cluster.get(2).shutdown(false).get();
             awaitAlive(cluster.get(1), cluster.get(2), false);
             awaitAlive(cluster.get(3), cluster.get(2), false);
-            cluster.get(1).nodetoolResult("removenode", Integer.toString(removed), "--force").asserts().success();
+            cluster.get(1).nodetoolResult("removenode", Integer.toString(removed), "--force", "--skip-accord-wait").asserts().success();
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
 
             assertRefused(cluster, 3, "mark_hard_removed");

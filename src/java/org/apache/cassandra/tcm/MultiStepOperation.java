@@ -123,6 +123,16 @@ public abstract class MultiStepOperation<CONTEXT>
     protected abstract SequenceKey sequenceKey();
 
     /**
+     * @return whether the current metadata doesn't have this sequence at this step anymore, as when it was cancelled.
+     * Another sequence with the same key can have started since.
+     */
+    public boolean isSuperseded()
+    {
+        MultiStepOperation<?> current = ClusterMetadata.current().inProgressSequences.get(sequenceKey());
+        return current == null || !current.latestModification.equals(latestModification);
+    }
+
+    /**
      * Provides the means to write this sequence's key as bytes. Used when serializing the map of current operations
      * {@link org.apache.cassandra.tcm.ClusterMetadata#inProgressSequences} for snapshots and replication.
      * @return MetadataSerializer for the sequence's key
