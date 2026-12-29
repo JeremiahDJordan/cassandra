@@ -1388,11 +1388,346 @@ public class V10DictionaryTest
         ChunksInUse.assertNone();
     }
 
+    @Test
+    public void testLiteralContainsParityAndEdgeCases() throws IOException
+    {
+        CompressionParams[] modes = new CompressionParams[]{ null, CompressionParams.lz4(4096) };
+        for (CompressionParams comp : modes)
+        {
+            IndexContext ctx = SAITester.createIndexContext("lit_contains_idx", UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+            TreeMap<String, int[]> oracle = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                           b.getBytes(StandardCharsets.UTF_8)));
+            oracle.put("", new int[]{ 0 });
+            oracle.put("a", new int[]{ 1 });
+            oracle.put("aaab", new int[]{ 2 });
+            oracle.put("aaaaab", new int[]{ 3 });
+            oracle.put("abababac", new int[]{ 4 });
+            oracle.put("café_latte", new int[]{ 5 });
+            oracle.put("prefix_日_本_suffix", new int[]{ 6 });
+            oracle.put("emoji_😀_middle_😀_end", new int[]{ 7 });
+
+            // Terms where needle[0] is adjacent to a byte differing in the lowest bit, with front-coded followers
+            oracle.put("bcbx12345", new int[]{ 8 });
+            oracle.put("bcbx12345_follower", new int[]{ 9 });
+            oracle.put("bcat_and_more_text", new int[]{ 10 });
+            oracle.put("bcat_and_more_text_next", new int[]{ 11 });
+            oracle.put("course_materials", new int[]{ 12 });
+            oracle.put("course_materials_2", new int[]{ 13 });
+            oracle.put("nurse practitioner x", new int[]{ 14 });
+            oracle.put("de", new int[]{ 15 });
+            oracle.put("de_01234567", new int[]{ 16 });
+            oracle.put("ut", new int[]{ 17 });
+            oracle.put("ut_01234567", new int[]{ 18 });
+
+            // Block-prefix group where every term shares a prefix containing the needle "shared_needle"
+            for (int i = 0; i < 64; i++)
+                oracle.put(String.format("blk_shared_needle_grp_%03d", i), new int[]{ 100 + i });
+
+            // Boundary straddling and 8-byte alignment positions in suffix
+            String sharedBase = "align_prefix_0123456789_";
+            for (int pad = 0; pad < 24; pad++)
+            {
+                String term = sharedBase + "x".repeat(pad) + "WXYZ" + "y".repeat(24 - pad);
+                oracle.put(term, new int[]{ 200 + pad });
+            }
+            // Shared prefix ending right inside needle ("boundary_mark")
+            oracle.put("straddle_head_bound", new int[]{ 300 });
+            oracle.put("straddle_head_boundary_mark_1", new int[]{ 301 });
+            oracle.put("straddle_head_boundary_mark_2", new int[]{ 302 });
+            oracle.put("straddle_head_boundary_miss", new int[]{ 303 });
+            oracle.put("straddle_head_bounz", new int[]{ 304 });
+
+            // External posting list (> 255 rows) and inline lists
+            int[] extRows = new int[300];
+            for (int r = 0; r < extRows.length; r++)
+                extRows[r] = 1000 + r * 2;
+            oracle.put("ext_contains_target_term", extRows);
+
+            // Randomized corpus covering varied lengths, UTF-8, and overlapping prefixes
+            Random rng = new Random(1337L);
+            String[] tokens = { "aa", "ab", "ba", "café", "日", "😀", "αβ", "01234567", "needle", "xyz", "q" };
+            for (int i = 0; i < 600; i++)
+            {
+                StringBuilder sb = new StringBuilder();
+                int parts = 2 + rng.nextInt(7);
+                for (int p = 0; p < parts; p++)
+                    sb.append(tokens[rng.nextInt(tokens.length)]);
+                sb.append('_').append(i);
+                int rowCount = (i % 9 == 0) ? 4 : 1;
+                int[] rows = new int[rowCount];
+                for (int r = 0; r < rowCount; r++)
+                    rows[r] = 5000 + i * 10 + r;
+                oracle.put(sb.toString(), rows);
+            }
+
+            SegmentMetadata.ComponentMetadataMap metas;
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, comp, Integer.MAX_VALUE, oracle.size()))
+            {
+                for (Map.Entry<String, int[]> e : oracle.entrySet())
+                {
+                    byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                    writer.addRaw(k, 0, k.length, e.getValue(), null, e.getValue().length);
+                }
+                metas = writer.complete();
+                outputs.finish();
+            }
+
+            String[] needles = {
+                "aaab", "ababac", "shared_needle", "WXYZ", "boundary_mark",
+                "café", "日_本", "😀", "αβ", "target",
+                "01234567", "align_prefix_0123456789_xxxxxxxW",
+                "head_bound", "xy", "qqqqq_absent", "ab",
+                "bb", "re", "bat", "ee", "tt"
+            };
+
+            for (boolean mmapped : new boolean[]{ true, false })
+            {
+                try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, mmapped))
+                {
+                    for (String needleStr : needles)
+                    {
+                        byte[] needle = needleStr.getBytes(StandardCharsets.UTF_8);
+                        TreeSet<Integer> expected = new TreeSet<>();
+                        for (Map.Entry<String, int[]> e : oracle.entrySet())
+                        {
+                            if (e.getKey().contains(needleStr))
+                            {
+                                for (int r : e.getValue())
+                                    expected.add(r);
+                            }
+                        }
+
+                        try (PostingList literalPl = reader.containsLiteralMatch(needle, queryContext(), bounds(0, 20_000), null, null);
+                             PostingList autoPl = reader.rangeMatch(null, true, null, true,
+                                                                    LikePatterns.containsAutomaton(needleStr),
+                                                                    queryContext(), bounds(0, 20_000), null, null))
+                        {
+                            List<Integer> literalRows = drain(literalPl);
+                            List<Integer> autoRows = drain(autoPl);
+                            assertThat(literalRows).as("needle=%s mmapped=%s comp=%s", needleStr, mmapped, comp)
+                                                   .containsExactlyElementsOf(expected);
+                            assertThat(literalRows).containsExactlyElementsOf(autoRows);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct V10StringLeafBlock.scanLiteralContains verification across heap byte[], big-endian direct,
+        // and little-endian direct ByteBuffers with non-zero secAOff, mid-bucket fromIdx, small-alphabet
+        // terms with adjacent bytes differing in the lowest bit, and needle lengths 2..32.
+        V10StringLeafBlock.Builder builder = new V10StringLeafBlock.Builder();
+        TreeSet<String> blockTermSet = new TreeSet<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                      b.getBytes(StandardCharsets.UTF_8)));
+        for (int i = 0; i < 40; i++)
+            blockTermSet.add(String.format("blk_pref_%02d_%s_%s", i, "a".repeat(i % 7) + "b", "0123456789abcdef0123456789abcdef".substring(0, (i % 32) + 1)));
+        blockTermSet.add("bcbx12345");
+        blockTermSet.add("bcbx12345_next");
+        blockTermSet.add("bcat_and_more_text");
+        blockTermSet.add("bcat_and_more_text_next");
+        blockTermSet.add("course_materials");
+        blockTermSet.add("course_materials_2");
+        blockTermSet.add("nurse practitioner x");
+        blockTermSet.add("de");
+        blockTermSet.add("de_01234567");
+        blockTermSet.add("ut");
+        blockTermSet.add("ut_01234567");
+        Random smallRng = new Random(9001L);
+        char[] smallAlpha = new char[]{ 'b', 'c', 'r', 's', 'd', 'e' };
+        for (int i = 0; i < 120; i++)
+        {
+            int len = 2 + smallRng.nextInt(30);
+            StringBuilder sb = new StringBuilder(len);
+            for (int j = 0; j < len; j++)
+                sb.append(smallAlpha[smallRng.nextInt(smallAlpha.length)]);
+            blockTermSet.add(sb.toString());
+        }
+        List<String> blockTerms = new ArrayList<>(blockTermSet);
+        for (String t : blockTerms)
+        {
+            byte[] b = t.getBytes(StandardCharsets.UTF_8);
+            builder.addTerm(b, 0, b.length);
+        }
+        int flags = builder.finishSectionA();
+        byte[] secAData = Arrays.copyOf(builder.secAData(), builder.secALength());
+
+        byte[] paddedSecA = new byte[secAData.length + 13];
+        System.arraycopy(secAData, 0, paddedSecA, 13, secAData.length);
+        ByteBuffer[] buffers = new ByteBuffer[]
+        {
+            ByteBuffer.wrap(secAData).order(ByteOrder.BIG_ENDIAN),
+            ByteBuffer.wrap(secAData).order(ByteOrder.BIG_ENDIAN).asReadOnlyBuffer(),
+            toBuffer(secAData, true, ByteOrder.BIG_ENDIAN),
+            toBuffer(secAData, true, ByteOrder.LITTLE_ENDIAN),
+            ByteBuffer.wrap(paddedSecA).order(ByteOrder.BIG_ENDIAN),
+            ByteBuffer.wrap(paddedSecA).order(ByteOrder.BIG_ENDIAN).asReadOnlyBuffer(),
+            toBuffer(paddedSecA, true, ByteOrder.BIG_ENDIAN),
+            toBuffer(paddedSecA, true, ByteOrder.LITTLE_ENDIAN)
+        };
+        int[] offsets = new int[]{ 0, 0, 0, 0, 13, 13, 13, 13 };
+        V10StringLeafBlock.ScanState scanState = new V10StringLeafBlock.ScanState();
+        String[] directNeedles = {
+            "bb", "re", "bat", "ee", "tt", "bc", "cb", "rs", "de", "ed", "bbb", "cre", "bcr",
+            "aaab", "blk_pref_", "pref_1", "0123456789abcdef", "0123456789abcdef0123456789abcdef"
+        };
+        for (int bi = 0; bi < buffers.length; bi++)
+        {
+            ByteBuffer buf = buffers[bi];
+            int secAOff = offsets[bi];
+            for (String n : directNeedles)
+            {
+                byte[] needle = n.getBytes(StandardCharsets.UTF_8);
+                int fromIdx = 5;
+                int toIdx = blockTerms.size() - 3;
+                List<Integer> expectedIdx = new ArrayList<>();
+                for (int i = fromIdx; i < toIdx; i++)
+                {
+                    if (blockTerms.get(i).contains(n))
+                        expectedIdx.add(i);
+                }
+                List<Integer> actualIdx = new ArrayList<>();
+                V10StringLeafBlock.scanLiteralContains(buf, secAOff, secAData.length, blockTerms.size(), flags,
+                                                       fromIdx, toIdx, needle, scanState, actualIdx::add, "test");
+                assertThat(actualIdx).as("needle=%s direct=%s ro=%s order=%s secAOff=%d", n, buf.isDirect(), buf.isReadOnly(), buf.order(), secAOff)
+                                     .containsExactlyElementsOf(expectedIdx);
+            }
+        }
+        assertThatThrownBy(() -> V10StringLeafBlock.scanLiteralContains(buffers[0], 0, secAData.length, blockTerms.size(), flags,
+                                                                        0, blockTerms.size(), new byte[]{ 'b' }, scanState, i -> {}, "test"))
+            .isInstanceOf(IllegalArgumentException.class);
+
+        // Corrupt non-initial restart entry with shared > 0 must be rejected cleanly.
+        byte[] corruptRestart;
+        try (DataOutputBuffer out = new DataOutputBuffer(64))
+        {
+            out.writeByte(0); // blockPrefixLen = 0
+            out.writeShort(2); // numRestarts = 2 (entries 0..7 and entry 8)
+            out.writeShort(0); // restart[0] = 0
+            out.writeShort(24); // restart[1] = 24 (8 entries * 3 bytes each)
+            for (int i = 0; i < 8; i++)
+            {
+                out.writeByte(0x02); // shared=0, suffixLen=2
+                out.writeByte('a');
+                out.writeByte('a' + i);
+            }
+            out.writeByte(0x11); // entry 8 (restart): corrupt shared=1, suffixLen=1
+            out.writeByte('z');
+            corruptRestart = Arrays.copyOf(out.getData(), out.getLength());
+        }
+        assertThatThrownBy(() -> V10StringLeafBlock.scanLiteralContains(ByteBuffer.wrap(corruptRestart), 0, corruptRestart.length, 9, 0,
+                                                                        0, 9, new byte[]{ 'a', 'z' }, scanState, i -> {}, "corrupt"))
+            .isInstanceOf(CorruptIndexException.class);
+        ChunksInUse.assertNone();
+    }
+
+    @Test
+    public void testSampleAutomatonSelectivityAndCheckpointAbort() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("sample_sel_idx", UTF8Type.instance);
+        IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+
+        int totalRows = 6000;
+        TreeMap<String, int[]> oracle = new TreeMap<>((a, b) -> Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8),
+                                                                                       b.getBytes(StandardCharsets.UTF_8)));
+        for (int i = 0; i < totalRows; i++)
+        {
+            String tag = (i % 2 == 0) ? "half_hit" : "half_miss";
+            String rare = (i % 1000 == 0) ? "rare_marker" : "common_fill";
+            String key = String.format("row_%05d_%s_%s_%s", i, tag, rare, "p".repeat(60));
+            oracle.put(key, new int[]{ i });
+        }
+
+        SegmentMetadata.ComponentMetadataMap metas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, CompressionParams.lz4(4096), Integer.MAX_VALUE, oracle.size()))
+        {
+            for (Map.Entry<String, int[]> e : oracle.entrySet())
+            {
+                byte[] k = e.getKey().getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(k, 0, k.length, e.getValue(), null, 1);
+            }
+            metas = writer.complete();
+            outputs.finish();
+        }
+
+        try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+        {
+            assertThat(reader.meta().numBlocks).isGreaterThan(30);
+
+            long halfEst = reader.sampleAutomatonSelectivity(null, "half_hit".getBytes(StandardCharsets.UTF_8), totalRows, queryContext());
+            assertThat(halfEst).isBetween(1500L, 4500L);
+
+            long allEst = reader.sampleAutomatonSelectivity(null, "row_".getBytes(StandardCharsets.UTF_8), totalRows, queryContext());
+            assertThat(allEst).isEqualTo(totalRows);
+
+            long rareEst = reader.sampleAutomatonSelectivity(null, "rare_marker".getBytes(StandardCharsets.UTF_8), totalRows, queryContext());
+            assertThat(rareEst).isBetween(1L, 400L);
+
+            long suffixEst = reader.sampleAutomatonSelectivity(LikePatterns.suffixAutomaton("p".repeat(10)), null, totalRows, queryContext());
+            assertThat(suffixEst).isEqualTo(totalRows);
+
+            // Abort checkpoint mid-scan in both containsLiteralMatch and sampleAutomatonSelectivity.
+            AtomicInteger abortAfter = new AtomicInteger(0);
+            QueryContext abortingCtx = new QueryContext()
+            {
+                @Override
+                public void checkpoint()
+                {
+                    if (abortAfter.incrementAndGet() >= 2)
+                        throw new AbortedOperationException();
+                }
+            };
+            assertThatThrownBy(() -> reader.containsLiteralMatch("half_hit".getBytes(StandardCharsets.UTF_8), abortingCtx, bounds(0, totalRows), null, null))
+                .isInstanceOf(AbortedOperationException.class);
+
+            abortAfter.set(0);
+            assertThatThrownBy(() -> reader.sampleAutomatonSelectivity(null, "half_hit".getBytes(StandardCharsets.UTF_8), totalRows, abortingCtx))
+                .isInstanceOf(AbortedOperationException.class);
+        }
+
+        // Skewed upper trie where one prefix holds almost all blocks and a sibling prefix holds one block.
+        IndexContext skewedCtx = SAITester.createIndexContext("skewed_sample_idx", UTF8Type.instance);
+        IndexComponents.ForWrite skewedComps = newWriteComponents(skewedCtx);
+        int skewedRows = 3500;
+        SegmentMetadata.ComponentMetadataMap skewedMetas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(skewedComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, CompressionParams.lz4(4096), Integer.MAX_VALUE, skewedRows + 2))
+        {
+            for (int i = 0; i < skewedRows; i++)
+            {
+                String k = String.format("a_%05d_%s_%s", i, (i % 5 == 0) ? "hit_skew" : "miss_skew", "q".repeat(60));
+                byte[] kb = k.getBytes(StandardCharsets.UTF_8);
+                writer.addRaw(kb, 0, kb.length, new int[]{ i }, null, 1);
+            }
+            byte[] z1 = "z_singleton_hit_skew".getBytes(StandardCharsets.UTF_8);
+            byte[] z2 = "z_singleton_miss".getBytes(StandardCharsets.UTF_8);
+            writer.addRaw(z1, 0, z1.length, new int[]{ skewedRows }, null, 1);
+            writer.addRaw(z2, 0, z2.length, new int[]{ skewedRows + 1 }, null, 1);
+            skewedMetas = writer.complete();
+            outputs.finish();
+        }
+        try (V10DictionaryReader skewedReader = openReader(skewedCtx, skewedComps, skewedMetas, false))
+        {
+            assertThat(skewedReader.meta().numBlocks).isGreaterThan(20);
+            long skewedEst = skewedReader.sampleAutomatonSelectivity(null, "hit_skew".getBytes(StandardCharsets.UTF_8), skewedRows + 2, queryContext());
+            assertThat(skewedEst).isBetween(450L, 1000L);
+        }
+        ChunksInUse.assertNone();
+    }
+
     private static ByteBuffer toBuffer(byte[] bytes, boolean direct)
     {
+        return toBuffer(bytes, direct, ByteOrder.BIG_ENDIAN);
+    }
+
+    private static ByteBuffer toBuffer(byte[] bytes, boolean direct, ByteOrder order)
+    {
         if (!direct)
-            return ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.BIG_ENDIAN);
+            return ByteBuffer.wrap(bytes).order(order);
+        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length).order(order);
         buf.put(bytes).flip();
         return buf;
     }

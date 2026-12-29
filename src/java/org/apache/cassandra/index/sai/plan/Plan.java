@@ -34,6 +34,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -1107,6 +1108,23 @@ abstract public class Plan
             // we hit-rate-scale the open cost, but not the per-key cost, under the assumption that
             // readahead against the postings file will mostly amortize the penalty when hitting disk per key
             double initCost = hrs(SAI_OPEN_COST) * factory.tableMetrics.sstables;
+            if (ordering == null && predicate != null && predicate.getOp() == Expression.Op.AUTOMATON)
+            {
+                Operator patternOp = predicate.getPatternOperator();
+                byte[] commonPrefix = patternOp == Operator.LIKE_CONTAINS || patternOp == Operator.LIKE_SUFFIX
+                                      ? null
+                                      : predicate.getAutomatonCommonPrefix();
+                boolean prefixless = patternOp == Operator.LIKE_CONTAINS
+                                     || patternOp == Operator.LIKE_SUFFIX
+                                     || (commonPrefix != null && commonPrefix.length == 0);
+                if (prefixless)
+                {
+                    long dictBytes = factory.costEstimator.estimateDictionaryBytes(predicate, scope);
+                    initCost += dictBytes > 0L
+                                ? dictBytes * (hrs(AUTOMATON_FULL_SCAN_IO_BYTE_COST) + AUTOMATON_FULL_SCAN_CPU_BYTE_COST)
+                                : factory.tableMetrics.rows * AUTOMATON_FULL_SCAN_ROW_COST;
+                }
+            }
             double iterCost = expectedKeys * costPerKey;
             return new KeysIterationCost(expectedKeys, initCost, iterCost);
         }
@@ -2634,6 +2652,15 @@ abstract public class Plan
         {
             return Integer.MAX_VALUE;
         }
+
+        /**
+         * Returns the estimated on-disk dictionary byte size scanned by an unordered prefixless automaton predicate
+         * within the given scope, or {@code -1} if unavailable.
+         */
+        default long estimateDictionaryBytes(Expression predicate, DataScope scope)
+        {
+            return -1L;
+        }
     }
 
     /**
@@ -2665,6 +2692,15 @@ abstract public class Plan
 
         /** Cost to advance the index iterator to the next key and load the key. Common for literal and numeric indexes. */
         public final static double SAI_KEY_COST = 0.1;
+
+        /** Hit-rate-scaled I/O cost per dictionary byte for an unordered prefixless automaton scan. */
+        public final static double AUTOMATON_FULL_SCAN_IO_BYTE_COST = 0.002;
+
+        /** CPU cost per dictionary byte for an unordered prefixless automaton scan. */
+        public final static double AUTOMATON_FULL_SCAN_CPU_BYTE_COST = 0.006;
+
+        /** Fallback init cost per table row for an unordered prefixless automaton scan when dictionary size is unknown. */
+        public final static double AUTOMATON_FULL_SCAN_ROW_COST = 0.2;
 
         /** Cost to get a scored key from DiskANN (~rerank cost). Affected by cache hit rate */
         public final static double ANN_SCORED_KEY_COST = 15;

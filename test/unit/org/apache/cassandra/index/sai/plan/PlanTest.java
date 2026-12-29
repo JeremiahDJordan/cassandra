@@ -1147,6 +1147,44 @@ public class PlanTest
     }
 
     @Test
+    public void testPrefixlessAutomatonInitCostOptimization()
+    {
+        Expression selectiveTag = saiPred("tag", Expression.Op.EQ, true);
+        Expression prefixlessLike = saiPred("title", Expression.Op.AUTOMATON, true);
+        Mockito.when(prefixlessLike.getPatternOperator()).thenReturn(Operator.LIKE_CONTAINS);
+        Mockito.when(prefixlessLike.getAutomatonCommonPrefix()).thenReturn(new byte[0]);
+
+        Expression prefixedAuto = saiPred("title_pref", Expression.Op.AUTOMATON, true);
+        Mockito.when(prefixedAuto.getPatternOperator()).thenReturn(Operator.LIKE_MATCHES);
+        Mockito.when(prefixedAuto.getAutomatonCommonPrefix()).thenReturn(new byte[]{ 'a', 'b' });
+
+        // Prefixless automaton carries full-dictionary scan init cost, whereas a prefixed automaton does not.
+        Plan.KeysIteration prefixlessScan = factory.indexScan(prefixlessLike, (long) (0.05 * table1M.rows));
+        Plan.KeysIteration prefixedScan = factory.indexScan(prefixedAuto, (long) (0.05 * table1M.rows));
+        assertTrue(prefixlessScan.initCost() > prefixedScan.initCost());
+
+        // Selective sibling (0.05%) + moderate prefixless LIKE (5%) under LIMIT 20 drops the LIKE scan.
+        Plan.KeysIteration tagSelective = factory.indexScan(selectiveTag, (long) (0.0005 * table1M.rows));
+        Plan.KeysIteration likeModerate = factory.indexScan(prefixlessLike, (long) (0.05 * table1M.rows));
+        Plan.RowsIteration selectivePlan = factory.limit(
+            factory.recheckFilter(rowFilter12, factory.fetch(factory.intersection(Lists.newArrayList(tagSelective, likeModerate)))),
+            20);
+        Plan optimizedSelective = selectivePlan.optimize();
+        List<Plan.IndexScan> selectiveScans = optimizedSelective.nodesOfType(Plan.IndexScan.class);
+        assertEquals(List.of(tagSelective.id), ids(selectiveScans));
+
+        // Broad sibling (20%) + rare prefixless LIKE (0.02%) under LIMIT 20 keeps the LIKE scan.
+        Plan.KeysIteration tagBroad = factory.indexScan(selectiveTag, (long) (0.2 * table1M.rows));
+        Plan.KeysIteration likeRare = factory.indexScan(prefixlessLike, (long) (0.0002 * table1M.rows));
+        Plan.RowsIteration broadPlan = factory.limit(
+            factory.recheckFilter(rowFilter12, factory.fetch(factory.intersection(Lists.newArrayList(tagBroad, likeRare)))),
+            20);
+        Plan optimizedBroad = broadPlan.optimize();
+        List<Plan.IndexScan> broadScans = optimizedBroad.nodesOfType(Plan.IndexScan.class);
+        assertTrue(ids(broadScans).contains(likeRare.id));
+    }
+
+    @Test
     public void testReferencedIndexes()
     {
         Plan.KeysIteration indexScan1 = factory.indexScan(saiPred1, (long) (0.001 * factory.tableMetrics.rows));  // numeric

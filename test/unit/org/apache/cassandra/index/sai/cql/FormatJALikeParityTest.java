@@ -567,6 +567,165 @@ public class FormatJALikeParityTest extends SAITester
         }
     }
 
+    @Test
+    public void testLikeContainsPlanningAndOptimizerSelection() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag text, title text)");
+        createIndex("CREATE CUSTOM INDEX tag_idx ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX title_idx ON %s(title) USING 'StorageAttachedIndex'");
+
+        int totalRows = 2500;
+        String pad = "x".repeat(90);
+        for (int i = 0; i < totalRows; i++)
+        {
+            String tag = (i < 6) ? "rare_tag" : (i % 5 == 0 ? "broad_tag" : "other_" + (i % 50));
+            String title;
+            if (i == 0 || i == 2 || i == 4)
+                title = String.format("doc_%05d_commonword_%s", i, pad);
+            else if (i == 100 || i == 500 || i == 1500)
+                title = String.format("doc_%05d_uniqueneedle_%s", i, pad);
+            else if (i % 4 == 0)
+                title = String.format("doc_%05d_commonword_%s", i, pad);
+            else
+                title = String.format("doc_%05d_filler_%s", i, pad);
+            execute("INSERT INTO %s (pk, tag, title) VALUES (?, ?, ?)", i, tag, title);
+        }
+        flush();
+
+        // With use_term_statistics=false, JA leaf sampling lets the optimizer drop title_idx for a selective
+        // sibling and keep title_idx for a broad sibling paired with a rare LIKE substring.
+        String noStats = "WITH optimizer_options = {'use_term_statistics': 'false'}";
+        assertThatPlanFor("SELECT pk FROM %s WHERE tag = 'rare_tag' AND title LIKE '%%commonword%%' LIMIT 20 " + noStats,
+                          row(0), row(2), row(4))
+            .uses("tag_idx");
+        assertThatPlanFor("SELECT pk FROM %s WHERE tag = 'broad_tag' AND title LIKE '%%uniqueneedle%%' LIMIT 20 " + noStats,
+                          row(100), row(500), row(1500))
+            .uses("title_idx");
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE title LIKE '%%uniqueneedle%%' LIMIT 20 " + noStats),
+                                row(100), row(500), row(1500));
+
+        // With use_term_statistics=true, histogram estimation is preserved so a selective sibling still drops title_idx
+        // and all queries return exact results.
+        String withStats = "WITH optimizer_options = {'use_term_statistics': 'true'}";
+        assertThatPlanFor("SELECT pk FROM %s WHERE tag = 'rare_tag' AND title LIKE '%%commonword%%' LIMIT 20 " + withStats,
+                          row(0), row(2), row(4))
+            .uses("tag_idx");
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE tag = 'broad_tag' AND title LIKE '%%uniqueneedle%%' LIMIT 20 " + withStats),
+                                row(100), row(500), row(1500));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE title LIKE '%%uniqueneedle%%' LIMIT 20 " + withStats),
+                                row(100), row(500), row(1500));
+    }
+
+    @Test
+    public void testNotLikeWithAdjacentFirstByteOnFlushedSSTables() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        for (String compression : new String[]{ null, "{\"class\": \"LZ4Compressor\"}" })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+            String opts = compression == null ? "" : " WITH OPTIONS = {'compression': '" + compression + "'}";
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'" + opts);
+
+            String[] values = new String[]
+            {
+                "bcbx12345",
+                "bcbx12345_suffix",
+                "course_materials",
+                "course_materials_2",
+                "nurse practitioner x",
+                "bcat_and_more_text",
+                "de_01234567",
+                "ut_01234567",
+                "has_bb_here",
+                "has_re_here",
+                "has_bat_here",
+                "has_ee_here",
+                "has_tt_here"
+            };
+            for (int i = 0; i < values.length; i++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, values[i]);
+            flush();
+
+            String[] needles = new String[]{ "bb", "re", "bat", "ee", "tt" };
+            for (String needle : needles)
+            {
+                List<Object[]> expectedLike = new ArrayList<>();
+                List<Object[]> expectedNotLike = new ArrayList<>();
+                for (int i = 0; i < values.length; i++)
+                {
+                    if (values[i].contains(needle))
+                        expectedLike.add(row(i));
+                    else
+                        expectedNotLike.add(row(i));
+                }
+                assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE ?", '%' + needle + '%'),
+                                        expectedLike.toArray(new Object[0][]));
+                assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v NOT LIKE ?", '%' + needle + '%'),
+                                        expectedNotLike.toArray(new Object[0][]));
+            }
+        }
+    }
+
+    @Test
+    public void testNonJaAndMixedGaJaLikeContainsPlanningFallback() throws Throwable
+    {
+        for (boolean mixedWithJa : new boolean[]{ false, true })
+        {
+            String tagIdx = mixedWithJa ? "mixed_tag_idx" : "ga_tag_idx";
+            String titleIdx = mixedWithJa ? "mixed_title_idx" : "ga_title_idx";
+            SAIUtil.setCurrentVersion(Version.GA);
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag text, title text)");
+            disableCompaction();
+            createIndex("CREATE CUSTOM INDEX " + tagIdx + " ON %s(tag) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX " + titleIdx + " ON %s(title) USING 'StorageAttachedIndex'");
+
+            String pad = "p".repeat(80);
+            for (int i = 0; i < 600; i++)
+            {
+                String tag = (i < 3) ? "rare_tag" : (i % 4 == 0 ? "broad_tag" : "other_" + (i % 20));
+                String title = (i == 0 || i == 2)
+                               ? String.format("ga_%04d_commonword_%s", i, pad)
+                               : (i == 100 || i == 200)
+                                 ? String.format("ga_%04d_uniqueneedle_%s", i, pad)
+                                 : (i % 3 == 0)
+                                   ? String.format("ga_%04d_commonword_%s", i, pad)
+                                   : String.format("ga_%04d_filler_%s", i, pad);
+                execute("INSERT INTO %s (pk, tag, title) VALUES (?, ?, ?)", i, tag, title);
+            }
+            flush();
+
+            if (mixedWithJa)
+            {
+                SAIUtil.setCurrentVersion(Version.JA);
+                for (int i = 600; i < 1200; i++)
+                {
+                    String tag = (i % 4 == 0) ? "broad_tag" : "other_" + (i % 20);
+                    String title = (i == 800)
+                                   ? String.format("ja_%04d_uniqueneedle_%s", i, pad)
+                                   : (i % 3 == 0)
+                                     ? String.format("ja_%04d_commonword_%s", i, pad)
+                                     : String.format("ja_%04d_filler_%s", i, pad);
+                    execute("INSERT INTO %s (pk, tag, title) VALUES (?, ?, ?)", i, tag, title);
+                }
+                flush();
+            }
+
+            // On non-JA or mixed GA+JA SSTables with use_term_statistics=false, planning falls back to exact
+            // index-based selectivity rather than returning full row counts.
+            String noStats = "WITH optimizer_options = {'use_term_statistics': 'false'}";
+            assertThatPlanFor("SELECT pk FROM %s WHERE tag = 'rare_tag' AND title LIKE '%%commonword%%' LIMIT 20 " + noStats,
+                              row(0), row(2))
+                .uses(tagIdx);
+            Object[][] expectedRare = mixedWithJa
+                                      ? new Object[][]{ row(100), row(200), row(800) }
+                                      : new Object[][]{ row(100), row(200) };
+            assertThatPlanFor("SELECT pk FROM %s WHERE tag = 'broad_tag' AND title LIKE '%%uniqueneedle%%' LIMIT 20 " + noStats,
+                              expectedRare)
+                .uses(titleIdx);
+        }
+    }
+
     private void assertUnorderedParityAgainstUnindexed(String unindexed,
                                                        String[] indexedTables,
                                                        String[] hits,

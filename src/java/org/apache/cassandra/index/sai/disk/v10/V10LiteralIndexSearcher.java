@@ -164,6 +164,33 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         return reader.memoryUsage();
     }
 
+    public long dictionaryBytes()
+    {
+        return reader.dictionaryBytes();
+    }
+
+    public long sampleAutomatonSelectivity(Expression exp, QueryContext context) throws IOException
+    {
+        byte[] needle = literalContainsNeedle(exp);
+        return reader.sampleAutomatonSelectivity(needle == null ? exp.getAutomaton() : null,
+                                                 needle,
+                                                 metadata.numRows,
+                                                 context);
+    }
+
+    @Nullable
+    private byte[] literalContainsNeedle(Expression exp)
+    {
+        if (!isRawLiteral
+            || indexContext.isAnalyzed()
+            || exp.getOp() != Expression.Op.AUTOMATON
+            || exp.getPatternOperator() != Operator.LIKE_CONTAINS
+            || exp.lower == null
+            || exp.lower.value.encoded.remaining() < 2)
+            return null;
+        return ByteBufferUtil.getArray(exp.lower.value.encoded);
+    }
+
     @Override
     @SuppressWarnings("resource")
     public KeyRangeIterator search(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context, boolean defer) throws IOException
@@ -287,11 +314,20 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 if (!indexContext.isLiteral() || TypeUtil.isComposite(indexContext.getValidator()))
                     throw new IllegalStateException(indexContext.logMessage("Automaton matching is only supported on non-composite literal indexes"));
 
-                byte[] commonPrefix = exp.getAutomatonCommonPrefix();
-                byte[] lower = commonPrefix.length == 0 ? null : commonPrefix;
-                byte[] upper = AutomatonQueries.prefixUpperBound(commonPrefix);
-                result = reader.rangeMatch(lower, true, upper, false, exp.getAutomaton(), context,
-                                           new SegmentRows(keyRange), listener, listener.postingListEventListener());
+                byte[] needle = literalContainsNeedle(exp);
+                if (needle != null)
+                {
+                    result = reader.containsLiteralMatch(needle, context, new SegmentRows(keyRange),
+                                                         listener, listener.postingListEventListener());
+                }
+                else
+                {
+                    byte[] commonPrefix = exp.getAutomatonCommonPrefix();
+                    byte[] lower = commonPrefix.length == 0 ? null : commonPrefix;
+                    byte[] upper = AutomatonQueries.prefixUpperBound(commonPrefix);
+                    result = reader.rangeMatch(lower, true, upper, false, exp.getAutomaton(), context,
+                                               new SegmentRows(keyRange), listener, listener.postingListEventListener());
+                }
             }
             else
             {

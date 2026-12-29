@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -95,8 +96,11 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
@@ -613,7 +617,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             detectUnrepairedMatches(tree, true);
 
         exclusions = candidateExclusions(tree);
-        whereKeysPlan = tree.plan(this);
+        whereKeysPlan = maybeBuildSinglePrefixlessAutomatonPlan(tree);
+        if (whereKeysPlan == null)
+            whereKeysPlan = tree.plan(this);
 
         // Because the orderer has a specific queue view
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
@@ -630,6 +636,41 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             throw invalidRequest(INDEX_MAY_HAVE_BEEN_DROPPED);
 
         return keysIterationPlan;
+    }
+
+    /**
+     * Skips selectivity estimation on a strict, unordered query whose only scannable leaf is a prefixless automaton,
+     * since there is no alternative index scan or ordering to compare against.
+     */
+    @Nullable
+    private Plan.KeysIteration maybeBuildSinglePrefixlessAutomatonPlan(Operation.Node tree)
+    {
+        if (orderer != null || !usesStrictFiltering() || !exclusions.isEmpty() || !(tree instanceof Operation.AndNode))
+            return null;
+        for (Operation.Node child : tree.children())
+        {
+            if (child.canFilter())
+                return null;
+        }
+        if (tree.expressionMap == null || tree.expressionMap.isEmpty())
+            return null;
+        List<Expression> scannable = scannableExpressions(tree.expressionMap.values());
+        if (scannable.size() != 1)
+            return null;
+        Expression expr = scannable.get(0);
+        if (!isPrefixlessAutomaton(expr))
+            return null;
+        return planFactory.indexScan(expr, planFactory.tableMetrics.rows, Plan.DataScope.ALL);
+    }
+
+    private static boolean isPrefixlessAutomaton(Expression predicate)
+    {
+        if (predicate.getOp() != Expression.Op.AUTOMATON)
+            return false;
+        Operator patternOp = predicate.getPatternOperator();
+        if (patternOp == Operator.LIKE_CONTAINS || patternOp == Operator.LIKE_SUFFIX)
+            return true;
+        return predicate.getAutomatonCommonPrefix().length == 0;
     }
 
     /**
@@ -1922,13 +1963,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private void closeQueryViews()
     {
+        queryViewsClosed = true;
         try
         {
             queryContext.closePrefetches();
         }
         finally
         {
-            queryViewsClosed = true;
             Iterator<Map.Entry<IndexContext, QueryView>> entries = queryViews.entrySet().iterator();
             while (entries.hasNext())
             {
@@ -2031,12 +2072,115 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case PREFIX:
             case AUTOMATON:
             case GEO:
-                return (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
-                       ? estimateMatchingRowCountUsingHistograms(predicate, scope)
-                       : estimateMatchingRowCountUsingIndex(predicate, scope);
+                if (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
+                    return estimateMatchingRowCountUsingHistograms(predicate, scope);
+                if (isPrefixlessAutomaton(predicate))
+                {
+                    Collection<KeyRangeIterator> cached = keyIterators.get(keyIteratorsKey(predicate, scope));
+                    if (!cached.isEmpty())
+                        return cached.iterator().next().getMaxKeys();
+                    QueryView queryView = getQueryView(predicate.context).forScope(scope);
+                    if (allSSTablesSupportAutomatonSampling(queryView))
+                        return estimatePrefixlessAutomatonRowCount(predicate, queryView);
+                }
+                return estimateMatchingRowCountUsingIndex(predicate, scope);
             default:
                 return estimateMatchingRowCountUsingIndex(predicate, scope);
         }
+    }
+
+    private boolean allSSTablesSupportAutomatonSampling(QueryView queryView)
+    {
+        if (queryView.sstableIndexes.isEmpty())
+            return false;
+        for (SSTableIndex index : queryView.sstableIndexes)
+        {
+            if (index.getVersion() != Version.JA)
+                return false;
+            for (Segment segment : index.getSegments())
+            {
+                if (segment.intersects(mergeRange) && !(segment.getIndexSearcher() instanceof V10LiteralIndexSearcher))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Estimates matching rows for a prefixless automaton predicate across format JA literal segments by
+     * sampling up to 4 leaf blocks per segment, avoiding a full-dictionary scan during planning.
+     */
+    private long estimatePrefixlessAutomatonRowCount(Expression predicate, QueryView queryView)
+    {
+        long rowCount = 0L;
+        for (MemtableIndex index : queryView.memtableIndexes)
+            rowCount += estimateOrAssumeAllRows(predicate, index, index::estimateMatchingRowsCount, index::getRowCount);
+
+        for (SSTableIndex index : queryView.sstableIndexes)
+        {
+            queryContext.checkpoint();
+            for (Segment segment : index.getSegments())
+            {
+                if (!segment.intersects(mergeRange))
+                    continue;
+                V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segment.getIndexSearcher();
+                try
+                {
+                    rowCount += searcher.sampleAutomatonSelectivity(predicate, queryContext);
+                }
+                catch (AbortedOperationException e)
+                {
+                    throw e;
+                }
+                catch (IOException | RuntimeException | AssertionError e)
+                {
+                    queryContext.addEstimateFailure();
+                    long allRows = segment.metadata.numRows;
+                    noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
+                                      index, predicate, allRows, e);
+                    rowCount += allRows;
+                }
+            }
+        }
+        return rowCount;
+    }
+
+    @Override
+    public long estimateDictionaryBytes(Expression predicate, Plan.DataScope scope)
+    {
+        if (queryViewsClosed || predicate == null || !predicate.context.isIndexed())
+            return -1L;
+        QueryView queryView;
+        try
+        {
+            queryView = getQueryView(predicate.context).forScope(scope);
+        }
+        catch (QueryView.Builder.MissingIndexException e)
+        {
+            return -1L;
+        }
+        long bytes = 0L;
+        for (SSTableIndex index : queryView.sstableIndexes)
+        {
+            queryContext.checkpoint();
+            for (Segment segment : index.getSegments())
+            {
+                if (!segment.intersects(mergeRange))
+                    continue;
+                IndexSearcher searcher = segment.getIndexSearcher();
+                if (searcher instanceof V10LiteralIndexSearcher)
+                {
+                    bytes += ((V10LiteralIndexSearcher) searcher).dictionaryBytes();
+                }
+                else
+                {
+                    SegmentMetadata.ComponentMetadata termsMeta = segment.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA);
+                    if (termsMeta != null && termsMeta.length > 0L)
+                        bytes += termsMeta.length;
+                }
+            }
+        }
+        return bytes > 0L ? bytes : -1L;
     }
 
     /**

@@ -17,7 +17,10 @@
 package org.apache.cassandra.index.sai.disk.v10.dict;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import javax.annotation.Nullable;
 
@@ -40,6 +43,10 @@ import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.FLAG_WI
 public final class V10StringLeafBlock
 {
     public static final int RESTART_INTERVAL = 8;
+
+    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final long SWAR_LO_BYTES = 0x0101010101010101L;
+    private static final long SWAR_7F = 0x7F7F7F7F7F7F7F7FL;
 
     private V10StringLeafBlock()
     {
@@ -323,7 +330,7 @@ public final class V10StringLeafBlock
             if (p + 2 > secAEnd)
                 throw new CorruptIndexException("Truncated string leaf restart count", filePath);
             this.wide = (flags & FLAG_WIDE_SECTION_A) != 0;
-            this.numRestarts = buf.getShort(p) & 0xFFFF;
+            this.numRestarts = ((buf.get(p) & 0xFF) << 8) | (buf.get(p + 1) & 0xFF);
             p += 2;
             int expectedRestarts = (entryCount + RESTART_INTERVAL - 1) >>> 3;
             long restartBytes = (long) numRestarts << (wide ? 2 : 1);
@@ -468,7 +475,18 @@ public final class V10StringLeafBlock
 
         int restartPos(ByteBuffer buf, int restartIdx, String filePath) throws CorruptIndexException
         {
-            int off = wide ? buf.getInt(restartsBase + (restartIdx << 2)) : (buf.getShort(restartsBase + (restartIdx << 1)) & 0xFFFF);
+            int idxOff = restartsBase + (restartIdx << (wide ? 2 : 1));
+            int off;
+            if (wide)
+            {
+                int raw = buf.getInt(idxOff);
+                off = buf.order() == ByteOrder.BIG_ENDIAN ? raw : Integer.reverseBytes(raw);
+            }
+            else
+            {
+                short raw = buf.getShort(idxOff);
+                off = (buf.order() == ByteOrder.BIG_ENDIAN ? raw : Short.reverseBytes(raw)) & 0xFFFF;
+            }
             if (off < 0 || off >= dataLimit)
                 throw new CorruptIndexException("Invalid string leaf restart offset " + off + " for dataLimit " + dataLimit, filePath);
             return entriesStart + off;
@@ -719,12 +737,13 @@ public final class V10StringLeafBlock
         return findLowerBound(buf, secAOff, secALen, entryCount, flags, target, targetOff, targetLen, !inclusive, filePath);
     }
 
-    /** Reusable zero-allocation scratch state for automaton term scans. */
+    /** Reusable zero-allocation scratch state for automaton and literal substring term scans. */
     public static final class ScanState
     {
         final ParsedLeaf leaf = new ParsedLeaf();
         public int[] dfaStack = new int[256];
         byte[] secACopy = new byte[4096];
+        byte[] termBuf = new byte[256];
 
         void ensureDfaCapacity(int needed)
         {
@@ -732,11 +751,26 @@ public final class V10StringLeafBlock
                 dfaStack = Arrays.copyOf(dfaStack, Math.max(needed, dfaStack.length * 2));
         }
 
+        void ensureTermBufCapacity(int needed)
+        {
+            if (termBuf.length < needed)
+                termBuf = Arrays.copyOf(termBuf, Math.max(needed, termBuf.length * 2));
+        }
+
         byte[] copySecAToArray(ByteBuffer secA, int off, int len)
         {
             if (secACopy.length < len)
                 secACopy = new byte[Math.max(len, secACopy.length * 2)];
-            FastByteOperations.copy(secA, off, secACopy, 0, len);
+            if (secA.hasArray() || secA.isDirect())
+            {
+                FastByteOperations.copy(secA, off, secACopy, 0, len);
+            }
+            else
+            {
+                ByteBuffer dup = secA.duplicate();
+                dup.position(off);
+                dup.get(secACopy, 0, len);
+            }
             return secACopy;
         }
 
@@ -746,6 +780,8 @@ public final class V10StringLeafBlock
                 dfaStack = new int[256];
             if (secACopy.length > maxCopyBytes)
                 secACopy = new byte[4096];
+            if (termBuf.length > maxCopyBytes)
+                termBuf = new byte[256];
         }
     }
 
@@ -753,6 +789,217 @@ public final class V10StringLeafBlock
     public interface EntryIndexVisitor
     {
         void visit(int entryIdx) throws IOException;
+    }
+
+    /**
+     * Visits the index of each entry {@code [fromIdx, toIdx)} of a string leaf block whose bytes contain
+     * {@code needle} (at least 2 bytes), using block-prefix and front-coded match reuse together with an
+     * 8-byte SWAR suffix scan.
+     */
+    public static void scanLiteralContains(ByteBuffer secA, int secAOff, int secALen,
+                                           int entryCount, int flags,
+                                           int fromIdx, int toIdx,
+                                           byte[] needle,
+                                           ScanState state,
+                                           EntryIndexVisitor visitor,
+                                           String filePath) throws IOException
+    {
+        if (needle.length < 2)
+            throw new IllegalArgumentException("Literal contains needle must be at least 2 bytes");
+        if (entryCount == 0 || fromIdx >= toIdx)
+            return;
+        if (secAOff < 0 || secALen < 3 || secALen > secA.limit() - secAOff)
+            throw new CorruptIndexException("Invalid string leaf Section A bounds: entryCount=" + entryCount + ", secALen=" + secALen, filePath);
+        if (secA.hasArray())
+        {
+            scanLiteralContainsArr(secA.array(), secA.arrayOffset() + secAOff, secALen, entryCount, flags,
+                                   fromIdx, toIdx, needle, state, visitor, filePath);
+            return;
+        }
+        byte[] arr = state.copySecAToArray(secA, secAOff, secALen);
+        scanLiteralContainsArr(arr, 0, secALen, entryCount, flags,
+                               fromIdx, toIdx, needle, state, visitor, filePath);
+    }
+
+    private static void scanLiteralContainsArr(byte[] arr, int base, int secALen,
+                                               int entryCount, int flags,
+                                               int fromIdx, int toIdx,
+                                               byte[] needle,
+                                               ScanState state,
+                                               EntryIndexVisitor visitor,
+                                               String filePath) throws IOException
+    {
+        ParsedLeaf leaf = state.leaf;
+        leaf.parseArr(arr, base, secALen, entryCount, flags, filePath);
+        int bpl = leaf.blockPrefixLen;
+        int needleLen = needle.length;
+        byte b0 = needle[0];
+        byte bLast = needle[needleLen - 1];
+        long pattern0 = SWAR_LO_BYTES * (b0 & 0xFFL);
+
+        if (bpl >= needleLen && findLiteralArr(arr, leaf.blockPrefixOff, bpl, needle, needleLen, b0, bLast, pattern0) >= 0)
+        {
+            for (int i = fromIdx; i < toIdx; i++)
+                visitor.visit(i);
+            return;
+        }
+
+        if (bpl > 0)
+        {
+            state.ensureTermBufCapacity(bpl);
+            System.arraycopy(arr, leaf.blockPrefixOff, state.termBuf, 0, bpl);
+        }
+        byte[] termBuf = state.termBuf;
+
+        int startBucket = fromIdx >>> 3;
+        int entryIdx = startBucket << 3;
+        int curPos = leaf.restartPosArr(arr, startBucket, filePath);
+        int secAEnd = leaf.secAEnd;
+        int matchedAt = Integer.MAX_VALUE;
+        int prevRem = 0;
+
+        while (entryIdx < toIdx)
+        {
+            if ((entryIdx & 7) == 0)
+                prevRem = 0;
+            if (curPos >= secAEnd)
+                throw new CorruptIndexException("Truncated string leaf bucket", filePath);
+            int hdr = arr[curPos++] & 0xFF;
+            int shared = hdr >>> 4;
+            int suffixLen = hdr & 0x0F;
+            int ep;
+            if (shared == 15 || suffixLen == 15)
+            {
+                curPos = leaf.decodeEntryArr(arr, curPos - 1, filePath);
+                shared = leaf.entryShared;
+                suffixLen = leaf.entrySuffixLen;
+                ep = leaf.entrySuffixOff;
+            }
+            else
+            {
+                if (suffixLen > secAEnd - curPos)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                ep = curPos;
+                curPos += suffixLen;
+            }
+            if (shared > prevRem)
+                throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+
+            int remTotal = shared + suffixLen;
+            prevRem = remTotal;
+
+            if (shared >= matchedAt)
+            {
+                if (entryIdx >= fromIdx)
+                    visitor.visit(entryIdx);
+            }
+            else
+            {
+                matchedAt = Integer.MAX_VALUE;
+                int prefixLen = bpl + shared;
+                if (prefixLen > 0 && suffixLen > 0 && prefixLen + suffixLen >= needleLen)
+                {
+                    int sMin = Math.max(0, prefixLen - needleLen + 1);
+                    int sMax = Math.min(prefixLen - 1, prefixLen + suffixLen - needleLen);
+                    for (int s = sMin; s <= sMax; s++)
+                    {
+                        if (termBuf[s] != b0)
+                            continue;
+                        int inPrefix = prefixLen - s;
+                        if (arr[ep + needleLen - inPrefix - 1] != bLast)
+                            continue;
+                        int j = 1;
+                        while (j < inPrefix && termBuf[s + j] == needle[j])
+                            j++;
+                        if (j == inPrefix)
+                        {
+                            int k = 0;
+                            int rem = needleLen - inPrefix;
+                            while (k < rem && arr[ep + k] == needle[inPrefix + k])
+                                k++;
+                            if (k == rem)
+                            {
+                                matchedAt = s + needleLen - bpl;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (matchedAt == Integer.MAX_VALUE && suffixLen >= needleLen)
+                {
+                    int foundOff = findLiteralArr(arr, ep, suffixLen, needle, needleLen, b0, bLast, pattern0);
+                    if (foundOff >= 0)
+                        matchedAt = shared + foundOff + needleLen;
+                }
+
+                if (matchedAt != Integer.MAX_VALUE && entryIdx >= fromIdx)
+                    visitor.visit(entryIdx);
+
+                if ((entryIdx & 7) != 7 && entryIdx + 1 < toIdx)
+                {
+                    int needRem = Math.min(remTotal, matchedAt);
+                    int copyLen = needRem - shared;
+                    if (copyLen > 0)
+                    {
+                        int needed = bpl + needRem;
+                        if (termBuf.length < needed)
+                        {
+                            state.ensureTermBufCapacity(needed);
+                            termBuf = state.termBuf;
+                        }
+                        System.arraycopy(arr, ep, termBuf, bpl + shared, copyLen);
+                    }
+                }
+            }
+            entryIdx++;
+        }
+    }
+
+    /**
+     * Returns the first offset relative to {@code off} where {@code needle[0..needleLen)} ({@code needleLen >= 2})
+     * occurs inside {@code arr[off..off+len)}, or {@code -1} if absent.
+     */
+    private static int findLiteralArr(byte[] arr, int off, int len,
+                                      byte[] needle, int needleLen,
+                                      byte b0, byte bLast, long pattern0)
+    {
+        int endSearch = off + len - needleLen + 1;
+        int p = off;
+        while (p + Long.BYTES <= endSearch)
+        {
+            long word = (long) LONG_LE.get(arr, p);
+            long x = word ^ pattern0;
+            // Borrow-free zero-byte lane mask setting bit 7 of each byte lane iff that lane in x is 0x00.
+            long hasZero = ~(((x & SWAR_7F) + SWAR_7F) | x | SWAR_7F);
+            while (hasZero != 0L)
+            {
+                int pos = p + (Long.numberOfTrailingZeros(hasZero) >>> 3);
+                if (matchesNeedleArr(arr, pos, needle, needleLen, b0, bLast))
+                    return pos - off;
+                hasZero &= hasZero - 1L;
+            }
+            p += Long.BYTES;
+        }
+        while (p < endSearch)
+        {
+            if (matchesNeedleArr(arr, p, needle, needleLen, b0, bLast))
+                return p - off;
+            p++;
+        }
+        return -1;
+    }
+
+    private static boolean matchesNeedleArr(byte[] arr, int pos, byte[] needle, int needleLen, byte b0, byte bLast)
+    {
+        if (arr[pos] != b0 || arr[pos + needleLen - 1] != bLast)
+            return false;
+        for (int j = 1; j < needleLen - 1; j++)
+        {
+            if (arr[pos + j] != needle[j])
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -967,6 +1214,8 @@ public final class V10StringLeafBlock
 
         while (entryIdx < toIdx)
         {
+            if ((entryIdx & 7) == 0)
+                prevRem = 0;
             if (curPos >= secAEnd)
                 throw new CorruptIndexException("Truncated string leaf bucket", filePath);
             int hdr = secA.get(curPos++) & 0xFF;
@@ -1108,6 +1357,8 @@ public final class V10StringLeafBlock
 
         while (entryIdx < toIdx)
         {
+            if ((entryIdx & 7) == 0)
+                prevRem = 0;
             if (curPos >= secAEnd)
                 throw new CorruptIndexException("Truncated string leaf bucket", filePath);
             int hdr = arr[curPos++] & 0xFF;

@@ -407,6 +407,139 @@ public final class V10UpperTrie
     }
 
     /**
+     * Samples up to {@code maxSamples} distinct leaf block relative offsets by descending the upper trie
+     * along evenly spaced child-index quantiles, writing them in ascending order into {@code outOffsets}
+     * and returning the number of offsets written.
+     */
+    static int sampleLeafBlocks(V10PageCursor cursor,
+                                long trieRoot,
+                                long lastBlockRel,
+                                long blocksSpan,
+                                boolean includeBlockIdx,
+                                int maxSamples,
+                                long[] outOffsets,
+                                @Nullable QueryContext context) throws IOException
+    {
+        if (maxSamples <= 0)
+            return 0;
+        String filePath = cursor.filePath();
+        int count = 0;
+        for (int s = 0; s < maxSamples; s++)
+        {
+            double q = (s + 0.5) / maxSamples;
+            long rel = sampleLeafAtQuantile(cursor, trieRoot, blocksSpan, includeBlockIdx, q, filePath, context);
+            if (!containsOffset(outOffsets, count, rel))
+                outOffsets[count++] = rel;
+        }
+        if (count < 2 && maxSamples >= 2)
+        {
+            if (count < maxSamples && !containsOffset(outOffsets, count, 0L))
+                outOffsets[count++] = 0L;
+            if (count < maxSamples && !containsOffset(outOffsets, count, lastBlockRel))
+                outOffsets[count++] = lastBlockRel;
+        }
+        Arrays.sort(outOffsets, 0, count);
+        return count;
+    }
+
+    private static boolean containsOffset(long[] offsets, int count, long target)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (offsets[i] == target)
+                return true;
+        }
+        return false;
+    }
+
+    private static long sampleLeafAtQuantile(V10PageCursor cursor,
+                                             long trieRoot,
+                                             long blocksSpan,
+                                             boolean includeBlockIdx,
+                                             double q,
+                                             String filePath,
+                                             @Nullable QueryContext context) throws IOException
+    {
+        long pos = trieRoot;
+        int steps = 0;
+        while (true)
+        {
+            if (context != null)
+                context.checkpointPeriodically(++steps);
+            int p = cursor.contiguousOffset(pos, 1);
+            ByteBuffer buf = cursor.currentBuffer();
+            int header = buf.get(p) & 0xFF;
+            int typeNibble = header & NODE_TYPE_MASK;
+            if (typeNibble == 0)
+            {
+                return readRelOffsetAt(buf, p + 1, header & 0x0F, pos, blocksSpan, includeBlockIdx, filePath);
+            }
+            if (typeNibble == SINGLE_NOPAYLOAD_4_TYPE)
+            {
+                long childPos = pos - (header & 0x0F);
+                if (childPos < 0L || childPos >= pos)
+                    throw new CorruptIndexException("Invalid upper trie child pointer " + childPos + " from " + pos, filePath);
+                pos = childPos;
+                continue;
+            }
+            TrieNode node = TrieNode.at(buf, p);
+            int range = node.transitionRange(buf, p);
+            int childCount = 0;
+            for (int i = 0; i < range; i++)
+            {
+                if (node.transition(buf, p, pos, i) != TrieNode.NONE)
+                    childCount++;
+            }
+            if (childCount == 0)
+            {
+                return readRelOffsetAt(buf, node.payloadPosition(buf, p), node.payloadFlags(buf, p),
+                                       pos, blocksSpan, includeBlockIdx, filePath);
+            }
+            int chosen = childCount == 1 ? 0 : Math.min(childCount - 1, (int) (q * childCount));
+            if (childCount > 1)
+                q = q * childCount - chosen;
+            long nextPos = TrieNode.NONE;
+            int seen = 0;
+            for (int i = 0; i < range; i++)
+            {
+                long ch = node.transition(buf, p, pos, i);
+                if (ch != TrieNode.NONE)
+                {
+                    if (seen == chosen)
+                    {
+                        nextPos = ch;
+                        break;
+                    }
+                    seen++;
+                }
+            }
+            if (nextPos < 0L || nextPos >= pos)
+                throw new CorruptIndexException("Invalid upper trie child pointer " + nextPos + " from " + pos, filePath);
+            pos = nextPos;
+        }
+    }
+
+    private static long readRelOffsetAt(ByteBuffer buf,
+                                        int pPos,
+                                        int flags,
+                                        long nodePos,
+                                        long blocksSpan,
+                                        boolean includeBlockIdx,
+                                        String filePath) throws CorruptIndexException
+    {
+        if (flags <= 0 || flags > Long.BYTES)
+            throw new CorruptIndexException("Invalid upper trie payload flags " + flags, filePath);
+        if (pPos < 0 || pPos + flags > buf.limit())
+            throw new CorruptIndexException("Truncated upper trie payload at " + nodePos, filePath);
+        long relOffset = SizedInts.read(buf, pPos, flags);
+        if (includeBlockIdx)
+            V10PageCursor.readVInt(buf, pPos + flags, buf.limit(), filePath);
+        if (relOffset < 0L || relOffset >= blocksSpan)
+            throw new CorruptIndexException("Invalid upper trie block relOffset " + relOffset, filePath);
+        return relOffset;
+    }
+
+    /**
      * Reusable primitive collector for sorted leaf block relative offsets returned by {@link #collectAutomatonBlocks}.
      */
     static final class BlockOffsetCollector
@@ -564,11 +697,14 @@ public final class V10UpperTrie
 
         private static final int MAX_ASCII_TABLE_STATES = 2048;
         private static final byte NEXT_LIVE_NON_ASCII = -2;
+        // Valid UTF-8 multibyte lead bytes 0xC2..0xF4 in liveBits word 3 (bytes 0xC0..0xFF).
+        private static final long UTF8_LEAD_LIVE_MASK = (-1L << 2) & (-1L >>> 11);
 
         final ByteRunAutomaton dfa;
         final boolean[] accept;
         final boolean[] live;
         final long[] liveBits;
+        final boolean allBytesLiveFromStart;
         @Nullable
         final short[] asciiTrans;
         @Nullable
@@ -729,6 +865,34 @@ public final class V10UpperTrie
             }
             this.asciiTrans = ascii;
             this.asciiNextLive = nextLive;
+            this.allBytesLiveFromStart = computeAllBytesLiveFromStart();
+        }
+
+        private boolean computeAllBytesLiveFromStart()
+        {
+            if (live.length == 0 || !live[0])
+                return false;
+            if (liveBits[0] != -1L || liveBits[1] != -1L)
+                return false;
+            if ((liveBits[3] & UTF8_LEAD_LIVE_MASK) != UTF8_LEAD_LIVE_MASK)
+                return false;
+            // Require every 1-byte ASCII successor of state 0 to keep all ASCII bytes live too, so patterns
+            // like '_a%' still use the upper trie to prune at depth 2 while '%...' patterns skip it.
+            for (int b = 0; b < 128; b++)
+            {
+                int ns = stepLive(0, b);
+                if (ns < 0)
+                    return false;
+                int base = ns << 2;
+                if (liveBits[base] != -1L || liveBits[base + 1] != -1L)
+                    return false;
+            }
+            return true;
+        }
+
+        boolean isAllBytesLiveFromStart()
+        {
+            return allBytesLiveFromStart;
         }
 
         boolean isStartLive()

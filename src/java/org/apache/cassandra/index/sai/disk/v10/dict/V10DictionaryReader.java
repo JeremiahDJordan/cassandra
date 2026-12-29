@@ -73,6 +73,7 @@ public final class V10DictionaryReader implements Closeable
     private static final int MAX_RETAINED_SCAN_ARRAY_BYTES = 16384;
     private static final int BITSET_SPILL_THRESHOLD = 65_536;
     private static final int MAX_SPILL_BITSET_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_SAMPLE_BLOCKS = 4;
 
     private static final class ExactMatchState
     {
@@ -201,6 +202,11 @@ public final class V10DictionaryReader implements Closeable
     public V10SegmentMeta meta()
     {
         return meta;
+    }
+
+    public long dictionaryBytes()
+    {
+        return meta.blocksEnd - meta.blocksStart;
     }
 
     public long memoryUsage()
@@ -484,10 +490,10 @@ public final class V10DictionaryReader implements Closeable
 
         try
         {
-            if (dfaTable != null)
+            if (dfaTable != null && !(lower == null && upper == null && dfaTable.isAllBytesLiveFromStart()))
                 collectAutomatonDfa(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, collector, state);
             else
-                collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, context, collector, state);
+                collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, collector, state);
         }
         finally
         {
@@ -558,6 +564,7 @@ public final class V10DictionaryReader implements Closeable
                                             @Nullable byte[] upper,
                                             boolean upperInclusive,
                                             CompiledAutomaton automaton,
+                                            @Nullable V10UpperTrie.DfaLiveTable dfaTable,
                                             QueryContext context,
                                             V10SectionB.RowCollector rowCollector,
                                             AutomatonScanPool state) throws IOException
@@ -615,13 +622,223 @@ public final class V10DictionaryReader implements Closeable
                 leafVisitor.beginBlock(curPos);
                 V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
                                                       view.entryCount, view.flags,
-                                                      fromIdx, toIdx, automaton,
+                                                      fromIdx, toIdx, automaton, dfaTable,
                                                       scanState, leafVisitor, termsPath);
             }
             if (curPos == endPos || view.nextBlockStart >= meta.blocksEnd)
                 break;
             curPos = view.nextBlockStart;
         }
+    }
+
+    /**
+     * Scans all string leaf blocks sequentially and returns a merged {@link PostingList} for every term
+     * whose raw bytes contain {@code needle}.
+     */
+    public PostingList containsLiteralMatch(byte[] needle,
+                                            QueryContext context,
+                                            LazyMergePostingList.Rows rows,
+                                            @Nullable QueryEventListener.TrieIndexEventListener trieListener,
+                                            @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
+    {
+        RangeCollector rowCollector = new RangeCollector(rows);
+        AutomatonScanPool pooled = AUTOMATON_SCAN_POOL.get();
+        boolean acquiredPool = !pooled.inUse;
+        AutomatonScanPool state = acquiredPool ? pooled : new AutomatonScanPool();
+        if (acquiredPool)
+            pooled.inUse = true;
+
+        try
+        {
+            V10BlockCodec.BlockView view = state.view;
+            V10StringLeafBlock.ScanState scanState = state.scanState;
+            PooledLeafVisitor leafVisitor = state.leafVisitor;
+
+            state.source.attach(termsFile);
+            V10PageCursor cursor = new V10PageCursor(state.source);
+            leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
+
+            long curPos = meta.blocksStart;
+            while (curPos < meta.blocksEnd)
+            {
+                context.checkpoint();
+                V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+                if (view.entryCount > 0)
+                {
+                    leafVisitor.beginBlock(curPos);
+                    V10StringLeafBlock.scanLiteralContains(view.secABuf, view.secAOff, view.secALen,
+                                                           view.entryCount, view.flags,
+                                                           0, view.entryCount, needle,
+                                                           scanState, leafVisitor, termsPath);
+                }
+                if (curPos == meta.lastBlockStart || view.nextBlockStart >= meta.blocksEnd)
+                    break;
+                curPos = view.nextBlockStart;
+            }
+        }
+        finally
+        {
+            state.release();
+            if (acquiredPool)
+                pooled.inUse = false;
+            else
+                FileUtils.closeQuietly(state.view, state.source);
+        }
+        return rowCollector.buildPostingList(postingsFile, context, trieListener, postingListener);
+    }
+
+    /**
+     * Estimates the number of matching rows in this string segment for a prefixless automaton or literal
+     * substring predicate by scanning all leaf blocks when there are at most {@value #MAX_SAMPLE_BLOCKS}
+     * blocks or up to {@value #MAX_SAMPLE_BLOCKS} leaf blocks chosen by upper-trie child-quantile descent.
+     */
+    public long sampleAutomatonSelectivity(@Nullable CompiledAutomaton automaton,
+                                           @Nullable byte[] literalContainsNeedle,
+                                           long segmentNumRows,
+                                           QueryContext context) throws IOException
+    {
+        if (segmentNumRows <= 0L || meta.postingCount == 0L)
+            return 0L;
+
+        V10UpperTrie.DfaLiveTable dfaTable = null;
+        if (literalContainsNeedle == null)
+        {
+            if (automaton == null || automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+                return 0L;
+            if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.ALL)
+                return segmentNumRows;
+            if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.SINGLE)
+            {
+                long exact = exactCount(automaton.term.bytes, automaton.term.offset, automaton.term.length, context);
+                return Math.min(segmentNumRows, exact);
+            }
+            dfaTable = V10UpperTrie.DfaLiveTable.forAutomaton(automaton);
+            if (dfaTable != null && !dfaTable.isStartLive())
+                return 0L;
+        }
+
+        AutomatonScanPool pooled = AUTOMATON_SCAN_POOL.get();
+        boolean acquiredPool = !pooled.inUse;
+        AutomatonScanPool state = acquiredPool ? pooled : new AutomatonScanPool();
+        if (acquiredPool)
+            pooled.inUse = true;
+
+        long totalSampledPostings = 0L;
+        long[] matchedHolder = new long[1];
+        boolean fullScan = meta.numBlocks <= MAX_SAMPLE_BLOCKS;
+        try
+        {
+            V10BlockCodec.BlockView view = state.view;
+            V10StringLeafBlock.ScanState scanState = state.scanState;
+            V10SectionB.BlockCursor secBCursor = state.secBCursor;
+            V10SectionB.EntryDescriptor entry = state.entry;
+
+            state.source.attach(termsFile);
+            V10PageCursor cursor = new V10PageCursor(state.source);
+
+            long[] sampleOffsets = null;
+            int sampleCount = 0;
+            if (!fullScan)
+            {
+                sampleOffsets = new long[MAX_SAMPLE_BLOCKS];
+                sampleCount = V10UpperTrie.sampleLeafBlocks(cursor, meta.trieRoot,
+                                                            meta.lastBlockStart - meta.blocksStart,
+                                                            meta.blocksEnd - meta.blocksStart,
+                                                            auxLevelStarts != null,
+                                                            MAX_SAMPLE_BLOCKS,
+                                                            sampleOffsets,
+                                                            context);
+            }
+
+            long curPos = meta.blocksStart;
+            int sampleIdx = 0;
+            while (true)
+            {
+                if (fullScan)
+                {
+                    if (curPos >= meta.blocksEnd)
+                        break;
+                }
+                else
+                {
+                    if (sampleIdx >= sampleCount)
+                        break;
+                    curPos = meta.blocksStart + sampleOffsets[sampleIdx++];
+                }
+
+                context.checkpoint();
+                V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+                if (view.entryCount > 0)
+                {
+                    boolean allSingletons = (view.flags & V10BlockCodec.FLAG_ALL_SINGLETONS) != 0;
+                    if (allSingletons)
+                    {
+                        totalSampledPostings += view.entryCount;
+                    }
+                    else
+                    {
+                        V10BlockCodec.ensureSectionBLoaded(cursor, curPos, view);
+                        secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                        for (int e = 0; e < view.entryCount; e++)
+                        {
+                            secBCursor.readEntry(e, entry);
+                            totalSampledPostings += entry.docFreq();
+                        }
+                    }
+
+                    V10StringLeafBlock.EntryIndexVisitor counter = entryIdx -> {
+                        if (allSingletons)
+                        {
+                            matchedHolder[0]++;
+                        }
+                        else
+                        {
+                            secBCursor.readEntry(entryIdx, entry);
+                            matchedHolder[0] += entry.docFreq();
+                        }
+                    };
+
+                    if (literalContainsNeedle != null)
+                    {
+                        V10StringLeafBlock.scanLiteralContains(view.secABuf, view.secAOff, view.secALen,
+                                                               view.entryCount, view.flags,
+                                                               0, view.entryCount, literalContainsNeedle,
+                                                               scanState, counter, termsPath);
+                    }
+                    else
+                    {
+                        V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
+                                                              view.entryCount, view.flags,
+                                                              0, view.entryCount, automaton, dfaTable,
+                                                              scanState, counter, termsPath);
+                    }
+                }
+
+                if (fullScan)
+                {
+                    if (curPos == meta.lastBlockStart || view.nextBlockStart >= meta.blocksEnd)
+                        break;
+                    curPos = view.nextBlockStart;
+                }
+            }
+        }
+        finally
+        {
+            state.release();
+            if (acquiredPool)
+                pooled.inUse = false;
+            else
+                FileUtils.closeQuietly(state.view, state.source);
+        }
+
+        long matchedPostings = matchedHolder[0];
+        if (fullScan)
+            return Math.min(segmentNumRows, matchedPostings);
+        if (totalSampledPostings <= 0L)
+            return segmentNumRows;
+        if (matchedPostings == 0L)
+            return Math.min(segmentNumRows, Math.max(1L, Math.round((double) meta.postingCount / (totalSampledPostings + 1L))));
+        return Math.min(segmentNumRows, Math.max(matchedPostings, Math.round((double) matchedPostings * meta.postingCount / totalSampledPostings)));
     }
 
     /**
@@ -2001,31 +2218,34 @@ public final class V10DictionaryReader implements Closeable
                         this.termsCursor = null;
                         return;
                     }
-                    V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
-                    V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
-                                                        meta.lastBlockStart - meta.blocksStart,
-                                                        meta.blocksEnd - meta.blocksStart,
-                                                        lower, upper, dfaTable, context, collector);
-                    if (collector.count == 0)
+                    if (!(lower == null && upper == null && dfaTable.isAllBytesLiveFromStart()))
                     {
-                        this.firstBlockPos = -1L;
-                        this.lastBlockPos = -1L;
-                        this.candidateOffsets = null;
+                        V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
+                        V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
+                                                            meta.lastBlockStart - meta.blocksStart,
+                                                            meta.blocksEnd - meta.blocksStart,
+                                                            lower, upper, dfaTable, context, collector);
+                        if (collector.count == 0)
+                        {
+                            this.firstBlockPos = -1L;
+                            this.lastBlockPos = -1L;
+                            this.candidateOffsets = null;
+                            this.nextBlockPos = -1L;
+                            this.exhausted = true;
+                            this.termsSource = null;
+                            this.termsCursor = null;
+                            return;
+                        }
+                        this.firstBlockPos = meta.blocksStart + collector.startRel;
+                        this.lastBlockPos = meta.blocksStart + collector.endRel;
+                        this.candidateOffsets = Arrays.copyOf(collector.offsets, collector.count);
+                        this.candidateIdx = ascending ? 0 : collector.count - 1;
                         this.nextBlockPos = -1L;
-                        this.exhausted = true;
-                        this.termsSource = null;
-                        this.termsCursor = null;
+                        this.exhausted = false;
+                        this.termsSource = new V10RebuffererPageSource(termsFile);
+                        this.termsCursor = new V10PageCursor(this.termsSource);
                         return;
                     }
-                    this.firstBlockPos = meta.blocksStart + collector.startRel;
-                    this.lastBlockPos = meta.blocksStart + collector.endRel;
-                    this.candidateOffsets = Arrays.copyOf(collector.offsets, collector.count);
-                    this.candidateIdx = ascending ? 0 : collector.count - 1;
-                    this.nextBlockPos = -1L;
-                    this.exhausted = false;
-                    this.termsSource = new V10RebuffererPageSource(termsFile);
-                    this.termsCursor = new V10PageCursor(this.termsSource);
-                    return;
                 }
             }
 
