@@ -589,7 +589,7 @@ public class TrieMemoryIndex extends MemoryIndex
         return size;
     }
 
-    private long primaryKeyHeapSize(PrimaryKey primaryKey, boolean includePartitionKey)
+    static long primaryKeyHeapSize(PrimaryKey primaryKey, boolean includePartitionKey)
     {
         long size = shallowSize(primaryKey);
         if (includePartitionKey)

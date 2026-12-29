@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Stopwatch;
@@ -37,6 +38,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.MemtableTermsIterator;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.TermsIterator;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -49,6 +51,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemoryIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
@@ -158,13 +161,41 @@ public class MemtableIndexWriter implements PerIndexWriter
             {
                 flushVectorIndex(minKey, maxKey, start, stopwatch);
             }
+            else if (memtableIndex instanceof CompactTextMemtableIndex)
+            {
+                CompactTextMemtableIndex compactIndex = (CompactTextMemtableIndex) memtableIndex;
+                BitSet presentRows = V10PresentRows.builder(perIndexComponents);
+                Int2IntHashMap docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
+                try (CompactTextMemtableIndex.CompactTermsIterator terms = compactIndex.prepareFlush(
+                        rowMapping, presentRows, docLengths, perIndexComponents.byteComparableVersionFor(IndexComponentType.TERMS_DATA)))
+                {
+                    long cellCount = flush(minKey,
+                                           maxKey,
+                                           indexContext().getValidator(),
+                                           terms,
+                                           terms::getMinSSTableRowId,
+                                           terms::getMaxSSTableRowId,
+                                           rowMapping.maxSegmentRowId,
+                                           presentRows,
+                                           docLengths);
+                    completeIndexFlush(cellCount, start, stopwatch);
+                }
+            }
             else
             {
                 var iterator = rowMapping.merge(memtableIndex);
                 BitSet presentRows = ((TrieMemtableIndex) memtableIndex).hasUnindexedValues() ? null : V10PresentRows.builder(perIndexComponents);
                 try (MemtableTermsIterator terms = new MemtableTermsIterator(memtableIndex.getMinTerm(), memtableIndex.getMaxTerm(), iterator, presentRows))
                 {
-                    long cellCount = flush(minKey, maxKey, indexContext().getValidator(), terms, rowMapping.maxSegmentRowId, presentRows);
+                    long cellCount = flush(minKey,
+                                           maxKey,
+                                           indexContext().getValidator(),
+                                           terms,
+                                           terms::getMinSSTableRowId,
+                                           terms::getMaxSSTableRowId,
+                                           rowMapping.maxSegmentRowId,
+                                           presentRows,
+                                           null);
 
                     completeIndexFlush(cellCount, start, stopwatch);
                 }
@@ -179,7 +210,15 @@ public class MemtableIndexWriter implements PerIndexWriter
         }
     }
 
-    private long flush(DecoratedKey minKey, DecoratedKey maxKey, AbstractType<?> termComparator, MemtableTermsIterator terms, int maxSegmentRowId, @Nullable BitSet presentRows) throws IOException
+    private long flush(DecoratedKey minKey,
+                       DecoratedKey maxKey,
+                       AbstractType<?> termComparator,
+                       TermsIterator terms,
+                       LongSupplier minSSTableRowId,
+                       LongSupplier maxSSTableRowId,
+                       int maxSegmentRowId,
+                       @Nullable BitSet presentRows,
+                       @Nullable Int2IntHashMap prebuiltDocLengths) throws IOException
     {
         long numPostings;
         long numRows;
@@ -192,30 +231,38 @@ public class MemtableIndexWriter implements PerIndexWriter
         {
             if (TypeUtil.isLiteral(termComparator))
             {
-                MemoryIndex[] rangeIndexes = ((TrieMemtableIndex) memtableIndex).getRangeIndexes();
-                boolean needDocLengths = !isJA || V10OnDiskFormat.supportsBM25(indexContext());
-                Int2IntHashMap docLengths = needDocLengths ? new Int2IntHashMap(Integer.MIN_VALUE) : null;
+                Int2IntHashMap docLengths;
                 long termSum = 0L;
                 long rowCount = 0L;
-                // Convert PrimaryKey->length map to rowId->length using RowMapping
-                for (int i = 0; i < rangeIndexes.length; i++)
+                if (prebuiltDocLengths != null)
                 {
-                    TrieMemoryIndex trieMemoryIndex = (TrieMemoryIndex) rangeIndexes[i];
-                    for (Map.Entry<PrimaryKey, Integer> entry : trieMemoryIndex.getDocLengths().entrySet())
+                    docLengths = prebuiltDocLengths;
+                }
+                else
+                {
+                    MemoryIndex[] rangeIndexes = ((TrieMemtableIndex) memtableIndex).getRangeIndexes();
+                    boolean needDocLengths = !isJA || V10OnDiskFormat.supportsBM25(indexContext());
+                    docLengths = needDocLengths ? new Int2IntHashMap(Integer.MIN_VALUE) : null;
+                    // Convert PrimaryKey->length map to rowId->length using RowMapping
+                    for (int i = 0; i < rangeIndexes.length; i++)
                     {
-                        int rowId = rowMapping.get(entry.getKey());
-                        if (rowId >= 0)
+                        TrieMemoryIndex trieMemoryIndex = (TrieMemoryIndex) rangeIndexes[i];
+                        for (Map.Entry<PrimaryKey, Integer> entry : trieMemoryIndex.getDocLengths().entrySet())
                         {
-                            // a value that gives no terms has a length but no postings
-                            if (presentRows != null)
-                                presentRows.set(rowId);
-                            int len = entry.getValue().intValue();
-                            if (docLengths != null)
-                                docLengths.put(rowId, len);
-                            else
+                            int rowId = rowMapping.get(entry.getKey());
+                            if (rowId >= 0)
                             {
-                                termSum += len;
-                                rowCount++;
+                                // a value that gives no terms has a length but no postings
+                                if (presentRows != null)
+                                    presentRows.set(rowId);
+                                int len = entry.getValue().intValue();
+                                if (docLengths != null)
+                                    docLengths.put(rowId, len);
+                                else
+                                {
+                                    termSum += len;
+                                    rowCount++;
+                                }
                             }
                         }
                     }
@@ -301,18 +348,19 @@ public class MemtableIndexWriter implements PerIndexWriter
 
             if (perIndexComponents.version() == Version.JA
                 && V10OnDiskFormat.supportsCount(indexContext())
+                && memtableIndex instanceof TrieMemtableIndex
                 && ((TrieMemtableIndex) memtableIndex).hasExactCount())
             {
                 indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
             }
 
+            long minRowId = presentRows != null ? presentRows.nextSetBit(0) : minSSTableRowId.getAsLong();
+            long maxRowId = presentRows != null ? presentRows.length() - 1 : maxSSTableRowId.getAsLong();
+
             metadataBuilder.setNumRows(numRows);
             metadataBuilder.setTotalTermCount(totalTermCount);
             metadataBuilder.setKeyRange(pkFactory.createPartitionKeyOnly(minKey), pkFactory.createPartitionKeyOnly(maxKey));
-            if (presentRows == null)
-                metadataBuilder.setRowIdRange(terms.getMinSSTableRowId(), terms.getMaxSSTableRowId());
-            else
-                metadataBuilder.setRowIdRange(presentRows.nextSetBit(0), presentRows.length() - 1);
+            metadataBuilder.setRowIdRange(minRowId, maxRowId);
             metadataBuilder.setTermRange(terms.getMinTerm(), terms.getMaxTerm());
             metadataBuilder.setComponentsMetadata(indexMetas);
             SegmentMetadata metadata = metadataBuilder.build();

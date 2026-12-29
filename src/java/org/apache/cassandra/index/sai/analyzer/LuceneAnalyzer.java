@@ -25,6 +25,7 @@ import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 
@@ -119,6 +120,27 @@ public class LuceneAnalyzer extends AbstractAnalyzer
             throw new NoSuchElementException();
         }
         return next;
+    }
+
+    /**
+     * Advances the stream and returns the reusable token bytes directly without copying.
+     */
+    @Nullable
+    public BytesRef nextBytesRef()
+    {
+        if (tokenStream == null)
+        {
+            throw new IllegalStateException("resetInternal(ByteBuffer term) must be called prior to hasNext()");
+        }
+        try
+        {
+            hasNext = tokenStream.incrementToken();
+            return hasNext ? termAttr.getBytesRef() : null;
+        }
+        catch (IOException ex)
+        {
+            throw Throwables.cleaned(ex);
+        }
     }
 
     @Override

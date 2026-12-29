@@ -60,7 +60,7 @@ public final class MemoryText implements TextSource, RowText
     private static final int MAX_PATHS = 256;
     private static final int PAGE_SHIFT = 12;
     private static final int PAGE_MASK = (1 << PAGE_SHIFT) - 1;
-    private static final int BLOCK_SHIFT = 15;
+    private static final int BLOCK_SHIFT = 16;
     private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
     private static final int BLOCK_MASK = BLOCK_SIZE - 1;
     /** Of the first page of each kind, which are replaced by one twice as long until it is a whole one, as most tables are small. */
@@ -78,10 +78,12 @@ public final class MemoryText implements TextSource, RowText
     private static final int STEPS_OF_SLICE = 10;
     /** Of a row and its frequency. */
     private static final int MAX_ENTRY_BYTES = 10;
+    private static final byte[] EMPTY = new byte[0];
 
     private static final VarHandle INTS = MethodHandles.arrayElementVarHandle(int[].class);
 
     private final long maxBytes;
+    private final int maxWordBytes;
     private final PathLengths[] lengths;
     /** Of the words, 1 more than its number and some bits of its hash, by the hash of its path and bytes. At most half of the places are used. */
     private volatile int[][] table = { new int[FIRST_PAGE] };
@@ -112,13 +114,32 @@ public final class MemoryText implements TextSource, RowText
     @VisibleForTesting
     MemoryText(TextPaths paths, int maxBytes)
     {
+        this(paths.size(), TextPaths.MAX_WORD_BYTES, true, maxBytes);
+    }
+
+    /**
+     * Creates a single-path instance without quantized document lengths, for callers that track exact lengths externally.
+     *
+     * @param maxWordBytes maximum length in bytes of a single stored word
+     */
+    public static MemoryText forSinglePath(int maxWordBytes)
+    {
+        return new MemoryText(1, maxWordBytes, false, Integer.MAX_VALUE);
+    }
+
+    private MemoryText(int pathCount, int maxWordBytes, boolean trackLengths, int maxBytes)
+    {
         this.maxBytes = maxBytes;
-        if (paths.size() > MAX_PATHS)
+        this.maxWordBytes = maxWordBytes;
+        if (pathCount > MAX_PATHS)
             throw new IllegalArgumentException("More than " + MAX_PATHS + " analyzed paths");
+        if (maxWordBytes < 0 || maxWordBytes + WORD_OVERHEAD + LONGEST_SLICE > BLOCK_SIZE)
+            throw new IllegalArgumentException("Unsupported maxWordBytes: " + maxWordBytes);
         blocks[0] = new byte[FIRST_BLOCK];
-        lengths = new PathLengths[paths.size()];
+        lengths = trackLengths ? new PathLengths[pathCount] : new PathLengths[0];
         for (int i = 0; i < lengths.length; i++)
             lengths[i] = new PathLengths();
+        usedBytes = countBytes();
     }
 
     /**
@@ -210,45 +231,110 @@ public final class MemoryText implements TextSource, RowText
                 continue;
             byte[][] ofText = text.unsorted();
             int[] hashes = text.hashes();
-            numbers[path] = lookUp(places, visible, hashes, path, ofText);
+            int[] ofPath = numbers[path] = new int[ofText.length];
             wordCount += ofText.length;
-            for (byte[] word : ofText)
-                bytes += word.length + WORD_OVERHEAD;
+            int[] addresses = lookUp(places, visible, hashes, ofText.length, ofPath);
+            byte[][] blocksOfKnown = blocks;
+            for (int i = 0; i < ofText.length; i++)
+            {
+                bytes += ofText[i].length + WORD_OVERHEAD;
+                if (ofPath[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], path, ofText[i], 0, ofText[i].length)))
+                    ofPath[i] = find(places, visible, hashes[i], path, ofText[i], 0, ofText[i].length);
+            }
         }
-        return add(document, bytes, wordCount, numbers, beforeVisible);
+        return addLocked(wordCount, bytes, true, beforeVisible, document == null ? null : row -> {
+            for (int path = 0; path < lengths.length; path++)
+            {
+                TextDocument.Text text = document.text(path);
+                if (text == null)
+                    continue;
+                byte[][] ofText = text.unsorted();
+                int[] hashes = text.hashes();
+                int[] frequencies = text.frequencies();
+                for (int i = 0; i < ofText.length; i++)
+                {
+                    int number = numbers[path][i];
+                    if (number == NOT_FOUND)
+                        number = find(table, words, hashes[i], path, ofText[i], 0, ofText[i].length);
+                    if (number != NOT_FOUND)
+                        addRow(number, row, frequencies[i]);
+                    else
+                        addWord(hashes[i], path, ofText[i], 0, ofText[i].length, row, frequencies[i]);
+                }
+                lengths[path].set(row, text);
+            }
+        });
     }
 
-    private synchronized int add(@Nullable TextDocument document, long bytes, int wordCount, int[][] numbers, IntConsumer beforeVisible)
+    /**
+     * Adds a single-path row whose distinct words, hashes and frequencies were prepared by the caller.
+     *
+     * @param termData contiguous buffer holding distinct words at path 0, or {@code null} when {@code termCount == 0}
+     * @param termOffsets start offset of each word in {@code termData}
+     * @param termLengths byte length of each word in {@code termData}
+     * @param hashes as {@link #hash} gives them for path 0
+     * @param frequencies positive term frequency of each word
+     * @param termCount number of distinct words
+     * @param scratchNumbers optional caller-owned scratch array of length at least {@code termCount}
+     * @param beforeVisible gets the assigned row id before anything of it is visible
+     * @return the assigned row id
+     */
+    public int addSinglePath(@Nullable byte[] termData,
+                             @Nullable int[] termOffsets,
+                             @Nullable int[] termLengths,
+                             @Nullable int[] hashes,
+                             @Nullable int[] frequencies,
+                             int termCount,
+                             @Nullable int[] scratchNumbers,
+                             IntConsumer beforeVisible)
     {
-        checkSpace(wordCount, bytes);
+        if (termCount == 0)
+            return addLocked(0, 0L, false, beforeVisible, null);
+
+        int[] numbers = scratchNumbers != null && scratchNumbers.length >= termCount ? scratchNumbers : new int[termCount];
+        long bytes = 0;
+        int visible = visibleWords;
+        int[][] places = table;
+        int[] addresses = lookUp(places, visible, hashes, termCount, numbers);
+        byte[][] blocksOfKnown = blocks;
+        for (int i = 0; i < termCount; i++)
+        {
+            int len = termLengths[i];
+            bytes += len + WORD_OVERHEAD;
+            if (numbers[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], 0, termData, termOffsets[i], len)))
+                numbers[i] = find(places, visible, hashes[i], 0, termData, termOffsets[i], len);
+        }
+        return addLocked(termCount, bytes, true, beforeVisible, row -> {
+            for (int i = 0; i < termCount; i++)
+            {
+                int number = numbers[i];
+                if (number == NOT_FOUND)
+                    number = find(table, words, hashes[i], 0, termData, termOffsets[i], termLengths[i]);
+                if (number != NOT_FOUND)
+                    addRow(number, row, frequencies[i]);
+                else
+                    addWord(hashes[i], 0, termData, termOffsets[i], termLengths[i], row, frequencies[i]);
+            }
+        });
+    }
+
+    private synchronized int addLocked(long wordCount,
+                                       long bytes,
+                                       boolean checkCapacity,
+                                       IntConsumer beforeVisible,
+                                       @Nullable IntConsumer writeWords)
+    {
+        if (checkCapacity)
+            checkSpace(wordCount, bytes);
         int row = nextRow;
         beforeVisible.accept(row);
         // some words can have it when the rest fails, so no other row gets it
         nextRow = row + 1;
-        if (document != null)
+        if (writeWords != null)
         {
             try
             {
-                for (int path = 0; path < lengths.length; path++)
-                {
-                    TextDocument.Text text = document.text(path);
-                    if (text == null)
-                        continue;
-                    byte[][] ofText = text.unsorted();
-                    int[] hashes = text.hashes();
-                    int[] frequencies = text.frequencies();
-                    for (int i = 0; i < ofText.length; i++)
-                    {
-                        int number = numbers[path][i];
-                        if (number == NOT_FOUND)
-                            number = find(table, words, hashes[i], path, ofText[i]);
-                        if (number != NOT_FOUND)
-                            addRow(number, row, frequencies[i]);
-                        else
-                            addWord(hashes[i], path, ofText[i], row, frequencies[i]);
-                    }
-                    lengths[path].set(row, text);
-                }
+                writeWords.accept(row);
             }
             finally
             {
@@ -269,12 +355,13 @@ public final class MemoryText implements TextSource, RowText
         // a word gets one slice at most, which is twice as long as its last one, or the first
         long slices = Math.min(LONGEST_SLICE * wordCount, FIRST_SLICE * wordCount + 2L * used);
         // the end of a block stays free when something doesn't fit into it
-        long newBlocks = (bytes + slices) / (BLOCK_SIZE - LONGEST_SLICE) + 2 + SHORT_BLOCKS;
+        int maxEntry = Math.max(LONGEST_SLICE, maxWordBytes + WORD_OVERHEAD);
+        long newBlocks = (bytes + slices) / (BLOCK_SIZE - maxEntry) + 2 + SHORT_BLOCKS;
         if (used + newBlocks * BLOCK_SIZE > maxBytes || words + wordCount >= NUMBER_MASK)
-            throw new IllegalStateException("No space for " + wordCount + " more words in a memtable of a JSON index, which has " + used + " bytes of them");
+            throw new IllegalStateException("No space for " + wordCount + " more words in a memtable index, which has " + used + " bytes of them");
     }
 
-    private void addWord(int hash, int path, byte[] bytes, int row, int frequency)
+    private void addWord(int hash, int path, byte[] bytes, int wordOffset, int wordLength, int row, int frequency)
     {
         int number = words;
         // before the word is there, so that the table never fills up if there is no memory
@@ -282,7 +369,7 @@ public final class MemoryText implements TextSource, RowText
             growTable();
         int[] record = recordForWrite(number);
         int offset = offset(number);
-        record[offset + WORD] = store(path, bytes);
+        record[offset + WORD] = store(path, bytes, wordOffset, wordLength);
         record[offset + ROW_COUNT] = 1;
         record[offset + FIRST_ROW] = row;
         record[offset + FIRST_FREQUENCY] = frequency;
@@ -354,7 +441,7 @@ public final class MemoryText implements TextSource, RowText
         return page;
     }
 
-    static int hash(int path, byte[] bytes, int from, int length)
+    public static int hash(int path, byte[] bytes, int from, int length)
     {
         return StringHelper.murmurhash3_x86_32(bytes, from, length, path);
     }
@@ -394,16 +481,16 @@ public final class MemoryText implements TextSource, RowText
     /**
      * @return the address of the length of the path and the word, which are after it
      */
-    private int store(int path, byte[] bytes)
+    private int store(int path, byte[] bytes, int offset, int wordLength)
     {
-        int length = bytes.length + 1;
+        int length = wordLength + 1;
         int address = allocate(length + 2);
         byte[] block = blocks[address >>> BLOCK_SHIFT];
         int start = address & BLOCK_MASK;
         block[start] = (byte) (length >>> 8);
         block[start + 1] = (byte) length;
         block[start + 2] = (byte) path;
-        System.arraycopy(bytes, 0, block, start + 3, bytes.length);
+        System.arraycopy(bytes, offset, block, start + 3, wordLength);
         return address;
     }
 
@@ -464,16 +551,16 @@ public final class MemoryText implements TextSource, RowText
     }
 
     /**
-     * Finds all words of a text. Nearly all of them are at the first place of the table where they can be. One loop for each kind of memory lets the processor wait for
-     * several words at the same time.
+     * Looks at the first place of the table where each word of a text can be, where nearly all of them are. The caller compares their bytes after that. One loop for each
+     * kind of memory lets the processor wait for several words at the same time.
      *
-     * @return for each word what {@link #find} does
+     * @param numbers gets the number of the word that is there, or {@link #NOT_FOUND}
+     * @return the addresses of these words, 0 for a word that has to be looked for with {@link #find}
      */
-    private int[] lookUp(int[][] places, int known, int[] hashes, int path, byte[][] ofText)
+    private int[] lookUp(int[][] places, int known, int[] hashes, int count, int[] numbers)
     {
-        int[] numbers = new int[ofText.length];
         int mask = size(places) - 1;
-        for (int i = 0; i < numbers.length; i++)
+        for (int i = 0; i < count; i++)
         {
             int place = hashes[i] & mask;
             int entry = places[place >>> PAGE_SHIFT][place & PAGE_MASK];
@@ -481,34 +568,28 @@ public final class MemoryText implements TextSource, RowText
             numbers[i] = entry == 0 ? NOT_FOUND : entry >>> NUMBER_BITS == hashes[i] >>> NUMBER_BITS ? (entry & NUMBER_MASK) - 1 : Integer.MAX_VALUE;
         }
         // 0 for a word that has to be looked for at the next places
-        int[] addresses = new int[numbers.length];
+        int[] addresses = new int[count];
         int[][] recordsOfKnown = records;
-        for (int i = 0; i < numbers.length; i++)
+        for (int i = 0; i < count; i++)
         {
             int number = numbers[i];
             if (number != NOT_FOUND && number < known)
                 addresses[i] = recordsOfKnown[number >>> PAGE_SHIFT - RECORD_SHIFT][offset(number) + WORD];
         }
-        byte[][] blocksOfKnown = blocks;
-        for (int i = 0; i < numbers.length; i++)
-        {
-            if (numbers[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], path, ofText[i])))
-                numbers[i] = find(places, known, hashes[i], path, ofText[i]);
-        }
-        return numbers;
+        return addresses;
     }
 
-    private boolean isWord(int number, int path, byte[] bytes)
+    private boolean isWord(int number, int path, byte[] bytes, int offset, int wordLength)
     {
-        return isAt(blocks, record(number)[offset(number) + WORD], path, bytes);
+        return isAt(blocks, record(number)[offset(number) + WORD], path, bytes, offset, wordLength);
     }
 
-    private static boolean isAt(byte[][] blocks, int address, int path, byte[] bytes)
+    private static boolean isAt(byte[][] blocks, int address, int path, byte[] bytes, int offset, int wordLength)
     {
         byte[] block = blocks[address >>> BLOCK_SHIFT];
         int start = address & BLOCK_MASK;
         int length = length(block, start);
-        return length == bytes.length + 1 && (block[start + 2] & 0xFF) == path && Arrays.equals(block, start + 3, start + 2 + length, bytes, 0, bytes.length);
+        return length == wordLength + 1 && (block[start + 2] & 0xFF) == path && Arrays.equals(block, start + 3, start + 2 + length, bytes, offset, offset + wordLength);
     }
 
     /**
@@ -516,7 +597,7 @@ public final class MemoryText implements TextSource, RowText
      * @param known the number of words that are complete for the caller
      * @return the number of the word, or {@link #NOT_FOUND}
      */
-    private int find(int[][] places, int known, int hash, int path, byte[] bytes)
+    private int find(int[][] places, int known, int hash, int path, byte[] bytes, int offset, int wordLength)
     {
         int mask = size(places) - 1;
         int place = hash & mask;
@@ -524,7 +605,7 @@ public final class MemoryText implements TextSource, RowText
         while ((entry = places[place >>> PAGE_SHIFT][place & PAGE_MASK]) != 0)
         {
             int found = entry & NUMBER_MASK;
-            if (entry >>> NUMBER_BITS == hash >>> NUMBER_BITS && found <= known && isWord(found - 1, path, bytes))
+            if (entry >>> NUMBER_BITS == hash >>> NUMBER_BITS && found <= known && isWord(found - 1, path, bytes, offset, wordLength))
                 return found - 1;
             place = place + 1 & mask;
         }
@@ -567,7 +648,7 @@ public final class MemoryText implements TextSource, RowText
         int[][] pages = records;
         int recordPages = words + (1 << PAGE_SHIFT - RECORD_SHIFT) - 1 >>> PAGE_SHIFT - RECORD_SHIFT;
         long ints = size(table) + (recordPages == 1 ? pages[0].length : (long) recordPages << PAGE_SHIFT);
-        long bytes = blockBytes + ints * Integer.BYTES;
+        long bytes = blockBytes + (ints + words) * Integer.BYTES;
         for (PathLengths ofPath : lengths)
             bytes += ofPath.pageBytes;
         return bytes;
@@ -586,13 +667,13 @@ public final class MemoryText implements TextSource, RowText
      * @return the rows with the word, or {@code null} if there are none
      */
     @Nullable
-    Rows rowsOf(int path, byte[] bytes, int rows)
+    public Rows rowsOf(int path, byte[] bytes, int rows)
     {
-        if (bytes.length > TextPaths.MAX_WORD_BYTES)
+        if (bytes.length > maxWordBytes)
             return null;
         // before the table, which has the words of later rows, too
         int visible = visibleWords;
-        int number = find(table, visible, hash(path, bytes, 0, bytes.length), path, bytes);
+        int number = find(table, visible, hash(path, bytes, 0, bytes.length), path, bytes, 0, bytes.length);
         return number == NOT_FOUND ? null : new Rows(number, rows);
     }
 
@@ -764,9 +845,27 @@ public final class MemoryText implements TextSource, RowText
     }
 
     /**
+     * Sorted words at a path starting at or after {@code from}, bounded to {@code visibleRows}.
+     */
+    public SortedWords words(int path, byte[] from, int visibleRows)
+    {
+        return new WordsOfPath(path, visibleRows, from);
+    }
+
+    public interface SortedWords extends SourceWords
+    {
+        @Override
+        @Nullable
+        BytesRef next();
+
+        @Override
+        Rows rows();
+    }
+
+    /**
      * The rows of a word in ascending order.
      */
-    final class Rows implements WordRows
+    public final class Rows implements WordRows
     {
         private final int number;
         private final int rows;
@@ -795,7 +894,7 @@ public final class MemoryText implements TextSource, RowText
         /**
          * @return about how many rows there are, at least those that the reader sees. Always the same, whatever is written
          */
-        int expectedRows()
+        public int expectedRows()
         {
             return expectedRows;
         }
@@ -946,7 +1045,7 @@ public final class MemoryText implements TextSource, RowText
     /**
      * The words at a path in the order of their bytes.
      */
-    private final class WordsOfPath implements SourceWords
+    private final class WordsOfPath implements SortedWords
     {
         private final int path;
         private final int rows;
@@ -961,7 +1060,7 @@ public final class MemoryText implements TextSource, RowText
 
         private WordsOfPath(int path)
         {
-            this(path, MemoryText.this.rows);
+            this(path, MemoryText.this.rows, EMPTY);
         }
 
         /**
@@ -969,12 +1068,17 @@ public final class MemoryText implements TextSource, RowText
          */
         private WordsOfPath(int path, int rows)
         {
+            this(path, rows, EMPTY);
+        }
+
+        private WordsOfPath(int path, int rows, byte[] from)
+        {
             this.path = path;
             this.rows = rows;
             this.runs = sortedWords();
             this.places = new int[runs.length];
             this.order = new int[runs.length];
-            seek(ByteBuffer.allocate(0));
+            seek(from);
         }
 
         /**
@@ -984,6 +1088,11 @@ public final class MemoryText implements TextSource, RowText
         {
             byte[] bytes = new byte[from.remaining()];
             from.duplicate().get(bytes);
+            seek(bytes);
+        }
+
+        private void seek(byte[] bytes)
+        {
             runsLeft = 0;
             for (int run = 0; run < runs.length; run++)
             {
@@ -1035,24 +1144,31 @@ public final class MemoryText implements TextSource, RowText
         @Nullable
         public BytesRef next()
         {
-            if (runsLeft == 0)
-                return null;
-            int run = order[0];
-            number = nextOf(run);
-            int address = record(number)[offset(number) + WORD];
-            current.bytes = blocks[address >>> BLOCK_SHIFT];
-            current.offset = (address & BLOCK_MASK) + 3;
-            current.length = length(current.bytes, address & BLOCK_MASK) - 1;
+            while (runsLeft > 0)
+            {
+                int run = order[0];
+                number = nextOf(run);
 
-            places[run]++;
-            boolean isLeft = hasWord(run);
-            int i = 0;
-            for (; i + 1 < runsLeft && (!isLeft || compare(nextOf(run), nextOf(order[i + 1])) > 0); i++)
-                order[i] = order[i + 1];
-            order[i] = run;
-            if (!isLeft)
-                runsLeft--;
-            return current;
+                places[run]++;
+                boolean isLeft = hasWord(run);
+                int i = 0;
+                for (; i + 1 < runsLeft && (!isLeft || compare(nextOf(run), nextOf(order[i + 1])) > 0); i++)
+                    order[i] = order[i + 1];
+                order[i] = run;
+                if (!isLeft)
+                    runsLeft--;
+
+                int[] rec = record(number);
+                int off = offset(number);
+                if (rec[off + FIRST_ROW] >= rows)
+                    continue;
+                int address = rec[off + WORD];
+                current.bytes = blocks[address >>> BLOCK_SHIFT];
+                current.offset = (address & BLOCK_MASK) + 3;
+                current.length = length(current.bytes, address & BLOCK_MASK) - 1;
+                return current;
+            }
+            return null;
         }
 
         @Override
@@ -1119,7 +1235,7 @@ public final class MemoryText implements TextSource, RowText
 
         private Sorter(int[] numbers)
         {
-            super(TextPaths.MAX_WORD_BYTES + 1);
+            super(maxWordBytes + 1);
             this.numbers = numbers;
         }
 

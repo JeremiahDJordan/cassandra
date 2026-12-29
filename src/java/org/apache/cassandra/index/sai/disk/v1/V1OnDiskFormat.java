@@ -52,6 +52,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
@@ -219,7 +220,8 @@ public class V1OnDiskFormat implements OnDiskFormat
         if (tracker.opType() != OperationType.FLUSH
             || !index.canFlushFromMemtableIndex()
             || (memtableIndex != null && !perIndexComponents.version().equals(memtableIndex.version()))
-            || (memtableIndex instanceof TrieMemtableIndex && ((TrieMemtableIndex) memtableIndex).hasSkippedRemovals()))
+            || (memtableIndex instanceof TrieMemtableIndex && ((TrieMemtableIndex) memtableIndex).hasSkippedRemovals())
+            || (memtableIndex instanceof CompactTextMemtableIndex && ((CompactTextMemtableIndex) memtableIndex).hasFailedWrite()))
         {
             NamedMemoryLimiter limiter = SEGMENT_BUILD_MEMORY_LIMITER;
             logger.debug(index.getIndexContext().logMessage("Starting a compaction index build. Global segment memory usage: {}"),

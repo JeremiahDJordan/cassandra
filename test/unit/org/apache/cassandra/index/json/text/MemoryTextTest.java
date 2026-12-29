@@ -51,6 +51,7 @@ import org.apache.lucene.util.SmallFloat;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -873,5 +874,61 @@ public class MemoryTextTest
             texts.addAll(Arrays.asList(added));
             assertSource();
         }
+    }
+
+    @Test
+    public void testWordsBoundedByVisibleRows()
+    {
+        text = new MemoryText(paths);
+        text.add(document(new String[][]{ { "mmm", "zzz" }, {}, {} }));
+        int visibleRows = text.rows();
+        text.add(document(new String[][]{ { "aaa", "nnn", "zzz" }, {}, {} }));
+
+        for (byte[] from : new byte[][]{ new byte[0], "a".getBytes(StandardCharsets.UTF_8) })
+        {
+            MemoryText.SortedWords words = text.words(0, from, visibleRows);
+            BytesRef first = words.next();
+            assertNotNull(first);
+            assertEquals("mmm", first.utf8ToString());
+            MemoryText.Rows firstRows = words.rows();
+            assertEquals(0, firstRows.next());
+            assertEquals(RowIterator.END, firstRows.next());
+
+            BytesRef second = words.next();
+            assertNotNull(second);
+            assertEquals("zzz", second.utf8ToString());
+            MemoryText.Rows secondRows = words.rows();
+            assertEquals(0, secondRows.next());
+            assertEquals(RowIterator.END, secondRows.next());
+
+            assertNull(words.next());
+        }
+    }
+
+    @Test
+    public void testSinglePathWideWord()
+    {
+        int maxWordBytes = 32 * 1024;
+        MemoryText wideText = MemoryText.forSinglePath(maxWordBytes);
+        byte[] longWord = new byte[maxWordBytes];
+        Arrays.fill(longWord, (byte) 'x');
+        int[] offsets = { 0 };
+        int[] lengths = { longWord.length };
+        int[] hashes = { MemoryText.hash(0, longWord, 0, longWord.length) };
+        int[] freqs = { 3 };
+        int assignedRow = wideText.addSinglePath(longWord, offsets, lengths, hashes, freqs, 1, new int[1], r -> {});
+        assertEquals(0, assignedRow);
+
+        MemoryText.Rows found = wideText.rowsOf(0, longWord, wideText.rows());
+        assertNotNull(found);
+        assertEquals(0, found.next());
+        assertEquals(3, found.frequency());
+        assertEquals(RowIterator.END, found.next());
+
+        MemoryText.SortedWords words = wideText.words(0, new byte[0], wideText.rows());
+        BytesRef firstWord = words.next();
+        assertNotNull(firstWord);
+        assertEquals(longWord.length, firstWord.length);
+        assertTrue(wideText.usedBytes() > longWord.length);
     }
 }
