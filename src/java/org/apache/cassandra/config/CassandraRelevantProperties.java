@@ -627,6 +627,11 @@ public enum CassandraRelevantProperties
     JAVA_VM_NAME("java.vm.name"),
     JOIN_RING("cassandra.join_ring", "true"),
     /**
+     * The threads that read rows for the searches on JSON indexes of a node at the same time when the storage is slow, beside
+     * those that search. By default as many as concurrent_reads. With 0 each search reads its rows one after the other.
+     */
+    JSON_INDEX_CONCURRENT_ROW_READS("cassandra.index.json.concurrent_row_reads"),
+    /**
      * Whether searches map the files of JSON indexes into memory. Otherwise they read them through the chunk cache. The files with the words follow disk_access_mode instead.
      * Only the default storage provider goes by this, another one decides itself how it opens the files.
      */
@@ -644,11 +649,18 @@ public enum CassandraRelevantProperties
      */
     JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
     /**
+     * The reads by key that a page of a sorted query on a JSON index can make in one token range for rows that only a
+     * part of the replicas has found, before it reads the range from another replica, and then fails.
+     */
+    JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
+    /**
      * The threads that a ranked search on a JSON index can use at the same time, with its own. By default a quarter of the places for
      * ranked searches, at least 2. It never has more than half of the places beside its own, and only those that are free when it begins.
      * With 1 each search has one thread.
      */
     JSON_INDEX_MAX_THREADS_OF_A_SEARCH("cassandra.index.json.max_threads_of_a_search"),
+    /** Whether a query on a JSON index can name its partitions, and its table can have clustering columns. */
+    JSON_INDEX_NAMED_PARTITIONS("cassandra.index.json.named_partitions", "false"),
     /**
      * The steps that one page of a query on a JSON index can use on a node: an entry of a list of rows is one, a
      * row that is read and judged 5,000. By default those of 80% of the range request timeout, 2.7 billion at 10 s,
@@ -657,6 +669,8 @@ public enum CassandraRelevantProperties
      * half of it.
      */
     JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
+    /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
+    JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
     /** startup checks properties */
     LIBJEMALLOC("cassandra.libjemalloc"),
     /** Line separator ("\n" on UNIX). */

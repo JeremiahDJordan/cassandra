@@ -65,6 +65,7 @@ import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -2065,17 +2066,27 @@ public class StorageAttachedIndex implements Index
             && (status == Status.BUILD_SUCCEEDED || status == Status.UNKNOWN);
     }
 
+    /**
+     * Refuses the rows and deletions of rows that an index can't tell from others by the byte-comparable form of their
+     * clustering, see {@link TypeUtil#hasEmptyFieldEncodedAsNull}.
+     */
+    public static void validateClusterings(PartitionUpdate update, String indexName)
+    {
+        ClusteringComparator comparator = update.metadata().comparator;
+        if (comparator.size() == 0)
+            return;
+
+        for (Row row : update.rows())
+        {
+            if (TypeUtil.hasEmptyFieldEncodedAsNull(comparator, row.clustering()))
+                throw new InvalidRequestException(String.format(EMPTY_CLUSTERING_FIELD_ERROR, indexName));
+        }
+    }
+
     @Override
     public void validate(PartitionUpdate update, ClientState state) throws InvalidRequestException
     {
-        if (update.metadata().comparator.size() > 0)
-        {
-            for (Row row : update.rows())
-            {
-                if (TypeUtil.hasEmptyFieldEncodedAsNull(update.metadata().comparator, row.clustering()))
-                    throw new InvalidRequestException(String.format(EMPTY_CLUSTERING_FIELD_ERROR, indexContext.getIndexName()));
-            }
-        }
+        validateClusterings(update, indexContext.getIndexName());
 
         if (!VALIDATE_TERMS_AT_COORDINATOR)
             return;

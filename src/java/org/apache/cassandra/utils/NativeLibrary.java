@@ -66,7 +66,6 @@ public class NativeLibrary implements INativeLibrary
     private static final int POSIX_FADV_NORMAL     = 0; /* fadvise.h */
     private static final int POSIX_FADV_RANDOM     = 1; /* fadvise.h */
     private static final int POSIX_FADV_SEQUENTIAL = 2; /* fadvise.h */
-    private static final int POSIX_FADV_WILLNEED   = 3; /* fadvise.h */
     private static final int POSIX_FADV_DONTNEED   = 4; /* fadvise.h */
     private static final int POSIX_FADV_NOREUSE    = 5; /* fadvise.h */
 
@@ -485,6 +484,22 @@ public class NativeLibrary implements INativeLibrary
         }
 
         return -1;
+    }
+
+    @Override
+    public long getVoluntarySwitches()
+    {
+        // only Linux can tell it of a thread
+        if (!isOS(LINUX) || !isAvailable())
+            return -1;
+        try
+        {
+            return wrappedLibrary.callGetVoluntarySwitches();
+        }
+        catch (UnsatisfiedLinkError | NativeError e)
+        {
+            return -1;
+        }
     }
 
     @Override

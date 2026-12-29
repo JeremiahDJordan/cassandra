@@ -658,6 +658,11 @@ public class V2VectorIndexSearcher extends IndexSearcher
         graph.close();
     }
 
+    public boolean usesNVQ()
+    {
+        return graph.usesNVQ();
+    }
+
     public boolean containsUnitVectors()
     {
         return graph.containsUnitVectors();

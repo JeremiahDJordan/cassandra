@@ -156,4 +156,12 @@ public interface INativeLibrary
      * @return the PID of the JVM or -1 if we failed to get the PID
      */
     long getProcessID();
+
+    /**
+     * @return how often the calling thread has given up its core by itself, or -1 if that isn't known
+     */
+    default long getVoluntarySwitches()
+    {
+        return -1;
+    }
 }

@@ -1,0 +1,199 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.search;
+
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.json.JsonTableModel;
+import org.apache.cassandra.index.json.ScanningJsonIndex;
+import org.apache.cassandra.metrics.AllRequestsMetrics;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * The texts for the client when a search is too expensive.
+ */
+public class ExpensiveSearchTest extends JsonCQLTester
+{
+    private static final int LIMIT = 100_000;
+    private static final String CONDITION = ". Another condition in the filter helps as well.";
+
+    private String index;
+
+    private static WithProperties namedPartitions;
+
+    /** The coordinator needs a ring. */
+    @BeforeClass
+    public static void setUpNetwork()
+    {
+        requireNetwork();
+        namedPartitions = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
+    }
+
+    @AfterClass
+    public static void refuseNamedPartitions()
+    {
+        namedPartitions.close();
+    }
+
+    @After
+    public void resetSteps()
+    {
+        ScanningJsonIndex.steps = 0;
+    }
+
+    private void createTableWithIndex()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() +
+                            "' WITH OPTIONS = {'text_paths': 'title, brand', 'pattern_paths': 'code'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('secret', '{\"title\": \"hidden shoes\", \"code\": \"hidden\", \"tenant\": 1}')");
+    }
+
+    /**
+     * @param kinds of the causes, in the text for logs
+     * @param text all of what the client gets after the first sentence
+     */
+    private void assertRefused(String expression, String kinds, String text)
+    {
+        assertRefused(expression, "", kinds, text);
+        assertRefused(expression, "id = 'secret' AND ", kinds, text);
+        assertRefused(expression, "id IN ('secret', 'other') AND ", kinds, text);
+    }
+
+    private void assertRefused(String expression, String restriction, String kinds, String text)
+    {
+        String select = String.format("SELECT id FROM %s.%s WHERE %sexpr(%s, '%s') LIMIT 10", KEYSPACE, currentTable(), restriction, index, expression);
+        String start = "The search on index " + index + " is too expensive.";
+        AllRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).allRequestsMetrics;
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, LIMIT))
+        {
+            ScanningJsonIndex.steps = 2 * LIMIT;
+            assertThatThrownBy(() -> QueryProcessor.process(select, ConsistencyLevel.ONE)).as(expression).isInstanceOfSatisfying(ExpensiveSearch.class, refused -> {
+                assertThat(refused.getMessage()).isEqualTo(start + ' ' + text);
+                assertThat(refused.getRedactedMessage()).isEqualTo(kinds.isEmpty() ? start : start + " Possible causes: " + kinds);
+            });
+
+            long failures = metrics.failures.getCount();
+            long invalid = metrics.invalid.getCount();
+            assertThatThrownBy(() -> sessionNet().execute(select)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessage(start + ' ' + text);
+            assertThat(metrics.failures.getCount()).isEqualTo(failures + 1);
+            assertThat(metrics.invalid.getCount()).isEqualTo(invalid);
+            ScanningJsonIndex.steps = 0;
+        }
+        assertThat(QueryProcessor.process(select, ConsistencyLevel.ONE).size()).isLessThanOrEqualTo(1);
+    }
+
+    @Test
+    public void testPatternsOfTheFilter()
+    {
+        createTableWithIndex();
+        String like = "The $like '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        String option = ". To have '%s' in the pattern_paths of the index helps";
+        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"tenant\": 1, \"$or\": [{\"$not\": {\"sku\": {\"$like\": \"%4410%\"}}}, {\"tenant\": 2}]}}", "$like",
+                      String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"code\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "code") + CONDITION);
+        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"4%\"}}}", "$like", String.format(like, "4%", "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%44%\"}}}", "$like", String.format(like, "%44%", "sku") + CONDITION);
+        String fuzzy = "The $fuzzy 'shoos' at '%s' may have to be compared with too many strings. Allow fewer edits, or give it a longer prefixLength";
+        assertRefused("{\"filter\": {\"sku\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"code\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
+        // the beginning of a long value
+        assertRefused("{\"filter\": {\"code\": {\"$like\": \"" + "x".repeat(900) + "%\"}}}", "$like", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
+    }
+
+    /**
+     * An order goes through the rows that the filter leaves out as well.
+     */
+    @Test
+    public void testOrderByAPath()
+    {
+        createTableWithIndex();
+        assertRefused("{\"filter\": {\"tenant\": 2}, \"sort\": {\"address.city\": -1}}", "order by a path",
+                      "The order by 'address.city' may go through many rows that the filter leaves out" + CONDITION);
+        assertRefused("{\"filter\": {\"code\": {\"$like\": \"%4410%\"}}, \"sort\": {\"price\": 1}}", "$like, order by a path",
+                      "The $like '%4410%' at 'code' may have to be compared with too many strings. Give it more letters in a row, best at its beginning. " +
+                      "The order by 'price' may go through many rows that the filter leaves out" + CONDITION);
+        assertRefused("{\"sort\": {\"price\": 1}}", "", CONDITION.substring(2));
+    }
+
+    @Test
+    public void testWordsOfTheFilter()
+    {
+        createTableWithIndex();
+        assertRefused("{\"filter\": {\"title, brand\": {\"$match\": {\"query\": \"red sho\", \"prefix\": true}}}}", "the start of a word",
+                      "The words that begin with 'sho' at 'title, brand' may be too many. Give more letters" + CONDITION);
+        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"query\": \"shoos\", \"fuzzy\": {}}}}}", "a fuzzy word",
+                      "The words near to 'shoos' at 'title' may be too many. Allow fewer edits, or give a longer prefixLength" + CONDITION);
+        assertRefused("{\"filter\": {\"title\": {\"$match\": \"shoes red\"}}}", "frequent words", "The search for 'red', 'shoes' at 'title' may find too many rows. Add a rarer word" + CONDITION);
+        assertRefused("{\"filter\": {\"tenant\": 1}}", "", "Another condition in the filter helps as well.");
+    }
+
+    /**
+     * The rows of the first page are found before the search gets too expensive.
+     */
+    @Test
+    public void testLaterPageOfNamedPartitions()
+    {
+        createTable("CREATE TABLE %s (k int, c int, doc text, PRIMARY KEY (k, c))");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + '\'');
+        for (int k = 0; k < 2; k++)
+        {
+            for (int c = 0; c < 2; c++)
+                execute("INSERT INTO %s (k, c, doc) VALUES (?, ?, '{\"tenant\": 1}')", k, c);
+        }
+        for (String restriction : new String[]{ "k = 0", "k IN (0, 1)" })
+        {
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, LIMIT))
+            {
+                ResultSet rows = executeNetWithPaging("SELECT c FROM %s WHERE " + restriction + " AND expr(" + index + ", '{\"filter\": {\"tenant\": 1}}')", 1);
+                assertThat(rows.one().getInt(0)).isZero();
+                ScanningJsonIndex.steps = 2 * LIMIT;
+                assertThatThrownBy(rows::one).as(restriction).isInstanceOf(InvalidQueryException.class)
+                                             .hasMessage("The search on index " + index + " is too expensive. Another condition in the filter helps as well.");
+                ScanningJsonIndex.steps = 0;
+            }
+        }
+    }
+
+    /**
+     * The words are looked for before the filter is, which can't help then.
+     */
+    @Test
+    public void testWordsOfTheSort()
+    {
+        createTableWithIndex();
+        String sort = "{\"filter\": {\"sku\": {\"$like\": \"%4410%\"}}, \"sort\": {\"$search\": {\"path\": {\"brand\": 1, \"title\": 2}, ";
+        assertRefused(sort + "\"query\": \"red sho\", \"prefix\": true}}}", "the start of a word", "The words that begin with 'sho' at 'brand, title' may be too many. Give more letters.");
+        assertRefused(sort + "\"query\": \"shoos\", \"fuzzy\": {}}}}", "a fuzzy word", "The words near to 'shoos' at 'brand, title' may be too many. Allow fewer edits, or give a longer prefixLength.");
+        assertRefused(sort + "\"query\": \"a1 b1 c1 d1\"}}}", "frequent words", "The search for 'a1', 'b1', 'c1' and other words at 'brand, title' may find too many rows. Add a rarer word.");
+    }
+}

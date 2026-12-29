@@ -1,0 +1,264 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.json.search;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.exceptions.CassandraException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.model.EscapedPaths;
+import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.query.Operator;
+import org.apache.cassandra.index.json.query.SortOrder;
+import org.apache.cassandra.index.json.text.TextQuery;
+
+/**
+ * What the client is told when a node has refused a search as too expensive. The node sends the reason alone, so the coordinator says what in the query can be
+ * the cause and what helps. Everything in the text is from the query and the options of the index, as the rows and words of a table can be of another tenant.
+ * <p>
+ * Drivers replace the text of a failed read by their own, so this is an invalid request for them.
+ */
+public final class ExpensiveSearch extends InvalidRequestException
+{
+    /** Of a query. */
+    private static final int MAX_CAUSES = 3;
+    private static final int MAX_WORDS = 3;
+
+    /** What can be the cause, for the client and, without anything from the query, for logs. */
+    private static final class Causes
+    {
+        private final List<String> texts = new ArrayList<>();
+        private final Set<String> kinds = new LinkedHashSet<>();
+
+        private void add(String kind, String text)
+        {
+            kinds.add(kind);
+            texts.add(text);
+        }
+    }
+
+    @Override
+    public boolean countsAsFailure()
+    {
+        return true;
+    }
+
+    private ExpensiveSearch(String message, String redactedMessage, ReadFailureException failure)
+    {
+        super(message, redactedMessage);
+        initCause(failure);
+    }
+
+    /**
+     * @param isNarrow whether all words count because the filter keeps few rows
+     * @param isLaterPage whether the rows were counted before an earlier page
+     * @return the failure of any part of a query, with a text for the client if a node has refused it as too expensive
+     */
+    public static CassandraException explain(ReadFailureException failure, ReadCommand command, boolean isNarrow, boolean isLaterPage)
+    {
+        if (!isTooExpensive(failure))
+            return failure;
+        Causes causes = new Causes();
+        if (isNarrow && isLaterPage)
+            causes.add("more rows on a later page", "The filter may keep many more rows than when the search began. Start it again from its first page");
+        else if (isNarrow)
+            causes.add("rows of the filter", "The filter may keep many more rows than a replica has counted, or the search took too long");
+        addFilter(command, causes);
+        SortOrder sort = AbstractJsonIndex.expression(command).query().sort();
+        if (sort != null && sort.search() != null)
+            addSearch(command, causes);
+        if (sort != null && sort.isByPath() && AbstractJsonIndex.expression(command).query().filter().kind() != Filter.Kind.EVERY_DOCUMENT)
+            causes.add("order by a path", "The order by " + EscapedPaths.quote(sort.path()) + " may go through many rows that the filter leaves out");
+        return explain(failure, command, causes, true);
+    }
+
+    /**
+     * @return the failure of the round that counts the rows of the filter
+     */
+    static CassandraException explainFilter(ReadFailureException failure, ReadCommand command)
+    {
+        if (!isTooExpensive(failure))
+            return failure;
+        Causes causes = new Causes();
+        addFilter(command, causes);
+        return explain(failure, command, causes, true);
+    }
+
+    /**
+     * @param helpsCondition whether the search would not fail with fewer rows of the filter
+     * @return the failure of the round that looks for the words of the search
+     */
+    static CassandraException explainWords(ReadFailureException failure, ReadCommand command, boolean helpsCondition)
+    {
+        if (!isTooExpensive(failure))
+            return failure;
+        Causes causes = new Causes();
+        addSearch(command, causes);
+        return explain(failure, command, causes, helpsCondition);
+    }
+
+    /**
+     * For a query without an order, which is a usual read of the token ranges.
+     */
+    public static PartitionIterator explainFailures(PartitionIterator rows, ReadCommand command)
+    {
+        return new PartitionIterator()
+        {
+            @Override
+            public boolean hasNext()
+            {
+                try
+                {
+                    return rows.hasNext();
+                }
+                catch (ReadFailureException e)
+                {
+                    throw explain(e, command, false, false);
+                }
+            }
+
+            @Override
+            public RowIterator next()
+            {
+                try
+                {
+                    return rows.next();
+                }
+                catch (ReadFailureException e)
+                {
+                    throw explain(e, command, false, false);
+                }
+            }
+
+            @Override
+            public void close()
+            {
+                rows.close();
+            }
+        };
+    }
+
+    static boolean isTooExpensive(ReadFailureException failure)
+    {
+        return failure.failureReasonByEndpoint.containsValue(RequestFailureReason.INDEX_SEARCH_TOO_EXPENSIVE);
+    }
+
+    private static ExpensiveSearch explain(ReadFailureException failure, ReadCommand command, Causes causes, boolean helpsCondition)
+    {
+        // programs look for this sentence
+        String refusal = "The search on index " + AbstractJsonIndex.expression(command).getTargetIndex().name + " is too expensive.";
+        StringBuilder message = new StringBuilder(refusal);
+        for (int i = 0; i < Math.min(causes.texts.size(), MAX_CAUSES); i++)
+            message.append(' ').append(causes.texts.get(i)).append('.');
+        if (helpsCondition)
+            message.append(" Another condition in the filter helps as well.");
+        String redactedMessage = causes.kinds.isEmpty() ? refusal : refusal + " Possible causes: " + String.join(", ", causes.kinds);
+        return new ExpensiveSearch(message.toString(), redactedMessage, failure);
+    }
+
+    private static void addFilter(ReadCommand command, Causes causes)
+    {
+        addFilter(AbstractJsonIndex.expression(command).query().filter(), (AbstractJsonIndex) command.indexQueryPlan().getFirst(), causes);
+    }
+
+    private static void addSearch(ReadCommand command, Causes causes)
+    {
+        JsonExpression expression = AbstractJsonIndex.expression(command);
+        TextQuery search = expression.query().sort().search();
+        addSearch(search, expression.textPaths(search), causes);
+    }
+
+    private static void addFilter(Filter filter, AbstractJsonIndex index, Causes causes)
+    {
+        switch (filter.kind())
+        {
+            case AND:
+            case OR:
+                for (Filter member : ((Filter.Group) filter).members())
+                    addFilter(member, index, causes);
+                break;
+            case TEXT:
+                addSearch(((Filter.TextMatch) filter).query(), ((Filter.TextMatch) filter).paths(), causes);
+                break;
+            case CONDITION:
+                Filter.Condition condition = (Filter.Condition) filter;
+                if (condition.operator().isPattern())
+                    causes.add(condition.operator() == Operator.FUZZY ? "$fuzzy" : "$like", ofPattern(condition, index.hasPatternPath(condition.path())));
+                else if (condition.operator() == Operator.GEO_WITHIN)
+                    causes.add("$geoWithin", String.format("The area of the $geoWithin at %s may be too wide, as the points at the same latitudes and longitudes " +
+                                                           "count too. Make it smaller. A document with an array there is read for any area, " +
+                                                           "unless another condition excludes it", EscapedPaths.quote(condition.path())));
+                break;
+            default:
+        }
+    }
+
+    private static String ofPattern(Filter.Condition condition, boolean isPatternPath)
+    {
+        boolean isFuzzy = condition.operator() == Operator.FUZZY;
+        String path = EscapedPaths.quote(condition.path());
+        String text = EscapedPaths.quote(((TextValue) condition.literals().get(0)).text());
+        String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", isFuzzy ? "$fuzzy" : "$like", text, path);
+        cause += isFuzzy ? "Allow fewer edits, or give it a longer prefixLength" : "Give it more letters in a row, best at its beginning";
+        // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
+        if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
+            cause += ". To have " + path + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
+        return cause;
+    }
+
+    private static void addSearch(TextQuery search, String paths, Causes causes)
+    {
+        Set<String> others = new TreeSet<>();
+        boolean hasPattern = false;
+        for (TextQuery.Word word : search.words())
+        {
+            String text = EscapedPaths.quote(new String(word.terms().get(0), StandardCharsets.UTF_8));
+            if (word.pattern() == null)
+            {
+                others.add(text);
+                continue;
+            }
+            hasPattern = true;
+            // the same word can be looked for in two kinds of fields
+            if (word.isAlternative())
+                continue;
+            String place = text + " at " + EscapedPaths.quote(paths);
+            if (word.pattern().isPrefix())
+                causes.add("the start of a word", "The words that begin with " + place + " may be too many. Give more letters");
+            else
+                causes.add("a fuzzy word", "The words near to " + place + " may be too many. Allow fewer edits, or give a longer prefixLength");
+        }
+        if (hasPattern || others.isEmpty())
+            return;
+        List<String> named = new ArrayList<>(others).subList(0, Math.min(others.size(), MAX_WORDS));
+        causes.add("frequent words", "The search for " + String.join(", ", named) + (named.size() < others.size() ? " and other words" : "") + " at " + EscapedPaths.quote(paths) +
+                   " may find too many rows. Add a rarer word");
+    }
+}

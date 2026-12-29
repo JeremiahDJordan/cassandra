@@ -61,6 +61,13 @@ import org.apache.cassandra.gms.GossipShutdown;
 import org.apache.cassandra.gms.GossipShutdownVerbHandler;
 import org.apache.cassandra.hints.HintMessage;
 import org.apache.cassandra.hints.HintVerbHandler;
+import org.apache.cassandra.index.json.search.RowsBatch;
+import org.apache.cassandra.index.json.search.RowsRequest;
+import org.apache.cassandra.index.json.search.SearchBatch;
+import org.apache.cassandra.index.json.search.SearchRequest;
+import org.apache.cassandra.index.json.search.SearchStop;
+import org.apache.cassandra.index.json.search.StatisticsAnswer;
+import org.apache.cassandra.index.json.search.StatisticsRequest;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.repair.RepairMessageVerbHandler;
 import org.apache.cassandra.repair.messages.CleanupMessage;
@@ -164,6 +171,13 @@ public class Verb
     public static Verb RANGE_REQ              = new Verb("RANGE_REQ",              9,   P3, rangeTimeout,    READ,              () -> ReadCommand.serializer,               () -> ReadCommandVerbHandler.instance,     RANGE_RSP           );
     public static Verb MULTI_RANGE_RSP        = new Verb("MULTI_RANGE_RSP",        67,  P2, rangeTimeout,    REQUEST_RESPONSE,  () -> MultiRangeReadResponse.serializer,    () -> ResponseVerbHandler.instance                             );
     public static Verb MULTI_RANGE_REQ        = new Verb("MULTI_RANGE_REQ",        7,   P3, rangeTimeout,    READ,              () -> MultiRangeReadCommand.serializer,     () -> ReadCommandVerbHandler.instance,     MULTI_RANGE_RSP     );
+    public static Verb JSON_SEARCH_RSP        = new Verb("JSON_SEARCH_RSP",        117, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> SearchBatch.serializer,               () -> ResponseVerbHandler.instance                             );
+    public static Verb JSON_SEARCH_REQ        = new Verb("JSON_SEARCH_REQ",        118, P3, rangeTimeout,    READ,              () -> SearchRequest.serializer,             () -> SearchRequest.handler     ,          JSON_SEARCH_RSP     );
+    public static Verb JSON_STATISTICS_RSP    = new Verb("JSON_STATISTICS_RSP",    119, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> StatisticsAnswer.serializer,          () -> ResponseVerbHandler.instance                             );
+    public static Verb JSON_STATISTICS_REQ    = new Verb("JSON_STATISTICS_REQ",    120, P3, rangeTimeout,    READ,              () -> StatisticsRequest.serializer,         () -> StatisticsRequest.handler     ,      JSON_STATISTICS_RSP );
+    public static Verb JSON_ROWS_RSP          = new Verb("JSON_ROWS_RSP",          121, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> RowsBatch.serializer,                 () -> ResponseVerbHandler.instance                             );
+    public static Verb JSON_ROWS_REQ          = new Verb("JSON_ROWS_REQ",          122, P3, rangeTimeout,    READ,              () -> RowsRequest.serializer,               () -> RowsRequest.handler     ,            JSON_ROWS_RSP       );
+    public static Verb JSON_SEARCH_STOP       = new Verb("JSON_SEARCH_STOP",       123, P1, rangeTimeout,    REQUEST_RESPONSE,  () -> SearchStop.serializer,                () -> SearchStop.handler                                       );
 
     public static Verb ECHO_RSP               = new Verb("ECHO_RSP",               91,  P0, rpcTimeout,      GOSSIP,            () -> NoPayload.serializer,                 () -> ResponseVerbHandler.instance                             );
     public static Verb ECHO_REQ               = new Verb("ECHO_REQ",               31,  P0, rpcTimeout,      GOSSIP,            () -> NoPayload.serializer,                 () -> EchoVerbHandler.instance,            ECHO_RSP            );
@@ -242,7 +256,7 @@ public class Verb
     @Deprecated(since = "4.0")
     public static Verb INTERNAL_RSP           = new Verb("INTERNAL_RSP",           23,  P1, rpcTimeout,      INTERNAL_RESPONSE, () -> null,                                 () -> ResponseVerbHandler.instance                             );
 
-    // largest used public static Verb ID: 116
+    // largest used public static Verb ID: 123
 
     // CUSTOM VERBS
     public static Verb UNUSED_CUSTOM_VERB       = new Verb("UNUSED_CUSTOM_VERB",       CUSTOM, 0,   P1, rpcTimeout,   INTERNAL_RESPONSE, () -> null,                                  () -> null                                                 );
