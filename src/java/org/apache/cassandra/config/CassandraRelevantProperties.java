@@ -627,6 +627,11 @@ public enum CassandraRelevantProperties
     JAVA_VM_NAME("java.vm.name"),
     JOIN_RING("cassandra.join_ring", "true"),
     /**
+     * Whether searches map the files of JSON indexes into memory. Otherwise they read them through the chunk cache. The files with the words follow disk_access_mode instead.
+     * Only the default storage provider goes by this, another one decides itself how it opens the files.
+     */
+    JSON_INDEX_MAPPED("cassandra.index.json.mapped", "true"),
+    /**
      * What the filters of all queries on JSON indexes can hold on a node, such as 2GiB, by default an eighth of the heap. The terms
      * and open lists for the words of a $match count, the rows that a filter collects for a range or for words, and in memtables
      * the sets of rows that match a condition. A query can use an equal part of it for each thread that reads and each place of a

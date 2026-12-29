@@ -100,11 +100,11 @@ public class SAICodecUtils
         return 7;
     }
 
-    public static void writeFooter(IndexOutput out) throws IOException
+    public static long writeFooter(IndexOutput out) throws IOException
     {
         writeBEInt(out, FOOTER_MAGIC);
         writeBEInt(out, 0);
-        writeChecksum(out);
+        return writeChecksum(out);
     }
 
     // Warning: this method produces an incomplete checksum when using other Lucene tooling because it computes
@@ -317,12 +317,13 @@ public class SAICodecUtils
      * @throws IllegalStateException if CRC is formatted incorrectly (wrong bits set)
      * @throws IOException if an i/o error occurs
      */
-    static void writeChecksum(IndexOutput output) throws IOException {
+    static long writeChecksum(IndexOutput output) throws IOException {
         long value = output.getChecksum();
         if ((value & 0xFFFFFFFF00000000L) != 0) {
             throw new IllegalStateException("Illegal checksum: " + value + " (resource=" + output + ")");
         }
         writeBELong(output, value);
+        return value;
     }
 
     /**

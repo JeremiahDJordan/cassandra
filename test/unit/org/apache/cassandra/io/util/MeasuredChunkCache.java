@@ -253,5 +253,11 @@ public final class MeasuredChunkCache extends ChunkCache
         {
             return wrapped.remainingBytes(position);
         }
+
+        @Override
+        public PageCheck pageCheck()
+        {
+            return wrapped.pageCheck();
+        }
     }
 }

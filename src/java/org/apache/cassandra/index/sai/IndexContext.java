@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai;
 
 import java.io.EOFException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -75,6 +76,8 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.disk.format.ComponentsContext;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
@@ -128,7 +131,7 @@ import static org.apache.cassandra.index.sai.plan.QueryController.INDEX_VERSION_
 /**
  * Manage metadata for each column index.
  */
-public class IndexContext
+public class IndexContext implements ComponentsContext
 {
     private static final Logger logger = LoggerFactory.getLogger(IndexContext.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
@@ -1092,12 +1095,32 @@ public class IndexContext
         return column.name.toString();
     }
 
+    @Override
+    public String temporaryFileName()
+    {
+        return getIndexName();
+    }
+
+    @Override
+    public Set<IndexComponentType> perIndexComponentTypes(Version version)
+    {
+        return version.onDiskFormat().perIndexComponentTypes(this);
+    }
+
+    @Override
+    public ByteOrder byteOrderFor(IndexComponentType component, Version version)
+    {
+        return version.onDiskFormat().byteOrderFor(component, this);
+    }
+
+    @Override
     public String getIndexName()
     {
         return this.config == null ? null : config.name;
     }
 
     @Nullable
+    @Override
     public IndexMetadata getIndexMetadata()
     {
         return config;
@@ -1920,6 +1943,30 @@ public class IndexContext
                         .stream()
                         .mapToLong(SSTableIndex::sizeOfPerColumnComponents)
                         .sum();
+    }
+
+    /**
+     * @return the live sstables that the index lacks. One that was just added can be among them for a moment
+     */
+    public List<SSTableReader> sstablesWithoutIndex()
+    {
+        // before the view, which then has what was flushed meanwhile
+        Set<SSTableReader> live = cfs.getLiveSSTables();
+        return sstablesWithoutIndex(live, getView());
+    }
+
+    List<SSTableReader> sstablesWithoutIndex(Set<SSTableReader> live, View view)
+    {
+        List<SSTableReader> without = new ArrayList<>();
+        // the view has nothing then
+        if (dropped)
+            return without;
+        for (SSTableReader sstable : live)
+        {
+            if (sstable.openReason != SSTableReader.OpenReason.EARLY && !view.containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted())
+                without.add(sstable);
+        }
+        return without;
     }
 
     /**

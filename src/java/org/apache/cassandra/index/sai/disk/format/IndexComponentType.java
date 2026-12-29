@@ -190,7 +190,36 @@ public enum IndexComponentType
      * <p>
      * V9
      */
-    CLUSTERING_KEY_BLOCK_OFFSETS("CKBlockOffsets");
+    CLUSTERING_KEY_BLOCK_OFFSETS("CKBlockOffsets"),
+
+    // per-index components of a JSON index, which also has COLUMN_COMPLETION_MARKER
+    /**
+     * Blocks of keys with their rows, or where these are.
+     */
+    JSON_KEYS("Keys"),
+    /**
+     * The longer lists of rows.
+     */
+    JSON_ROWS("Rows"),
+    /**
+     * For each path in most rows the rank of the value of each row, and for others where their values are.
+     */
+    JSON_RANKS("Ranks"),
+    /**
+     * The primary key of each row.
+     */
+    JSON_ROW_KEYS("RowKeys"),
+    /**
+     * Of the words of the analyzed paths: their rows.
+     */
+    JSON_TEXT_ROWS("TextRows"),
+    JSON_TEXT_WORDS("TextWords"),
+    JSON_TEXT_LENGTHS("TextLengths"),
+    JSON_TEXT_STARTS("TextStarts"),
+    /**
+     * What each search needs of the others, with a trie that is read here and there.
+     */
+    JSON_META("JsonMeta");
 
     public final String representation;
 

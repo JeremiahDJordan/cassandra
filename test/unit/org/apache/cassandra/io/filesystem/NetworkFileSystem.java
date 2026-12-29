@@ -51,7 +51,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -106,6 +108,8 @@ public class NetworkFileSystem extends ForwardingFileSystem
     /** By file and number. */
     private final Map<Path, Map<Long, Page>> pages = new ConcurrentHashMap<>();
     private final FileSystemProvider provider;
+    private final AtomicReference<String> damage = new AtomicReference<>();
+    private volatile BiPredicate<String, Integer> failRead;
 
     /** By layer how long a read takes, or -1 if the layer isn't there. */
     private final AtomicLongArray nanos = new AtomicLongArray(new long[]{ -1, -1, 0 });
@@ -142,6 +146,20 @@ public class NetworkFileSystem extends ForwardingFileSystem
         assert time >= 0 || layer != Layer.SLOW;
         nanos.set(layer.ordinal(), time < 0 ? -1 : unit.toNanos(time));
         pages.clear();
+    }
+
+    /**
+     * @param failRead tells by the kind of file and the number of bytes which reads fail, {@code null} for none
+     */
+    public void failReadsWhen(@Nullable BiPredicate<String, Integer> failRead)
+    {
+        this.failRead = failRead;
+    }
+
+    /** Changes a byte in one transfer of this kind of file, leaving the file itself alone. */
+    public void damageNextReadOf(@Nullable String kind)
+    {
+        damage.set(kind);
     }
 
     /**
@@ -620,8 +638,15 @@ public class NetworkFileSystem extends ForwardingFileSystem
         @Override
         public int read(ByteBuffer dst, long position) throws IOException
         {
+            BiPredicate<String, Integer> fail = failRead;
+            if (fail != null && fail.test(kind, dst.remaining()))
+                throw new IOException("Storage read failed");
             beforeRead(position, dst.remaining());
-            return super.read(dst, position);
+            int bytes = super.read(dst, position);
+            String target = damage.get();
+            if (bytes > 0 && kind.equals(target) && damage.compareAndSet(target, null))
+                dst.put(dst.position() - bytes, (byte) ~dst.get(dst.position() - bytes));
+            return bytes;
         }
 
         @Override

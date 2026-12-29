@@ -23,8 +23,6 @@ import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.IndexContext;
-
 /**
  * Identifies a particular build of a per-sstable or per-index group of SAI index components, aka a pair of the
  * {@link Version} built and the generation.
@@ -81,9 +79,9 @@ public class ComponentsBuildId implements Comparable<ComponentsBuildId>
         return generation;
     }
 
-    public String formatAsComponent(IndexComponentType indexComponentType, IndexContext indexContext)
+    public String formatAsComponent(IndexComponentType indexComponentType, @Nullable ComponentsContext context)
     {
-        return version.fileNameFormatter().format(indexComponentType, indexContext, generation);
+        return version.fileNameFormatter().format(indexComponentType, context, generation);
     }
 
     @Override

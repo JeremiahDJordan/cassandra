@@ -423,9 +423,9 @@ public class Version implements Comparable<Version>
          * Format filename for given index component, context and generation.  Only the "component" part of the
          * filename is returned (so the suffix of the full filename), not a full path.
          */
-        default String format(IndexComponentType indexComponentType, IndexContext indexContext, int generation)
+        default String format(IndexComponentType indexComponentType, @Nullable ComponentsContext context, int generation)
         {
-            return format(indexComponentType, indexContext == null ? null : indexContext.getIndexName(), generation);
+            return format(indexComponentType, context == null ? null : context.getIndexName(), generation);
         }
 
         /**

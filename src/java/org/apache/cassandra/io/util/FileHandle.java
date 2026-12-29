@@ -23,7 +23,6 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 
 import org.slf4j.Logger;
@@ -455,6 +454,11 @@ public class FileHandle extends SharedCloseableImpl
             return this;
         }
 
+        public boolean isMmapped()
+        {
+            return mmapped;
+        }
+
         public Builder withMmappedRegionsCache(MmappedRegionsCache mmappedRegionsCache)
         {
             this.mmappedRegionsCache = mmappedRegionsCache;
@@ -560,7 +564,6 @@ public class FileHandle extends SharedCloseableImpl
             return complete(ChannelProxy::new);
         }
 
-        @VisibleForTesting
         public FileHandle complete(Function<File, ChannelProxy> channelProxyFactory)
         {
             ChannelProxy channel = null;

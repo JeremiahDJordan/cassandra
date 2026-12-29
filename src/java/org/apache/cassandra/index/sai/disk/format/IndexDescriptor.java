@@ -132,7 +132,7 @@ public class IndexDescriptor
      * descriptor uses them (e.g. to delete them through
      * {@link org.apache.cassandra.io.sstable.SSTableWatcher#onIndexDropped}).
      */
-    public IndexComponents.ForWrite perIndexComponentsOfBuild(IndexContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
+    public IndexComponents.ForWrite perIndexComponentsOfBuild(ComponentsContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
     {
         IndexComponentsImpl components = new IndexComponentsImpl(context, buildId);
         for (IndexComponentType type : types)
@@ -241,14 +241,14 @@ public class IndexDescriptor
         return build;
     }
 
-    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable IndexContext context)
+    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable ComponentsContext context)
     {
         return context == null
                ? version.onDiskFormat().perSSTableComponentTypes(hasClustering)
-               : version.onDiskFormat().perIndexComponentTypes(context);
+               : context.perIndexComponentTypes(version);
     }
 
-    private IndexComponentsImpl initializeGroup(@Nullable IndexContext context, @Nullable ComponentsBuildId buildId)
+    private IndexComponentsImpl initializeGroup(@Nullable ComponentsContext context, @Nullable ComponentsBuildId buildId)
     {
         IndexComponentsImpl components;
         if (buildId == null)
@@ -289,7 +289,7 @@ public class IndexDescriptor
         return components;
     }
 
-    private IndexComponentsImpl createEmptyGroup(@Nullable IndexContext context)
+    private IndexComponentsImpl createEmptyGroup(@Nullable ComponentsContext context)
     {
         return new IndexComponentsImpl(context, emptyGroupMarker);
     }
@@ -312,17 +312,24 @@ public class IndexDescriptor
             components.add(customComponentFor(buildId, component, null));
 
         for (StorageAttachedIndex index : indices)
-            addPerIndexComponentsForNewlyFlushedSSTable(components, buildId, index.getIndexContext());
+            addPerIndexComponents(components, buildId, index.getIndexContext());
         return components;
     }
 
-    private static void addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
+    public static Set<Component> perIndexComponentsForBuild(ComponentsContext context, ComponentsBuildId buildId)
     {
-        for (IndexComponentType component : buildId.version().onDiskFormat().perIndexComponentTypes(context))
+        Set<Component> components = new HashSet<>();
+        addPerIndexComponents(components, buildId, context);
+        return components;
+    }
+
+    private static void addPerIndexComponents(Set<Component> addTo, ComponentsBuildId buildId, ComponentsContext context)
+    {
+        for (IndexComponentType component : context.perIndexComponentTypes(buildId.version()))
             addTo.add(customComponentFor(buildId, component, context));
     }
 
-    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable IndexContext context)
+    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable ComponentsContext context)
     {
         return new Component(SSTableFormat.Components.Types.CUSTOM, buildId.formatAsComponent(componentType, context));
     }
@@ -425,7 +432,15 @@ public class IndexDescriptor
         return newComponentsForWrite(context, perIndexes.get(context));
     }
 
-    private IndexComponents.ForWrite newComponentsForWrite(@Nullable IndexContext context, IndexComponentsImpl currentComponents)
+    /**
+     * @param buildId that no build of the index on this SSTable has had
+     */
+    public IndexComponents.ForWrite newPerIndexComponentsForWrite(ComponentsContext context, ComponentsBuildId buildId)
+    {
+        return new IndexComponentsImpl(context, buildId);
+    }
+
+    private IndexComponents.ForWrite newComponentsForWrite(@Nullable ComponentsContext context, IndexComponentsImpl currentComponents)
     {
         Version version = versionForNewComponents();
         if (context != null && context.hasPositions() && !version.onOrAfter(Version.JA))
@@ -499,7 +514,7 @@ public class IndexDescriptor
 
     private class IndexComponentsImpl implements IndexComponents.ForWrite
     {
-        private final @Nullable IndexContext context;
+        private final @Nullable ComponentsContext context;
         private final ComponentsBuildId buildId;
 
         private final Map<IndexComponentType, IndexComponentImpl> components = new EnumMap<>(IndexComponentType.class);
@@ -511,7 +526,7 @@ public class IndexDescriptor
         // Whether the completion marker of this per-index group was written for the definition of its index, once read
         private volatile Boolean builtForDefinition;
 
-        private IndexComponentsImpl(@Nullable IndexContext context, ComponentsBuildId buildId)
+        private IndexComponentsImpl(@Nullable ComponentsContext context, ComponentsBuildId buildId)
         {
             this.context = context;
             this.buildId = buildId;
@@ -537,6 +552,13 @@ public class IndexDescriptor
         @Nullable
         @Override
         public IndexContext context()
+        {
+            return context instanceof IndexContext ? (IndexContext) context : null;
+        }
+
+        @Nullable
+        @Override
+        public ComponentsContext componentsContext()
         {
             return context;
         }
@@ -647,10 +669,10 @@ public class IndexDescriptor
 
         private void updateParentLink(IndexComponentsImpl update)
         {
-            if (isPerIndexGroup())
-                perIndexes.put(context, update);
-            else
+            if (context == null)
                 perSSTable = update;
+            else if (context instanceof IndexContext)
+                perIndexes.put((IndexContext) context, update);
         }
 
         @Override
@@ -736,8 +758,8 @@ public class IndexDescriptor
         @Override
         public File tmpFileFor(String componentName)
         {
-            String name = context != null ? String.format("%s_%s_%s", buildId, context.getIndexName(), componentName)
-                                          : String.format("%s_%s", buildId, componentName);
+            String name = context != null ? String.format("%s_%s_%s", buildId, context.temporaryFileName(), componentName)
+                                          :  String.format("%s_%s", buildId, componentName);
             return descriptor.tmpFileFor(new Component(SSTableFormat.Components.Types.CUSTOM, name));
         }
 
@@ -832,7 +854,8 @@ public class IndexDescriptor
             @Override
             public ByteOrder byteOrder()
             {
-                return buildId.version().onDiskFormat().byteOrderFor(component, context);
+                return context == null ? buildId.version().onDiskFormat().byteOrderFor(component, null)
+                                       : context.byteOrderFor(component, buildId.version());
             }
 
             @Override

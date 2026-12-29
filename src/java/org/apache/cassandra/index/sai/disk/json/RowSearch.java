@@ -1,0 +1,210 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.disk.json;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.io.util.FileUtils;
+
+/**
+ * The rows of one segment that match a filter, in the order of their tokens.
+ */
+public final class RowSearch implements Closeable
+{
+    /** So few rows are read from the sstable without a test of the other conditions, because that would cost as much. */
+    public static final int UNCHECKED = 16;
+
+    private static final int MAX_BATCH = 1024;
+    /** The rows of a list are read so many times faster than those of a range are sorted and looked for in the list. */
+    private static final int ROWS_OF_LIST_FOR_ONE_OF_RANGE = 32;
+
+    private static final int[] NO_ROWS = new int[0];
+
+    private final SegmentReader segment;
+    private final TableRows tableRows;
+    private final List<SegmentMatches> matches;
+    private final PostingList rows;
+    /** The same with the rows between the runs. */
+    private final PostingList list;
+    private final int[] runs;
+    /** The first row wanted, until the list has got there. */
+    private int first;
+    private final int end;
+    /** The rows tested last, those that are left of them, and how many to test next. */
+    private int[] batch = NO_ROWS;
+    private int next;
+    private int kept;
+    /** The rows of the batch that is tested next, or -1 if it has to be read. */
+    private int untested = -1;
+    private int batchSize;
+    private final boolean isExact;
+    private final SearchLimit work;
+
+    private RowSearch(SegmentReader segment, TableRows tableRows, List<SegmentMatches> matches, PostingList rows, PostingList list, int[] runs, boolean isExact, SearchLimit work)
+    {
+        this.segment = segment;
+        this.isExact = isExact;
+        this.work = work;
+        this.tableRows = tableRows;
+        this.matches = matches;
+        this.rows = rows;
+        this.list = list;
+        this.runs = runs;
+        this.first = runs[0];
+        this.end = runs[runs.length - 1];
+    }
+
+    /**
+     * @param conditions at least one
+     * @param runs for each run of wanted rows the first one and the one after the last, ascending and with rows between them
+     * @param isExact whether every row has to match all conditions; otherwise others can be there, if it would cost less to read these
+     */
+    public static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, boolean isExact, SearchLimit work)
+    throws IOException
+    {
+        List<SegmentMatches> matches = Collections.emptyList();
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            RowRuns wanted = RowRuns.of(runs, segment.rowCount());
+            matches = SegmentMatches.of(segment, conditions, cursor, wanted, isExact, work);
+            if (matches.get(0).isEmpty())
+                return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
+            preferList(matches);
+            PostingList list = SegmentMatches.candidates(matches, false);
+            PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
+            return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(matches);
+            segment.release(work);
+            throw t;
+        }
+    }
+
+    /**
+     * The rows of a range aren't in order. If there is a list that isn't much longer, its rows are tested by those of the range.
+     */
+    private static void preferList(List<SegmentMatches> matches)
+    {
+        if (!matches.get(0).isRange())
+            return;
+        for (int i = 1; i < matches.size() && matches.get(i).count() / ROWS_OF_LIST_FOR_ONE_OF_RANGE < matches.get(0).count(); i++)
+        {
+            if (matches.get(i).isList())
+            {
+                matches.add(0, matches.remove(i));
+                return;
+            }
+        }
+    }
+
+    /**
+     * Asks for the first rows, as many as a page may need, before those of several segments are read. They have to be started by the caller.
+     */
+    public void askForRows(int count) throws IOException
+    {
+        if (list instanceof RowsOnDisk)
+            ((RowsOnDisk) list).askForRows(runs, count);
+        else if (matches.size() > 1 && matches.get(0).isRuns() && isTested() && readBatch(count))
+            SegmentMatches.inOrderOfTests(matches.subList(1, matches.size())).get(0).askForTests(batch, untested, matches.get(0).count());
+    }
+
+    /** Short lists can be left to the row filter when there are other conditions. */
+    public boolean isTested()
+    {
+        return matches.size() == 1 || isExact || rows.size() > UNCHECKED;
+    }
+
+    /**
+     * @param count how many rows are wanted
+     * @return whether there are rows to test
+     */
+    private boolean readBatch(int count) throws IOException
+    {
+        // a page may need few
+        batchSize = Math.min(MAX_BATCH, Math.max(count, 2 * batchSize));
+        if (batch.length < batchSize)
+            batch = new int[batchSize];
+        int size = readRows();
+        if (size == 0)
+            return false;
+        // there can be many batches of which nothing is left
+        work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
+        untested = tableRows.withoutDead(batch, size);
+        return true;
+    }
+
+    /**
+     * @return the number of rows found, 0 at the end
+     */
+    public int next(int[] found) throws IOException
+    {
+        while (next == kept)
+        {
+            if (untested < 0 && !readBatch(found.length))
+                return 0;
+            next = 0;
+            kept = untested;
+            untested = -1;
+            if (isTested())
+                kept = SegmentMatches.filterCandidates(matches, batch, kept);
+        }
+        int size = Math.min(found.length, kept - next);
+        System.arraycopy(batch, next, found, 0, size);
+        next += size;
+        return size;
+    }
+
+    private int readRows() throws IOException
+    {
+        int size = 0;
+        if (first > 0)
+        {
+            int row = rows.advance(first);
+            first = 0;
+            if (row >= end)
+                return 0;
+            batch[size++] = row;
+        }
+        if (rows instanceof RowList)
+        {
+            size += ((RowList) rows).next(batch, size, batchSize);
+            while (size > 0 && batch[size - 1] >= end)
+                size--;
+            return size;
+        }
+        int row;
+        while (size < batchSize && (row = rows.nextPosting()) < end)
+            batch[size++] = row;
+        return size;
+    }
+
+    @Override
+    public void close() throws IOException
+    {
+        FileUtils.closeQuietly(matches);
+        segment.release(work);
+        rows.close();
+    }
+}

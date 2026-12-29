@@ -1684,6 +1684,50 @@ public abstract class InMemoryBaseTrie<T, C extends Cursor<T>, Q extends BaseTri
         }
     }
 
+    /// As [#putSingleton(ByteComparable, Object, UpsertTransformer)], with the key given as the first `keyLength`
+    /// bytes of an array of byte-comparable bytes.
+    public <R> void putRecursive(byte[] key, int keyLength, R value, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
+    {
+        putRecursive(key, 0, keyLength, value, transformer);
+    }
+
+    /// The byte-comparable key is in the range [start, end).
+    public <R> void putRecursive(byte[] key, int start, int end, R value, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
+    {
+        try
+        {
+            int newRoot = putRecursive(root, key, start, end, value, transformer);
+            if (newRoot != root)
+                root = newRoot;
+            completeMutation();
+        }
+        catch (Throwable t)
+        {
+            abortMutation();
+            throw t;
+        }
+    }
+
+    private <R> int putRecursive(int node, byte[] key, int pos, int keyLength, R value, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
+    {
+        if (pos == keyLength)
+            return applyContent(node, value, null, transformer);
+
+        int transition = key[pos] & 0xFF;
+        int child = getChild(node, transition);
+
+        int newChild = putRecursive(child, key, pos + 1, keyLength, value, transformer);
+        if (newChild == child)
+            return node;
+
+        int skippedContent = followPrefixTransition(node);
+        int attachedChild = !isNull(skippedContent)
+                            ? attachChild(skippedContent, transition, newChild)  // Single path, no copying required
+                            : expandOrCreateChainNode(transition, newChild);
+
+        return preservePrefix(node, skippedContent, attachedChild, false);
+    }
+
     private <R> void putSingleton(ApplyState<T> state, ByteSource key, R contentBeforeBranch, R contentAfterBranch, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
     {
         assert state.currentDepth == -1 : "State is not empty for putSingleton. Concurrent trie modification?";

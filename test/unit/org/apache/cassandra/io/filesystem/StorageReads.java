@@ -225,7 +225,7 @@ public final class StorageReads
         }
     }
 
-    static int inSequence(Collection<Read> reads)
+    public static int inSequence(Collection<Read> reads)
     {
         List<Read> byEnd = new ArrayList<>(reads);
         byEnd.sort(Comparator.comparingLong(read -> read.endNanos));
