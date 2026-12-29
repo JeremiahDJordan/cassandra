@@ -363,7 +363,7 @@ final class HintsDispatcher implements AutoCloseable
                 continue;
 
             Mutation mutation = hint.mutation;
-            DataPlacement dataPlacement = cm.placement(cm.schema.getKeyspace(mutation.getKeyspaceName()).getMetadata().params.replication);
+            DataPlacement dataPlacement = cm.placement(cm.schema.getKeyspaceMetadata(mutation.getKeyspaceName()).params.replication);
             VersionedEndpoints.ForToken forToken = dataPlacement.writes.forToken(mutation.key().getToken());
             Replica self = forToken.get().selfIfPresent();
             if (self != null)

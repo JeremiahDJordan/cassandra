@@ -430,6 +430,7 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         final int requiredParticipants;
 
         ForPaxosWrite(Keyspace keyspace,
+                      AbstractReplicationStrategy replicationStrategy,
                       ConsistencyLevel consistencyLevel,
                       EndpointsForToken pending,
                       EndpointsForToken liveAndDown,
@@ -439,7 +440,7 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                       Function<ClusterMetadata, ForWrite> recompute,
                       ClusterMetadata metadata)
         {
-            super(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, pending, liveAndDown, live, contact, recompute, metadata);
+            super(keyspace, replicationStrategy, consistencyLevel, pending, liveAndDown, live, contact, recompute, metadata);
             this.requiredParticipants = requiredParticipants;
         }
 

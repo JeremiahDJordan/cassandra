@@ -236,9 +236,10 @@ public class ReplicaPlans
     {
         Keyspace keyspace = Keyspace.open(keyspaceName);
         NodeProximity proximity = DatabaseDescriptor.getNodeProximity();
-        AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
+        KeyspaceMetadata keyspaceMetadata = keyspace.getMetadata(metadata);
+        AbstractReplicationStrategy replicationStrategy = keyspaceMetadata.replicationStrategy;
 
-        EndpointsForToken allReplicas = metadata.placement(keyspace.getMetadata().params.replication).reads.forToken(key.getToken()).get();
+        EndpointsForToken allReplicas = metadata.placement(keyspaceMetadata.params.replication).reads.forToken(key.getToken()).get();
 
         // CASSANDRA-13043: filter out those endpoints not accepting clients yet, maybe because still bootstrapping
         EndpointsForToken replicas = allReplicas.filter(replica -> StorageService.instance.isRpcReady(replica.endpoint()));
@@ -812,6 +813,7 @@ public class ReplicaPlans
         }
 
         return new ReplicaPlan.ForPaxosWrite(keyspace,
+                                             liveAndDown.replicationStrategy(),
                                              consistencyForPaxos,
                                              liveAndDown.pending(),
                                              liveAndDown.all(),
@@ -957,7 +959,7 @@ public class ReplicaPlans
                                                     ReadCoordinator coordinator,
                                                     boolean throwOnInsufficientLiveReplicas)
     {
-        AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
+        AbstractReplicationStrategy replicationStrategy = keyspace.getMetadata(metadata).replicationStrategy;
         ReplicaLayout.ForTokenRead forTokenReadLiveAndDown = ReplicaLayout.forTokenRead(metadata, keyspace, replicationStrategy, tableId, token, coordinator);
         ReplicaLayout.ForTokenRead forTokenReadLive = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
         EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forTokenReadLive.all());
@@ -998,7 +1000,7 @@ public class ReplicaPlans
                                                         int vnodeCount,
                                                         boolean throwOnInsufficientLiveReplicas)
     {
-        AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
+        AbstractReplicationStrategy replicationStrategy = keyspace.getMetadata(metadata).replicationStrategy;
         ReplicaLayout.ForRangeRead forRangeReadLiveAndDown = ReplicaLayout.forRangeRead(metadata, keyspace, replicationStrategy, range);
         ReplicaLayout.ForRangeRead forRangeReadLive = forRangeReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
         EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forRangeReadLive.natural());
@@ -1062,7 +1064,7 @@ public class ReplicaPlans
 
         EndpointsForRange mergedLiveAndDown = left.liveAndDown().keep(right.liveAndDown().endpoints());
         EndpointsForRange mergedCandidates = left.readCandidates().keep(right.readCandidates().endpoints());
-        AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
+        AbstractReplicationStrategy replicationStrategy = left.replicationStrategy();
         EndpointsForRange contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, false, mergedCandidates);
 
         // Estimate whether merging will be a win or not

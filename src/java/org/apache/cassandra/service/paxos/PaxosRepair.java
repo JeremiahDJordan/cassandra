@@ -582,10 +582,10 @@ public class PaxosRepair extends AbstractPaxosRepair
      */
     public static boolean hasSufficientLiveNodesForTopologyChange(Keyspace keyspace, Range<Token> range, Collection<InetAddressAndPort> liveEndpoints)
     {
-        ReplicationParams replication = keyspace.getMetadata().params.replication;
+        ClusterMetadata metadata = ClusterMetadata.current();
+        ReplicationParams replication = keyspace.getMetadata(metadata).params.replication;
         // Special case meta keyspace as it uses a custom partitioner/tokens, but the paxos table and repairs
         // are based on the system partitioner
-        ClusterMetadata metadata = ClusterMetadata.current();
         Collection<InetAddressAndPort> allEndpoints = replication.isMeta()
                                                       ? metadata.fullCMSMembers()
                                                       : metadata.placement(replication).reads.forRange(range).endpoints();
