@@ -1,0 +1,560 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import javax.annotation.Nullable;
+
+import org.junit.BeforeClass;
+import org.junit.Ignore;
+import org.junit.Test;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.utils.JsonUtils;
+
+import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Compares an index of whole rows with a plain check of the rows that the table returns without it, after random writes.
+ * The names of the columns are the paths. A failure gives the seed, which {@link #check} takes, and all steps before it.
+ */
+public class RandomRowIndexTest extends JsonIndexTester
+{
+    private static final long SECONDS = 20;
+    private static final String[] WORDS = { "red", "fox", "dog", "blue", "\u00e4\"\\" };
+
+    /** The type of each column, and its values. There are few of them, so that many rows have the same. */
+    private static final Map<String, Object[]> COLUMNS = new TreeMap<>(Map.of("dept text", new Object[]{ "a", "b", "B", "\u00e4", "it's \"b\"\\" },
+                                                                              "title text", new Object[]{ "red fox", "red dog", "blue", "blue red fox dog" },
+                                                                              "body text", new Object[]{ "red", "blue", "dog blue", "none" },
+                                                                              "price int", new Object[]{ -2, 0, 1, 2, 3, 40 },
+                                                                              "size bigint", new Object[]{ -1L, 0L, 9007199254740992L, 9007199254740993L },
+                                                                              "sold timestamp", new Object[]{ -1L, 0L, 1000L, 1766966400000L },
+                                                                              "ok boolean", new Object[]{ true, false },
+                                                                              "tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") },
+                                                                              "attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }));
+    /** The paths that have one value, for ranges and sorts. */
+    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "tags.0" };
+
+    private static final String FLUSH = "-- flush";
+    private static final String COMPACT = "-- flush and compact";
+    private static final String OPEN_AGAIN = "-- flush and open the index again";
+    private static final String EXPIRE = "-- wait until values expire";
+
+    private Random random;
+    private boolean hasClusterings;
+    private List<String> steps;
+    /** The rows that are there, for writes of whole rows only. */
+    private Set<String> written;
+    private long time;
+    private long lastTimestamp;
+
+    @BeforeClass
+    public static void allowRows()
+    {
+        CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
+    }
+
+    @Test
+    public void testWholeRows() throws Throwable
+    {
+        checkForSomeTime(true, false);
+    }
+
+    /** Also writes and deletes single columns and elements, so that parts of a row are in several sstables. */
+    @Test
+    public void testSingleColumns() throws Throwable
+    {
+        checkForSomeTime(false, false);
+    }
+
+    @Ignore("The index needs a table without clustering columns")
+    @Test
+    public void testClusterings() throws Throwable
+    {
+        checkForSomeTime(false, true);
+    }
+
+    private void checkForSomeTime(boolean hasWholeRows, boolean hasClusterings) throws Throwable
+    {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(SECONDS);
+        for (long seed = System.nanoTime(); System.nanoTime() < end; seed++)
+            check(seed, hasWholeRows, hasClusterings);
+    }
+
+    private void check(long seed, boolean hasWholeRows, boolean hasClusterings) throws Throwable
+    {
+        this.hasClusterings = hasClusterings;
+        random = new Random(seed);
+        written = new HashSet<>();
+        // no write is older than 1970, as not every format of sstables has the deletion of a partition with a negative time
+        time = 10;
+        lastTimestamp = 1000 * time;
+        create();
+        int keys = 1 + random.nextInt(20);
+        try
+        {
+            for (int round = 0; round < 8; round++)
+            {
+                for (int i = random.nextInt(keys + 2); i >= 0; i--)
+                    run(hasWholeRows ? wholeRow(keys) : anyWrite(keys));
+                maintain();
+                for (int i = 0; i < 12; i++)
+                    compare();
+                compareRanked();
+            }
+        }
+        catch (Throwable t)
+        {
+            throw new AssertionError("seed " + seed + ":\n" + inCql(String.join(";\n", steps)), t);
+        }
+    }
+
+    private void create()
+    {
+        steps = new ArrayList<>();
+        createTable("CREATE TABLE %s (id text, " + (hasClusterings ? "c int, " : "") + String.join(", ", COLUMNS.keySet()) +
+                    ", PRIMARY KEY (id" + (hasClusterings ? ", c))" : "))"));
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+    }
+
+    private void maintain() throws Throwable
+    {
+        int step = random.nextInt(10);
+        if (step < 4)
+            run(FLUSH);
+        else if (step == 4)
+            run(COMPACT);
+        else if (step == 5)
+            run(OPEN_AGAIN);
+        else if (step == 6 && steps.stream().anyMatch(cql -> cql.contains("TTL")))
+            run(EXPIRE);
+    }
+
+    private void run(String step) throws Throwable
+    {
+        steps.add(step);
+        switch (step)
+        {
+            case FLUSH:
+                flush();
+                break;
+            case COMPACT:
+                flush();
+                compact();
+                break;
+            case OPEN_AGAIN:
+                flush();
+                ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+                break;
+            case EXPIRE:
+                sleepUninterruptibly(1100, TimeUnit.MILLISECONDS);
+                break;
+            default:
+                execute(step);
+        }
+    }
+
+    private String wholeRow(int keys)
+    {
+        String key = key(keys);
+        time++;
+        if (random.nextInt(5) == 0)
+        {
+            written.remove(key);
+            return "DELETE FROM %s USING TIMESTAMP " + time + " WHERE " + key;
+        }
+        // later writes have to replace all columns
+        return insert(key, written.add(key) ? someColumns() : new ArrayList<>(COLUMNS.keySet()), " USING TIMESTAMP " + time);
+    }
+
+    private String anyWrite(int keys)
+    {
+        String key = key(keys);
+        // some are older than writes before them, and some have the time of the last one
+        long timestamp = 1000 * (++time - (random.nextInt(5) == 0 ? random.nextInt(10) : 0)) + time % 1000;
+        if (random.nextInt(8) == 0)
+            timestamp = lastTimestamp;
+        lastTimestamp = timestamp;
+        String at = " USING TIMESTAMP " + timestamp;
+        String expiring = at;
+        String column = anyOf(COLUMNS.keySet().toArray(new String[0]));
+        String name = name(column);
+        switch (random.nextInt(hasClusterings ? 12 : 10))
+        {
+            case 0:
+            case 1:
+            case 2:
+                return insert(key, someColumns(), expiring);
+            case 3:
+            case 4:
+                return "UPDATE %s" + expiring + " SET " + name + " = " + literal(anyOf(COLUMNS.get(column))) + " WHERE " + key;
+            case 5:
+                return "UPDATE %s" + expiring + " SET attr['" + anyOf("w", "h") + "'] = " + random.nextInt(4) + " WHERE " + key;
+            case 6:
+                return "UPDATE %s" + expiring + " SET tags = tags " + anyOf("+", "-") + " {'" + anyOf("x", "y", "z") + "'} WHERE " + key;
+            case 7:
+                return "DELETE " + anyOf(name, "attr['w']") + " FROM %s" + at + " WHERE " + key;
+            case 8:
+                return "DELETE FROM %s" + at + " WHERE " + key;
+            case 9:
+                return insert(key, List.of(), at);
+            case 10:
+                return "DELETE FROM %s" + at + " WHERE " + key.replace("c =", anyOf("c <", "c >="));
+            default:
+                return "DELETE FROM %s" + at + " WHERE " + key.split(" AND ")[0];
+        }
+    }
+
+    private String key(int keys)
+    {
+        int key = random.nextInt(keys);
+        return hasClusterings ? "id = 'k" + key % 3 + "' AND c = " + key / 3 : "id = 'k" + key + '\'';
+    }
+
+    private List<String> someColumns()
+    {
+        List<String> columns = new ArrayList<>(COLUMNS.keySet());
+        Collections.shuffle(columns, random);
+        return columns.subList(0, 1 + random.nextInt(columns.size()));
+    }
+
+    private String insert(String key, List<String> columns, String using)
+    {
+        List<String> names = new ArrayList<>();
+        List<String> values = new ArrayList<>();
+        for (String part : key.split(" AND "))
+        {
+            names.add(part.split(" = ")[0]);
+            values.add(part.split(" = ")[1]);
+        }
+        for (String column : columns)
+        {
+            names.add(name(column));
+            values.add(literal(anyOf(COLUMNS.get(column))));
+        }
+        return "INSERT INTO %s (" + String.join(", ", names) + ") VALUES (" + String.join(", ", values) + ')' + using;
+    }
+
+    private void compare() throws Throwable
+    {
+        Condition condition = condition(2);
+        String partition = hasClusterings && random.nextInt(3) == 0 ? "k" + random.nextInt(3) : null;
+        // the paths with whether they are descending
+        Map<String, Boolean> sort = new LinkedHashMap<>();
+        for (int fields = Math.max(0, random.nextInt(6) - 2); fields > 0; fields--)
+            sort.put(anyOf(SCALARS), random.nextBoolean());
+        int limit = random.nextInt(3) == 0 ? 1 + random.nextInt(10) : Integer.MAX_VALUE;
+        int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
+        String expression = "{\"filter\": " + condition.filter + (sort.isEmpty() ? "" : sort.entrySet().stream().map(field -> "\"" + field.getKey() + "\": " + (field.getValue() ? -1 : 1)).collect(Collectors.joining(", ", ", \"sort\": {", "}"))) + '}';
+        String where = " FROM %s WHERE " + (partition == null ? "" : "id = '" + partition + "' AND ") + "expr(" + index + ", " + literal(expression) + ')';
+        String query = "SELECT *" + where + (limit == Integer.MAX_VALUE ? "" : " LIMIT " + limit);
+
+        List<Row> rows;
+        List<String> found;
+        long count;
+        do
+        {
+            rows = rows();
+            found = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+                found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
+            count = execute("SELECT count(*)" + where).one().getLong("count");
+        }
+        // a value can expire in between
+        while (!rows.equals(rows()));
+
+        List<Row> expected = rows.stream()
+                                 .filter(row -> condition.test.test(row) && (partition == null || row.key.startsWith(partition + '/')))
+                                 .collect(Collectors.toList());
+        String message = inCql(query) + "\nin pages of " + pageSize + " of the rows " + rows + '\n';
+        assertThat(count).as(message + "count").isEqualTo(expected.size());
+        // rows with the same values stay in the order of the table
+        Comparator<Row> order = (left, right) -> 0;
+        for (Map.Entry<String, Boolean> field : sort.entrySet())
+        {
+            Comparator<Row> ofField = Comparator.comparing(row -> row.get(field.getKey()), Comparator.nullsFirst(RandomRowIndexTest::compareValues));
+            order = order.thenComparing(field.getValue() ? ofField.reversed() : ofField);
+        }
+        expected.sort(order);
+        assertThat(found).as(message).isEqualTo(expected.stream().map(row -> row.key).limit(limit).collect(Collectors.toList()));
+    }
+
+    /** Which rows a search in the words of two columns finds, in any order. */
+    private void compareRanked() throws Throwable
+    {
+        Condition condition = condition(1);
+        String word = anyOf("red", "fox", "blue");
+        String other = anyOf("dog", "blue", "green");
+        String query = "SELECT * FROM %s WHERE expr(" + index + ", " +
+                       literal("{\"filter\": " + condition.filter + ", \"sort\": {\"$search\": {\"query\": \"" + word + ' ' + other + "\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"any\"}}}") +
+                       ") LIMIT 1000";
+        List<Row> rows = rows();
+        Set<String> found = new TreeSet<>();
+        for (UntypedResultSet.Row row : execute(query))
+            found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
+        Predicate<Row> hasWord = row -> Stream.of("title", "body").filter(row::has).flatMap(path -> Stream.of(((String) row.get(path)).split(" "))).anyMatch(text -> text.equals(word) || text.equals(other));
+        assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWord)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));
+    }
+
+    /** The rows in the order of the table, read without the index. */
+    private List<Row> rows() throws Throwable
+    {
+        List<Row> rows = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute("SELECT * FROM %s"))
+        {
+            Map<String, Object> values = new TreeMap<>();
+            putIfPresent(values, "dept", row.has("dept") ? row.getString("dept") : null);
+            putIfPresent(values, "title", row.has("title") ? row.getString("title") : null);
+            putIfPresent(values, "body", row.has("body") ? row.getString("body") : null);
+            putIfPresent(values, "price", row.has("price") ? row.getInt("price") : null);
+            putIfPresent(values, "size", row.has("size") ? row.getLong("size") : null);
+            putIfPresent(values, "sold", row.has("sold") ? row.getTimestamp("sold").getTime() : null);
+            putIfPresent(values, "ok", row.has("ok") ? row.getBoolean("ok") : null);
+            putIfPresent(values, "tags", row.has("tags") ? new TreeSet<>(row.getSet("tags", UTF8Type.instance)) : null);
+            putIfPresent(values, "attr", row.has("attr") ? new TreeMap<>(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
+            rows.add(new Row(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""), values));
+        }
+        return rows;
+    }
+
+    private static void putIfPresent(Map<String, Object> values, String column, @Nullable Object value)
+    {
+        if (value != null)
+            values.put(column, value);
+    }
+
+    private static String inCql(String formatted)
+    {
+        return formatted.replace("%s", "t").replace("%%", "%");
+    }
+
+    private Condition condition(int depth)
+    {
+        int kind = random.nextInt(depth == 0 ? 7 : 10);
+        if (kind >= 7)
+        {
+            List<Condition> parts = new ArrayList<>();
+            for (int i = 1 + random.nextInt(3); i >= 0; i--)
+                parts.add(condition(depth - 1));
+            if (kind == 7)
+                return parts.get(0).negation == null ? parts.get(0) : parts.get(0).negated();
+            return kind == 8 ? Condition.and(parts) : Condition.or(parts);
+        }
+        if (kind == 0)
+        {
+            String word = anyOf(WORDS);
+            // the analyzer drops a word of symbols and keeps its letters
+            String analyzed = word.replaceAll("[\"\\\\]", "");
+            return new Condition("{\"title\": {\"$match\": " + json(word) + "}}", row -> row.has("title") && Arrays.asList(((String) row.get("title")).split(" ")).contains(analyzed), null);
+        }
+        if (kind == 1)
+        {
+            String part = anyOf("red", "blue", "b", "\"");
+            Predicate<Row> isLike = row -> row.has("dept") && ((String) row.get("dept")).contains(part);
+            return new Condition("{\"dept\": {\"$like\": " + json('%' + part + '%') + "}}", isLike, isLike.negate());
+        }
+        if (kind == 2)
+        {
+            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h");
+            boolean exists = random.nextBoolean();
+            return new Condition("{\"" + path + "\": {\"$exists\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
+        }
+        if (kind == 3 || kind == 4)
+        {
+            String path = anyOf(SCALARS);
+            Object bound = anyValue(path);
+            boolean isLess = random.nextBoolean();
+            boolean isInclusive = random.nextBoolean();
+            // the negation of a range has only rows with a value, too
+            Predicate<Row> isInside = row -> row.has(path) && isInside(compareValues(row.get(path), bound), isLess, isInclusive);
+            return new Condition("{\"" + path + "\": {\"" + (isLess ? "$lt" : "$gt") + (isInclusive ? "e" : "") + "\": " + json(bound) + "}}",
+                                 isInside, row -> row.has(path) && !isInside.test(row));
+        }
+        String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr.w");
+        List<Object> values = new ArrayList<>();
+        for (int i = kind == 5 ? 0 : random.nextInt(3); i >= 0; i--)
+            values.add(path.equals("tags") ? anyOf("x", "y", "z", "none") : anyValue(path));
+        Predicate<Row> isEqual = row -> values.stream().anyMatch(value -> value.equals(row.get(path)) || (path.equals("tags") && row.has(path) && ((Set<?>) row.get(path)).contains(value)));
+        boolean isNegated = random.nextInt(3) == 0;
+        String operand = kind == 5 ? json(values.get(0)) : '[' + values.stream().map(RandomRowIndexTest::json).collect(Collectors.joining(", ")) + ']';
+        String filter = "{\"" + path + "\": {\"" + (kind == 5 ? isNegated ? "$ne" : "$eq" : isNegated ? "$nin" : "$in") + "\": " + operand + "}}";
+        return isNegated ? new Condition(filter, isEqual.negate(), isEqual) : new Condition(filter, isEqual, isEqual.negate());
+    }
+
+    private Object anyValue(String path)
+    {
+        if (path.startsWith("attr."))
+            return random.nextInt(4);
+        if (path.equals("tags.0"))
+            return anyOf("x", "y", "z");
+        for (Map.Entry<String, Object[]> column : COLUMNS.entrySet())
+        {
+            if (name(column.getKey()).equals(path))
+                return anyOf(column.getValue());
+        }
+        throw new AssertionError(path);
+    }
+
+    private static boolean isInside(int comparison, boolean isLess, boolean isInclusive)
+    {
+        return comparison == 0 ? isInclusive : comparison < 0 == isLess;
+    }
+
+    /** Strings by their bytes, as their order in UTF-16 can be another one. */
+    private static int compareValues(Object left, Object right)
+    {
+        if (left instanceof String)
+            return Arrays.compareUnsigned(((String) left).getBytes(StandardCharsets.UTF_8), ((String) right).getBytes(StandardCharsets.UTF_8));
+        return Long.compare(((Number) left).longValue(), ((Number) right).longValue());
+    }
+
+    @SafeVarargs
+    private <T> T anyOf(T... values)
+    {
+        return values[random.nextInt(values.length)];
+    }
+
+    private static String name(String column)
+    {
+        return column.substring(0, column.indexOf(' '));
+    }
+
+    /** The value in CQL, for {@link String#format}. */
+    private static String literal(Object value)
+    {
+        if (value instanceof String)
+            return '\'' + ((String) value).replace("'", "''").replace("%", "%%") + '\'';
+        if (value instanceof Set)
+            return ((Set<?>) value).stream().map(RandomRowIndexTest::literal).collect(Collectors.joining(", ", "{", "}"));
+        if (value instanceof Map)
+            return ((Map<?, ?>) value).entrySet().stream().map(entry -> literal(entry.getKey()) + ": " + entry.getValue()).collect(Collectors.joining(", ", "{", "}"));
+        return value.toString();
+    }
+
+    private static String json(Object value)
+    {
+        return JsonUtils.writeAsJsonString(value);
+    }
+
+    private static final class Row
+    {
+        private final String key;
+        private final Map<String, Object> values;
+
+        private Row(String key, Map<String, Object> values)
+        {
+            this.key = key;
+            this.values = values;
+        }
+
+        @Nullable
+        private Object get(String path)
+        {
+            int dot = path.indexOf('.');
+            if (dot < 0)
+                return values.get(path);
+            if (path.equals("tags.0"))
+                return has("tags") ? ((TreeSet<?>) get("tags")).first() : null;
+            Map<?, ?> map = (Map<?, ?>) values.get(path.substring(0, dot));
+            return map == null ? null : map.get(path.substring(dot + 1));
+        }
+
+        private boolean has(String path)
+        {
+            return get(path) != null;
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            return other instanceof Row && key.equals(((Row) other).key) && values.equals(((Row) other).values);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(key, values);
+        }
+
+        @Override
+        public String toString()
+        {
+            return key + values;
+        }
+    }
+
+    /** A filter, and which rows it and its negation find. Rows can be in neither. */
+    private static final class Condition
+    {
+        private final String filter;
+        private final Predicate<Row> test;
+        /** Null if the index can't negate it. */
+        @Nullable
+        private final Predicate<Row> negation;
+
+        private Condition(String filter, Predicate<Row> test, @Nullable Predicate<Row> negation)
+        {
+            this.filter = filter;
+            this.test = test;
+            this.negation = negation;
+        }
+
+        private Condition negated()
+        {
+            return new Condition("{\"$not\": " + filter + '}', negation, test);
+        }
+
+        private static Condition and(List<Condition> parts)
+        {
+            return join("$and", parts, row -> parts.stream().allMatch(part -> part.test.test(row)), row -> parts.stream().anyMatch(part -> part.negation.test(row)));
+        }
+
+        private static Condition or(List<Condition> parts)
+        {
+            return join("$or", parts, row -> parts.stream().anyMatch(part -> part.test.test(row)), row -> parts.stream().allMatch(part -> part.negation.test(row)));
+        }
+
+        private static Condition join(String operator, List<Condition> parts, Predicate<Row> test, Predicate<Row> negation)
+        {
+            String filter = parts.stream().map(part -> part.filter).collect(Collectors.joining(", ", "{\"" + operator + "\": [", "]}"));
+            return new Condition(filter, test, parts.stream().allMatch(part -> part.negation != null) ? negation : null);
+        }
+    }
+}

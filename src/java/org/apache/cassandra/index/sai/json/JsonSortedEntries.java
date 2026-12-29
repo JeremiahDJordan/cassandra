@@ -24,6 +24,7 @@ import java.util.List;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
@@ -34,6 +35,7 @@ import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.Encodings;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
@@ -138,6 +140,25 @@ final class JsonSortedEntries extends BatchedEntries
     }
 
     @Override
+    @Nullable
+    List<String> columnsOfPlace()
+    {
+        List<String> columns = new ArrayList<>();
+        boolean isDivisible = false;
+        for (SortOrder.Field field : expression.query().sort().fields())
+        {
+            List<String> segments = EscapedPaths.split(field.path);
+            String column = EscapedPaths.join(segments.subList(0, 1));
+            // each part has the key
+            if (columns.contains(column) || cfs.metadata().getColumn(ColumnIdentifier.getInterned(segments.get(0), true)).isPrimaryKeyColumn())
+                continue;
+            columns.add(column);
+            isDivisible |= documents.isDivisible(segments);
+        }
+        return isDivisible || columns.size() > 1 ? columns : null;
+    }
+
+    @Override
     boolean hasExactPlace(SortedPlace place)
     {
         if (fields == null)
@@ -191,6 +212,14 @@ final class JsonSortedEntries extends BatchedEntries
             RowDocument document = row == null ? null : documents.documentOf(hit.key.partitionKey, row);
             boolean hasDocument = document != null && !document.isDeletion();
             sortKey = hasDocument ? expression.sortKey(hit.key, document) : null;
+            if (documents.areMerged())
+            {
+                // another part can change the place of the row without a change of this one
+                Found ofRow = sortKey == null ? null : hit.found(expression.compact(sortKey));
+                if (ofRow != null && (after == null || order.compare(ofRow.place, after) > 0))
+                    all.add(ofRow);
+                return;
+            }
             // a newer document may have come after the view was taken, so nothing else finds the row at its place
             if (hasDocument && document.timestamp() == hit.timestamp)
             {

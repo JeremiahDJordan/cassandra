@@ -84,6 +84,8 @@ final class SSTableSegments
     /** Gets the sstable of a segment in which a user has found damage. */
     private final Consumer<SSTableReader> onDamage;
     private final SavedDeadRows saved;
+    /** Only for an index whose documents are merged. */
+    final SharedRows sharedRows;
     /** Those that searches use, by the sstables of the table. Guarded by this object, as all below. */
     private final Map<Descriptor, SSTableSegment> segments = new HashMap<>();
     /** Immutable snapshot of {@link #segments} with precomputed replacement candidates. Replaced as a whole under lock. */
@@ -116,6 +118,7 @@ final class SSTableSegments
         this.onDamage = onDamage;
         this.onRebuild = onRebuild;
         this.saved = new SavedDeadRows(savedDeadRows(), this::liveIdentifiers);
+        this.sharedRows = new SharedRows(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id.toHexString() + '-' + name + "-SharedRows-", this::liveIdentifiers);
     }
 
     private Set<String> liveIdentifiers()
@@ -156,6 +159,9 @@ final class SSTableSegments
 
         private final Map<Descriptor, Entry> entries;
         volatile ComparedRows.OnDisk compared;
+        /** For merged documents, {@code null} until all of them are compared. */
+        @Nullable
+        private SharedRows.View shared;
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()
@@ -236,6 +242,22 @@ final class SSTableSegments
             return true;
         }
 
+        /**
+         * To be called with a reference.
+         *
+         * @return the rows that the segments share, {@code null} if two of them weren't compared yet
+         */
+        @Nullable
+        synchronized SharedRows.View shared(SharedRows rows)
+        {
+            // there is only one empty snapshot for all indexes
+            if (entries.isEmpty())
+                return rows.view(Collections.emptyList());
+            if (shared == null)
+                shared = rows.view(all());
+            return shared;
+        }
+
         boolean contains(Object descriptor)
         {
             return entries.containsKey(descriptor);
@@ -257,6 +279,11 @@ final class SSTableSegments
                 return;
             for (Entry entry : entries.values())
                 entry.segment.release();
+            synchronized (this)
+            {
+                if (shared != null)
+                    shared.close();
+            }
         }
     }
 
@@ -323,6 +350,7 @@ final class SSTableSegments
         for (SSTableSegment segment : preparedSegments)
             segment.release();
         saved.close();
+        sharedRows.close();
     }
 
     /**
@@ -342,6 +370,8 @@ final class SSTableSegments
         for (SSTableSegment segment : closed.values())
             segment.whenClosed(segment.files::delete);
         saved.delete();
+        if (index.documents().areMerged())
+            sharedRows.delete();
     }
 
     private void drop(SSTableReader sstable, @Nullable SSTableSegment closed)
@@ -1295,6 +1325,7 @@ final class SSTableSegments
     private void forgetBuild(SSTableSegment segment)
     {
         segment.markRemoved();
+        forgetShared(segment);
         for (SSTableSegment other : segments.values())
             other.forget(segment.descriptor);
         onRebuild.accept(segment.descriptor);
@@ -1352,7 +1383,7 @@ final class SSTableSegments
 
     /**
      * Opens the segment of an sstable that is about to be added to the table. Where searches have found replaced documents, it is compared with the
-     * others now and not by a search later.
+     * others now and not by a search later, and so it is for merged documents.
      *
      * @param originals the sstables whose place it takes
      */
@@ -1380,8 +1411,13 @@ final class SSTableSegments
             }
             for (SSTableSegment source : sources)
                 hasReplacedRows |= source.hasReplacedRows();
+            // the next search needs them
+            if (index.documents().areMerged() && sharedRows.isUsable())
+                sharedRows.compare(segment, others, steps -> {});
             for (SSTableSegment other : others)
             {
+                if (index.documents().areMerged())
+                    continue;
                 if (cfs.metadata().comparator.size() == 0)
                 {
                     if (hasReplacedRows || other.hasReplacedRows())
@@ -1439,6 +1475,7 @@ final class SSTableSegments
                 other.forget(descriptor);
         }
         saved.forget(segment);
+        forgetShared(segment);
     }
 
     /**
@@ -1470,7 +1507,16 @@ final class SSTableSegments
             old.release();
         // queries don't wait for this, as the file can be written again just now
         for (SSTableSegment segment : gone)
+        {
             saved.forget(segment);
+            forgetShared(segment);
+        }
+    }
+
+    private void forgetShared(SSTableSegment segment)
+    {
+        if (index.documents().areMerged())
+            sharedRows.forget(segment);
     }
 
     synchronized void forget(Memtable memtable)

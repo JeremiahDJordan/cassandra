@@ -62,6 +62,9 @@ final class JsonScoredEntries extends BatchedEntries
     private static final byte[] NO_SCORE = SortedPlace.scoreKey(0);
 
     private final RankedText ranked;
+    /** As {@link #columnsOfPlace}. */
+    @Nullable
+    private final List<String> columnsOfPlace;
     private final RepeatableWork repeatable;
     private final SearchArrays arrays = new SearchArrays();
 
@@ -80,9 +83,17 @@ final class JsonScoredEntries extends BatchedEntries
     {
         super(cfs, group, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, work);
         this.ranked = expression.rankedText();
+        this.columnsOfPlace = group.index.columnsOfTexts(expression.query().sort().search());
         this.repeatable = work;
         this.limit = limit;
         this.batch = firstBatch();
+    }
+
+    @Override
+    @Nullable
+    List<String> columnsOfPlace()
+    {
+        return columnsOfPlace;
     }
 
     @Override

@@ -128,7 +128,7 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = new FilterConditions(expression.query().filter(), group.index.patternPaths(), work);
+            filter = group.index.conditions(expression.query().filter(), view, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
         }
         catch (IOException e)
@@ -167,6 +167,8 @@ abstract class BatchedEntries implements SortedEntries
         if (notWhole == null)
         {
             List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
+            if (!isOver && filter.divided() != null)
+                filter.divided().forEachWithoutPlace(columnsOfPlace(), (source, row) -> addByRead(source, row, all));
             all.sort((left, right) -> order.compare(left.place, right.place));
             notWhole = new ArrayDeque<>(all);
         }
@@ -197,6 +199,28 @@ abstract class BatchedEntries implements SortedEntries
     }
 
     abstract boolean hasExactPlace(SortedPlace place);
+
+    /**
+     * @return the columns with the values that give the place of a row, {@code null} if it is one value
+     */
+    @Nullable
+    abstract List<String> columnsOfPlace();
+
+    /**
+     * Adds a row at the place that it has as a whole, if it matches the filter.
+     */
+    private void addByRead(JsonIndexView.Source source, int row, List<Found> all) throws IOException
+    {
+        RowKey key = source.rowKey(row);
+        if (!JsonIndexView.isIn(ranges, key.partitionKey))
+            return;
+        work.readRows(1);
+        Row current = row(read(key), key);
+        // the caller tests whether it is still alive
+        SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
+        if (place != null && (after == null || order.compare(place, after) > 0))
+            all.add(new Found(place, source, row, source.timestamp(row)));
+    }
 
     /**
      * Leaves out the next entries whose rows needn't be read. The last one of a batch stays, because the newer document can be at the same place, where the next search

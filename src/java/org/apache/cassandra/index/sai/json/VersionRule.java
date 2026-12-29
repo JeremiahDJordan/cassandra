@@ -23,7 +23,9 @@ interface VersionRule
 {
     enum Relation
     {
-        FIRST_REPLACES_SECOND, SECOND_REPLACES_FIRST, DIVIDED
+        FIRST_REPLACES_SECOND, SECOND_REPLACES_FIRST, DIVIDED,
+        /** Each has a part of the row, and all that a search needs is that there is another one. */
+        BOTH_PARTS
     }
 
     interface Version
@@ -36,6 +38,15 @@ interface VersionRule
     }
 
     Relation compare(Version first, Version second);
+
+    /**
+     * For rows of which each version can have other columns. Only for memtables, as {@link SharedRows} compares segments. The rows of a pair that
+     * {@link VersionPairs.InMemory} marks are then those that the other one has, too.
+     */
+    static Relation parts(Version first, Version second)
+    {
+        return Relation.BOTH_PARTS;
+    }
 
     static Relation documents(Version first, Version second)
     {

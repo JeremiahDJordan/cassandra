@@ -64,6 +64,26 @@ final class ComparedRows
         return parts.get(source).replaced(row);
     }
 
+    /**
+     * For merged documents.
+     *
+     * @return the rows of which a memtable has another part, {@code null} if there are none
+     */
+    @Nullable
+    BitSet sharedWithMemtables(Source source, SearchLimit work)
+    {
+        Part part = parts.get(source);
+        if (part.prefixes == null)
+            return null;
+        // few are marked in a segment with many rows
+        SparseFixedBitSet rows = new SparseFixedBitSet(part.end);
+        work.hold(source, this, rows.ramBytesUsed());
+        for (Prefix prefix = part.prefixes; prefix != null; prefix = prefix.next)
+            prefix.marks.include(rows, prefix.end, work);
+        work.hold(source, this, rows.ramBytesUsed());
+        return rows;
+    }
+
     int[] dividedRows(Source source)
     {
         return parts.get(source).withDivisions().rows;
@@ -298,6 +318,20 @@ final class ComparedRows
             return result.compare(disk, rule, budget) ? result : null;
         }
 
+        /**
+         * For merged documents, whose segments {@link SharedRows} has compared.
+         *
+         * @return what the memtables of the view share with each other and with the segments, {@code null} if a write has to come to its end first
+         */
+        @Nullable
+        ComparedRows compareMemtables(JsonIndexView view, SearchLimit work) throws IOException
+        {
+            if (!view.canCompareMemtables())
+                return null;
+            ComparedRows result = new ComparedRows(view);
+            return result.compare(OnDisk.EMPTY, rule, new VersionPairs.Budget(work, Long.MAX_VALUE)) ? result : null;
+        }
+
         @Nullable
         private OnDisk compare(SSTableSegments.Snapshot snapshot, List<Segment> segments, VersionPairs.Budget budget) throws IOException
         {
@@ -431,7 +465,8 @@ final class ComparedRows
                 if (old.end != 0 && shard.overlaps(old) && !compare(shard, old, old.documents, rule, budget, divisions))
                     return false;
             }
-            if (!compare(shard, shard, shard.documents, rule, budget, divisions))
+            // the last document of a key has all that the shard has of the row, and searches leave out the others
+            if (!shard.documents.areMerged() && !compare(shard, shard, shard.documents, rule, budget, divisions))
                 return false;
         }
         for (Runnable division : divisions)

@@ -113,6 +113,17 @@ public final class PreparedDocument
     }
 
     /**
+     * For a part of a row, of which another part can have what this one deletes.
+     *
+     * @param path the name of a column, or empty for a deletion of the row
+     */
+    public void addDeletion(String path)
+    {
+        byte[] key = SegmentKeys.prefix(path, SegmentKeys.DELETION);
+        add(key, key.length);
+    }
+
+    /**
      * Adds a key for patterns unless it is there.
      *
      * @param start of the piece of a string in the key

@@ -24,11 +24,13 @@ import org.apache.cassandra.index.sai.disk.PostingList;
 /**
  * The rows of a segment in the ranges of a search. The rows of a range follow each other.
  */
-final class RowRuns
+public final class RowRuns implements ListedRows
 {
     /** For each run the first row and the one after the last, ascending. */
     final int[] bounds;
     final int rows;
+
+    static final RowRuns NONE = new RowRuns(new int[0], 0);
 
     private RowRuns(int[] bounds, int rows)
     {
@@ -80,10 +82,14 @@ final class RowRuns
         return bounds[bounds.length - 1] - 1;
     }
 
-    /**
-     * @return the first row from this one on that is in a run, or {@link PostingList#END_OF_STREAM}
-     */
-    int firstFrom(int row)
+    @Override
+    public int count()
+    {
+        return rows;
+    }
+
+    @Override
+    public int firstFrom(int row)
     {
         int next = boundAfter(row);
         if (next % 2 == 1)
@@ -97,13 +103,8 @@ final class RowRuns
         return place < 0 ? -place - 1 : place + 1;
     }
 
-    /**
-     * Keeps those of the rows that are in a run, in their places from the first one on.
-     *
-     * @param rows ascending
-     * @return how many are kept
-     */
-    int filter(int[] rows, int size)
+    @Override
+    public int filter(int[] rows, int size)
     {
         int kept = 0;
         for (int i = 0, run = 0; i < size && run < bounds.length; )
@@ -116,10 +117,8 @@ final class RowRuns
         return kept;
     }
 
-    /**
-     * @param list closed with the rows
-     */
-    PostingList of(PostingList list)
+    @Override
+    public PostingList of(PostingList list)
     {
         return new Rows(list);
     }

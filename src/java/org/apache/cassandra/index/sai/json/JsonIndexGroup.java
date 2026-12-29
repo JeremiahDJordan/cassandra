@@ -41,6 +41,8 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
+import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -67,6 +69,7 @@ import org.apache.cassandra.index.SingletonIndexGroup;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.search.RefusedSearchException;
 import org.apache.cassandra.index.json.search.SearchCounts;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.CorruptTextException;
 import org.apache.cassandra.index.json.text.PartialText;
@@ -101,6 +104,7 @@ import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -112,15 +116,28 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 final class JsonIndexGroup extends SingletonIndexGroup implements INotificationConsumer, SSTableIndexComponentsState.ComponentsOwner
 {
     private static final Logger logger = LoggerFactory.getLogger(JsonIndexGroup.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     final ColumnFamilyStore cfs;
     final JsonIndex index;
     private final String name;
     private final JsonComponents components;
 
+    private static final int MAX_SLEEP_FOR_COMPARISON_MILLIS = 20;
+    private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
+    /** Few, as each reads the keys of many rows. */
+    private static final LocalAwareExecutorPlus comparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 8), "internal", "JsonIndexComparison");
+
+    private final AtomicBoolean isComparing = new AtomicBoolean();
+    /** Whether there can be segments that the comparison that is going on doesn't know. */
+    private volatile boolean isComparisonWanted;
+    /** When the last comparison failed, {@code null} if it didn't. */
+    @Nullable
+    private volatile Long comparisonFailedAt;
     /** The number of the last mark in {@link DeadRows}. */
     private final AtomicLong clock = new AtomicLong();
-    final ComparedRows.Comparisons comparisons = new ComparedRows.Comparisons(VersionRule::documents);
+    final ComparedRows.Comparisons comparisons;
     private final Map<Memtable, MemtableDocuments> memtables = new ConcurrentHashMap<>();
     /** Its monitor also guards the rows that are marked as replaced, by sstables and memtables. */
     final SSTableSegments segments;
@@ -153,6 +170,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         super(index);
         this.cfs = cfs;
         this.index = index;
+        this.comparisons = new ComparedRows.Comparisons(index.versionRule());
         this.name = index.getIndexMetadata().name;
         this.components = new JsonComponents(index, cfs.getKeyspaceName(), cfs.metadata().comparator);
         this.segments = new SSTableSegments(cfs, index, components, this::buildInBackground, this::forgetSegment);
@@ -281,10 +299,15 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         return memtables.get(memtable);
     }
 
+    boolean areMerged()
+    {
+        return index.documents().areMerged();
+    }
+
     MemtableDocuments documents(Memtable memtable)
     {
         MemtableDocuments documents = memtables.get(memtable);
-        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths(), hasFlushed, index.documents().areMerged()));
+        return documents != null ? documents : memtables.computeIfAbsent(memtable, m -> new MemtableDocuments(cfs, clock, index.patternPaths(), index.textPaths(), hasFlushed, areMerged()));
     }
 
     // Flushes and compactions
@@ -314,6 +337,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     {
         for (SSTableReader sstable : sstables)
             segments.changeOver(sstable);
+        if (areMerged())
+            compareInBackground();
     }
 
     @Override
@@ -449,7 +474,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             flushDocumentsBeforeIndex();
             hasFlushed = true;
-            segments.openAllIfPossible(segments.sstables());
+            openAllIfPossible(segments.sstables());
             return;
         }
 
@@ -494,7 +519,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private boolean openAll()
     {
         Set<SSTableReader> sstables = segments.sstables();
-        if (!segments.openAllIfPossible(sstables).isEmpty())
+        if (!openAllIfPossible(sstables).isEmpty())
             return false;
         for (SSTableReader sstable : sstables)
         {
@@ -510,7 +535,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     private List<SSTableReader> openForFirstBuild()
     {
-        return segments.openAllIfPossible(cfs.indexManager.selectSSTablesForInitialBuild(segments::sstables));
+        return openAllIfPossible(cfs.indexManager.selectSSTablesForInitialBuild(segments::sstables));
     }
 
     /**
@@ -786,7 +811,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             segments.changeOver(sstable);
             toOpen.add(sstable);
         }
-        for (SSTableReader sstable : segments.openAllIfPossible(toOpen))
+        for (SSTableReader sstable : openAllIfPossible(toOpen))
         {
             if (buildsMissing)
                 buildInBackground(sstable);
@@ -900,6 +925,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
+        long start = nanoTime();
+        int waits = 0;
         Set<Descriptor> gone = new HashSet<>();
         while (true)
         {
@@ -909,6 +936,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             long time = clock.get();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
             SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
+            boolean isCompared = true;
             JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
@@ -918,7 +946,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     if (segments.isClosed())
                         throw new IndexNotAvailableException(index);
                     view.complete(mode);
-                    return view;
+                    if (!areMerged() || mode == JsonIndexView.Mode.TEXTS_ONLY || view.findDividedRows(work))
+                        return view;
+                    isCompared = view.sharedRows() != null;
+                    waits++;
                 }
             }
             catch (Throwable t)
@@ -927,7 +958,108 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 throw t;
             }
             view.close();
+            if (waits > 0)
+                waitForComparison(start, waits, isCompared);
         }
+    }
+
+    /**
+     * A view of merged documents needs a comparison of its segments, or the end of a write or a flush.
+     *
+     * @param isCompared whether the segments are compared, so that it is something else
+     */
+    private void waitForComparison(long start, int waits, boolean isCompared)
+    {
+        if (!isCompared && hasComparisonFailed())
+            throw new SearchTooExpensiveException("The JSON index " + name + " can't compare its SSTables on this node, which has to be done before a search. The log has the reason");
+        // long enough for the SSTables of a flush, but the thread is one of all reads of the node. The coordinator wouldn't tell why
+        if (nanoTime() - start > Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8))
+            throw new SearchTooExpensiveException("The JSON index " + name + " is still comparing its SSTables on this node or flushing a memtable, which has to be done before a search. Try again later");
+        sleepUninterruptibly(Math.min(waits, MAX_SLEEP_FOR_COMPARISON_MILLIS), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * @return whether the last comparison failed so short a time ago that it isn't tried again yet
+     */
+    private boolean hasComparisonFailed()
+    {
+        Long failedAt = comparisonFailedAt;
+        return failedAt != null && nanoTime() - failedAt < NANOS_BETWEEN_FAILED_COMPARISONS;
+    }
+
+    /**
+     * Compares the segments of the table with each other, for searches that wait for it or so that the next one doesn't have to.
+     */
+    void compareInBackground()
+    {
+        isComparisonWanted = true;
+        if (hasComparisonFailed() || !isComparing.compareAndSet(false, true))
+            return;
+        boolean isStarted = false;
+        try
+        {
+            comparer.execute(() -> {
+                try
+                {
+                    compareAll();
+                }
+                finally
+                {
+                    isComparing.set(false);
+                }
+                // of segments that have come at the end
+                if (isComparisonWanted && !segments.isClosed())
+                    compareInBackground();
+            });
+            isStarted = true;
+        }
+        finally
+        {
+            if (!isStarted)
+                isComparing.set(false);
+        }
+    }
+
+    private void compareAll()
+    {
+        SSTableSegments.Snapshot snapshot = null;
+        try
+        {
+            while (isComparisonWanted)
+            {
+                isComparisonWanted = false;
+                snapshot = segments.takeSnapshot();
+                segments.sharedRows.compareAll(snapshot.all(), steps -> {
+                    if (segments.isClosed())
+                        throw new AbortedOperationException();
+                });
+                snapshot.release();
+                snapshot = null;
+            }
+            comparisonFailedAt = null;
+        }
+        catch (AbortedOperationException e)
+        {
+            logger.debug("The JSON index {} was closed while its SSTables were compared", name);
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            comparisonFailedAt = nanoTime();
+            noSpamLogger.warn("Can't compare the SSTables of the JSON index {}", name, e);
+        }
+        finally
+        {
+            if (snapshot != null)
+                snapshot.release();
+        }
+    }
+
+    private List<SSTableReader> openAllIfPossible(Collection<SSTableReader> sstables)
+    {
+        List<SSTableReader> missing = segments.openAllIfPossible(sstables);
+        if (areMerged())
+            compareInBackground();
+        return missing;
     }
 
     /**

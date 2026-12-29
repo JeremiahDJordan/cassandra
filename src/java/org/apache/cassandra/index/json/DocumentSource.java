@@ -16,12 +16,14 @@
 
 package org.apache.cassandra.index.json;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -41,6 +43,16 @@ public interface DocumentSource
      */
     @Nullable
     RowDocument documentOf(DecoratedKey key, Row row);
+
+    /**
+     * @param ofPartition the deletion of the partition, which the row doesn't have and is newer than
+     * @return as {@link #documentOf(DecoratedKey, Row)}
+     */
+    @Nullable
+    default RowDocument documentOf(DecoratedKey key, Row row, DeletionTime ofPartition)
+    {
+        return documentOf(key, row);
+    }
 
     /**
      * @return whether an update of the columns can change a document
@@ -74,6 +86,12 @@ public interface DocumentSource
      * @return whether a write can change a part of a document, so that only the memtable has the whole one after it
      */
     boolean areMerged();
+
+    /**
+     * @param path the segments of a path
+     * @return whether several writes can each have a part of the value there, or decide what is there, as elements of a list do
+     */
+    boolean isDivisible(List<String> path);
 
     /**
      * @return the types of the members that documents can have, {@code null} if they can have any

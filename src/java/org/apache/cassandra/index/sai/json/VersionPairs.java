@@ -26,7 +26,7 @@ import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.BitMixer;
 import com.carrotsearch.hppc.IntArrayList;
-import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 import org.apache.cassandra.db.memtable.Memtable;
@@ -280,7 +280,7 @@ final class VersionPairs
         }
 
         /** Count the marks through this end of the shard, optionally adding them to the mask. */
-        int include(@Nullable FixedBitSet rows, int end, SearchLimit work)
+        int include(@Nullable BitSet rows, int end, SearchLimit work)
         {
             int count = 0;
             AtomicLongArray current = table;
@@ -433,6 +433,11 @@ final class VersionPairs
                 other.mark(found, row, this, work);
             else if (relation == Relation.SECOND_REPLACES_FIRST)
                 own.mark(row, row, this, work);
+            else if (relation == Relation.BOTH_PARTS)
+            {
+                own.mark(row, row, this, work);
+                other.mark(found, row, this, work);
+            }
             else
             {
                 if (size == divided.length)

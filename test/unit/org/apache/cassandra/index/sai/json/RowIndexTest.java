@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
@@ -39,7 +40,10 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -59,6 +63,11 @@ import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -468,6 +477,240 @@ public class RowIndexTest extends JsonIndexTester
                 assertThat(executeNetWithPaging(select + "{\"filter\": {\"_id\": {\"$nin\": [1, 2]}}}')", pageSize).all()).hasSize(18);
             }
             assertThat(execute("SELECT score() AS s FROM %s WHERE expr(" + index + ", '{\"sort\": {\"title\": \"red\"}}') LIMIT 1").one().getFloat("s")).isPositive();
+        });
+    }
+
+    /**
+     * No part of a row matches alone, or one matches that isn't the whole row.
+     */
+    @Test
+    public void testRowsInSeveralSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text, body text, tags set<text>, list list<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body, tags'}");
+        execute("INSERT INTO %s (id, a, title, tags, list) VALUES (1, 1, 'red fox', {'one'}, [10, 20])");
+        execute("INSERT INTO %s (id, a, b, title) VALUES (2, 1, 1, 'red dog')");
+        flush();
+        execute("UPDATE %s SET b = 2, body = 'blue', tags = tags + {'two'} WHERE id = 1");
+        execute("UPDATE %s SET list = [5] + list WHERE id = 1");
+        flush();
+        execute("UPDATE %s SET b = 3 WHERE id = 2");
+        beforeAndAfterFlush(this::checkRowsInParts);
+        compact();
+        checkRowsInParts();
+    }
+
+    private void checkRowsInParts() throws Throwable
+    {
+        assertRows(search("{\"filter\": {\"a\": 1, \"b\": 2}}"), row(1));
+        assertRows(search("{\"filter\": {\"a\": 1, \"b\": 1}}"));
+        assertRows(search("{\"filter\": {\"a\": 1, \"b\": {\"$ne\": 2}}}"), row(2));
+        assertRows(search("{\"filter\": {\"b\": {\"$exists\": false}}}"));
+        assertRows(search("{\"filter\": {\"title\": {\"$match\": \"fox\"}, \"body\": {\"$match\": \"blue\"}}}"), row(1));
+        assertRows(search("{\"filter\": {\"tags\": {\"$match\": \"one two\"}}}"), row(1));
+        assertRows(search("{\"filter\": {\"tags\": {\"$size\": 2}}}"), row(1));
+        assertRows(search("{\"filter\": {\"tags\": [\"one\", \"two\"]}}"), row(1));
+        assertRows(search("{\"filter\": {\"list.1\": 10}}"), row(1));
+        assertRows(search("{\"filter\": {\"list.0\": 10}}"));
+        assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"b\": -1}}"), row(2), row(1));
+        assertRows(search("{\"sort\": {\"$search\": {\"query\": \"blue red\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"all\"}}}"), row(1));
+    }
+
+    /**
+     * A search takes few of them, without the memory for all.
+     */
+    @Test
+    public void testAllRowsInSeveralSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text, body text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        int rows = 10_000;
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, a, b, title, body) VALUES (?, ?, ?, ?, 'fox')", id, id % 100, id, id == 77 ? "red" : "blue");
+        flush();
+        for (int id = 0; id < rows; id++)
+            execute("UPDATE %s SET b = ? WHERE id = ?", rows - id, id);
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "8MiB"))
+        {
+            beforeAndAfterFlush(() -> {
+                assertRows(search("{\"filter\": {\"b\": 100}}"), row(rows - 100));
+                assertRows(search("{\"filter\": {\"b\": 100, \"a\": 1}}"));
+                assertRows(search("{\"filter\": {\"a\": 7, \"b\": {\"$lt\": 200}}, \"sort\": {\"b\": 1}}"), row(9907), row(9807));
+                assertThat(search("{\"filter\": {\"a\": 7}, \"sort\": {\"b\": -1}}").stream().map(row -> row.getInt("id"))).startsWith(7, 107);
+                assertRows(search("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"body\"]}}}"), row(77));
+            });
+        }
+    }
+
+    /**
+     * The part with the values has a place that the row no longer has, and the other part has no value.
+     */
+    @Test
+    public void testSortByListWithDeletedElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, b int, list list<int>, tags set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, list, tags) VALUES (1, [10, 30], {'a', 'c'})");
+        execute("INSERT INTO %s (id, list, tags) VALUES (2, [20], {'b'})");
+        execute("INSERT INTO %s (id, list, tags) VALUES (3, [40], {'d'})");
+        flush();
+        execute("DELETE list[0] FROM %s WHERE id = 1");
+        execute("UPDATE %s SET tags = tags - {'a'} WHERE id = 1");
+        // not in the order, though it is in several parts
+        execute("UPDATE %s SET b = 1 WHERE id = 3");
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String path : new String[]{ "list.0", "tags.0" })
+            {
+                assertRows(search("{\"sort\": {\"" + path + "\": 1}}"), row(2), row(1), row(3));
+                assertRows(search("{\"sort\": {\"" + path + "\": -1}}"), row(3), row(1), row(2));
+            }
+        });
+    }
+
+    /**
+     * The compacted SSTable has a deletion that is older than the rest of its row.
+     */
+    @Test
+    public void testSortAfterCompactionOfDeletion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, b int, tags set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET tags = tags + {'a'} WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 30 SET tags = tags + {'c'} WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 30 SET tags = tags + {'b'} WHERE id = 2");
+        flush();
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        Set<SSTableReader> values = Set.copyOf(table.getLiveSSTables());
+        execute("DELETE tags FROM %s USING TIMESTAMP 20 WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 40 SET b = 1 WHERE id = 1");
+        flush();
+        List<Descriptor> others = new ArrayList<>();
+        for (SSTableReader sstable : table.getLiveSSTables())
+        {
+            if (!values.contains(sstable))
+                others.add(sstable.descriptor);
+        }
+        assertRows(search("{\"sort\": {\"tags.0\": 1}}"), row(2), row(1));
+        FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, others, CompactionManager.NO_GC));
+        assertThat(table.getLiveSSTables()).hasSize(2);
+        assertRows(search("{\"sort\": {\"tags.0\": 1}}"), row(2), row(1));
+    }
+
+    @Test
+    public void testRankedSearchWithDeletedText() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, body text, tags set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body, tags'}");
+        execute("INSERT INTO %s (id, title, body, tags) VALUES (1, 'blue red fox dog', 'blue', {'blue', 'blue green'})");
+        execute("INSERT INTO %s (id, title, body, tags) VALUES (2, 'red', 'red', {'red'})");
+        // with a column of the same part that is newer than the deletion
+        execute("UPDATE %s USING TIMESTAMP 10 SET body = 'lilac' WHERE id = 3");
+        execute("UPDATE %s USING TIMESTAMP 30 SET title = 'a lilac in the garden' WHERE id = 3");
+        execute("UPDATE %s USING TIMESTAMP 10 SET body = 'rose' WHERE id = 4");
+        execute("UPDATE %s USING TIMESTAMP 30 SET title = 'a rose in the garden' WHERE id = 4");
+        flush();
+        execute("DELETE body FROM %s WHERE id = 1");
+        execute("UPDATE %s SET tags = tags - {'blue'} WHERE id = 1");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 3");
+        execute("INSERT INTO %s (id, tags) VALUES (3, {'other'})");
+        // the same with the deletion at the end
+        execute("INSERT INTO %s (id, tags) VALUES (4, {'more'})");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 4");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(search("{\"sort\": {\"$search\": {\"query\": \"blue\", \"path\": [\"title\", \"body\"]}}}"), row(1));
+            assertRows(search("{\"sort\": {\"$search\": {\"query\": \"blue\", \"path\": \"tags\"}}}"), row(1));
+            assertRows(search("{\"sort\": {\"$search\": {\"query\": \"lilac\", \"path\": [\"title\", \"body\"]}}}"), row(3));
+            assertRows(search("{\"filter\": {\"tags\": \"other\"}, \"sort\": {\"$search\": {\"query\": \"lilac\", \"path\": [\"title\", \"body\"]}}}"), row(3));
+            assertRows(search("{\"sort\": {\"$search\": {\"query\": \"rose\", \"path\": [\"title\", \"body\"]}}}"), row(4));
+            assertRows(search("{\"filter\": {\"tags\": \"more\"}, \"sort\": {\"$search\": {\"query\": \"rose\", \"path\": [\"title\", \"body\"]}}}"), row(4));
+        });
+    }
+
+    private void beforeAndAfterFlushAndCompaction(CheckedFunction check) throws Throwable
+    {
+        beforeAndAfterFlush(check);
+        compact();
+        check.apply();
+    }
+
+    @Test
+    public void testWordsInEntriesOfMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'm.*'}");
+        execute("INSERT INTO %s (id, m) VALUES (1, {'a': 'red'})");
+        flush();
+        execute("UPDATE %s SET m['b'] = 'blue' WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(search("{\"filter\": {\"m.a, m.b\": {\"$match\": \"red blue\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"m.a\": {\"$match\": \"red\"}, \"m.b\": {\"$match\": \"blue\"}}}"), row(1));
+            assertRows(search("{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": [\"m.a\", \"m.b\"], \"matchCriteria\": \"all\"}}}"), row(1));
+        });
+    }
+
+    /**
+     * What a restart does with a damaged list, and what is left of them after a drop.
+     */
+    @Test
+    public void testSavedLists() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 10; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, 1)", id);
+        flush();
+        for (int id = 0; id < 5; id++)
+            execute("UPDATE %s SET b = 2 WHERE id = ?", id);
+        flush();
+        String search = "{\"filter\": {\"a\": 1, \"b\": 2}}";
+        assertThat(search(search).size()).isEqualTo(5);
+        File[] lists = savedLists();
+        assertThat(lists).isNotEmpty();
+        for (File list : lists)
+        {
+            byte[] content = Files.readAllBytes(list.toPath());
+            content[0] ^= 1;
+            Files.write(list.toPath(), content);
+        }
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(search(search).size()).isEqualTo(5);
+        assertThat(savedLists()).isNotEmpty();
+        dropIndex("DROP INDEX %s." + index);
+        Util.spinAssertEquals(0, () -> savedLists().length, 15);
+    }
+
+    private File[] savedLists()
+    {
+        return DatabaseDescriptor.getSavedCachesLocation().tryList((dir, name) -> name.startsWith(getCurrentColumnFamilyStore().metadata().id.toHexString()) && name.contains("SharedRows"));
+    }
+
+    /**
+     * The deletion is older than another column of the same part, so that a value it takes away is only in a part that isn't deleted.
+     */
+    @Test
+    public void testDeletionBetweenParts() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 5) USING TIMESTAMP 10");
+        execute("UPDATE %s USING TIMESTAMP 30 SET b = 1 WHERE id = 1");
+        execute("INSERT INTO %s (id, a, b) VALUES (2, 3, 1) USING TIMESTAMP 10");
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 1");
+        beforeAndAfterFlush(() -> {
+            assertRows(search("{\"sort\": {\"a\": 1}}"), row(1), row(2));
+            assertRows(search("{\"sort\": {\"a\": -1}}"), row(2), row(1));
+            assertRows(search("{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}}"), row(1));
+            assertRows(search("{\"filter\": {\"a\": 5}}"));
         });
     }
 

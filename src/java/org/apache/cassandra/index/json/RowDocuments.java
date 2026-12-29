@@ -29,11 +29,14 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
@@ -45,6 +48,7 @@ import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
 import org.apache.cassandra.index.json.model.ColumnValues;
 import org.apache.cassandra.index.json.model.DocumentLimits;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.ParsedDocument;
@@ -91,11 +95,18 @@ final class RowDocuments implements DocumentSource
     @Nullable
     public RowDocument documentOf(DecoratedKey key, Row row)
     {
+        return documentOf(key, row, DeletionTime.LIVE);
+    }
+
+    @Override
+    @Nullable
+    public RowDocument documentOf(DecoratedKey key, Row row, DeletionTime ofPartition)
+    {
         // a row of a trie is made anew each time that it is gone through
         List<ColumnData> data = new ArrayList<>();
         for (ColumnData ofColumn : row)
             data.add(ofColumn);
-        return data.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() ? null : new Document(key, row, data);
+        return data.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() ? null : new Document(key, row, data, !row.deletion().isLive() || !ofPartition.isLive());
     }
 
     @Override
@@ -182,6 +193,14 @@ final class RowDocuments implements DocumentSource
     }
 
     @Override
+    public boolean isDivisible(List<String> path)
+    {
+        AbstractType<?> type = types.get(path.get(0));
+        // an entry of a map and a field of a type have a cell of their own
+        return type != null && type.isMultiCell() && (path.size() == 1 || type instanceof ListType || type instanceof SetType);
+    }
+
+    @Override
     public Map<String, AbstractType<?>> types()
     {
         return types;
@@ -198,12 +217,15 @@ final class RowDocuments implements DocumentSource
         private final DecoratedKey key;
         private final Row row;
         private final List<ColumnData> data;
+        /** Whether older values of the row are deleted. */
+        private final boolean hasDeletion;
         private final long timestamp;
         private long hash;
         private boolean hasHash;
 
-        private Document(DecoratedKey key, Row row, List<ColumnData> data)
+        private Document(DecoratedKey key, Row row, List<ColumnData> data, boolean hasDeletion)
         {
+            this.hasDeletion = hasDeletion;
             this.data = data;
             this.key = key;
             this.row = row;
@@ -248,7 +270,7 @@ final class RowDocuments implements DocumentSource
         private long hashOfCells()
         {
             LivenessInfo mark = row.primaryKeyLivenessInfo();
-            long[] hash = { 31 * mark.timestamp() + mark.localExpirationTime(), 0 };
+            long[] hash = { 31 * (31 * mark.timestamp() + mark.localExpirationTime()) + (hasDeletion ? 1 : 0), 0 };
             for (ColumnData ofColumn : data)
             {
                 // a read can leave out the value
@@ -256,6 +278,9 @@ final class RowDocuments implements DocumentSource
                     continue;
                 if (ofColumn instanceof ComplexColumnData)
                 {
+                    DeletionTime deletion = ((ComplexColumnData) ofColumn).complexDeletion();
+                    if (!deletion.isLive())
+                        add(ofColumn.column().name.bytes, 31 * hash[0] + deletion.markedForDeleteAt(), hash);
                     for (Cell<?> cell : (ComplexColumnData) ofColumn)
                         add(cell, hash);
                 }
@@ -302,7 +327,30 @@ final class RowDocuments implements DocumentSource
         private PreparedDocument prepare(Set<String> patternPaths, @Nullable TextPaths textPaths, @Nullable KeyCount count)
         {
             // at the time 0 all values are live that weren't deleted
-            return new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values(types.keySet(), 0)), count);
+            PreparedDocument document = new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values(types.keySet(), 0)), count);
+            if (hasDeletion)
+                document.addDeletion("");
+            for (ColumnData ofColumn : data)
+            {
+                String name = ofColumn.column().name.toString();
+                if (types.containsKey(name) && hasDeletion(ofColumn))
+                    document.addDeletion(EscapedPaths.join(List.of(name)));
+            }
+            return document;
+        }
+
+        private boolean hasDeletion(ColumnData ofColumn)
+        {
+            if (!(ofColumn instanceof ComplexColumnData))
+                return ((Cell<?>) ofColumn).isTombstone();
+            if (!((ComplexColumnData) ofColumn).complexDeletion().isLive())
+                return true;
+            for (Cell<?> cell : (ComplexColumnData) ofColumn)
+            {
+                if (cell.isTombstone())
+                    return true;
+            }
+            return false;
         }
 
         @Override

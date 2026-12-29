@@ -141,6 +141,8 @@ class JsonIndexBuilder extends SecondaryIndexBuilder
             throw t;
         }
         Future<Void> published = segments.publish(sstable, writer.files());
+        if (group.index.documents().areMerged())
+            published.addListener(group::compareInBackground);
         if (published.isDone())
             FBUtilities.waitOnFuture(published);
         else

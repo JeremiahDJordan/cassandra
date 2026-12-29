@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -96,7 +97,6 @@ final class JsonFilteredKeys implements FilteredKeys
         this.work = work;
         this.expression = expression;
         this.named = expression.namedKeys(cfs.getPartitioner(), ranges);
-        this.conditions = FilterConditions.orAnyDocument(FilterConditions.of(expression.query().filter(), group.index.patternPaths(), work));
         this.searcher = new JsonIndexSearcher(cfs, group, null, expression);
 
         reading = cfs.readOrdering.start();
@@ -108,6 +108,20 @@ final class JsonFilteredKeys implements FilteredKeys
         catch (Throwable t)
         {
             reading.close();
+            throw t;
+        }
+        try
+        {
+            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, work).conditions);
+        }
+        catch (IOException e)
+        {
+            close();
+            throw new UncheckedIOException(e);
+        }
+        catch (Throwable t)
+        {
+            close();
             throw t;
         }
     }

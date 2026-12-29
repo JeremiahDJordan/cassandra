@@ -42,10 +42,12 @@ public final class SegmentKeys
     public static final byte LENGTH = 3;
     /** An object without members at the path. */
     static final byte EMPTY = 4;
+    /** Only for a part of a row, at the name of a column or for the document itself: it deletes a value of the column or older values of the row, which another part can have. */
+    static final byte DELETION = 5;
     /** The rows that have the path. The writer of a segment makes it from the values. */
-    public static final byte PATH = 5;
+    public static final byte PATH = 6;
     /** The rows with a document that lacks the path, if they aren't more than those that have it. The writer makes it. */
-    static final byte MISSING = 6;
+    static final byte MISSING = 7;
     /** Only for the document itself, which has no {@link #EMPTY}: it is over a limit of the walk, so not all of its values have a key. */
     static final byte NOT_WHOLE = EMPTY;
 

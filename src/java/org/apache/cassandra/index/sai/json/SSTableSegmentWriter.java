@@ -92,6 +92,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     private boolean isPartitionStarted;
     /** The write time of the deletion of the current partition. Without clustering columns also that of its row or document, if that is newer. */
     private long deletion = RowKeysReader.NO_DELETION;
+    private DeletionTime partitionDeletion = DeletionTime.LIVE;
     private long firstToken = Long.MIN_VALUE;
     private volatile boolean hasAllRows;
     private boolean isOver;
@@ -173,6 +174,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     public void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI)
     {
         finishPartition();
+        partitionDeletion = DeletionTime.LIVE;
         this.key = key;
         if (operation.memtable != null)
             shard = operation.memtable.shard(key);
@@ -181,6 +183,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     @Override
     public void partitionLevelDeletion(DeletionTime deletionTime)
     {
+        partitionDeletion = deletionTime;
         deletion = Math.max(deletion, deletionTime.markedForDeleteAt());
     }
 
@@ -195,7 +198,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         if (!unfiltered.isRow() || isGivenUp)
             return;
         Row row = (Row) unfiltered;
-        RowDocument document = documents.documentOf(key, row);
+        RowDocument document = documents.documentOf(key, row, partitionDeletion);
         boolean hasDocument = document != null && !document.isDeletion();
         long deletionOfRow = row.deletion().time().markedForDeleteAt();
         if (document != null && !hasDocument)

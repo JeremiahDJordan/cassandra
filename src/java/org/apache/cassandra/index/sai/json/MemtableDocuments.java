@@ -372,6 +372,11 @@ final class MemtableDocuments
             }
         }
 
+        boolean areMerged()
+        {
+            return areMerged;
+        }
+
         private void markMemory(Memtable memtable, OpOrder.Group group)
         {
             if (texts != null)

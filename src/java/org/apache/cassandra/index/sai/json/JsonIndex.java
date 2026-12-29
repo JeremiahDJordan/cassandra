@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -66,6 +67,7 @@ import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -210,6 +212,56 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     DocumentSource documents()
     {
         return documents;
+    }
+
+    /**
+     * @return how two documents of a row in different segments are compared
+     */
+    VersionRule versionRule()
+    {
+        return documents.areMerged() ? VersionRule::parts : VersionRule::documents;
+    }
+
+    /**
+     * @return whether several writes can each have some of the words that a document is searched for
+     */
+    boolean isDivisible(TextQuery search)
+    {
+        for (int i = 0; i < search.pathCount(); i++)
+        {
+            if (documents.isDivisible(EscapedPaths.split(textPaths().path(search.path(i)))))
+                return true;
+        }
+        return search.pathCount() > 1 && documents.areMerged();
+    }
+
+    /**
+     * @return the columns with the texts of the search, {@code null} if all texts of a row are in one document
+     */
+    @Nullable
+    List<String> columnsOfTexts(TextQuery search)
+    {
+        if (!isDivisible(search))
+            return null;
+        List<String> columns = new ArrayList<>();
+        for (int i = 0; i < search.pathCount(); i++)
+        {
+            String column = EscapedPaths.join(EscapedPaths.split(textPaths().path(search.path(i))).subList(0, 1));
+            if (!columns.contains(column))
+                columns.add(column);
+        }
+        return columns;
+    }
+
+    /**
+     * @return the conditions of a search in the segments, with the divided rows of the view if there are some
+     */
+    FilterConditions conditions(Filter filter, JsonIndexView view, SearchLimit work) throws IOException
+    {
+        FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
+        if (view.dividedRows() != null)
+            conditions.addDividedRows(new DividedRows(view, conditions.conditions, work));
+        return conditions;
     }
 
     @Override

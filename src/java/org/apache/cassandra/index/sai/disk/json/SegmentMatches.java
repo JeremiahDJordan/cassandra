@@ -157,8 +157,9 @@ final class SegmentMatches implements Closeable
     /**
      * @param rowsLeft how many rows the other conditions leave at most
      */
-    private SegmentMatches(SegmentReader segment, SegmentCondition wanted, SegmentCursor cursor, long rowsLeft, @Nullable RowRuns runs, @Nullable SearchLimit work) throws IOException
+    private SegmentMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, @Nullable RowRuns runs, @Nullable SearchLimit work) throws IOException
     {
+        SegmentCondition wanted = condition.in(segment);
         this.segment = segment;
         this.wanted = wanted;
         this.runs = runs;
@@ -250,7 +251,7 @@ final class SegmentMatches implements Closeable
                 count = Math.min(expected, segment.documents());
                 break;
             case ROWS:
-                count = Math.min(condition.runs.rows, segment.documents());
+                count = Math.min(condition.rows.count(), segment.documents());
                 break;
             default:
                 throw unknownKind();
@@ -581,7 +582,7 @@ final class SegmentMatches implements Closeable
             case ELEMENT_IN_RANGE:
                 return new RowsInRange(collected);
             case ROWS:
-                return runs.of(segment.documentRows());
+                return condition.rows.of(segment.documentRows());
             case ANY_OF:
             case EXISTS:
                 return listed();
@@ -904,7 +905,7 @@ final class SegmentMatches implements Closeable
                 tested += size;
                 return filterByText(rows, size);
             case ROWS:
-                return runs.filter(rows, size);
+                return condition.rows.filter(rows, size);
             case ELEMENT_IN_RANGE:
                 return collected.filter(rows, size);
             case RANGE:
@@ -1109,7 +1110,7 @@ final class SegmentMatches implements Closeable
                 tested++;
                 return hasText(row);
             case ROWS:
-                return runs.firstFrom(row) == row;
+                return condition.rows.firstFrom(row) == row;
             case ELEMENT_IN_RANGE:
                 return collected.contains(row);
             case RANGE:
@@ -1551,6 +1552,8 @@ final class SegmentMatches implements Closeable
     public void close()
     {
         closeTextRows();
+        if (condition.rows != null)
+            condition.rows.close();
         FileUtils.closeQuietly(column, pattern, testedLists, marked);
         FileUtils.closeQuietly(members);
         FileUtils.closeQuietly(lists);

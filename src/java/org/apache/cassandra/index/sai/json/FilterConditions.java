@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,6 +27,7 @@ import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 
 /**
@@ -40,17 +42,32 @@ final class FilterConditions
     @Nullable
     private final List<SegmentCondition> cut;
     private boolean isComplete = true;
+    @Nullable
+    private DividedRows divided;
     final List<SegmentCondition> conditions = new ArrayList<>();
 
-    FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work)
+    /**
+     * @param patternPaths those that have the keys for patterns
+     * @param merged the index if a segment can have only a part of a document, else {@code null}
+     * @param work of the search
+     */
+    FilterConditions(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work)
     {
-        this(filter, patternPaths, work, null);
+        this(filter, patternPaths, merged, work, null);
     }
 
+    /**
+     * @param cut gets the conditions on strings that are longer than their keys, {@code null} if the caller doesn't need them
+     */
     FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
+        this(filter, patternPaths, null, work, cut);
+    }
+
+    private FilterConditions(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
         this.cut = cut;
-        add(filter, patternPaths, work, conditions);
+        add(filter, patternPaths, merged, work, conditions);
         conditions.sort(SegmentCondition.CHEAPEST_FIRST);
     }
 
@@ -73,31 +90,39 @@ final class FilterConditions
      */
     static List<SegmentCondition> of(Filter filter, Set<String> patternPaths, SearchLimit work)
     {
-        return new FilterConditions(filter, patternPaths, work).conditions;
+        return new FilterConditions(filter, patternPaths, null, work).conditions;
     }
 
-    private void add(Filter filter, Set<String> patternPaths, SearchLimit work, List<SegmentCondition> conditions)
+    private void add(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
     {
         switch (filter.kind())
         {
             case AND:
                 for (Filter member : ((Filter.Group) filter).members())
-                    add(member, patternPaths, work, conditions);
+                    add(member, patternPaths, merged, work, conditions);
                 break;
             case OR:
-                addUnion(((Filter.Group) filter).members(), patternPaths, work, conditions);
+                addUnion(((Filter.Group) filter).members(), patternPaths, merged, work, conditions);
                 break;
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.path().equals(ID_PATH))
                     isComplete = false;
+                else if (merged != null && condition.segments().size() > 1 && merged.documents().isDivisible(condition.segments()))
+                {
+                    // at a position, which depends on the other elements
+                    List<SegmentCondition> atPosition = new ArrayList<>();
+                    add(condition, patternPaths, merged, work, atPosition);
+                    atPosition.forEach(SegmentCondition::ofWholeValue);
+                    conditions.addAll(atPosition);
+                }
                 else
-                    add(condition, patternPaths, work, conditions);
+                    add(condition, patternPaths, merged, work, conditions);
                 break;
             case TEXT:
                 // Both the matcher and the lists use full analyzed words, even for prefixes. Both omit words over the byte limit.
                 Filter.TextMatch match = (Filter.TextMatch) filter;
-                SegmentCondition words = SegmentCondition.text(match.query(), work);
+                SegmentCondition words = words(match.query(), merged, work);
                 conditions.add(match.isNegated() ? SegmentCondition.not(words) : words);
                 break;
             case PHRASE:
@@ -105,7 +130,7 @@ final class FilterConditions
                 isComplete = false;
                 Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
                 if (!phrase.isNegated())
-                    conditions.add(SegmentCondition.text(phrase.phrase().words(), work));
+                    conditions.add(words(phrase.phrase().words(), merged, work));
                 break;
             case NOTHING:
                 isComplete = false;
@@ -117,12 +142,42 @@ final class FilterConditions
         }
     }
 
-    private void addUnion(List<Filter> filters, Set<String> patternPaths, SearchLimit work, List<SegmentCondition> conditions)
+    private static SegmentCondition words(TextQuery query, @Nullable JsonIndex merged, SearchLimit work)
+    {
+        SegmentCondition words = SegmentCondition.text(query, work);
+        return merged != null && merged.isDivisible(query) ? words.ofWholeValue() : words;
+    }
+
+    /**
+     * @return {@code null} if the view has none
+     */
+    @Nullable
+    DividedRows divided()
+    {
+        return divided;
+    }
+
+    /**
+     * Lets the rows be found whose parts are in several sources of the view.
+     */
+    void addDividedRows(DividedRows divided) throws IOException
+    {
+        if (divided.isEmpty())
+            return;
+        this.divided = divided;
+        isComplete = false;
+        if (conditions.isEmpty())
+            return;
+        SegmentCondition candidates = divided.asCondition();
+        conditions.replaceAll(condition -> SegmentCondition.union(List.of(condition, candidates)));
+    }
+
+    private void addUnion(List<Filter> filters, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
     {
         List<SegmentCondition> members = new ArrayList<>(filters.size());
         for (Filter filter : filters)
         {
-            FilterConditions ofMember = new FilterConditions(filter, patternPaths, work, cut);
+            FilterConditions ofMember = new FilterConditions(filter, patternPaths, merged, work, cut);
             isComplete &= ofMember.isComplete;
             if (ofMember.conditions.isEmpty())
                 return;
@@ -131,7 +186,7 @@ final class FilterConditions
         conditions.add(SegmentCondition.union(members));
     }
 
-    private void add(Filter.Condition condition, Set<String> patternPaths, SearchLimit work, List<SegmentCondition> conditions)
+    private void add(Filter.Condition condition, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
     {
         String path = condition.path();
         List<JsonValue> literals = condition.literals();

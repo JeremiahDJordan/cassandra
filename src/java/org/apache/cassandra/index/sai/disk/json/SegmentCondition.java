@@ -18,11 +18,14 @@ package org.apache.cassandra.index.sai.disk.json;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.geo.PointArea;
@@ -58,7 +61,7 @@ public final class SegmentCondition
         NOT,
         /** The {@link #text words} of analyzed paths. */
         TEXT,
-        /** The documents in some {@link #runs}. */
+        /** The documents among some {@link #rows}. */
         ROWS
     }
 
@@ -98,17 +101,24 @@ public final class SegmentCondition
     @Nullable
     final SearchLimit work;
     @Nullable
-    final RowRuns runs;
+    final ListedRows rows;
+    /** For {@link Kind#ROWS} in all segments of a search, in place of the {@link #rows} of one: those of each segment and of each shard. */
+    @Nullable
+    private Map<SegmentReader, Supplier<ListedRows>> listsBySegment;
+    @Nullable
+    private Map<MemorySearch.Shard, int[]> rowsByShard;
+    /** Whether it is about the whole value at a path, of which a segment can have a part. */
+    private boolean needsWholeValue;
     private boolean isExact = true;
     /** A search can leave a condition to the documents in just one of its segments. */
     boolean wasSkipped;
 
     /**
-     * The documents in the runs, for a search in one segment.
+     * The documents among the rows, for a search in one segment.
      */
-    SegmentCondition(RowRuns runs)
+    SegmentCondition(@Nullable ListedRows rows)
     {
-        this.runs = runs;
+        this.rows = rows;
         this.work = null;
         this.pattern = null;
         this.walked = null;
@@ -119,6 +129,86 @@ public final class SegmentCondition
         this.to = null;
         this.members = Collections.emptyList();
         this.text = null;
+    }
+
+    /**
+     * Some documents of each segment and shard.
+     *
+     * @param lists gives a list of the rows of each segment to each user of the condition
+     * @param rowsByShard ascending
+     */
+    public static SegmentCondition rows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, int[]> rowsByShard)
+    {
+        SegmentCondition condition = new SegmentCondition((ListedRows) null);
+        condition.listsBySegment = lists;
+        condition.rowsByShard = rowsByShard;
+        condition.isExact = false;
+        return condition;
+    }
+
+    SegmentCondition in(SegmentReader segment)
+    {
+        if (listsBySegment == null)
+            return this;
+        Supplier<ListedRows> rows = listsBySegment.get(segment);
+        return new SegmentCondition(rows == null ? RowRuns.NONE : rows.get());
+    }
+
+    /**
+     * A part of a row deletes something that another part can have in one of the columns.
+     *
+     * @param columns their paths
+     */
+    public static SegmentCondition hasDeletion(Collection<String> columns)
+    {
+        List<SegmentCondition> any = new ArrayList<>(columns.size() + 1);
+        any.add(new SegmentCondition(Kind.ANY_OF, ""));
+        for (String column : columns)
+            any.add(new SegmentCondition(Kind.ANY_OF, column));
+        int i = 0;
+        any.get(i++).addKey("", SegmentKeys.DELETION, new byte[0]);
+        for (String column : columns)
+            any.get(i++).addKey(column, SegmentKeys.DELETION, new byte[0]);
+        return union(any);
+    }
+
+    RowSet in(MemorySearch.Shard shard)
+    {
+        return RowSet.of(rowsByShard.getOrDefault(shard, new int[0]).clone());
+    }
+
+    /**
+     * @return whether each document of a divided row can tell that the row doesn't match, if none of the others matches
+     */
+    public boolean isKnownFromParts()
+    {
+        return !needsWholeValue && kind != Kind.NOT;
+    }
+
+    /**
+     * @return the condition, for a path at which each document of a divided row can have a part of the value
+     */
+    public SegmentCondition ofWholeValue()
+    {
+        needsWholeValue = true;
+        for (SegmentCondition member : members)
+            member.ofWholeValue();
+        return this;
+    }
+
+    public boolean isUnion()
+    {
+        return kind == Kind.UNION;
+    }
+
+    public boolean isIntersection()
+    {
+        return kind == Kind.INTERSECTION;
+    }
+
+    public List<SegmentCondition> members()
+    {
+        return members;
     }
 
     private SegmentCondition(TextQuery text, SearchLimit work)
@@ -133,7 +223,7 @@ public final class SegmentCondition
         this.to = null;
         this.members = Collections.emptyList();
         this.text = text;
-        this.runs = null;
+        this.rows = null;
     }
 
     private SegmentCondition(Kind kind, @Nullable byte[] prefix, @Nullable byte[] from, @Nullable byte[] to, List<SegmentCondition> members)
@@ -144,7 +234,7 @@ public final class SegmentCondition
     private SegmentCondition(Kind kind, @Nullable byte[] prefix, @Nullable byte[] from, @Nullable byte[] to, @Nullable StringPattern pattern, @Nullable SearchLimit work, List<SegmentCondition> members)
     {
         this.text = null;
-        this.runs = null;
+        this.rows = null;
         this.work = work;
         this.kind = kind;
         this.prefix = prefix;
@@ -297,7 +387,10 @@ public final class SegmentCondition
         else
             addMembers(path, container, MAX_LEVELS, conditions);
         for (SegmentCondition condition : conditions)
+        {
             condition.isExact = false;
+            condition.ofWholeValue();
+        }
         return conditions;
     }
 
@@ -360,6 +453,7 @@ public final class SegmentCondition
             return anyOf(path, value);
         SegmentCondition element = new SegmentCondition(Kind.ANY_OF, path);
         element.addKey(path, SegmentKeys.ELEMENT, SegmentKeys.elementValue(value));
+        element.needsWholeValue = true;
         return union(List.of(isContainer(path, value).get(0), element));
     }
 
@@ -370,6 +464,7 @@ public final class SegmentCondition
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
         condition.addKey(path, SegmentKeys.LENGTH, SegmentKeys.length(length));
+        condition.needsWholeValue = true;
         return condition;
     }
 

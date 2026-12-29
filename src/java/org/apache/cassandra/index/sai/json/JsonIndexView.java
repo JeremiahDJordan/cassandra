@@ -18,13 +18,16 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
@@ -55,6 +58,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.SparseFixedBitSet;
 
@@ -96,6 +100,11 @@ final class JsonIndexView implements Closeable
     private final Map<DecoratedKey, Long> deletedPartitions;
     /** The cost of the comparisons that this query has made. */
     private long compared;
+    @Nullable
+    private ComparedRows dividedRows;
+    @Nullable
+    private SharedRows.View sharedRows;
+    private final Set<Closeable> closedWithThis = Collections.newSetFromMap(new IdentityHashMap<>());
 
     /**
      * @param time the clock from before the fragment was taken
@@ -176,6 +185,13 @@ final class JsonIndexView implements Closeable
             checkNotWhole(shard.notWhole, "a memtable");
         if (mode == Mode.TEXTS_ONLY)
             return;
+        if (documentSource.areMerged())
+        {
+            // only a later document of the same memtable has all of the one before
+            for (Shard shard : shards)
+                shard.take(shard.documents.replaced, shard.memtable);
+            return;
+        }
         takeReplaced();
         for (Shard shard : shards)
             shard.takeReplaced();
@@ -223,6 +239,56 @@ final class JsonIndexView implements Closeable
                 return "an SSTable is open in part";
         }
         return null;
+    }
+
+    /**
+     * To be called for merged documents, of which each source can have a part, before the search begins.
+     *
+     * @return false if the view can't be searched, as not all of its rows could be compared
+     */
+    boolean findDividedRows(SearchLimit work)
+    {
+        work.spend(0);
+        // that of all segments would take too much of a search, and be lost with it
+        sharedRows = snapshot.shared(group.segments.sharedRows);
+        if (sharedRows == null)
+        {
+            group.compareInBackground();
+            return false;
+        }
+        for (Shard shard : shards)
+        {
+            // a flush reads the rows that couldn't be added
+            if (shard.documents.hasFailed)
+                return false;
+        }
+        try
+        {
+            dividedRows = group.comparisons.compareMemtables(this, work);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        return dividedRows != null;
+    }
+
+    /**
+     * @return {@code null} for documents that aren't merged
+     */
+    @Nullable
+    ComparedRows dividedRows()
+    {
+        return dividedRows;
+    }
+
+    /**
+     * @return as {@link #dividedRows}, for the segments. Open as long as this view
+     */
+    @Nullable
+    SharedRows.View sharedRows()
+    {
+        return sharedRows;
     }
 
     /** During a switch the old memtable can still have writes in flight. */
@@ -577,9 +643,26 @@ final class JsonIndexView implements Closeable
         return new MemorySearch(searchedShards);
     }
 
+    /**
+     * For something that a search needs until its end.
+     */
+    void closeWithThis(Closeable closeable)
+    {
+        closedWithThis.add(closeable);
+    }
+
+    /**
+     * To be called when it was closed before.
+     */
+    void isClosed(Closeable closeable)
+    {
+        closedWithThis.remove(closeable);
+    }
+
     @Override
     public void close()
     {
+        FileUtils.closeQuietly(new ArrayList<>(closedWithThis));
         if (prefetches != null)
             prefetches.close();
         for (Segment segment : segments)
@@ -690,6 +773,15 @@ final class JsonIndexView implements Closeable
      */
     interface Source
     {
+        RowKey rowKey(int row) throws IOException;
+
+        /**
+         * @return the last row of the search with the key, or -1
+         */
+        int find(RowKey key) throws IOException;
+
+        long timestamp(int row) throws IOException;
+
         long hash(int row) throws IOException;
 
         /**
@@ -787,6 +879,8 @@ final class JsonIndexView implements Closeable
         @Override
         public boolean isReplaced(int row, RowKey key, long timestamp, SearchLimit work) throws IOException
         {
+            if (documentSource.areMerged())
+                return false;
             takeCompared();
             // a comparison can have come after the search that has found the row
             if (isReplacedBySSTables(row))
@@ -886,7 +980,8 @@ final class JsonIndexView implements Closeable
          *
          * @return the row of the key, or -1
          */
-        int find(RowKey key) throws IOException
+        @Override
+        public int find(RowKey key) throws IOException
         {
             if (!mayContain(key.partitionKey))
                 return -1;
@@ -1045,9 +1140,18 @@ final class JsonIndexView implements Closeable
             return keys.hash(row);
         }
 
-        long timestamp(int row) throws IOException
+        @Override
+        public long timestamp(int row) throws IOException
         {
             return keys.timestamp(row);
+        }
+
+        /**
+         * @return whether there are rows without a document
+         */
+        boolean hasDeletions()
+        {
+            return reader.documents() < rowCount();
         }
 
         private DecoratedKey decoratedKey(int row) throws IOException
@@ -1055,7 +1159,8 @@ final class JsonIndexView implements Closeable
             return new BufferDecoratedKey(new Murmur3Partitioner.LongToken(keys.token(row)), keys.key(row));
         }
 
-        RowKey rowKey(int row) throws IOException
+        @Override
+        public RowKey rowKey(int row) throws IOException
         {
             DecoratedKey partitionKey = decoratedKey(row);
             ByteBuffer clustering = keys.clustering(row);
@@ -1310,6 +1415,28 @@ final class JsonIndexView implements Closeable
             return (a.right.isMinimum() || b.left.compareTo(a.right) < 0) && (b.right.isMinimum() || a.left.compareTo(b.right) < 0);
         }
 
+        @Override
+        public RowKey rowKey(int row)
+        {
+            return documents.rowKey(row);
+        }
+
+        @Override
+        public int find(RowKey key)
+        {
+            int row = documents.bounds.contains(key.partitionKey) ? documents.lastRow(key) : -1;
+            // written after the search has begun
+            while (row >= end)
+                row = documents.previousVersion(row);
+            return row;
+        }
+
+        @Override
+        public long timestamp(int row)
+        {
+            return documents.timestamp(row);
+        }
+
         VersionPairs.InMemory comparison(Source other, Object key)
         {
             VersionPairs.InMemory pair = documents.comparisons.get(key);
@@ -1366,6 +1493,8 @@ final class JsonIndexView implements Closeable
         @Override
         public void rejected(int row, RowKey key, long timestamp) throws IOException
         {
+            if (documentSource.areMerged())
+                return;
             Object newer = newerInMemtables(key, timestamp);
             for (int i = 0; i < segments.size() && newer == null; i++)
             {

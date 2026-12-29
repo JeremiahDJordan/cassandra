@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntConsumer;
@@ -106,6 +107,12 @@ final class ColumnDocuments implements DocumentSource
 
     @Override
     public boolean areMerged()
+    {
+        return false;
+    }
+
+    @Override
+    public boolean isDivisible(List<String> path)
     {
         return false;
     }

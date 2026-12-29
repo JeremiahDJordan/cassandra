@@ -370,6 +370,9 @@ public final class MemorySearch
                 case NOT:
                     found.add(rows(condition, isExact, steps));
                     break;
+                case ROWS:
+                    found.add(condition.in(this));
+                    break;
                 default:
                     throw new IllegalStateException("Unknown kind of condition: " + condition.kind);
             }
