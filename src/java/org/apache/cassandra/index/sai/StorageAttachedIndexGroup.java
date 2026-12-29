@@ -95,7 +95,6 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.MemtableDiscardedNotification;
-import org.apache.cassandra.notifications.MemtableRenewedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.TableMetadata;
@@ -476,12 +475,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // Avoid validation for index files just written during compaction.
             onSSTableChanged(notice.removed, notice.added, indices, false);
             failIndexesMissingWritten(notice.added);
-        }
-        else if (notification instanceof MemtableRenewedNotification)
-        {
-            Memtable renewed = ((MemtableRenewedNotification) notification).renewed;
-            indices.forEach(index -> index.getIndexContext().renewMemtable(renewed));
-            memtableVersions.keySet().removeIf(memtable -> memtable != renewed);
         }
         else if (notification instanceof MemtableDiscardedNotification)
         {
