@@ -67,6 +67,8 @@ Upgrading
       max_mutation_size_in_kb or set native_transport_max_message_size_in_bytes; a value set explicitly must also
       cover the request body. Without THROW_ON_OVERLOAD, a multi-frame request within that size now waits until its
       bytes fit within the in-flight limits, as single-frame requests do. (CASSANDRA-21956)
+    - CompactionManagerMBean#forceUserDefinedCleanup skips the SSTables of a keyspace while the node has pending ranges
+      for it, and logs a warning. Wait for the other nodes to finish joining, leaving or moving and call it again.
 
 4.0.20
 ======
