@@ -424,8 +424,7 @@ public final class RandomJsonTable
                 return "\"$not\": {\"" + textPath() + "\": {\"$like\": " + quote(PATTERNS[random.nextInt(PATTERNS.length)]) + "}}";
             case 13:
                 String fuzzy = "\"" + textPath() + "\": {\"$fuzzy\": " + quote(MISTYPED[random.nextInt(MISTYPED.length)]) + '}';
-                // it has no negation
-                return isNegated ? "\"$not\": {" + fuzzy + '}' : fuzzy;
+                return random.nextBoolean() ? "\"$not\": {" + fuzzy + '}' : fuzzy;
             case 0:
                 return "\"status\": " + quote(STATUSES[random.nextInt(STATUSES.length)]);
             case 1:

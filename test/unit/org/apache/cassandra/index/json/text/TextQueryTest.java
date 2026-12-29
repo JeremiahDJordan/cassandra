@@ -403,6 +403,11 @@ public class TextQueryTest
         assertMatches("ssoos", options(true, 2, false), document, false);
         assertMatches("4411", options(true, 2, false), document, false);
         assertMatches("4410", options(true, 2, false), document, true);
+        TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null);
+        assertMatches("shirt", exact, "{\"title\": \"shot\"}", true);
+        assertMatches("shirt", options(true, 2, false), "{\"title\": \"shot\"}", false);
+        assertMatches("mx", exact, "{\"title\": \"my\"}", true);
+        assertMatches("mx", exact, "{\"title\": \"ny\"}", false);
         // the longest word that has edits, and one that is longer
         String longest = Strings.repeat("ab", 32);
         assertMatches(longest.substring(2), options(true, 2, false), "{\"title\": \"" + longest + "\"}", true);

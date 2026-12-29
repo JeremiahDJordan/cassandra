@@ -516,9 +516,7 @@ public final class QueryExpressionParser
             case LIKE:
                 return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape));
             case FUZZY:
-                if (isNegated)
-                    throw InvalidExpressionException.at(position, "The operator can't be negated");
-                return patternCondition(field, operator, value, PatternOperands.fuzzy(value, position));
+                return patternCondition(field, isNegated ? Operator.NOT_FUZZY : Operator.FUZZY, value, PatternOperands.fuzzy(value, position));
             case GEO_WITHIN:
                 if (isNegated)
                     throw InvalidExpressionException.at(position, "The operator can't be negated");

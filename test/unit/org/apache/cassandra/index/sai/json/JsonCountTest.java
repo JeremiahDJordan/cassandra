@@ -298,6 +298,36 @@ public class JsonCountTest extends JsonSAITester
         }
     }
 
+    /**
+     * The words of several paths in one, and the words near to a short one, in versions that are in several places.
+     */
+    @Test
+    public void testWordsOfSourcesAndExactEdits()
+    {
+        createWithOptions("{'text_paths': 'title, all', 'sources.all': 'title, attributes.*', 'index_analyzer': 'standard'}");
+        String[] documents = { "{\"title\": \"it\", \"attributes\": {\"color\": \"red\"}}", "{\"title\": \"red\"}", "{\"title\": \"at\"}", "{\"title\": \"its\"}",
+                               "{\"title\": \"i\", \"attributes\": {\"a\": \"blue\", \"b\": \"it red\"}}", "{\"all\": \"red\"}", "{\"attributes\": {\"color\": \"rad\"}}" };
+        for (int round = 0; round < 3; round++)
+        {
+            for (int key = 0; key < 60; key += round + 1)
+                write("k" + key, 10 + round, documents[(key * (round + 3) + round) % documents.length]);
+            for (String filter : new String[]{ "{\"all\": {\"$match\": \"red\"}}", "{\"$not\": {\"all\": {\"$match\": \"red\"}}}",
+                                               "{\"title\": {\"$match\": {\"query\": \"it\", \"fuzzy\": {\"prefixLength\": 0, \"exactEdits\": true}}}}",
+                                               "{\"all\": {\"$match\": {\"query\": \"it\", \"fuzzy\": {\"prefixLength\": 0, \"exactEdits\": true}}}}" })
+            {
+                long expected;
+                try (WithProperties properties = new WithProperties().set(JSON_INDEX_COUNT_FROM_LISTS, false))
+                {
+                    expected = count(filter);
+                }
+                assertThat(expected).as(filter).isBetween(1L, 59L);
+                assertCount(filter, expected, 0);
+            }
+            if (round < 2)
+                flush();
+        }
+    }
+
     @Test
     public void testWordsBeyondTheLimits()
     {

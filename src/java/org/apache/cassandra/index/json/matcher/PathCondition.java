@@ -122,6 +122,7 @@ final class PathCondition
             case FUZZY:
                 return matchesPattern(value);
             case NOT_LIKE:
+            case NOT_FUZZY:
                 return !matchesPattern(value);
             case GEO_WITHIN:
                 return isInArea(value);

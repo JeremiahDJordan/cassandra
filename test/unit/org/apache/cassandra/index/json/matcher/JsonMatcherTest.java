@@ -238,6 +238,9 @@ public class JsonMatcherTest
         rejects("{\"a\":{\"$fuzzy\":\"Sollara\"}}", "{\"a\":\"solara\"}", "{\"a\":\"Solar\u015f shoes\"}", "{\"a\":null}", "{}", "{\"a\":[[\"Solara\"]]}");
         rejects("{\"a\":{\"$fuzzy\":\"MX\"}}", "{\"a\":\"MY\"}");
         accepts("{\"a\":{\"$fuzzy\":\"MXY\"}}", "{\"a\":\"MYX\"}");
+        accepts("{\"a\":{\"$fuzzy\":{\"value\":\"MX\",\"exactEdits\":true}}}", "{\"a\":\"MY\"}");
+        rejects("{\"$not\":{\"a\":{\"$fuzzy\":\"MXY\"}}}", "{\"a\":\"MYX\"}");
+        accepts("{\"$not\":{\"a\":{\"$fuzzy\":\"MXY\"}}}", "{\"a\":\"MZZ\"}", "{\"a\":7}", "{}");
     }
 
     @Test

@@ -236,6 +236,17 @@ public class StringPatternTest
         assertThat(StringPattern.fuzzy("abcde", 2, 0).distance(utf8("abcxe"))).isEqualTo(1);
         assertThat(StringPattern.fuzzy("abcde", 2, 0).distance(utf8("abxxe"))).isEqualTo(-1);
         assertThat(StringPattern.fuzzy("abcdef", 2, 0).distance(utf8("abxxef"))).isEqualTo(2);
+        // or as many as long ones, if a character stays
+        StringPattern two = StringPattern.fuzzy("ab", 2, 0, true, true, "");
+        assertThat(two.distance(utf8("ac"))).isEqualTo(1);
+        assertThat(two.distance(utf8("abc"))).isEqualTo(1);
+        assertThat(two.distance(utf8("abcd"))).isEqualTo(-1);
+        assertThat(two.distance(utf8("a"))).isEqualTo(-1);
+        assertThat(two.distance(utf8("cd"))).isEqualTo(-1);
+        StringPattern three = StringPattern.fuzzy("the", 2, 0, true, true, "");
+        assertThat(three.distance(utf8("they're"))).isEqualTo(-1);
+        assertThat(three.distance(utf8("there"))).isEqualTo(2);
+        assertThat(three.distance(utf8("e"))).isEqualTo(-1);
         // the largest automaton
         assertThat(StringPattern.fuzzy("😀é€a".repeat(16), 2, 0).distance(utf8("é😀€a".repeat(1) + "😀é€a".repeat(15)))).isEqualTo(1);
     }
@@ -247,6 +258,9 @@ public class StringPatternTest
         assertThat(StringPattern.like("a%", null)).isNotEqualTo(StringPattern.like("a_", null)).isNotEqualTo(StringPattern.startingWith("a%"));
         assertThat(StringPattern.fuzzy("abcdef", 2, 1)).isEqualTo(StringPattern.fuzzy("abcdef", 2, 1));
         assertThat(StringPattern.fuzzy("abcdef", 2, 1)).isNotEqualTo(StringPattern.fuzzy("abcdef", 1, 1)).isNotEqualTo(StringPattern.fuzzy("abcdef", 2, 0));
+        // the characters before the word have no edits and don't count for its length
+        assertThat(StringPattern.fuzzy("bcd", 2, 1, true, true, "a")).isNotEqualTo(StringPattern.fuzzy("abcd", 2, 2, true, true, ""));
+        assertThat(StringPattern.fuzzy("bcd", 1, 1, false, true, "😀")).isNotEqualTo(StringPattern.fuzzy("😀bcd", 1, 3));
     }
 
     @Test
@@ -281,10 +295,13 @@ public class StringPatternTest
             String word = CHARACTERS[random.nextInt(characters)] + randomString(random, 9, characters);
             int maxEdits = random.nextInt(3);
             int prefixLength = random.nextInt(3);
-            StringPattern fuzzy = StringPattern.fuzzy(word, maxEdits, prefixLength);
+            boolean areExact = random.nextBoolean();
+            // characters before the word, which don't count for its length
+            String before = areExact && random.nextBoolean() ? "😀é " : "";
+            StringPattern fuzzy = areExact ? StringPattern.fuzzy(word, maxEdits, prefixLength, true, true, before) : StringPattern.fuzzy(word, maxEdits, prefixLength);
             int[] wanted = word.codePoints().toArray();
             int same = Math.min(prefixLength, wanted.length);
-            int allowed = Math.min(maxEdits, wanted.length <= 2 ? 0 : wanted.length <= 5 ? 1 : 2);
+            int allowed = Math.min(maxEdits, areExact ? 2 : wanted.length <= 2 ? 0 : wanted.length <= 5 ? 1 : 2);
             for (int j = 0; j < 30; j++)
             {
                 String value = random.nextInt(4) == 0 ? randomString(random, 8, characters) : withEdits(random, word, random.nextInt(4), characters);
@@ -294,10 +311,12 @@ public class StringPatternTest
                 {
                     int edits = edits(Arrays.copyOfRange(wanted, same, wanted.length), Arrays.copyOfRange(other, same, other.length));
                     expected = edits > allowed ? -1 : edits;
+                    if (areExact && edits > 0 && edits >= Math.min(wanted.length, other.length))
+                        expected = -1;
                 }
                 found[expected + 1]++;
-                assertThat(fuzzy.distance(utf8(value))).as(word + " and " + value + ", " + maxEdits + " edits after " + prefixLength).isEqualTo(expected);
-                assertThat(fuzzy.matches(value)).isEqualTo(expected >= 0);
+                assertThat(fuzzy.distance(utf8(before + value))).as(word + " and " + value + ", " + maxEdits + " edits after " + prefixLength + (areExact ? ", exact" : "")).isEqualTo(expected);
+                assertThat(fuzzy.matches(before + value)).isEqualTo(expected >= 0);
             }
         }
         for (int count : found)

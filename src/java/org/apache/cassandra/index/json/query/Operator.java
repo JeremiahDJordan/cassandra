@@ -35,8 +35,8 @@ public enum Operator
     ELEM_MATCH, NOT_ELEM_MATCH,
     /** A string, or an element that is one, matches a pattern. */
     LIKE, NOT_LIKE,
-    /** A string, or an element that is one, is the operand but for a few edits. It has no negation. */
-    FUZZY,
+    /** A string, or an element that is one, is the operand but for a few edits. */
+    FUZZY, NOT_FUZZY,
     /** A point, or an element that is one, is in an area. It has no negation. */
     GEO_WITHIN;
 
@@ -83,6 +83,10 @@ public enum Operator
                 return NOT_LIKE;
             case NOT_LIKE:
                 return LIKE;
+            case FUZZY:
+                return NOT_FUZZY;
+            case NOT_FUZZY:
+                return FUZZY;
             default:
                 throw new IllegalStateException("No negation of " + this);
         }
@@ -103,6 +107,6 @@ public enum Operator
      */
     public boolean isPattern()
     {
-        return this == LIKE || this == NOT_LIKE || this == FUZZY;
+        return this == LIKE || this == NOT_LIKE || this == FUZZY || this == NOT_FUZZY;
     }
 }

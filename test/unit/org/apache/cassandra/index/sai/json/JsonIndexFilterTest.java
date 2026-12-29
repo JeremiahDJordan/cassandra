@@ -240,7 +240,8 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_LIKE:
                 return List.of("\"%4410%\"", "\"MX%\"", "\"%-B\"", "\"_ed\"", "\"MX-4410-B\"");
             case FUZZY:
-                return List.of("\"MX-4402\"", "{\"value\": \"rad\", \"maxEdits\": 1, \"prefixLength\": 0}");
+            case NOT_FUZZY:
+                return List.of("\"MX-4402\"", "{\"value\": \"rat\", \"exactEdits\": true}", "{\"value\": \"rad\", \"maxEdits\": 1, \"prefixLength\": 0}");
             case GEO_WITHIN:
                 return List.of("{\"circle\": {\"center\": {\"lat\": 52.3, \"lon\": 4.8}, \"radius\": 20000}}",
                                "{\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 170}, \"northeast\": {\"lat\": 90, \"lon\": 10}}}");
@@ -259,6 +260,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_EXISTS:
             case NOT_SIZE:
             case NOT_LIKE:
+            case NOT_FUZZY:
             case NOT_ELEM_MATCH:
                 // only under a $not
                 return name(operator.negation());
@@ -317,6 +319,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                                "{\"title\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"any\"}}}",
                                "{\"title\": {\"$match\": {\"query\": \"rad blue\", \"matchCriteria\": \"any\", \"fuzzy\": {\"maxEdits\": 1, \"prefixLength\": 0}}}}",
                                "{\"title\": {\"$match\": {\"query\": \"word1\", \"prefix\": true}}}",
+                               "{\"title\": {\"$match\": {\"query\": \"rat\", \"fuzzy\": {\"exactEdits\": true}}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%e%\"}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%\"}}}",
                                "{\"b.c\": {\"$match\": \"red\"}}",

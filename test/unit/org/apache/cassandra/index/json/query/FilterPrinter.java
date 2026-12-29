@@ -78,6 +78,8 @@ final class FilterPrinter
                 return "{\"$not\":" + print(condition, "$all", list(condition)) + '}';
             case NOT_LIKE:
                 return "{\"$not\":" + print(condition, "$like", print(condition.literals().get(0))) + '}';
+            case NOT_FUZZY:
+                return "{\"$not\":" + print(condition, "$fuzzy", print(condition.literals().get(0))) + '}';
             case ELEM_MATCH:
                 return print(condition, "$elemMatch", ranges(condition));
             case NOT_ELEM_MATCH:

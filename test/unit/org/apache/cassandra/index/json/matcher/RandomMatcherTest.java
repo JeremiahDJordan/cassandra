@@ -280,7 +280,7 @@ public class RandomMatcherTest
             Random random = new Random(seed);
             KeyType keyType = KeyType.values()[random.nextInt(KeyType.values().length)];
             int maxLength = random.nextInt(4) == 0 ? SHORT_NUMBERS : Matchers.MAX_NUMBER_LENGTH;
-            Node filter = Node.filter(random, 3, keyType, false);
+            Node filter = Node.filter(random, 3, keyType);
             JsonMatcher matcher = Matchers.onCoordinator(filter.text, keyType.type, maxLength);
             boolean usesKey = filter.text.contains("\"_id\":");
             for (int i = 0; i < DOCUMENTS; i++)
@@ -719,7 +719,7 @@ public class RandomMatcherTest
             this.literals = literals;
         }
 
-        private static Node filter(Random random, int depth, KeyType keyType, boolean isNegated)
+        private static Node filter(Random random, int depth, KeyType keyType)
         {
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
@@ -733,13 +733,13 @@ public class RandomMatcherTest
                 if (choice >= 6)
                 {
                     name = choice == 6 ? "$and" : choice == 7 ? "$not" : "$or";
-                    member = group(random, name, depth - 1, keyType, isNegated);
+                    member = group(random, name, depth - 1, keyType);
                 }
                 else
                 {
                     String[] path = choice == 0 && keyType.type != null ? null : PATHS[random.nextInt(PATHS.length)];
                     name = path == null ? "_id" : escape(path);
-                    member = operators(random, path, keyType, isNegated);
+                    member = operators(random, path, keyType);
                 }
                 if (names.add(name))
                 {
@@ -750,18 +750,18 @@ public class RandomMatcherTest
             return new Node("$and", '{' + String.join(",", texts) + '}', members, null, null);
         }
 
-        private static Node group(Random random, String operator, int depth, KeyType keyType, boolean isNegated)
+        private static Node group(Random random, String operator, int depth, KeyType keyType)
         {
             if (operator.equals("$not"))
             {
-                Node filter = filter(random, depth, keyType, !isNegated);
+                Node filter = filter(random, depth, keyType);
                 return new Node(operator, filter.text, List.of(filter), null, null);
             }
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
             for (int i = random.nextInt(4); i > 0; i--)
             {
-                Node member = filter(random, depth, keyType, isNegated);
+                Node member = filter(random, depth, keyType);
                 members.add(member);
                 texts.add(member.text);
             }
@@ -771,7 +771,7 @@ public class RandomMatcherTest
         /**
          * @return one operator in four as an implicit {@code $eq}, else an object of operators
          */
-        private static Node operators(Random random, String[] path, KeyType keyType, boolean isNegated)
+        private static Node operators(Random random, String[] path, KeyType keyType)
         {
             KeyType onKey = path == null ? keyType : null;
             if (random.nextInt(4) == 0)
@@ -790,9 +790,6 @@ public class RandomMatcherTest
             for (int i = random.nextInt(4) == 0 ? 2 : 1; i > 0; i--)
             {
                 String operator = operators[random.nextInt(choices)];
-                // it has no negation
-                if (operator.equals("$fuzzy") && isNegated)
-                    operator = "$like";
                 if (!names.add(operator))
                     continue;
                 List<Object> literals = new ArrayList<>();

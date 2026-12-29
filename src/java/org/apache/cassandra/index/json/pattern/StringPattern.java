@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json.pattern;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -269,14 +270,15 @@ public final class StringPattern
      */
     public static StringPattern fuzzy(String word, int maxEdits, int prefixLength)
     {
-        return fuzzy(word, maxEdits, prefixLength, true, "");
+        return fuzzy(word, maxEdits, prefixLength, false, true, "");
     }
 
     /**
+     * @param areExact whether a short word has as many edits as a long one. At least one character of both words has to stay then
      * @param withDistance whether {@link #distance(byte[])} will be called on the pattern
      * @param before the characters that all strings begin with, before those of the word
      */
-    public static StringPattern fuzzy(String word, int maxEdits, int prefixLength, boolean withDistance, String before)
+    public static StringPattern fuzzy(String word, int maxEdits, int prefixLength, boolean areExact, boolean withDistance, String before)
     {
         int[] characters = characters(word);
         if (characters.length == 0 || characters.length > MAX_WORD_CHARACTERS)
@@ -286,24 +288,47 @@ public final class StringPattern
         if (prefixLength < 0)
             throw new IllegalArgumentException("The length of the prefix must be 0 or more");
 
-        int edits = Math.min(maxEdits, characters.length < CHARACTERS_FOR_ONE_EDIT ? 0 : characters.length < CHARACTERS_FOR_TWO_EDITS ? 1 : 2);
+        int most = areExact ? characters.length - 1 : characters.length < CHARACTERS_FOR_ONE_EDIT ? 0 : characters.length < CHARACTERS_FOR_TWO_EDITS ? 1 : 2;
+        int edits = Math.min(maxEdits, most);
         int same = Math.min(prefixLength, characters.length);
         String prefix = before + new String(characters, 0, same);
         LevenshteinAutomata automata = new LevenshteinAutomata(Arrays.copyOfRange(characters, same, characters.length), Character.MAX_CODE_POINT, true);
+        // with more characters some stay after any of the edits
+        String counted = areExact && characters.length <= 2 * edits ? before : null;
         StringPattern[] nearer = null;
         if (withDistance)
         {
             nearer = new StringPattern[edits];
             for (int i = 0; i < edits; i++)
-                nearer[i] = new StringPattern(definition(before + word, i, before.length() + same), compile(automata.toAutomaton(i, prefix)), Collections.emptyList(), NO_PART);
+                nearer[i] = new StringPattern(definition(before + word, i, prefix.length(), counted), compile(near(automata, i, prefix, counted)), Collections.emptyList(), NO_PART);
         }
-        return new StringPattern(definition(before + word, edits, before.length() + same), compile(automata.toAutomaton(edits, prefix)), Collections.emptyList(), NO_PART, nearer);
+        return new StringPattern(definition(before + word, edits, prefix.length(), counted), compile(near(automata, edits, prefix, counted)), Collections.emptyList(), NO_PART, nearer);
     }
 
-    private static String definition(String word, int edits, int same)
+    /**
+     * @param before the characters that don't count for the length of a string, or {@code null} if a string can have as many edits as characters
+     */
+    private static Automaton near(LevenshteinAutomata automata, int edits, String prefix, @Nullable String before)
+    {
+        Automaton all = automata.toAutomaton(edits, prefix);
+        if (before == null || edits == 0)
+            return all;
+        List<Automaton> byLength = new ArrayList<>(edits + 1);
+        Automaton length = Automata.makeString(before);
+        for (int i = 1; i <= edits; i++)
+        {
+            length = Operations.concatenate(length, Automata.makeAnyChar());
+            byLength.add(Operations.intersection(automata.toAutomaton(i - 1, prefix), length));
+        }
+        Automaton longer = Operations.concatenate(List.of(length, Automata.makeAnyChar(), Automata.makeAnyString()));
+        byLength.add(Operations.intersection(all, longer));
+        return Operations.union(byLength);
+    }
+
+    private static String definition(String word, int edits, int same, @Nullable String before)
     {
         // not the internal form of a pattern, where one of the wildcards or itself is after each escape
-        return LikePatterns.ESCAPE + "~" + edits + ' ' + same + ' ' + word;
+        return LikePatterns.ESCAPE + "~" + edits + (before == null ? " " : "!" + before.length() + ' ') + same + ' ' + word;
     }
 
     static int[] characters(String string)

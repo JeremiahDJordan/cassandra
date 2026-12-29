@@ -180,6 +180,7 @@ final class FilterConditions
                 break;
             case NOT_ALL:
             case NOT_LIKE:
+            case NOT_FUZZY:
                 isComplete = false;
                 break;
             default:

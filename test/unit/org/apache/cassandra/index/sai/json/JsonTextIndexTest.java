@@ -863,6 +863,33 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    @Test
+    public void testExactEditsOfShortWords() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, attr.*'}");
+        createRows(Map.of("it", "{\"title\": \"it\", \"attr\": {\"a\": \"it\"}}", "at", "{\"title\": \"at\", \"attr\": {\"a\": \"at\"}}", "its", "{\"title\": \"its\"}",
+                          "i", "{\"title\": \"i\", \"attr\": {\"a\": \"i\"}}", "shot", "{\"title\": \"shot\"}", "short", "{\"title\": \"shirts\"}"));
+        String exact = "\"fuzzy\": {\"prefixLength\": 0, \"exactEdits\": true}";
+        runThenFlushThenCompact(() -> {
+            assertFound("title", "{\"$match\": {\"query\": \"it\", \"fuzzy\": {\"prefixLength\": 0}}}", "it");
+            assertFound("title", "{\"$match\": {\"query\": \"it\", " + exact + "}}", "it", "at", "its");
+            // not of the name of the member either
+            assertFound("attr.a", "{\"$match\": {\"query\": \"it\", " + exact + "}}", "it", "at");
+            assertFound("title", "{\"$match\": {\"query\": \"shirt\", \"fuzzy\": {}}}", "short");
+            assertFound("title", "{\"$match\": {\"query\": \"shirt\", " + exact + "}}", "short", "shot");
+            String search = select("{\"sort\": {\"$search\": {\"query\": \"it\", \"path\": \"title\", " + exact + "}}}", 10);
+            List<Row> all = page(search, 100, null);
+            assertThat(all).extracting(row -> row.id).containsExactlyInAnyOrder("it", "at", "its").startsWith("it");
+            List<Row> paged = new ArrayList<>(page(search, 1, null));
+            assertStateRefused(search.replace("\"exactEdits\": true", "\"exactEdits\": false"), lastState);
+            page(search, 1, null);
+            paged.addAll(page(search, 1, lastState));
+            paged.addAll(page(search, 1, lastState));
+            assertThat(paged).isEqualTo(all);
+        });
+        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"query\": \"it\", \"fuzzy\": {\"exactEdits\": 1}}}}}", 0, "Not a boolean");
+    }
+
     /**
      * One path has the texts of others, and another one the same text with its own analyzer.
      */

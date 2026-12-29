@@ -73,19 +73,26 @@ public final class TextQuery
         final boolean isAll;
         final int maxEdits;
         final int prefixLength;
+        final boolean areEditsExact;
         final boolean hasPrefix;
         /** 0 for the default, which each kind of word has for itself. */
         final int maxExpansions;
+
+        public Options(boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
+        {
+            this(isAll, maxEdits, prefixLength, false, hasPrefix, maxExpansions);
+        }
 
         /**
          * @param isAll whether a document needs all words, each at one of the paths, or any of them
          * @param maxEdits up to which another word stands for one of the query, 0 for none
          * @param prefixLength the first characters that such a word has in common with it
+         * @param areEditsExact whether a short word has as many edits as a long one
          * @param hasPrefix whether the last word of the query can be the start of a word. A single letter after another word is left out
          * @param maxExpansions the words that stand for one of the query in a ranked search. In a filter all of them do.
          * {@code null} for the default
          */
-        public Options(boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
+        public Options(boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
         {
             check("number of edits", maxEdits, 0, StringPattern.MAX_EDITS);
             check("length of the prefix", prefixLength, 0, MAX_PREFIX_LENGTH);
@@ -94,6 +101,7 @@ public final class TextQuery
             this.isAll = isAll;
             this.maxEdits = maxEdits;
             this.prefixLength = prefixLength;
+            this.areEditsExact = areEditsExact;
             this.hasPrefix = hasPrefix;
             this.maxExpansions = maxExpansions == null ? 0 : maxExpansions;
         }
@@ -107,7 +115,10 @@ public final class TextQuery
 
     private enum Kind
     {
-        EXACT, FUZZY, PREFIX,
+        EXACT, FUZZY,
+        /** With as many edits for a short word as for a long one. */
+        FUZZY_WITH_EXACT_EDITS,
+        PREFIX,
         /** Only in a filter. The term is the pattern as the client has written it. */
         LIKE,
         /** Only in a filter. */
@@ -181,7 +192,7 @@ public final class TextQuery
          */
         Word ofMember(byte[] key, long places) throws InvalidTextQueryException
         {
-            if (kind == Kind.FUZZY)
+            if (isFuzzy(kind))
                 MemberWords.checkIsShort(key);
             List<byte[]> ofMember = new ArrayList<>(terms.size());
             for (byte[] term : terms)
@@ -303,7 +314,7 @@ public final class TextQuery
                 if (options.hasPrefix && isLast)
                     kind = Kind.PREFIX;
                 else if (options.maxEdits > 0 && !hasDigit && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS)
-                    kind = Kind.FUZZY;
+                    kind = options.areEditsExact ? Kind.FUZZY_WITH_EXACT_EDITS : Kind.FUZZY;
             }
             return new Word(terms, NO_KEY, kind, options.maxEdits, options.prefixLength, places, false);
         }
@@ -363,6 +374,11 @@ public final class TextQuery
             }
         }
 
+        private static boolean isFuzzy(Kind kind)
+        {
+            return kind == Kind.FUZZY || kind == Kind.FUZZY_WITH_EXACT_EDITS;
+        }
+
         /**
          * @return whether the pattern is one of the client
          */
@@ -391,7 +407,7 @@ public final class TextQuery
             if (result == null)
             {
                 String before = new String(key, StandardCharsets.UTF_8);
-                result = kind == Kind.PREFIX ? StringPattern.startingWith(before + text()) : StringPattern.fuzzy(text(), maxEdits, prefixLength, true, before);
+                result = kind == Kind.PREFIX ? StringPattern.startingWith(before + text()) : StringPattern.fuzzy(text(), maxEdits, prefixLength, kind == Kind.FUZZY_WITH_EXACT_EDITS, true, before);
                 pattern = result;
             }
             return result;
@@ -445,7 +461,7 @@ public final class TextQuery
             int maxEdits = CheckedInput.readNumber(in, StringPattern.MAX_EDITS);
             int prefixLength = CheckedInput.readNumber(in, MAX_PREFIX_LENGTH);
             byte[] key = readTerm(in);
-            check(MemberWords.isKey(key) && (kind != Kind.FUZZY || key.length <= MemberWords.MAX_KEY_BYTES_OF_PATTERN));
+            check(MemberWords.isKey(key) && (!isFuzzy(kind) || key.length <= MemberWords.MAX_KEY_BYTES_OF_PATTERN));
             int count = CheckedInput.readCount(in, MAX_TERMS_OF_WORD);
             check(kind == Kind.EXACT ? count > 0 : count == 1);
             List<byte[]> terms = new ArrayList<>(count);
@@ -456,7 +472,7 @@ public final class TextQuery
                 terms.add(term);
             }
             Word word = new Word(terms, key, kind, maxEdits, prefixLength, places, isAlternative);
-            if (kind == Kind.FUZZY)
+            if (isFuzzy(kind))
             {
                 String text = word.text();
                 check(!text.isEmpty() && text.codePointCount(0, text.length()) <= StringPattern.MAX_WORD_CHARACTERS);

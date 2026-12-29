@@ -908,6 +908,9 @@ New features
       character that takes this meaning from the next one. The analyzer changes the letters of the pattern as those of
       the words, such as to lower case, but doesn't take endings off. A pattern that begins with % is compared with all
       words at the path. "%" alone finds the texts that have any word.
+      A word below three letters has no typing errors in a search, and one below six at most one. With "exactEdits": true
+      beside "maxEdits", in "$fuzzy" and in "fuzzy" of "$match" and "$search", short words have as many as long ones, but
+      at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".
       A path in text_paths can end with a wildcard, as in 'attributes.*', and then has the words of all members of an
       object, however many names these have. A search names one of them, as "attributes.color". The score of a text takes
       the length of all of them together, unless the member is in text_paths by itself.

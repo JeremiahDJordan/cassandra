@@ -19,6 +19,7 @@ package org.apache.cassandra.index.json.query;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue;
+import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
@@ -33,6 +34,8 @@ final class PatternOperands
 {
     private static final int MAX_PREFIX_LENGTH = 20;
     private static final int DEFAULT_PREFIX_LENGTH = 1;
+    /** Whether a short word has as many edits as a long one, of which at least one character stays. */
+    static final String EXACT_EDITS = "exactEdits";
 
     private PatternOperands()
     {
@@ -63,11 +66,12 @@ final class PatternOperands
     static StringPattern fuzzy(JsonValue operand, ValuePath position) throws InvalidExpressionException
     {
         if (operand.kind() != Kind.OBJECT)
-            return fuzzy(operand, position, StringPattern.MAX_EDITS, DEFAULT_PREFIX_LENGTH);
+            return fuzzy(operand, position, StringPattern.MAX_EDITS, DEFAULT_PREFIX_LENGTH, false);
 
         JsonValue value = null;
         long maxEdits = StringPattern.MAX_EDITS;
         long prefixLength = DEFAULT_PREFIX_LENGTH;
+        boolean isExact = false;
         ObjectValue options = (ObjectValue) operand;
         for (int i = 0; i < options.size(); i++)
         {
@@ -83,21 +87,24 @@ final class PatternOperands
                 case "prefixLength":
                     prefixLength = integer(options.value(i), 0, MAX_PREFIX_LENGTH, optionPosition);
                     break;
+                case EXACT_EDITS:
+                    isExact = bool(options.value(i), optionPosition);
+                    break;
                 default:
                     throw InvalidExpressionException.at(optionPosition, "Unknown option");
             }
         }
         if (value == null)
             throw InvalidExpressionException.at(position, "No value");
-        return fuzzy(value, position.member("value"), (int) maxEdits, (int) prefixLength);
+        return fuzzy(value, position.member("value"), (int) maxEdits, (int) prefixLength, isExact);
     }
 
-    private static StringPattern fuzzy(JsonValue value, ValuePath position, int maxEdits, int prefixLength) throws InvalidExpressionException
+    private static StringPattern fuzzy(JsonValue value, ValuePath position, int maxEdits, int prefixLength, boolean isExact) throws InvalidExpressionException
     {
         String text = text(value, position);
         try
         {
-            return StringPattern.fuzzy(text, maxEdits, prefixLength, false, "");
+            return StringPattern.fuzzy(text, maxEdits, prefixLength, isExact, false, "");
         }
         catch (IllegalArgumentException e)
         {
@@ -110,6 +117,13 @@ final class PatternOperands
         if (value.kind() != Kind.STRING)
             throw InvalidExpressionException.at(position, "Not a string");
         return ((TextValue) value).text();
+    }
+
+    static boolean bool(JsonValue value, ValuePath position) throws InvalidExpressionException
+    {
+        if (value.kind() != Kind.BOOLEAN)
+            throw InvalidExpressionException.at(position, "Not a boolean");
+        return ((BooleanValue) value).value();
     }
 
     private static long integer(JsonValue value, long min, long max, ValuePath position) throws InvalidExpressionException
