@@ -1116,7 +1116,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         if (GossipTopologyDriver.routes())
             DatabaseDescriptor.getInitialLocationProvider().validate(metadata);
 
-        if (replaceAddress.equals(getBroadcastAddressAndPort()))
+        // with the metadata log, a node at the same address keeps the location of the old one
+        boolean sameAddress = replaceAddress.equals(getBroadcastAddressAndPort());
+        if (sameAddress && !GossipTopologyDriver.routes())
             return;
 
         MultiStepOperation<?> sequence = metadata.inProgressSequences.get(metadata.myNodeId());
@@ -1124,9 +1126,16 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             return;
 
         Location previous = directory.location(replaced);
-        Location local = DatabaseDescriptor.getLocator().local();
+        Location local = sameAddress ? DatabaseDescriptor.getInitialLocationProvider().initialLocation()
+                                     : DatabaseDescriptor.getLocator().local();
         if (previous.equals(local))
             return;
+
+        if (sameAddress)
+            throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node at the same address in datacenter %s and rack %s, " +
+                                                           "as other nodes can become replicas without the expected data. " +
+                                                           "Correct the datacenter and rack of this node and clear its data and metadata directories.",
+                                                           replaceAddress, previous.datacenter, previous.rack, local.datacenter, local.rack));
 
         if (!CassandraRelevantProperties.ALLOW_UNSAFE_REPLACE.getBoolean())
             throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node in datacenter %s and rack %s. " +
