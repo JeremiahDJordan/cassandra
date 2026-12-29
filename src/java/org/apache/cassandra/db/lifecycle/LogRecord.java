@@ -33,7 +33,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -232,8 +231,8 @@ final class LogRecord
             {
                 if (!f.name().endsWith(TMP_EXT))
                 {
-                    Component component = Descriptor.fromFilenameWithComponent(f).right;
-                    if (component == Component.STATS)
+                    // the directory can also have files that aren't components of the sstable
+                    if (f.name().endsWith(Component.separator + Component.STATS.name))
                         statsFile = f;
                     else
                         toVerify.add(f);
