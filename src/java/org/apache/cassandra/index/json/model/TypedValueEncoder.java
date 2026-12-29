@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.model;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.UUID;
 
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
@@ -29,6 +30,7 @@ import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.utils.ByteArrayUtil;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -49,6 +51,7 @@ public final class TypedValueEncoder
     /** In hashes only. */
     private static final byte UNREPRESENTABLE = 0x3F;
     private static final byte DATE = 0x40;
+    private static final byte UUID_BYTES = 0x48;
     private static final byte STRING = 0x50;
     private static final byte ARRAY = 0x60;
     private static final byte OBJECT = 0x61;
@@ -207,8 +210,12 @@ public final class TypedValueEncoder
             case DATE:
                 putLong(hasher.putByte(DATE), Encodings.sortable(((DateValue) value).millis()));
                 break;
-            case STRING:
             case UUID:
+                UUID uuid = ((UuidValue) value).uuid();
+                putLong(hasher.putByte(UUID_BYTES), uuid.getMostSignificantBits());
+                putLong(hasher, uuid.getLeastSignificantBits());
+                break;
+            case STRING:
             case OBJECT_ID:
                 putString(hasher.putByte(STRING), ((TextValue) value).text());
                 break;

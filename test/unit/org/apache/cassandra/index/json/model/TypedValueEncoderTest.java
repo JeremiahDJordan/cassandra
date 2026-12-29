@@ -47,6 +47,7 @@ import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.util.NumericUtils;
 
@@ -81,7 +82,13 @@ public class TypedValueEncoderTest
     public void testEveryKindInsideContainers()
     {
         assertSame("[{\"$objectId\":\"0123456789ABCDEF01234567\"}]", "[\"0123456789abcdef01234567\"]");
-        assertSame("[{\"$uuid\":\"01234567-89AB-CDEF-0123-456789abcdef\"}]", "[\"01234567-89ab-cdef-0123-456789abcdef\"]");
+        String uuid = "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}";
+        String upper = "{\"$uuid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\"}";
+        String text = "\"01234567-89ab-cdef-0123-456789abcdef\"";
+        assertSame("[" + uuid + "]", "[" + upper + "]");
+        assertDiffer("[" + uuid + "]", "[" + text + "]");
+        assertSame("{\"x\":" + uuid + "}", "{\"x\":" + upper + "}");
+        assertDiffer("{\"x\":" + uuid + "}", "{\"x\":" + text + "}");
         assertDiffer("[\"01234567-89AB-CDEF-0123-456789abcdef\"]", "[\"01234567-89ab-cdef-0123-456789abcdef\"]");
         assertSame("[{\"$date\":-1.0}]", "[{\"$date\":-1}]");
         assertSame("[null,false,true,0,-0.0,1.0,9007199254740993]", "[null,false,true,0,0,1,9007199254740993]");
@@ -311,8 +318,9 @@ public class TypedValueEncoderTest
                 return concat(hex("31"), sortable(NumericUtils.doubleToSortableLong((Double) number)));
             case DATE:
                 return concat(hex("40"), sortable(((DateValue) value).millis()));
-            case STRING:
             case UUID:
+                return hex("48" + ((UuidValue) value).uuid().toString().replace("-", ""));
+            case STRING:
             case OBJECT_ID:
                 String text = ((TextValue) value).text();
                 return concat(hex("50"), isInHash ? withLength(text) : utf8(text));
@@ -365,8 +373,9 @@ public class TypedValueEncoderTest
                 return number == null ? "unrepresentable " + ((NumberValue) value).text() : normalized(number);
             case DATE:
                 return "date " + ((DateValue) value).millis();
-            case STRING:
             case UUID:
+                return "uuid " + ((UuidValue) value).uuid();
+            case STRING:
             case OBJECT_ID:
                 return quoted(((TextValue) value).text());
             case BINARY:
@@ -401,6 +410,9 @@ public class TypedValueEncoderTest
                                               "9007199254740993", "9007199254740993.0", "9007199254740992",
                                               "\"\"", "\"a\"", "\"b\"", "\"\u20ac\\u0000\"", "\"\ud83d\ude00\"",
                                               "{\"$date\":1}", "{\"$date\":1.0}",
+                                              "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
+                                              "{\"$uuid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\"}",
+                                              "\"01234567-89ab-cdef-0123-456789abcdef\"",
                                               "{\"$objectId\":\"0123456789abcdef01234567\"}",
                                               "{\"$objectId\":\"0123456789ABCDEF01234567\"}",
                                               "\"0123456789abcdef01234567\"" };

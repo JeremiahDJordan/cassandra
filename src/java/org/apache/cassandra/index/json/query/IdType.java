@@ -31,6 +31,7 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.index.json.model.Numbers;
 import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -252,7 +253,9 @@ public final class IdType
     @Nullable
     private ByteBuffer fromText(JsonValue literal, boolean orUuid)
     {
-        if (literal.kind() != Kind.STRING && !(orUuid && literal.kind() == Kind.UUID))
+        if (orUuid && literal.kind() == Kind.UUID)
+            return type.fromString(((UuidValue) literal).uuid().toString());
+        if (literal.kind() != Kind.STRING)
             return null;
         return type.fromString(((TextValue) literal).text());
     }

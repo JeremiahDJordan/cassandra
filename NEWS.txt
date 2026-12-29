@@ -882,6 +882,10 @@ New features
       whole values, too. A search of several paths cuts its text with the analyzer of each path. For a search of all
       words a document needs each word of the text at one of the paths, as the analyzer of that path has it. A word
       that the analyzer of one of the paths leaves out, as a stop word, isn't needed then.
+      A {"$uuid": "..."} is a type of its own, as a {"$date": ...} is. A string with the same text isn't equal to it, and
+      "$like" and "$fuzzy" don't find it. A document that has the UUID as a string is found with a string. UUIDs are
+      sorted by their bytes, which is the order of their texts, after arrays and before booleans. Those of
+      version 1, as a timeuuid is, aren't in the order of their times.
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
       documents that it doesn't, also those without a text at the path.
       A range under them needs a value of its type at the path, as under "$not" before.

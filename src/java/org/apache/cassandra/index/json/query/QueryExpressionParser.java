@@ -582,8 +582,8 @@ public final class QueryExpressionParser
 
     private static Kind typeOf(JsonValue value)
     {
-        // these are equal to the string of their text
-        return value.kind() == Kind.UUID || value.kind() == Kind.OBJECT_ID ? Kind.STRING : value.kind();
+        // it is equal to the string of its text
+        return value.kind() == Kind.OBJECT_ID ? Kind.STRING : value.kind();
     }
 
     private static Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern)

@@ -60,6 +60,7 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.UuidExample;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -89,7 +90,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
         private String document()
         {
-            return "{\"tenant\": \"t" + tenant + "\", \"kind\": " + kind + ", \"acl\": [\"g" + kind % 7 + "\", \"g" + (kind % 7 + 7) + "\"], \"text\": \"" + text() + "\"}";
+            return "{\"tenant\": \"t" + tenant + "\", \"kind\": " + kind + ", \"acl\": [\"g" + kind % 7 + "\", \"g" + (kind % 7 + 7) + "\"], " +
+                   "\"text\": \"" + text() + "\", \"ref\": " + (tenant % 2 == 0 ? UuidExample.UUID : UuidExample.TEXT) + '}';
         }
 
         private String text()
@@ -521,6 +523,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
         flush();
         AbstractJsonIndex jsonIndex = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         Map<String, Predicate<Chunk>> filters = new HashMap<>();
+        filters.put("{\"ref\": " + UuidExample.UUID + "}", chunk -> chunk.tenant % 2 == 0);
+        filters.put("{\"ref\": " + UuidExample.TEXT + "}", chunk -> chunk.tenant % 2 == 1);
         filters.put("{\"tenant\": \"t1\"}", chunk -> chunk.tenant == 1);
         filters.put("{\"tenant\": {\"$ne\": \"t1\"}}", chunk -> chunk.tenant != 1);
         filters.put("{\"kind\": {\"$gte\": 20, \"$lt\": 70}}", chunk -> chunk.kind >= 20 && chunk.kind < 70);
@@ -1617,6 +1621,10 @@ public class JsonIndexVectorTest extends JsonCQLTester
                 int tenant = random.nextInt(3);
                 float[] query = randomVector();
                 int limit = 1 + random.nextInt(60);
+                int parity = (step / 20) % 2;
+                String ref = parity == 0 ? UuidExample.UUID : UuidExample.TEXT;
+                assertThat(search("{\"ref\": " + ref + "}", query, limit))
+                    .isEqualTo(nearest(chunk -> chunk.tenant % 2 == parity, query, limit));
                 assertThat(search("{\"tenant\": \"t" + tenant + "\", \"kind\": {\"$lt\": " + kind + "}}", query, limit))
                     .isEqualTo(nearest(chunk -> chunk.tenant == tenant && chunk.kind < kind, query, limit));
                 assertThat(search(null, query, limit)).isEqualTo(nearest(chunk -> true, query, limit));

@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -289,7 +290,9 @@ public final class JsonTableModel
     {
         if (query.sort == null)
             return tieBreak;
-        Comparator<Row> byKey = (left, right) -> Arrays.compareUnsigned(sortKey(left, query.sort), sortKey(right, query.sort));
+        Comparator<Row> byKey = query.sort.path().equals("ref")
+                                ? Comparator.comparingInt(row -> UuidExample.rank(row.doc))
+                                : (left, right) -> Arrays.compareUnsigned(sortKey(left, query.sort), sortKey(right, query.sort));
         return (query.sort.isDescending() ? byKey.reversed() : byKey).thenComparing(tieBreak);
     }
 
@@ -306,20 +309,25 @@ public final class JsonTableModel
      */
     public static List<Row> select(Collection<Row> rows, Query query, Comparator<Row> order)
     {
-        JsonMatcher matcher = matcher(query);
+        Predicate<Row> matches = matcher(query);
         List<Row> result = rows.stream()
-                               .filter(row -> row.doc != null && matcher.matches(bytes(row.id), bytes(row.doc)))
+                               .filter(row -> row.doc != null && matches.test(row))
                                .sorted(order(query, order))
                                .collect(Collectors.toList());
         return query.limit == 0 || query.limit >= result.size() ? result : result.subList(0, query.limit);
     }
 
-    private static JsonMatcher matcher(Query query)
+    private static Predicate<Row> matcher(Query query)
     {
+        for (UuidExample example : UuidExample.CONDITIONS)
+            if (example.filter("ref").equals(query.filter))
+                return row -> example.matches(row.doc, "ref");
+
         try
         {
             QueryExpression expression = QueryExpressionParser.parseStatement(bytes(query.expression()), MAX_NUMBER_LENGTH, Texts.NO_PATHS);
-            return new JsonMatcher(new IdConditions(expression, new IdType(UTF8Type.instance, MAX_NUMBER_LENGTH)), Texts.NO_PATHS);
+            JsonMatcher matcher = new JsonMatcher(new IdConditions(expression, new IdType(UTF8Type.instance, MAX_NUMBER_LENGTH)), Texts.NO_PATHS);
+            return row -> matcher.matches(bytes(row.id), bytes(row.doc));
         }
         catch (InvalidExpressionException e)
         {

@@ -20,6 +20,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Collection;
 import java.util.Map;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 /**
@@ -139,7 +140,7 @@ public abstract class JsonValue
     }
 
     /**
-     * A {@link Kind#STRING}, {@link Kind#UUID}, {@link Kind#OBJECT_ID} or {@link Kind#BINARY}.
+     * A {@link Kind#STRING}, {@link Kind#OBJECT_ID} or {@link Kind#BINARY}.
      */
     public static final class TextValue extends JsonValue
     {
@@ -159,12 +160,32 @@ public abstract class JsonValue
         }
 
         /**
-         * @return the string, well-formed; in lower case for a {@code $uuid} or an {@code $objectId}, and the base64
-         * text as it is written for a {@code $binary}
+         * @return the string, well-formed; in lower case for an {@code $objectId}, and the base64 text as it is written for a {@code $binary}
          */
         public String text()
         {
             return text;
+        }
+    }
+
+    public static final class UuidValue extends JsonValue
+    {
+        private final UUID uuid;
+
+        UuidValue(UUID uuid)
+        {
+            this.uuid = uuid;
+        }
+
+        @Override
+        public Kind kind()
+        {
+            return Kind.UUID;
+        }
+
+        public UUID uuid()
+        {
+            return uuid;
         }
     }
 

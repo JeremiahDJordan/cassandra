@@ -99,7 +99,9 @@ public class RandomMatcherTest
         string(""), string("x"), string("x"), string("xy"), string("xxy"), string("xyxyxx"), string("1"), string("\ue000"), string("\ud83d\ude00"),
         string("\ufffd"), new Value("{\"$date\":1}", new Date(1)), new Value("{\"$date\":-2.0}", new Date(-2)),
         new Value("{\"$objectId\":\"0123456789ABCDEF01234567\"}", "0123456789abcdef01234567"),
-        string("0123456789abcdef01234567"));
+        string("0123456789abcdef01234567"),
+        uuid(Ids.FIRST), uuid(Ids.FIRST.toUpperCase()), string(Ids.FIRST),
+        uuid("db6962dd-3f90-4c93-8f61-eabfa4a803e2"), uuid("5b6962dd-3f90-4c93-0f61-eabfa4a803e2"));
     /** Only in documents that bypassed validation, but for the numbers of more than 25 characters. */
     private static final List<Value> UNUSUAL_SCALARS = List.of(
         new Value("{\"$binary\":\"eA==\"}", ByteBuffer.wrap(new byte[]{ 'x' })),
@@ -116,8 +118,8 @@ public class RandomMatcherTest
                FloatType.instance, bytes(FloatType.instance, Float.NEGATIVE_INFINITY),
                DecimalType.instance, new byte[]{ 0, 0, 0, 1 },
                IntegerType.instance, bytes(IntegerType.instance, BigInteger.TEN.pow(120)));
-    private static final String[] PATTERNS = { "x%", "%x", "%y%", "x", "_", "_%", "x_", "%_y", "%x%x", "\ud83d\ude00%", "0123%4567" };
-    private static final String[] WORDS = { "x", "xy", "xyx", "yxy", "xyxxyx", "abcdefg", "\ud83d\ude00x1" };
+    private static final String[] PATTERNS = { "x%", "%x", "%y%", "x", "_", "_%", "x_", "%_y", "%x%x", "\ud83d\ude00%", "0123%4567", "5b6962dd%" };
+    private static final String[] WORDS = { "x", "xy", "xyx", "yxy", "xyxxyx", Ids.FIRST, "abcdefg", "\ud83d\ude00x1" };
     private static final long[] SIZES = { 0, 1, 2, 3, 2147483648L, 4294967297L };
 
     private enum Null
@@ -369,7 +371,7 @@ public class RandomMatcherTest
 
     /**
      * The content is a {@link Null}, a {@link Boolean}, a {@link NumberText}, a {@link String}, a {@link Date}, a
-     * {@link ByteBuffer}, a {@link List} or a {@link Map}.
+     * {@link UUID}, a {@link ByteBuffer}, a {@link List} or a {@link Map}.
      */
     private static final class Value
     {
@@ -404,6 +406,11 @@ public class RandomMatcherTest
                 return Unrepresentable.NUMBER;
             return canonical(new BigDecimal(text));
         }
+    }
+
+    private static Value uuid(String text)
+    {
+        return new Value("{\"$uuid\":\"" + text + "\"}", UUID.fromString(text));
     }
 
     private static Value string(String text)
@@ -497,6 +504,8 @@ public class RandomMatcherTest
             order = Arrays.compareUnsigned((byte[]) value, (byte[]) bound);
         else if (value instanceof Boolean && bound instanceof Boolean)
             order = ((Boolean) value).compareTo((Boolean) bound);
+        else if (value instanceof UUID && bound instanceof UUID)
+            order = value.toString().compareTo(bound.toString());
         else if (value instanceof Date && bound instanceof Date)
             order = ((Date) value).compareTo((Date) bound);
         else

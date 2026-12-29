@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json.matcher;
 
 import java.util.Arrays;
+import java.util.UUID;
 
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
@@ -25,14 +26,15 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.index.json.model.Numbers;
 
 /**
  * A total order of the values of documents and of literals. Two values are equal when their hashes in the index are:
- * members have an order, a {@code $uuid} or an {@code $objectId} is the string of its text, and an unrepresentable
+ * members have an order, an {@code $objectId} is the string of its text, and an unrepresentable
  * number is equal to one with the same text only, so never to a literal.
  * <p>
- * Within strings, numbers, booleans and dates it is the order of the ranges. That of arrays and objects, by size first,
+ * Within strings, numbers, UUIDs, booleans and dates it is the order of the ranges. That of arrays and objects, by size first,
  * has no meaning for a query: it serves to search a value in a list.
  */
 final class ValueOrder
@@ -135,8 +137,9 @@ final class ValueOrder
                 return compareNumbers((NumberValue) left, (NumberValue) right);
             case DATE:
                 return Long.compare(((DateValue) left).millis(), ((DateValue) right).millis());
-            case STRING:
             case UUID:
+                return compareUuids(((UuidValue) left).uuid(), ((UuidValue) right).uuid());
+            case STRING:
             case OBJECT_ID:
             case BINARY:
                 return compareStrings(((TextValue) left).text(), ((TextValue) right).text());
@@ -159,7 +162,7 @@ final class ValueOrder
     private static int type(JsonValue value)
     {
         JsonValue.Kind kind = value.kind();
-        if (kind == JsonValue.Kind.UUID || kind == JsonValue.Kind.OBJECT_ID)
+        if (kind == JsonValue.Kind.OBJECT_ID)
             kind = JsonValue.Kind.STRING;
         return kind.ordinal();
     }
@@ -176,6 +179,15 @@ final class ValueOrder
         if (leftNumber == null && rightNumber == null)
             return left.text().compareTo(right.text());
         return leftNumber == null ? 1 : -1;
+    }
+
+    /**
+     * Compares the bytes of two UUIDs, which have the order of their texts. That of {@link UUID#compareTo} is another one.
+     */
+    private static int compareUuids(UUID left, UUID right)
+    {
+        int order = Long.compareUnsigned(left.getMostSignificantBits(), right.getMostSignificantBits());
+        return order != 0 ? order : Long.compareUnsigned(left.getLeastSignificantBits(), right.getLeastSignificantBits());
     }
 
     /**

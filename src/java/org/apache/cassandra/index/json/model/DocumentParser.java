@@ -32,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.IntObjectHashMap;
@@ -55,6 +56,7 @@ import org.apache.cassandra.index.json.model.JsonValue.NullValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 
 /**
  * The only parser of the index, for documents and for query expressions: RFC 8259 and nothing more, with an object as
@@ -537,7 +539,7 @@ public final class DocumentParser
         switch (name)
         {
             case SpecialNames.UUID:
-                return isUuid(text) ? new TextValue(Kind.UUID, text.toLowerCase(Locale.ROOT)) : null;
+                return isUuid(text) ? new UuidValue(UUID.fromString(text)) : null;
             case SpecialNames.OBJECT_ID:
                 return text.length() == OBJECT_ID_LENGTH && isHexadecimal(text, 0, OBJECT_ID_LENGTH)
                        ? new TextValue(Kind.OBJECT_ID, text.toLowerCase(Locale.ROOT))

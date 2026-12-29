@@ -104,6 +104,42 @@ public class PatternQueriesTest extends JsonCQLTester
     }
 
     @Test
+    public void testUuidAndString()
+    {
+        createTableWithIndex();
+        String text = "\"81234567-89ab-cdef-0123-456789abcdef\"";
+        String uuid = "{\"$uuid\":" + text + "}";
+        String asUuid = "{\"sku\":" + uuid + "}";
+        String asText = "{\"sku\":" + text + "}";
+        insert("a", asUuid);
+        insert("b", asText);
+        insert("c", "{\"sku\":[" + uuid + "]}");
+        insert("d", "{\"sku\":[" + uuid + "," + text + "]}");
+        insert("e", asUuid);
+        insert("f", asText);
+        assertFilter(asUuid, "a", "c", "d", "e");
+        assertFilter("{\"sku\":{\"$like\":\"81234567%\"}}", "b", "d", "f");
+        assertFilter("{\"sku\":{\"$fuzzy\":" + text + "}}", "b", "d", "f");
+        flush();
+
+        insert("a", asText);
+        insert("b", asUuid);
+        execute("DELETE FROM %s WHERE id = 'e'");
+        execute("DELETE doc FROM %s WHERE id = 'f'");
+        for (int i = 0; i < 3; i++)
+        {
+            assertFilter(asUuid, "b", "c", "d");
+            assertFilter(asText, "a", "d");
+            assertFilter("{\"sku\":{\"$like\":\"81234567%\"}}", "a", "d");
+            assertFilter("{\"sku\":{\"$fuzzy\":" + text + "}}", "a", "d");
+            if (i == 0)
+                flush();
+            else if (i == 1)
+                compact();
+        }
+    }
+
+    @Test
     public void testAnswersByHand()
     {
         createTableWithIndex();

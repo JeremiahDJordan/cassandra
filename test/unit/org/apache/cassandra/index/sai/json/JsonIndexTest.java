@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -116,6 +117,41 @@ public class JsonIndexTest extends JsonIndexTester
                 flush();
             else
                 compact();
+        }
+    }
+
+    @Test
+    public void testUuidPartitionKeys()
+    {
+        for (String type : List.of("uuid", "timeuuid"))
+        {
+            createTable("CREATE TABLE %s (id " + type + " PRIMARY KEY, doc text)");
+            disableCompaction();
+            createJsonIndex();
+            UUID key = UUID.fromString(type.equals("uuid") ? "db6962dd-3f90-4c93-8f61-eabfa4a803e2" : "50554d6e-29bb-11e5-b345-feff819cdc9f");
+            String text = "\"" + key + "\"";
+            String uuid = "{\"$uuid\":\"" + key.toString().toUpperCase() + "\"}";
+            String insert = "INSERT INTO %s (id, doc) VALUES (?, ?)";
+            execute(insert, key, "{\"x\":" + uuid + "}");
+            execute(insert, UUID.fromString("50554d6f-29bb-11e5-b345-feff819cdc9f"), "{\"x\":" + text + "}");
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", ?)";
+            for (int i = 0; i < 3; i++)
+            {
+                for (String literal : List.of(text, uuid, "{\"$in\":[" + text + "," + uuid + "]}"))
+                {
+                    assertRows(execute(select, "{\"filter\":{\"_id\":" + literal + "}}"), row(key));
+                    assertRows(execute(select, "{\"filter\":{\"_id\":" + literal + ",\"x\":" + uuid + "}}"), row(key));
+                    assertEmpty(execute(select, "{\"filter\":{\"_id\":" + literal + ",\"x\":" + text + "}}"));
+                }
+                if (i == 0)
+                    flush();
+                else if (i == 1)
+                {
+                    execute(insert, key, "{\"x\":" + uuid + ",\"n\":1}");
+                    flush();
+                    compact();
+                }
+            }
         }
     }
 

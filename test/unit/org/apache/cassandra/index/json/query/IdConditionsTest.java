@@ -239,6 +239,7 @@ public class IdConditionsTest
             String hex = TIME_ID.replace("-", "");
             assertKey(type, '"' + TIME_ID + '"', hex);
             assertKey(type, "{\"$uuid\":\"" + TIME_ID + "\"}", hex);
+            assertKey(type, "{\"$uuid\":\"" + TIME_ID.toUpperCase() + "\"}", hex);
             assertKey(type, '"' + TIME_ID.toUpperCase() + '"', hex);
             assertNoKey(type, '"' + hex + '"', "\"50554d6e-29bb\"", "\"now()\"", "\"0x" + hex + '"', "1",
                         "{\"$objectId\":\"0123456789abcdef01234567\"}");

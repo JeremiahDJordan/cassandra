@@ -52,10 +52,12 @@ public class JsonMatcherTest
 {
     private static final ByteBuffer KEY = Int32Type.instance.decompose(1);
     private static final String ID = "5b6962dd-3f90-4c93-8f61-eabfa4a803e2";
+    private static final String UUID_LITERAL = "{\"$uuid\":\"" + ID + "\"}";
+    private static final String ID_STRING = '"' + ID + '"';
     private static final String OBJECT_ID = "0123456789abcdef01234567";
 
     /** A value of each kind; the containers start at {@link #FIRST_CONTAINER}. */
-    private static final String[] KINDS = { "null", "true", "7", "\"s\"", "{\"$date\":7}", "{\"$uuid\":\"" + ID + "\"}",
+    private static final String[] KINDS = { "null", "true", "7", ID_STRING, "{\"$date\":7}", UUID_LITERAL,
                                             "{\"$objectId\":\"" + OBJECT_ID + "\"}", "{\"$binary\":\"QQ==\"}", "[7]",
                                             "{\"x\":7}", "[]", "{}", "1e400" };
     private static final int BINARY = 7;
@@ -135,9 +137,33 @@ public class JsonMatcherTest
                 "{\"a\":[1,[2,{\"b\":[]},3]]}");
         accepts("{\"a\":[]}", "{\"a\":[]}");
         rejects("{\"a\":[]}", "{\"a\":[[]]}", "{\"a\":{}}", "{}");
-        accepts("{\"a\":[\"" + ID + "\"]}", "{\"a\":[{\"$uuid\":\"" + ID.toUpperCase() + "\"}]}");
-        accepts("{\"a\":{\"$uuid\":\"" + ID + "\"}}", "{\"a\":\"" + ID + "\"}");
-        rejects("{\"a\":{\"$uuid\":\"" + ID + "\"}}", "{\"a\":\"" + ID.toUpperCase() + "\"}");
+        accepts("{\"a\":[\"" + OBJECT_ID + "\"]}", "{\"a\":[{\"$objectId\":\"" + OBJECT_ID.toUpperCase() + "\"}]}");
+        accepts("{\"a\":{\"$objectId\":\"" + OBJECT_ID + "\"}}", "{\"a\":\"" + OBJECT_ID + "\"}");
+    }
+
+    @Test
+    public void testUuids() throws Exception
+    {
+        String upper = "{\"$uuid\":\"" + ID.toUpperCase() + "\"}";
+        String uuid = "{\"a\":" + upper + "}";
+        String text = "{\"a\":" + ID_STRING + "}";
+        String uuids = "{\"a\":[" + upper + "]}";
+        String strings = "{\"a\":[" + ID_STRING + "]}";
+        String both = "{\"a\":[" + upper + "," + ID_STRING + "]}";
+        accepts("{\"a\":" + UUID_LITERAL + "}", uuid, uuids, both);
+        rejects("{\"a\":" + UUID_LITERAL + "}", text, strings, "{\"a\":\"" + ID.toUpperCase() + "\"}");
+        accepts(text, text, strings, both);
+        rejects(text, uuid, uuids);
+        accepts("{\"a\":[" + UUID_LITERAL + "]}", uuids);
+        rejects(strings, uuids, both);
+        accepts("{\"a\":{\"$in\":[" + UUID_LITERAL + "," + ID_STRING + "]}}", uuid, text, uuids, strings, both);
+        String all = "{\"a\":{\"$all\":[" + ID_STRING + "," + UUID_LITERAL + "]}}";
+        accepts(all, both);
+        rejects(all, uuid, text, uuids, strings, "{\"a\":[" + upper + "," + UUID_LITERAL + "]}");
+        accepts("{\"a\":{\"$size\":2}}", both);
+        rejects("{\"a\":{\"$size\":2}}", uuid, uuids);
+        accepts("{\"a\":{\"x\":" + UUID_LITERAL + "}}", "{\"a\":{\"x\":" + upper + "}}");
+        rejects("{\"a\":{\"x\":" + UUID_LITERAL + "}}", "{\"a\":{\"x\":" + ID_STRING + "}}");
     }
 
     @Test
@@ -174,7 +200,11 @@ public class JsonMatcherTest
         rejects("{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}", others);
         rejects("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", "{\"a\":[0,3]}", "{\"a\":[\"x\",4.9,9]}");
         accepts("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", others);
-        accepts("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[{\"$uuid\":\"" + ID + "\"}]}");
+        accepts("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[{\"$objectId\":\"" + OBJECT_ID + "\"}]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[" + UUID_LITERAL + "]}");
+        String uuids = "{\"a\":{\"$elemMatch\":{\"$gte\":" + UUID_LITERAL + ",\"$lt\":{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}}}}";
+        accepts(uuids, "{\"a\":[1," + UUID_LITERAL + "]}");
+        rejects(uuids, "{\"a\":[" + ID_STRING + "]}", "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}]}");
     }
 
     @Test
@@ -193,12 +223,18 @@ public class JsonMatcherTest
         rejects("{\"sku\":{\"$like\":\"mx!_%\",\"$escape\":\"!\"}}", "{\"sku\":\"mxy\"}");
         accepts("{\"sku\":{\"$like\":\"__x\"}}", "{\"sku\":\"\u00e9\ud834\udd1ex\"}");
         rejects("{\"sku\":{\"$like\":\"___x\"}}", "{\"sku\":\"\u00e9\ud834\udd1ex\"}");
-        accepts("{\"sku\":{\"$like\":\"" + ID.substring(0, 8) + "%\"}}", "{\"sku\":{\"$uuid\":\"" + ID + "\"}}");
+        String prefix = "{\"sku\":{\"$like\":\"" + ID.substring(0, 8) + "%\"}}";
+        accepts(prefix, "{\"sku\":" + ID_STRING + "}");
+        rejects(prefix, "{\"sku\":" + UUID_LITERAL + "}", "{\"sku\":[" + UUID_LITERAL + "]}");
+        accepts("{\"sku\":{\"$like\":\"01234567%\"}}", "{\"sku\":{\"$objectId\":\"" + OBJECT_ID + "\"}}");
     }
 
     @Test
     public void testFuzzy() throws Exception
     {
+        String fuzzy = "{\"a\":{\"$fuzzy\":" + ID_STRING + "}}";
+        accepts(fuzzy, "{\"a\":" + ID_STRING + "}");
+        rejects(fuzzy, "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[" + UUID_LITERAL + "]}");
         accepts("{\"a\":{\"$fuzzy\":\"Sollara\"}}", "{\"a\":\"Solara\"}", "{\"a\":\"Sollara\"}", "{\"a\":[1,\"Sollaar\"]}");
         rejects("{\"a\":{\"$fuzzy\":\"Sollara\"}}", "{\"a\":\"solara\"}", "{\"a\":\"Solar\u015f shoes\"}", "{\"a\":null}", "{}", "{\"a\":[[\"Solara\"]]}");
         rejects("{\"a\":{\"$fuzzy\":\"MX\"}}", "{\"a\":\"MY\"}");
@@ -251,6 +287,10 @@ public class JsonMatcherTest
             // by UTF-8 bytes, not by char
             List.of("\"\"", "\"\\u0000\"", "\"a\"", "\"a\\u0000\"", "\"aa\"", "\"b\"", "\"\u20ac\"", "\"\ue000\"",
                     "\"\uffee\"", "\"\ud83d\ude00\"", "\"\ud83d\ude01\""),
+            List.of("{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
+                    "{\"$uuid\":\"01234567-89ab-cdef-8123-456789abcdef\"}",
+                    "{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}",
+                    "{\"$uuid\":\"81234567-89ab-cdef-8123-456789abcdef\"}"),
             List.of("false", "true"),
             List.of("{\"$date\":-9223372036854775808}", "{\"$date\":-1}", "{\"$date\":0}",
                     "{\"$date\":9223372036854775807}"));
@@ -270,7 +310,10 @@ public class JsonMatcherTest
                 }
             }
         }
-        assertRanges("{\"$uuid\":\"" + ID + "\"}", "\"z\"", 1);
+        assertOutOfRanges(UUID_LITERAL, "\"z\"");
+        assertOutOfRanges(UUID_LITERAL, ID_STRING);
+        assertOutOfRanges(ID_STRING, UUID_LITERAL);
+        assertRanges(UUID_LITERAL, "{\"$uuid\":\"" + ID.toUpperCase() + "\"}", 0);
         assertRanges("\"0\"", "{\"$objectId\":\"" + OBJECT_ID + "\"}", 1);
     }
 

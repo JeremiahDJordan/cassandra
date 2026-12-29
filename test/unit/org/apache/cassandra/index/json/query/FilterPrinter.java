@@ -23,6 +23,7 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 
 /**
  * Writes a parsed filter as the JSON of a filter that gives the same one.
@@ -124,7 +125,7 @@ final class FilterPrinter
             case DATE:
                 return "{\"$date\":" + ((DateValue) value).millis() + '}';
             case UUID:
-                return "{\"$uuid\":" + string(((TextValue) value).text()) + '}';
+                return "{\"$uuid\":" + string(((UuidValue) value).uuid().toString()) + '}';
             case OBJECT_ID:
                 return "{\"$objectId\":" + string(((TextValue) value).text()) + '}';
             case ARRAY:

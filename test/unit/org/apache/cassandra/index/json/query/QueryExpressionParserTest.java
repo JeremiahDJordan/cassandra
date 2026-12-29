@@ -490,7 +490,10 @@ public class QueryExpressionParserTest
             assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"" + operator + "\": 1}}}", "This release does not support other conditions on an element than $gt, $gte, $lt and $lte" + at + '.' + operator + '\'');
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$gte\": 2}}}", "A second bound on the same side" + at + ".$gte'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$lt\": \"x\"}}}", "The bounds have different types" + at + ".$lt'");
-        assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": {\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}, \"$lt\": \"z\"}}}")).literals()).hasSize(2);
+        String uuid = "{\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}";
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gte\": \"abc\", \"$lt\": " + uuid + "}}}", "The bounds have different types" + at + ".$lt'");
+        assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": " + uuid + ", \"$lte\": " + uuid + "}}}")).literals()).hasSize(2);
+        assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": {\"$objectId\": \"0123456789abcdef01234567\"}, \"$lt\": \"z\"}}}")).literals()).hasSize(2);
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": [1]}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": null}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"_id\": {\"$elemMatch\": {\"$gt\": 1}}}", "The operator is not accepted on _id, at path 'filter._id.$elemMatch'");

@@ -47,6 +47,7 @@ public class ValueOrderTest
                                               "{\"$objectId\":\"0123456789ABCDEF01234567\"}",
                                               "\"0123456789abcdef01234567\"",
                                               "{\"$uuid\":\"01234567-89AB-cdef-0123-456789abcdef\"}",
+                                              "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
                                               "\"01234567-89ab-cdef-0123-456789abcdef\"" };
 
     /**

@@ -208,12 +208,12 @@ final class PathCondition
     }
 
     /**
-     * @return whether the value is a string for a filter, as the text of a UUID is
+     * @return whether the value is a string for a filter, as the text of an {@code $objectId} is
      */
     private static boolean isText(JsonValue value)
     {
         JsonValue.Kind kind = value.kind();
-        return kind == JsonValue.Kind.STRING || kind == JsonValue.Kind.UUID || kind == JsonValue.Kind.OBJECT_ID;
+        return kind == JsonValue.Kind.STRING || kind == JsonValue.Kind.OBJECT_ID;
     }
 
     /**

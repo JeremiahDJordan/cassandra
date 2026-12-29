@@ -43,7 +43,7 @@ public final class RandomJsonTable
     private static final long DAY = 86_400_000L;
     /** Of the members of {@link #object}. Some need escapes, or look like a position in an array. */
     private static final String[] NAMES = { "a", "b", "c.d", "&e", "0", "1" };
-    private static final String[] SORT_PATHS = { "price", "created", "name.first" };
+    private static final String[] SORT_PATHS = { "price", "created", "name.first", "ref" };
     private static final String[] TEXT_PATHS = { "status", "name", "name.first", "name.last", "tags", "price", "address.a", "address.c&.d", "items", "items.0" };
     private static final String[] PATTERNS = { "a%", "%t", "%e%", "_e%", "b_e", "ant", "%a_", "d%g", "%o%e", "%l%", "long%", "%long1", "%longlong_", "long%1", "%0" };
     private static final String[] MISTYPED = { "atn", "bea", "cot", "dgo", "neew", "piad", "dnoe" };
@@ -116,6 +116,7 @@ public final class RandomJsonTable
     {
         List<String> members = new ArrayList<>();
         add(members, 9, "price", this::price);
+        add(members, 8, "ref", () -> UuidExample.VALUES.get(random.nextInt(UuidExample.VALUES.size())));
         add(members, 9, "created", () -> random.nextInt(12) == 0 ? "null" : date());
         add(members, 9, "status", () -> quote(STATUSES[random.nextInt(STATUSES.length)]));
         add(members, 9, "name", () -> random.nextInt(8) == 0 ? quote(word())
@@ -365,6 +366,12 @@ public final class RandomJsonTable
 
     public Query query()
     {
+        if (random.nextInt(8) == 0)
+        {
+            UuidExample example = UuidExample.CONDITIONS.get(random.nextInt(UuidExample.CONDITIONS.size()));
+            SortOrder sort = random.nextBoolean() ? new SortOrder("ref", random.nextBoolean()) : null;
+            return new Query(example.filter("ref"), sort, random.nextInt(10));
+        }
         String filter = random.nextInt(5) == 0 ? null : filter(random.nextInt(3));
         // with a single key the rows are told apart by their clusterings, and a filter can't name them
         if (keys > 1 && random.nextInt(6) == 0)

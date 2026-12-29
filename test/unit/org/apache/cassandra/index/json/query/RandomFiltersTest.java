@@ -48,6 +48,7 @@ public class RandomFiltersTest
     private static final String[] PATHS = { "a", "b.c", "a&.b", ".x", "d.0", "\u20ac", "a,*", "_id", "$vector" };
     private static final String[] SCALARS = { "0", "-1.50", "1e2", "true", "false", "\"\"", "\"x y\"",
                                               "\"\ud83d\ude00\"", "{\"$date\":7}",
+                                              "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}",
                                               "{\"$objectId\":\"0123456789abcdef01234567\"}" };
     private static final String[] OTHER_LITERALS = { "null", "[]", "{}", "[1,[null]]", "{\"x\":{\"y\":[{}]}}" };
     private static final String[][] INVALID = { { "$gt", "null" }, { "$lte", "[1]" }, { "$in", "5" }, { "$all", "[]" },

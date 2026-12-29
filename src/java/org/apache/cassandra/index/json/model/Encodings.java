@@ -17,12 +17,14 @@
 package org.apache.cassandra.index.json.model;
 
 import java.util.Arrays;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
+import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.lucene.util.NumericUtils;
 
@@ -40,6 +42,7 @@ public final class Encodings
     private static final byte SORT_STRING = 0x28;
     private static final byte SORT_OBJECT = 0x30;
     private static final byte SORT_ARRAY = 0x38;
+    private static final byte SORT_UUID = 0x3C;
     private static final byte SORT_BOOLEAN = 0x40;
     private static final byte SORT_DATE = 0x48;
     /** In the place of the number, above that of every {@code double}. */
@@ -50,8 +53,9 @@ public final class Encodings
     }
 
     /**
-     * The key by which a value is sorted: missing, null, numbers, strings, objects, arrays, booleans, dates. Numbers
-     * have the order of {@link Numbers#compare}, with the unrepresentable ones after all the others.
+     * The key by which a value is sorted: missing, null, numbers, strings, objects, arrays, UUIDs, booleans, dates.
+     * Numbers have the order of {@link Numbers#compare}, with the unrepresentable ones after all the others, and UUIDs that
+     * of their text.
      *
      * @param value {@code null} when the path is missing
      * @param maxStringBytes the bytes of a string that are compared
@@ -68,7 +72,6 @@ public final class Encodings
             case NUMBER:
                 return numberSortKey(((NumberValue) value).canonical());
             case STRING:
-            case UUID:
             case OBJECT_ID:
                 return stringSortKey(((TextValue) value).text(), maxStringBytes);
             // no filter can name a $binary, which sorts as the object it is written as
@@ -77,6 +80,8 @@ public final class Encodings
                 return new byte[]{ SORT_OBJECT };
             case ARRAY:
                 return new byte[]{ SORT_ARRAY };
+            case UUID:
+                return uuidSortKey(((UuidValue) value).uuid());
             case BOOLEAN:
                 return booleanSortKey(((BooleanValue) value).value());
             case DATE:
@@ -129,6 +134,18 @@ public final class Encodings
         byte[] key = new byte[1 + length];
         key[0] = SORT_STRING;
         System.arraycopy(utf8, 0, key, 1, length);
+        return key;
+    }
+
+    /**
+     * The {@link #sortKey} of a UUID.
+     */
+    public static byte[] uuidSortKey(UUID uuid)
+    {
+        byte[] key = new byte[1 + 2 * Long.BYTES];
+        key[0] = SORT_UUID;
+        ByteArrayUtil.putLong(key, 1, uuid.getMostSignificantBits());
+        ByteArrayUtil.putLong(key, 1 + Long.BYTES, uuid.getLeastSignificantBits());
         return key;
     }
 

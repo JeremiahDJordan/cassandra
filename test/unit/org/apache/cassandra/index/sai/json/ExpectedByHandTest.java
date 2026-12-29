@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 import org.junit.Test;
 
@@ -149,7 +150,7 @@ public class ExpectedByHandTest extends JsonSAITester
     }
 
     /**
-     * Missing, null, numbers, strings, objects, arrays, booleans, dates.
+     * Missing, null, numbers, strings, objects, arrays, UUIDs, booleans, dates.
      */
     @Test
     public void testOrderOfTypes()
@@ -157,9 +158,81 @@ public class ExpectedByHandTest extends JsonSAITester
         for (Place place : Place.values())
         {
             write(place, "{\"b\": 1}", "{\"a\": null}", "!{\"a\": -1e3}", "{\"a\": 9007199254740992}", "{\"a\": 9007199254740993}", "{\"a\": 1e19}", "{\"a\": \"\"}", "{\"a\": \"B\"}",
-                  "!{\"a\": \"a\"}", "{\"a\": \"\\u00e9\"}", "{\"a\": \"\\uffee\"}", "{\"a\": \"\\ud83d\\ude00\"}", "{\"a\": {\"z\": 1}}", "{\"a\": [0]}", "!{\"a\": false}", "{\"a\": true}", "{\"a\": {\"$date\": -5}}",
-                  "{\"a\": {\"$date\": 4}}");
-            assertSorted(place.toString(), "a", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r");
+                  "!{\"a\": \"a\"}", "{\"a\": \"\\u00e9\"}", "{\"a\": \"\\uffee\"}", "{\"a\": \"\\ud83d\\ude00\"}", "{\"a\": {\"z\": 1}}", "{\"a\": [0]}",
+                  "{\"a\": {\"$uuid\": \"81234567-89ab-cdef-0123-456789abcdef\"}}",
+                  "{\"a\": {\"$uuid\": \"01234567-89ab-cdef-8123-456789abcdef\"}}",
+                  "!{\"a\": {\"$uuid\": \"01234567-89AB-CDEF-0123-456789ABCDEF\"}}",
+                  "{\"a\": \"01234567-89ab-cdef-0123-456789abcdef\"}", "{\"a\": {\"$objectId\": \"0123456789abcdef01234567\"}}",
+                  "!{\"a\": false}", "{\"a\": true}", "{\"a\": {\"$date\": -5}}", "{\"a\": {\"$date\": 4}}");
+            String[] order = { "a", "b", "c", "d", "e", "f", "g", "r", "s", "h", "i", "j", "k", "l", "m", "n", "q", "p", "o", "t", "u", "v", "w" };
+            assertSorted(place.toString(), "a", order);
+            if (place == Place.TWO_SSTABLES)
+            {
+                compact();
+                assertSorted(place + " compacted", "a", order);
+            }
+        }
+    }
+
+    @Test
+    public void testUuids()
+    {
+        String text = "\"81234567-89ab-cdef-0123-456789abcdef\"";
+        String uuid = "{\"$uuid\": " + text + "}";
+        String upper = "{\"$uuid\": \"81234567-89AB-CDEF-0123-456789ABCDEF\"}";
+        String first = "{\"$uuid\": \"01234567-89ab-cdef-0123-456789abcdef\"}";
+        String middle = "{\"$uuid\": \"01234567-89ab-cdef-8123-456789abcdef\"}";
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 400; i++)
+            many.add("{\"$uuid\": \"" + new UUID(i, i) + "\"}");
+        many.add(uuid);
+
+        write(Place.MEMTABLE,
+              "{\"n\": 1, \"x\": " + upper + "}",
+              "{\"n\": 2, \"x\": " + text + "}",
+              "{\"n\": 3, \"x\": " + first + "}",
+              "{\"n\": 4, \"x\": " + middle + "}",
+              "{\"n\": 5, \"x\": true}",
+              "{\"n\": 6, \"x\": {\"$date\": 1}}",
+              "{\"n\": 7, \"x\": [" + upper + "]}",
+              "{\"n\": 8, \"x\": [" + text + "]}",
+              "{\"n\": 9, \"x\": [" + uuid + ", " + text + "]}",
+              "{\"n\": 10, \"x\": {\"y\": " + upper + "}}",
+              "{\"n\": 11, \"x\": {\"y\": " + text + "}}",
+              "{\"n\": 12}",
+              "{\"n\": 13, \"x\": [" + middle + ", " + upper + "]}");
+        String in = "{\"x\": {\"$in\": [" + String.join(", ", many) + "]}}";
+        for (int i = 0; i < 3; i++)
+        {
+            String message = i == 0 ? "memtable" : i == 1 ? "flushed" : "compacted";
+            assertFound(message, "{\"x\": " + uuid + "}", "a", "g", "i", "m");
+            assertFound(message, "{\"x\": " + text + "}", "b", "h", "i");
+            assertFound(message, "{\"x\": {\"$in\": [" + upper + ", " + middle + "]}}", "a", "d", "g", "i", "m");
+            assertFound(message, in, "a", "g", "i", "m");
+            assertFound(message, "{\"x\": {\"$nin\": [" + uuid + ", " + middle + "]}}", "b", "c", "e", "f", "h", "j", "k", "l");
+            assertFound(message, "{\"x\": {\"$exists\": true}}", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "m");
+            assertFound(message, "{\"x\": {\"$lt\": " + uuid + "}}", "c", "d");
+            assertFound(message, "{\"x\": {\"$gt\": " + first + ", \"$lte\": " + upper + "}}", "a", "d");
+            assertFound(message, "{\"x\": {\"$gte\": " + text + "}}", "b");
+            assertFound(message, "{\"x\": {\"$lte\": true}}", "e");
+            assertFound(message, "{\"x\": {\"$lte\": {\"$date\": 1}}}", "f");
+            assertFound(message, "{\"x\": {\"$all\": [" + text + ", " + upper + "]}}", "i");
+            assertFound(message, "{\"x\": {\"$all\": [" + uuid + ", " + middle + "]}}", "m");
+            assertFound(message, "{\"x\": {\"$size\": 1}}", "g", "h");
+            assertFound(message, "{\"x\": {\"$size\": 2}}", "i", "m");
+            assertFound(message, "{\"x\": [" + middle + ", " + uuid + "]}", "m");
+            assertFound(message, "{\"x\": [" + uuid + "]}", "g");
+            assertFound(message, "{\"x\": [" + text + "]}", "h");
+            assertFound(message, "{\"x\": {\"y\": " + uuid + "}}", "j");
+            assertFound(message, "{\"x\": {\"y\": " + text + "}}", "k");
+            if (i == 0)
+                flush();
+            else if (i == 1)
+            {
+                execute("UPDATE %s SET doc = ? WHERE id = 'a'", "{\"n\": 1, \"x\": " + uuid + "}");
+                flush();
+                compact();
+            }
         }
     }
 

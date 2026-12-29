@@ -28,7 +28,7 @@ import org.apache.cassandra.index.json.pattern.Grams;
 /**
  * The keys of a segment: a byte that puts the document itself before its paths, the path, a byte that no path has, the kind of
  * the entry, and the typed value. In the order of their bytes all entries of a path are together, and its values are in the
- * order in which they are sorted: null, numbers, strings, objects, arrays, booleans, dates.
+ * order in which they are sorted: null, numbers, strings, objects, arrays, UUIDs, booleans, dates.
  */
 public final class SegmentKeys
 {
