@@ -653,8 +653,6 @@ public enum CassandraRelevantProperties
      * part of the replicas has found, before it reads the range from another replica, and then fails.
      */
     JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
-    /** Whether a query on a JSON index can name its partitions, and its table can have clustering columns. */
-    JSON_INDEX_NAMED_PARTITIONS("cassandra.index.json.named_partitions", "false"),
     /**
      * The steps that one page of a query on a JSON index can use on a node: an entry of a list of rows is one, a
      * row that is read and judged 5,000. By default those of 80% of the range request timeout, 2.7 billion at 10 s,

@@ -28,10 +28,8 @@ import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.Partition;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.search.SlowRows;
 import org.apache.cassandra.index.json.search.UnorderedRows;
@@ -98,18 +96,15 @@ public class UnorderedJsonFilterTest extends JsonIndexTester
     @Test
     public void testConditionThatIsLeftToTheDocuments() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            createTableWithIndex();
-            for (int i = 0; i < 200; i++)
-                insert("k" + i, "{\"title\":\"red shoes\",\"price\":" + i + "}");
-            String values = IntStream.range(0, 100).mapToObj(String::valueOf).collect(Collectors.joining(","));
-            String query = "SELECT id FROM %s WHERE id = ? AND expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"red\"},\"price\":{\"$in\":[" + values + "]}}}')";
-            beforeAndAfterFlush(() -> {
-                assertRows(execute(query, "k99"), row("k99"));
-                assertEmpty(execute(query, "k100"));
-            });
-        }
+        createTableWithIndex();
+        for (int i = 0; i < 200; i++)
+            insert("k" + i, "{\"title\":\"red shoes\",\"price\":" + i + "}");
+        String values = IntStream.range(0, 100).mapToObj(String::valueOf).collect(Collectors.joining(","));
+        String query = "SELECT id FROM %s WHERE id = ? AND expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"red\"},\"price\":{\"$in\":[" + values + "]}}}')";
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(query, "k99"), row("k99"));
+            assertEmpty(execute(query, "k100"));
+        });
     }
 
     /**
@@ -118,28 +113,25 @@ public class UnorderedJsonFilterTest extends JsonIndexTester
     @Test
     public void testRowsOfPartitionsWithClusterings() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTable("CREATE TABLE %s (id text, c int, doc text, PRIMARY KEY (id, c))");
+        createJsonIndex();
+        for (int i = 0; i < 600; i++)
         {
-            createTable("CREATE TABLE %s (id text, c int, doc text, PRIMARY KEY (id, c))");
-            createJsonIndex();
-            for (int i = 0; i < 600; i++)
-            {
-                execute("INSERT INTO %s (id, c, doc) VALUES (?, ?, ?)", "k" + i % 3, i, "{\"price\":" + i % 2 + ",\"n\":" + i + "}");
-                if (i == 299)
-                    flush();
-            }
-            Injections.Counter parsed = Injections.newCounter("parsed_rows")
-                                                  .add(InvokePointBuilder.newInvokePoint().onClass(DocumentParser.class).onMethod("parsePaths"))
-                                                  .build();
-            Injections.inject(parsed);
-            SlowRows.inject();
-            parsed.reset();
-            List<Integer> found = new ArrayList<>();
-            for (Row row : executeNetWithPaging("SELECT c FROM %s WHERE id = 'k1' AND expr(" + index + ", '{\"filter\":{\"price\":1}}')", 7))
-                found.add(row.getInt(0));
-            assertThat(found).isEqualTo(IntStream.range(0, 100).mapToObj(i -> 6 * i + 1).collect(Collectors.toList()));
-            assertThat(parsed.get()).isLessThan(10);
+            execute("INSERT INTO %s (id, c, doc) VALUES (?, ?, ?)", "k" + i % 3, i, "{\"price\":" + i % 2 + ",\"n\":" + i + "}");
+            if (i == 299)
+                flush();
         }
+        Injections.Counter parsed = Injections.newCounter("parsed_rows")
+                                              .add(InvokePointBuilder.newInvokePoint().onClass(DocumentParser.class).onMethod("parsePaths"))
+                                              .build();
+        Injections.inject(parsed);
+        SlowRows.inject();
+        parsed.reset();
+        List<Integer> found = new ArrayList<>();
+        for (Row row : executeNetWithPaging("SELECT c FROM %s WHERE id = 'k1' AND expr(" + index + ", '{\"filter\":{\"price\":1}}')", 7))
+            found.add(row.getInt(0));
+        assertThat(found).isEqualTo(IntStream.range(0, 100).mapToObj(i -> 6 * i + 1).collect(Collectors.toList()));
+        assertThat(parsed.get()).isLessThan(10);
     }
 
     @Test

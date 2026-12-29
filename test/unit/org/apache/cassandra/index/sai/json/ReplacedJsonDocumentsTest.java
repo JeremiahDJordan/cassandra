@@ -951,63 +951,60 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     {
         String first = "{\"tag\": \"alpha\", \"price\": 10, \"title\": \"red apple\"}";
         String second = "{\"tag\": \"beta\", \"price\": 20, \"title\": \"blue berry\"}";
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        for (boolean hasClustering : new boolean[]{ false, true })
         {
-            for (boolean hasClustering : new boolean[]{ false, true })
+            for (boolean isFirstFirst : new boolean[]{ true, false })
             {
-                for (boolean isFirstFirst : new boolean[]{ true, false })
+                String where = (hasClustering ? "with clustering" : "without clustering") + ", " + (isFirstFirst ? "first then second" : "second then first");
+                if (hasClustering)
+                    createTable("CREATE TABLE %s (id text, c int, doc text, PRIMARY KEY (id, c))");
+                else
+                    createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() +
+                                    "' WITH OPTIONS = {'text_paths': 'title'}");
+
+                String insert = hasClustering
+                                ? "INSERT INTO %s (id, c, doc) VALUES (?, ?, ?) USING TIMESTAMP 100"
+                                : "INSERT INTO %s (id, doc) VALUES (?, ?) USING TIMESTAMP 100";
+                if (hasClustering)
                 {
-                    String where = (hasClustering ? "with clustering" : "without clustering") + ", " + (isFirstFirst ? "first then second" : "second then first");
-                    if (hasClustering)
-                        createTable("CREATE TABLE %s (id text, c int, doc text, PRIMARY KEY (id, c))");
-                    else
-                        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
-                    disableCompaction();
-                    index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() +
-                                        "' WITH OPTIONS = {'text_paths': 'title'}");
-
-                    String insert = hasClustering
-                                    ? "INSERT INTO %s (id, c, doc) VALUES (?, ?, ?) USING TIMESTAMP 100"
-                                    : "INSERT INTO %s (id, doc) VALUES (?, ?) USING TIMESTAMP 100";
-                    if (hasClustering)
-                    {
-                        execute(insert, "a", 0, "{\"tag\": \"before\", \"price\": 5, \"title\": \"green plum\"}");
-                        execute(insert, "a", 2, "{\"tag\": \"middle\", \"price\": 15, \"title\": \"red blue\"}");
-                        execute(insert, "b", 1, "{\"tag\": \"after\", \"price\": 25, \"title\": \"yellow pear\"}");
-                        execute(insert, "a", 1, isFirstFirst ? first : second);
-                    }
-                    else
-                    {
-                        execute(insert, "before", "{\"tag\": \"before\", \"price\": 5, \"title\": \"green plum\"}");
-                        execute(insert, "middle", "{\"tag\": \"middle\", \"price\": 15, \"title\": \"red blue\"}");
-                        execute(insert, "a", isFirstFirst ? first : second);
-                    }
-                    flush();
-
-                    if (hasClustering)
-                        execute(insert, "a", 1, isFirstFirst ? second : first);
-                    else
-                        execute(insert, "a", isFirstFirst ? second : first);
-                    flush();
-                    assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(2);
-
-                    String selectRow = hasClustering ? "SELECT doc FROM %s WHERE id = 'a' AND c = 1" : "SELECT doc FROM %s WHERE id = 'a'";
-                    String winner = executeNet(selectRow).one().getString("doc");
-                    assertThat(winner).as(where).isIn(first, second);
-                    boolean isFirstWinner = winner.equals(first);
-
-                    assertSameTimeWinner(where + ", before compaction", hasClustering, winner, isFirstWinner);
-                    openIndexAgain();
-                    assertSameTimeWinner(where + ", before compaction after restart", hasClustering, winner, isFirstWinner);
-
-                    compact();
-                    assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
-                    assertThat(executeNet(selectRow).one().getString("doc")).as(where + ", after compaction").isEqualTo(winner);
-                    assertSameTimeWinner(where + ", after compaction", hasClustering, winner, isFirstWinner);
-
-                    openIndexAgain();
-                    assertSameTimeWinner(where + ", after compaction and restart", hasClustering, winner, isFirstWinner);
+                    execute(insert, "a", 0, "{\"tag\": \"before\", \"price\": 5, \"title\": \"green plum\"}");
+                    execute(insert, "a", 2, "{\"tag\": \"middle\", \"price\": 15, \"title\": \"red blue\"}");
+                    execute(insert, "b", 1, "{\"tag\": \"after\", \"price\": 25, \"title\": \"yellow pear\"}");
+                    execute(insert, "a", 1, isFirstFirst ? first : second);
                 }
+                else
+                {
+                    execute(insert, "before", "{\"tag\": \"before\", \"price\": 5, \"title\": \"green plum\"}");
+                    execute(insert, "middle", "{\"tag\": \"middle\", \"price\": 15, \"title\": \"red blue\"}");
+                    execute(insert, "a", isFirstFirst ? first : second);
+                }
+                flush();
+
+                if (hasClustering)
+                    execute(insert, "a", 1, isFirstFirst ? second : first);
+                else
+                    execute(insert, "a", isFirstFirst ? second : first);
+                flush();
+                assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(2);
+
+                String selectRow = hasClustering ? "SELECT doc FROM %s WHERE id = 'a' AND c = 1" : "SELECT doc FROM %s WHERE id = 'a'";
+                String winner = executeNet(selectRow).one().getString("doc");
+                assertThat(winner).as(where).isIn(first, second);
+                boolean isFirstWinner = winner.equals(first);
+
+                assertSameTimeWinner(where + ", before compaction", hasClustering, winner, isFirstWinner);
+                openIndexAgain();
+                assertSameTimeWinner(where + ", before compaction after restart", hasClustering, winner, isFirstWinner);
+
+                compact();
+                assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
+                assertThat(executeNet(selectRow).one().getString("doc")).as(where + ", after compaction").isEqualTo(winner);
+                assertSameTimeWinner(where + ", after compaction", hasClustering, winner, isFirstWinner);
+
+                openIndexAgain();
+                assertSameTimeWinner(where + ", after compaction and restart", hasClustering, winner, isFirstWinner);
             }
         }
     }

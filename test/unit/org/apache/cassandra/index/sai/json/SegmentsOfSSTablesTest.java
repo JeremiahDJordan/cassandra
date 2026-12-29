@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
@@ -392,25 +391,22 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     @Test
     public void testStopWithinAPartition() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            createTable("CREATE TABLE %s (tenant int, id int, doc text, PRIMARY KEY (tenant, id))");
-            disableCompaction();
-            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
-            for (int i = 0; i < 2 * SSTableSegment.ROWS_BETWEEN_CHECKS; i++)
-                execute("INSERT INTO %s (tenant, id, doc) VALUES (1, ?, '{\"n\": 1}')", i);
-            flush();
+        createTable("CREATE TABLE %s (tenant int, id int, doc text, PRIMARY KEY (tenant, id))");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
+        for (int i = 0; i < 2 * SSTableSegment.ROWS_BETWEEN_CHECKS; i++)
+            execute("INSERT INTO %s (tenant, id, doc) VALUES (1, ?, '{\"n\": 1}')", i);
+        flush();
 
-            Injections.Barrier barrier = hold(SSTableSegmentWriter.class, "startPartition");
-            Future<?> rebuild = CompletableFuture.runAsync(this::rebuild);
-            await(barrier);
-            CompactionManager.instance.stopCompaction(OperationType.INDEX_BUILD.name());
-            barrier.countDown();
-            var stopped = assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasRootCauseInstanceOf(CompactionInterruptedException.class).rootCause();
-            // a scan of a trie table tells its position at the start of each partition
-            if (!TrieTableFormat.is(DatabaseDescriptor.getSelectedSSTableFormat()))
-                stopped.hasMessageNotContaining(", 0 / ");
-        }
+        Injections.Barrier barrier = hold(SSTableSegmentWriter.class, "startPartition");
+        Future<?> rebuild = CompletableFuture.runAsync(this::rebuild);
+        await(barrier);
+        CompactionManager.instance.stopCompaction(OperationType.INDEX_BUILD.name());
+        barrier.countDown();
+        var stopped = assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasRootCauseInstanceOf(CompactionInterruptedException.class).rootCause();
+        // a scan of a trie table tells its position at the start of each partition
+        if (!TrieTableFormat.is(DatabaseDescriptor.getSelectedSSTableFormat()))
+            stopped.hasMessageNotContaining(", 0 / ");
     }
 
     /**

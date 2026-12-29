@@ -425,13 +425,10 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             assertThat(found).extracting(row -> row.id).hasSize(6).contains("few5");
             new TextModel(few, countsOf(counting, few)).assertPage("few words", rows, null, 50, found);
 
-            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-            {
-                assertThat(list(select(coordinator, searchFor(narrow).replace(" WHERE ", " WHERE id IN ('big1', 'small0', 'small4') AND "), ConsistencyLevel.QUORUM, 1)))
-                .extracting(row -> row.id).containsExactlyInAnyOrder("small0", "small4");
-                assertThat(list(select(coordinator, searchFor(wide).replace(" WHERE ", " WHERE id IN ('big1', 'few0', 'few5') AND "), ConsistencyLevel.QUORUM, 1)))
-                .extracting(row -> row.id).containsExactlyInAnyOrder("few0", "few5");
-            }
+            assertThat(list(select(coordinator, searchFor(narrow).replace(" WHERE ", " WHERE id IN ('big1', 'small0', 'small4') AND "), ConsistencyLevel.QUORUM, 1)))
+            .extracting(row -> row.id).containsExactlyInAnyOrder("small0", "small4");
+            assertThat(list(select(coordinator, searchFor(wide).replace(" WHERE ", " WHERE id IN ('big1', 'few0', 'few5') AND "), ConsistencyLevel.QUORUM, 1)))
+            .extracting(row -> row.id).containsExactlyInAnyOrder("few0", "few5");
         }
     }
 
@@ -454,22 +451,19 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         }
         TextModel.Search search = new TextModel.Search("zor", Map.of("title", 1.0), false, 0, 0, true);
         String query = searchFor("{\"sort\": " + search.sort() + '}').replace(" WHERE ", " WHERE id IN (" + String.join(", ", ids) + ") AND ");
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        List<Row> expected = list(select(1, query, ConsistencyLevel.ALL, 100));
+        assertThat(expected).hasSize(40);
+        for (int reading = 1; reading <= 3; reading++)
         {
-            List<Row> expected = list(select(1, query, ConsistencyLevel.ALL, 100));
-            assertThat(expected).hasSize(40);
-            for (int reading = 1; reading <= 3; reading++)
+            cluster.get(reading).runOnInstance(NarrowSearches::readRows);
+            for (int coordinator = 1; coordinator <= 3; coordinator++)
             {
-                cluster.get(reading).runOnInstance(NarrowSearches::readRows);
-                for (int coordinator = 1; coordinator <= 3; coordinator++)
-                {
-                    for (int pageSize : new int[]{ 3, 100 })
-                        assertThat(list(select(coordinator, query, coordinator == 1 ? ConsistencyLevel.ALL : ConsistencyLevel.QUORUM, pageSize)))
-                        .as("node %s reads the rows, coordinator %s, pages of %s", reading, coordinator, pageSize)
-                        .extracting(row -> row.id).containsExactlyElementsOf(expected.stream().map(row -> row.id).collect(Collectors.toList()));
-                }
-                cluster.get(reading).runOnInstance(NarrowSearches::reset);
+                for (int pageSize : new int[]{ 3, 100 })
+                    assertThat(list(select(coordinator, query, coordinator == 1 ? ConsistencyLevel.ALL : ConsistencyLevel.QUORUM, pageSize)))
+                    .as("node %s reads the rows, coordinator %s, pages of %s", reading, coordinator, pageSize)
+                    .extracting(row -> row.id).containsExactlyElementsOf(expected.stream().map(row -> row.id).collect(Collectors.toList()));
             }
+            cluster.get(reading).runOnInstance(NarrowSearches::reset);
         }
     }
 

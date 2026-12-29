@@ -73,7 +73,6 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
     public static void startThreeRackCluster() throws Exception
     {
         rackProperties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0)
-                                             .set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
                                              .set(CassandraRelevantProperties.JSON_INDEX_MAX_RANKED_SEARCHES, 1);
         threeRacks = Cluster.build()
                             .withRacks(1, 3, 1)

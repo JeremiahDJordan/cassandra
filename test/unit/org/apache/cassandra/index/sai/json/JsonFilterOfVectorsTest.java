@@ -62,7 +62,6 @@ import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
 import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.transport.Dispatcher;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -286,24 +285,21 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             if (i == 600)
                 flush();
         }
-        try (WithProperties properties = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))
+        String[] partitions = { "", "id = 'c7' AND ", "id IN ('c3', 'c4', 'c5', 'c23', 'c900', 'none') AND " };
+        for (String filter : new String[]{ "{}", "{\"kind\": 3}", "{\"kind\": {\"$lt\": 15}}" })
         {
-            String[] partitions = { "", "id = 'c7' AND ", "id IN ('c3', 'c4', 'c5', 'c23', 'c900', 'none') AND " };
-            for (String filter : new String[]{ "{}", "{\"kind\": 3}", "{\"kind\": {\"$lt\": 15}}" })
+            for (String partition : partitions)
             {
-                for (String partition : partitions)
+                for (String columns : new String[]{ "id", "*", "id, doc", "id, embedding" })
                 {
-                    for (String columns : new String[]{ "id", "*", "id, doc", "id, embedding" })
-                    {
-                        float[] query = randomVector();
-                        String select = "SELECT " + columns + " FROM %s WHERE " + partition + "expr(" + index + ", ?)";
-                        String text = "{\"filter\": " + filter + ", \"sort\": {\"$vector\": " + java.util.Arrays.toString(query) + "}}";
-                        UntypedResultSet expected = execute(select + " ORDER BY embedding ANN OF ? LIMIT 10", "{\"filter\": " + filter + '}', cqlVector(query));
-                        UntypedResultSet result = execute(select + " LIMIT 10", text);
-                        assertThat(result.metadata()).isEqualTo(expected.metadata());
-                        assertThat(getRows(result)).isDeepEqualTo(getRows(expected));
-                        assertThat(getRows(QueryProcessor.executeInternal(formatQuery(select + " LIMIT 10"), text))).isDeepEqualTo(getRows(expected));
-                    }
+                    float[] query = randomVector();
+                    String select = "SELECT " + columns + " FROM %s WHERE " + partition + "expr(" + index + ", ?)";
+                    String text = "{\"filter\": " + filter + ", \"sort\": {\"$vector\": " + java.util.Arrays.toString(query) + "}}";
+                    UntypedResultSet expected = execute(select + " ORDER BY embedding ANN OF ? LIMIT 10", "{\"filter\": " + filter + '}', cqlVector(query));
+                    UntypedResultSet result = execute(select + " LIMIT 10", text);
+                    assertThat(result.metadata()).isEqualTo(expected.metadata());
+                    assertThat(getRows(result)).isDeepEqualTo(getRows(expected));
+                    assertThat(getRows(QueryProcessor.executeInternal(formatQuery(select + " LIMIT 10"), text))).isDeepEqualTo(getRows(expected));
                 }
             }
         }
@@ -577,22 +573,18 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
                 assertRowsNet(executeNet("SELECT id, score() FROM %s WHERE expr(" + index + ", '" + vectorExpr + "') LIMIT 10"), expectedScores);
             }
 
-            try (WithProperties named = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))
-            {
-                float[] query = randomVector();
-                String vec = Arrays.toString(query);
-                String singleOrder = "SELECT id, score() FROM %s WHERE id = 'c7' AND expr(" + index + ", '{\"filter\": {\"kind\": 7}}') ORDER BY embedding ANN OF " + vec + " LIMIT 10";
-                DatabaseDescriptor.setTrieReadPathEnabled(false);
-                Object[][] expectedSingle = getRows(execute(singleOrder));
-                DatabaseDescriptor.setTrieReadPathEnabled(true);
-                assertThat(expectedSingle).hasNumberOfRows(1);
-                assertRowsNet(executeNet(singleOrder), expectedSingle);
-                assertRowsNet(executeNet("SELECT id FROM %s WHERE id = 'c7' AND expr(" + index + ", '{\"filter\": {\"kind\": 8}}') ORDER BY embedding ANN OF " + vec + " LIMIT 10"));
-            }
+            float[] query = randomVector();
+            String vec = Arrays.toString(query);
+            String singleOrder = "SELECT id, score() FROM %s WHERE id = 'c7' AND expr(" + index + ", '{\"filter\": {\"kind\": 7}}') ORDER BY embedding ANN OF " + vec + " LIMIT 10";
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+            Object[][] expectedSingle = getRows(execute(singleOrder));
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            assertThat(expectedSingle).hasNumberOfRows(1);
+            assertRowsNet(executeNet(singleOrder), expectedSingle);
+            assertRowsNet(executeNet("SELECT id FROM %s WHERE id = 'c7' AND expr(" + index + ", '{\"filter\": {\"kind\": 8}}') ORDER BY embedding ANN OF " + vec + " LIMIT 10"));
 
             String values = IntStream.range(0, 1000).mapToObj(i -> Integer.toString(2 * i)).collect(Collectors.joining(", "));
             String wide = "{\"filter\": {\"kind\": {\"$in\": [" + values + "]}}}";
-            float[] query = randomVector();
             DatabaseDescriptor.setTrieReadPathEnabled(true);
             try (WithProperties limited = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 1000))
             {
@@ -692,17 +684,14 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     @Test
     public void testOrderOfClusterings() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(JSON_INDEX_NAMED_PARTITIONS, true))
+        createTable("CREATE TABLE %s (id text, ck int, doc text, embedding vector<float, " + DIMENSION + ">, PRIMARY KEY (id, ck))");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex'");
+        String nearest = "{\"sort\": {\"$vector\": " + Arrays.toString(randomVector()) + "}}";
+        for (String partitions : new String[]{ "id = 'a'", "id IN ('a', 'b')" })
         {
-            createTable("CREATE TABLE %s (id text, ck int, doc text, embedding vector<float, " + DIMENSION + ">, PRIMARY KEY (id, ck))");
-            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
-            createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex'");
-            String nearest = "{\"sort\": {\"$vector\": " + Arrays.toString(randomVector()) + "}}";
-            for (String partitions : new String[]{ "id = 'a'", "id IN ('a', 'b')" })
-            {
-                for (String order : new String[]{ "ASC", "DESC" })
-                    assertInvalidMessage(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, "SELECT id FROM %s WHERE " + partitions + " AND expr(" + index + ", ?) ORDER BY ck " + order + " LIMIT 5", nearest);
-            }
+            for (String order : new String[]{ "ASC", "DESC" })
+                assertInvalidMessage(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, "SELECT id FROM %s WHERE " + partitions + " AND expr(" + index + ", ?) ORDER BY ck " + order + " LIMIT 5", nearest);
         }
     }
 

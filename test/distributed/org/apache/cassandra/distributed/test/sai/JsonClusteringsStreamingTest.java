@@ -19,17 +19,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.RandomTenantTable;
@@ -41,20 +37,6 @@ import org.apache.cassandra.index.sai.json.JsonIndex;
 public class JsonClusteringsStreamingTest extends JsonIndexTestBase
 {
     private static final int QUERIES = 12;
-
-    private static WithProperties properties;
-
-    @BeforeClass
-    public static void allowClusterings()
-    {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
-    }
-
-    @AfterClass
-    public static void restoreProperties()
-    {
-        properties.close();
-    }
 
     private static Cluster.Builder nodes(int count, boolean isEntire)
     {

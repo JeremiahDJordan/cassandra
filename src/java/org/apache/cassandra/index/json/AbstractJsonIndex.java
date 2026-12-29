@@ -27,8 +27,6 @@ import java.util.concurrent.Callable;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
-
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
@@ -196,8 +194,6 @@ public abstract class AbstractJsonIndex implements Index
     /** Called only for CREATE INDEX. An index already in the schema must open on every node. */
     public static Runnable prepareIndexCreation(TableMetadata table)
     {
-        if (!table.clusteringColumns().isEmpty() && !CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS.getBoolean())
-            throw new InvalidRequestException("A JSON index needs a table without clustering columns");
         return () -> validateSupportedByAllNodes(table);
     }
 
@@ -432,7 +428,7 @@ public abstract class AbstractJsonIndex implements Index
     }
 
     /**
-     * The partitions of a table with clustering columns are searched as a whole, and each of its rows is one of the answer.
+     * Each row of a table with clustering columns is one of the answer, and all rows of its partition are searched.
      */
     private static void validateClauses(ReadCommand command)
     {
@@ -454,16 +450,10 @@ public abstract class AbstractJsonIndex implements Index
 
     private static void validateRestrictions(ReadCommand command)
     {
-        boolean allowsPartitions = CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS.getBoolean();
-        boolean hasClusterings = command.metadata().comparator.size() > 0;
-        if (hasClusterings && !allowsPartitions)
-            throw new InvalidRequestException("A query on the JSON index of a table with clustering columns needs " + CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS.getKey() + " on this node");
-        boolean namesPartition = command instanceof SinglePartitionReadCommand && allowsPartitions;
-        boolean isOfRange = command instanceof PartitionRangeReadCommand && !command.isSinglePartition();
         // rows are found by their documents alone: another replica could have the other column that makes a row match
-        if (command.rowFilter().root.size() > (command.rowFilter().hasANN() ? 2 : 1) || !(namesPartition || isOfRange))
+        if (command.rowFilter().root.size() > (command.rowFilter().hasANN() ? 2 : 1))
             throw new InvalidRequestException("A query on a JSON index can't have another restriction beside the expression");
-        if (hasClusterings)
+        if (command.metadata().comparator.size() > 0)
             validateClauses(command);
     }
 

@@ -27,9 +27,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -75,10 +73,7 @@ public class JsonIndexOnTrieTableTest extends JsonIndexTester
     @Test
     public void testSegmentsOfRowsWithClusterings() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            assertSameSegmentsInBothFormats(true);
-        }
+        assertSameSegmentsInBothFormats(true);
     }
 
     private void assertSameSegmentsInBothFormats(boolean hasClusterings) throws Throwable
@@ -127,10 +122,7 @@ public class JsonIndexOnTrieTableTest extends JsonIndexTester
     @Test
     public void testBuildForRowsWithClusterings() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            assertSameBuildInBothFormats(true);
-        }
+        assertSameBuildInBothFormats(true);
     }
 
     /**

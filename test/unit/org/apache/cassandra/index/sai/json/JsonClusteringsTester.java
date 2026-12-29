@@ -23,11 +23,7 @@ import java.util.stream.Collectors;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.SimpleStatement;
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
@@ -45,21 +41,7 @@ public abstract class JsonClusteringsTester extends JsonCQLTester
     protected static final String BY_PRICE = "{\"sort\": {\"price\": 1}}";
     protected static final String PRICE_1 = "{\"filter\": {\"price\": 1}}";
 
-    private static WithProperties properties;
-
     protected String index;
-
-    @BeforeClass
-    public static void allowClusterings()
-    {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
-    }
-
-    @AfterClass
-    public static void restoreProperties()
-    {
-        properties.close();
-    }
 
     protected String indexClass()
     {

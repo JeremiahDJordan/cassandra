@@ -100,8 +100,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
     @BeforeClass
     public static void startCluster() throws Exception
     {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
-                                         .set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0);
+        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0);
         cluster = Cluster.build()
                          .withTokenCount(16)
                          .withRacks(1, RACKS, NODES / RACKS)

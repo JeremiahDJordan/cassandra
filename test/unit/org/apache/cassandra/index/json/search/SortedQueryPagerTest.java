@@ -654,60 +654,57 @@ public class SortedQueryPagerTest extends JsonCQLTester
     @Test
     public void testClusteringsInStates() throws IOException
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTable("CREATE TABLE %s (id text, c decimal, d text, doc text, PRIMARY KEY (id, c, d))");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + '\'');
+        for (int i = 0; i < 9; i++)
+            execute("INSERT INTO %s (id, c, d, doc) VALUES ('k', " + i + ", 'd', '{\"n\": 1}')");
+        SinglePartitionReadCommand command = (SinglePartitionReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", "").replace(" WHERE ", " WHERE id = 'k' AND "));
+        SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.one(command);
+        SortedQueryPager pager = new SortedQueryPager(group, null);
+        assertThat(page(pager, command)).hasSize(2);
+        PagingState state = pager.state();
+        assertThat(page(new SortedQueryPager(group, state), command)).containsExactly("2", "3");
+
+        Random random = new Random(1);
+        int accepted = 0;
+        int refused = 0;
+        for (int i = 0; i < 300; i++)
         {
-            createTable("CREATE TABLE %s (id text, c decimal, d text, doc text, PRIMARY KEY (id, c, d))");
-            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + '\'');
-            for (int i = 0; i < 9; i++)
-                execute("INSERT INTO %s (id, c, d, doc) VALUES ('k', " + i + ", 'd', '{\"n\": 1}')");
-            SinglePartitionReadCommand command = (SinglePartitionReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", "").replace(" WHERE ", " WHERE id = 'k' AND "));
-            SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.one(command);
-            SortedQueryPager pager = new SortedQueryPager(group, null);
-            assertThat(page(pager, command)).hasSize(2);
-            PagingState state = pager.state();
-            assertThat(page(new SortedQueryPager(group, state), command)).containsExactly("2", "3");
-
-            Random random = new Random(1);
-            int accepted = 0;
-            int refused = 0;
-            for (int i = 0; i < 300; i++)
+            byte[] changed = ByteBufferUtil.getArray(state.partitionKey);
+            changed[changed.length - 1 - random.nextInt(8)] ^= 1 + random.nextInt(255);
+            if (random.nextInt(4) == 0)
+                changed = CheckedMemory.withNumber(changed, SortedQueryPager.STATE_HEADER_BYTES + random.nextInt(changed.length - SortedQueryPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
+            try
             {
-                byte[] changed = ByteBufferUtil.getArray(state.partitionKey);
-                changed[changed.length - 1 - random.nextInt(8)] ^= 1 + random.nextInt(255);
-                if (random.nextInt(4) == 0)
-                    changed = CheckedMemory.withNumber(changed, SortedQueryPager.STATE_HEADER_BYTES + random.nextInt(changed.length - SortedQueryPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
-                try
-                {
-                    assertThat(page(new SortedQueryPager(group, withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
-                    accepted++;
-                }
-                catch (InvalidRequestException e)
-                {
-                    assertThat(e).hasMessageContaining("The paging state is not of this query");
-                    refused++;
-                }
+                assertThat(page(new SortedQueryPager(group, withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
+                accepted++;
             }
-            assertThat(accepted).isPositive();
-            assertThat(refused).isPositive();
-
-            // the last value is a text, which has to be UTF-8
-            byte[] bytes = ByteBufferUtil.getArray(state.partitionKey);
-            byte[] invalid = bytes.clone();
-            invalid[invalid.length - 1] = (byte) 0xFF;
-            assertThatThrownBy(() -> new SortedQueryPager(group, withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("The paging state is not of this query");
-
-            // decimals of any exponent are values of the table
-            int exponent = Bytes.lastIndexOf(bytes, (byte) 5) + 1;
-            for (byte first : new byte[]{ Byte.MIN_VALUE, Byte.MAX_VALUE, 1, -1 })
+            catch (InvalidRequestException e)
             {
-                byte[] changed = bytes.clone();
-                changed[exponent] = first;
-                List<String> next = page(new SortedQueryPager(group, withHash(pager, changed)), command);
-                if (first < 0)
-                    assertThat(next).isEmpty();
-                else
-                    assertThat(next).containsExactly("1", "2");
+                assertThat(e).hasMessageContaining("The paging state is not of this query");
+                refused++;
             }
+        }
+        assertThat(accepted).isPositive();
+        assertThat(refused).isPositive();
+
+        // the last value is a text, which has to be UTF-8
+        byte[] bytes = ByteBufferUtil.getArray(state.partitionKey);
+        byte[] invalid = bytes.clone();
+        invalid[invalid.length - 1] = (byte) 0xFF;
+        assertThatThrownBy(() -> new SortedQueryPager(group, withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("The paging state is not of this query");
+
+        // decimals of any exponent are values of the table
+        int exponent = Bytes.lastIndexOf(bytes, (byte) 5) + 1;
+        for (byte first : new byte[]{ Byte.MIN_VALUE, Byte.MAX_VALUE, 1, -1 })
+        {
+            byte[] changed = bytes.clone();
+            changed[exponent] = first;
+            List<String> next = page(new SortedQueryPager(group, withHash(pager, changed)), command);
+            if (first < 0)
+                assertThat(next).isEmpty();
+            else
+                assertThat(next).containsExactly("1", "2");
         }
     }
 

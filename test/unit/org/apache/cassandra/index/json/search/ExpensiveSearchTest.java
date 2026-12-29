@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.json.search;
 
 import org.junit.After;
-import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -47,20 +46,11 @@ public class ExpensiveSearchTest extends JsonCQLTester
 
     private String index;
 
-    private static WithProperties namedPartitions;
-
     /** The coordinator needs a ring. */
     @BeforeClass
     public static void setUpNetwork()
     {
         requireNetwork();
-        namedPartitions = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
-    }
-
-    @AfterClass
-    public static void refuseNamedPartitions()
-    {
-        namedPartitions.close();
     }
 
     @After

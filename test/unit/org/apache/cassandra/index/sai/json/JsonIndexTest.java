@@ -426,10 +426,7 @@ public class JsonIndexTest extends JsonIndexTester
         assertRefused("SELECT * FROM %s WHERE expr(" + index + ", 'not JSON')");
         assertRefused("SELECT * FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$foo\": 1}}}')");
         assertRefused("SELECT * FROM %s WHERE expr(" + index + ", '{}') AND note = 'x' ALLOW FILTERING");
-        assertRefused("SELECT * FROM %s WHERE expr(" + index + ", '{}') AND id = 'a'");
 
-        createTable("CREATE TABLE %s (id text, c int, doc text, number int, PRIMARY KEY (id, c))");
-        assertIndexRefused("doc");
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, number int)");
         assertIndexRefused("number");
     }
@@ -445,7 +442,8 @@ public class JsonIndexTest extends JsonIndexTester
         String expression = "expr(" + index + ", '{\"filter\": {\"price\": 1}}')";
         String another = "can't have another restriction beside the expression";
         assertRefused(expression + " AND note = 'x' ALLOW FILTERING", another);
-        assertRefused(expression + " AND id = 'a'", another);
+        assertThat(executeNet("SELECT id FROM %s WHERE " + expression + " AND id = 'a'").all()).hasSize(1);
+        assertThat(executeNet("SELECT id FROM %s WHERE " + expression + " AND id = 'b'").all()).isEmpty();
         assertRefused(expression + " OR note = 'x' ALLOW FILTERING", another);
         assertRefused(expression + " AND (note = 'x' OR note = 'y') ALLOW FILTERING", another);
         assertRefused(expression + " OR id = 'a' ALLOW FILTERING", "id");
@@ -458,7 +456,7 @@ public class JsonIndexTest extends JsonIndexTester
         expression = "expr(" + index + ", '{\"filter\": {\"price\": 1}}')";
         assertThat(executeNet("SELECT a FROM %s WHERE " + expression).all()).hasSize(1);
         assertRefused(expression + " AND a = 'a' ALLOW FILTERING", another);
-        assertRefused(expression + " AND a = 'a' AND b = 'b'", another);
+        assertThat(executeNet("SELECT a FROM %s WHERE " + expression + " AND a = 'a' AND b = 'b'").all()).hasSize(1);
     }
 
     private void assertRefused(String restrictions, String message)

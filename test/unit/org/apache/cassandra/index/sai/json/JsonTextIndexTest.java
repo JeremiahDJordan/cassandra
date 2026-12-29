@@ -395,7 +395,6 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertThat(rows.size()).as(expression).isEqualTo(expected);
     }
 
-
     private void createRows(Map<String, String> rows)
     {
         rows.forEach((id, doc) -> execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, doc));
@@ -1329,8 +1328,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoe" + " box".repeat(i % 5) + "\"}");
         flush();
         String select = select("{\"sort\": {\"$search\": {\"query\": \"shoe box\", \"path\": \"title\"}}}", 10).replace("WHERE ", "WHERE id IN ('k7', 'k5008', 'k11009') AND ");
-        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
-                                                        .set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 50_000))
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 50_000))
         {
             assertThat(idsOfPages(select, 10)).containsExactlyInAnyOrder("k7", "k5008", "k11009");
         }
@@ -1421,24 +1419,21 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         createTableWithIndex("{'text_paths': 'title'}");
         for (int i = 0; i < 300; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, String.format("{\"tenant\": %d, \"price\": %d, \"title\": \"shoe\"}", i % 2, i));
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        for (int state = 0; state < 2; state++)
         {
-            for (int state = 0; state < 2; state++)
+            for (String sort : new String[]{ "", ", \"sort\": {\"price\": -1}", ", \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}" })
             {
-                for (String sort : new String[]{ "", ", \"sort\": {\"price\": -1}", ", \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}" })
+                String named = "{\"filter\": {\"_id\": {\"$in\": [\"k209\", \"k8\", \"k7\", \"k209\", \"none\"]}}" + sort + '}';
+                for (int pageSize : new int[]{ 1, 100 })
                 {
-                    String named = "{\"filter\": {\"_id\": {\"$in\": [\"k209\", \"k8\", \"k7\", \"k209\", \"none\"]}}" + sort + '}';
-                    for (int pageSize : new int[]{ 1, 100 })
-                    {
-                        assertThat(idsOfPages(inPartitions(named, "'k7', 'k209', 'k10', 'k7'"), pageSize)).as(named).containsExactlyInAnyOrder("k7", "k209");
-                        assertThat(idsOfPages(inPartitions(named, "'k10', 'k11'"), pageSize)).as(named).isEmpty();
-                        assertThat(idsOfPages(inPartitions(named, "'k8'"), pageSize)).as(named).containsExactly("k8");
-                    }
-                    // without an order so few rows are read instead of tested, and in an order the one with the other tenant isn't
-                    assertRowsRead("{\"filter\": {\"tenant\": 1, \"_id\": {\"$in\": [\"k7\", \"k8\", \"k209\", \"none\"]}}" + sort + '}', sort.isEmpty() ? 3 : 2, "k7", "k209");
+                    assertThat(idsOfPages(inPartitions(named, "'k7', 'k209', 'k10', 'k7'"), pageSize)).as(named).containsExactlyInAnyOrder("k7", "k209");
+                    assertThat(idsOfPages(inPartitions(named, "'k10', 'k11'"), pageSize)).as(named).isEmpty();
+                    assertThat(idsOfPages(inPartitions(named, "'k8'"), pageSize)).as(named).containsExactly("k8");
                 }
-                flush();
+                // without an order so few rows are read instead of tested, and in an order the one with the other tenant isn't
+                assertRowsRead("{\"filter\": {\"tenant\": 1, \"_id\": {\"$in\": [\"k7\", \"k8\", \"k209\", \"none\"]}}" + sort + '}', sort.isEmpty() ? 3 : 2, "k7", "k209");
             }
+            flush();
         }
     }
 
@@ -1514,8 +1509,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         flush();
         String select = select("{\"sort\": {\"$search\": {\"query\": \"zor\", \"prefix\": true, \"path\": \"title\", \"maxExpansions\": 2}}}", 1000)
                         .replace("WHERE ", IntStream.range(0, 1200).mapToObj(i -> "'k" + i + '\'').collect(Collectors.joining(", ", "WHERE id IN (", ") AND ")));
-        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
-                                                        .set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 40_000_000))
+        try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 40_000_000))
         {
             assertThat(page(select, 1000, null)).hasSize(1000);
             assertThat(lastWarnings).isEmpty();

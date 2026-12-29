@@ -1124,60 +1124,57 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testRowsOfPartitions()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTableOfPartitions();
+        for (int step = 0; step < 1500; step++)
         {
-            createTableOfPartitions();
-            for (int step = 0; step < 1500; step++)
+            int tenant = random.nextInt(3);
+            int chunk = random.nextInt(80);
+            // the same row in other bytes
+            BigDecimal decimal = BigDecimal.valueOf(chunk).setScale(random.nextInt(3));
+            String id = tenant + "/" + chunk;
+            Chunk ofModel = model.computeIfAbsent(id, i -> new Chunk());
+            int kind = random.nextInt(4);
+            if (kind < 2)
             {
-                int tenant = random.nextInt(3);
-                int chunk = random.nextInt(80);
-                // the same row in other bytes
-                BigDecimal decimal = BigDecimal.valueOf(chunk).setScale(random.nextInt(3));
-                String id = tenant + "/" + chunk;
-                Chunk ofModel = model.computeIfAbsent(id, i -> new Chunk());
-                int kind = random.nextInt(4);
-                if (kind < 2)
-                {
-                    ofModel.isDocument = true;
-                    ofModel.kind = random.nextInt(20);
-                    execute("UPDATE %s SET doc = ? WHERE tenant = ? AND chunk = ?", ofModel.document(), tenant, decimal);
-                }
-                if (kind > 0 && kind < 3)
-                {
-                    ofModel.vector = randomVector();
-                    execute("UPDATE %s SET embedding = ? WHERE tenant = ? AND chunk = ?", cqlVector(ofModel.vector), tenant, decimal);
-                }
-                if (kind == 3 && step % 10 == 0)
-                {
-                    execute("DELETE FROM %s WHERE tenant = ? AND chunk >= ? AND chunk < ?", tenant, decimal, BigDecimal.valueOf(chunk + 5));
-                    for (int i = chunk; i < chunk + 5; i++)
-                        model.remove(tenant + "/" + i);
-                }
-                else if (kind == 3)
-                {
-                    execute("DELETE FROM %s WHERE tenant = ? AND chunk = ?", tenant, decimal);
-                    model.remove(id);
-                }
-                if (step % 400 == 399)
-                    flush();
-                if (step == 1000)
-                    compact();
-                if (step % 50 != 49)
-                    continue;
+                ofModel.isDocument = true;
+                ofModel.kind = random.nextInt(20);
+                execute("UPDATE %s SET doc = ? WHERE tenant = ? AND chunk = ?", ofModel.document(), tenant, decimal);
+            }
+            if (kind > 0 && kind < 3)
+            {
+                ofModel.vector = randomVector();
+                execute("UPDATE %s SET embedding = ? WHERE tenant = ? AND chunk = ?", cqlVector(ofModel.vector), tenant, decimal);
+            }
+            if (kind == 3 && step % 10 == 0)
+            {
+                execute("DELETE FROM %s WHERE tenant = ? AND chunk >= ? AND chunk < ?", tenant, decimal, BigDecimal.valueOf(chunk + 5));
+                for (int i = chunk; i < chunk + 5; i++)
+                    model.remove(tenant + "/" + i);
+            }
+            else if (kind == 3)
+            {
+                execute("DELETE FROM %s WHERE tenant = ? AND chunk = ?", tenant, decimal);
+                model.remove(id);
+            }
+            if (step % 400 == 399)
+                flush();
+            if (step == 1000)
+                compact();
+            if (step % 50 != 49)
+                continue;
 
-                Set<Integer> tenants = new TreeSet<>(Arrays.asList(random.nextInt(3), random.nextInt(3)));
-                float[] query = randomVector();
-                int limit = 1 + random.nextInt(30);
-                int kinds = random.nextInt(21);
-                Predicate<String> isWanted = row -> tenants.contains(Integer.parseInt(row.substring(0, row.indexOf('/'))));
-                for (String filter : new String[]{ null, "{\"kind\": {\"$lt\": " + kinds + "}}" })
-                {
-                    List<String> expected = nearest(row -> filter == null || row.kind < kinds, query, model.size()).stream().filter(isWanted).limit(limit).collect(Collectors.toList());
-                    assertThat(searchTenants(filter, query, limit, tenants)).as("step %d, tenants %s, %s", step, tenants, filter).isEqualTo(expected);
-                    // without the partitions in the query
-                    List<String> ofAll = nearest(row -> filter == null || row.kind < kinds, query, limit);
-                    assertThat(searchTenants(filter, query, limit, Set.of())).as("step %d, %s", step, filter).isEqualTo(ofAll);
-                }
+            Set<Integer> tenants = new TreeSet<>(Arrays.asList(random.nextInt(3), random.nextInt(3)));
+            float[] query = randomVector();
+            int limit = 1 + random.nextInt(30);
+            int kinds = random.nextInt(21);
+            Predicate<String> isWanted = row -> tenants.contains(Integer.parseInt(row.substring(0, row.indexOf('/'))));
+            for (String filter : new String[]{ null, "{\"kind\": {\"$lt\": " + kinds + "}}" })
+            {
+                List<String> expected = nearest(row -> filter == null || row.kind < kinds, query, model.size()).stream().filter(isWanted).limit(limit).collect(Collectors.toList());
+                assertThat(searchTenants(filter, query, limit, tenants)).as("step %d, tenants %s, %s", step, tenants, filter).isEqualTo(expected);
+                // without the partitions in the query
+                List<String> ofAll = nearest(row -> filter == null || row.kind < kinds, query, limit);
+                assertThat(searchTenants(filter, query, limit, Set.of())).as("step %d, %s", step, filter).isEqualTo(ofAll);
             }
         }
     }
@@ -1188,42 +1185,39 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testNearestOfFewRowsInPartitions()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTableOfPartitions();
+        int partitions = 10;
+        for (int version = 0; version < 3; version++)
         {
-            createTableOfPartitions();
-            int partitions = 10;
-            for (int version = 0; version < 3; version++)
+            for (int i = 0; i < 1000; i++)
             {
-                for (int i = 0; i < 1000; i++)
-                {
-                    Chunk chunk = new Chunk();
-                    chunk.isDocument = true;
-                    chunk.kind = i % 4;
-                    // many have the same vector, and some have none
-                    chunk.vector = i % 7 == 0 ? null : i % 3 == 0 ? new float[]{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, version } : randomVector();
-                    model.put(i % partitions + "/" + i / partitions, chunk);
-                    execute("INSERT INTO %s (tenant, chunk, doc, embedding) VALUES (?, ?, ?, ?)", i % partitions, BigDecimal.valueOf(i / partitions), chunk.document(),
-                            chunk.vector == null ? null : cqlVector(chunk.vector));
-                }
-                flush();
+                Chunk chunk = new Chunk();
+                chunk.isDocument = true;
+                chunk.kind = i % 4;
+                // many have the same vector, and some have none
+                chunk.vector = i % 7 == 0 ? null : i % 3 == 0 ? new float[]{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, version } : randomVector();
+                model.put(i % partitions + "/" + i / partitions, chunk);
+                execute("INSERT INTO %s (tenant, chunk, doc, embedding) VALUES (?, ?, ?, ?)", i % partitions, BigDecimal.valueOf(i / partitions), chunk.document(),
+                        chunk.vector == null ? null : cqlVector(chunk.vector));
             }
-            float[] query = randomVector();
-            for (int limit : new int[]{ 1, 10, 1000 })
-            {
-                List<String> expected = nearest(chunk -> true, query, limit);
-                List<String> found = searchTenants(null, query, limit, IntStream.range(0, partitions + 1).boxed().collect(Collectors.toList()));
-                assertThat(found).as("%d", limit).hasSameSizeAs(expected).doesNotHaveDuplicates();
-                for (int i = 0; i < found.size(); i++)
-                    assertThat(cosine(model.get(found.get(i)).vector, query)).as("%d of %d", i, limit).isCloseTo(cosine(model.get(expected.get(i)).vector, query), within(1e-6));
-            }
-
-            execute("INSERT INTO %s (tenant, chunk, doc) VALUES (4, 5000, '{\"kind\": 1}')");
-            List<Integer> all = IntStream.rangeClosed(0, partitions).boxed().collect(Collectors.toList());
-            for (int limit : new int[]{ 10, 200 })
-                assertThat(searchTenants(null, query, limit, all)).hasSize(limit).doesNotContain("4/5000");
-            assertThat(searchTenants("{\"kind\": {\"$lt\": 3}}", query, 10, all)).hasSize(10).allMatch(id -> model.get(id).kind < 3);
-            assertThat(searchTenants(null, query, 10, List.of(4))).hasSize(10).allMatch(id -> id.startsWith("4/"));
+            flush();
         }
+        float[] query = randomVector();
+        for (int limit : new int[]{ 1, 10, 1000 })
+        {
+            List<String> expected = nearest(chunk -> true, query, limit);
+            List<String> found = searchTenants(null, query, limit, IntStream.range(0, partitions + 1).boxed().collect(Collectors.toList()));
+            assertThat(found).as("%d", limit).hasSameSizeAs(expected).doesNotHaveDuplicates();
+            for (int i = 0; i < found.size(); i++)
+                assertThat(cosine(model.get(found.get(i)).vector, query)).as("%d of %d", i, limit).isCloseTo(cosine(model.get(expected.get(i)).vector, query), within(1e-6));
+        }
+
+        execute("INSERT INTO %s (tenant, chunk, doc) VALUES (4, 5000, '{\"kind\": 1}')");
+        List<Integer> all = IntStream.rangeClosed(0, partitions).boxed().collect(Collectors.toList());
+        for (int limit : new int[]{ 10, 200 })
+            assertThat(searchTenants(null, query, limit, all)).hasSize(limit).doesNotContain("4/5000");
+        assertThat(searchTenants("{\"kind\": {\"$lt\": 3}}", query, 10, all)).hasSize(10).allMatch(id -> model.get(id).kind < 3);
+        assertThat(searchTenants(null, query, 10, List.of(4))).hasSize(10).allMatch(id -> id.startsWith("4/"));
     }
 
     /**
@@ -1232,34 +1226,31 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testFewDocumentsAmongManyRows()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTableOfPartitions();
+        for (int i = 0; i < 6000; i++)
         {
-            createTableOfPartitions();
-            for (int i = 0; i < 6000; i++)
+            Chunk chunk = new Chunk();
+            chunk.vector = randomVector();
+            int tenant = i % 2;
+            execute("INSERT INTO %s (tenant, chunk, embedding) VALUES (?, ?, ?)", tenant, BigDecimal.valueOf(i), cqlVector(chunk.vector));
+            if (tenant == 0 ? i % 50 == 0 : i > 2000 && i < 2200)
             {
-                Chunk chunk = new Chunk();
-                chunk.vector = randomVector();
-                int tenant = i % 2;
-                execute("INSERT INTO %s (tenant, chunk, embedding) VALUES (?, ?, ?)", tenant, BigDecimal.valueOf(i), cqlVector(chunk.vector));
-                if (tenant == 0 ? i % 50 == 0 : i > 2000 && i < 2200)
-                {
-                    chunk.isDocument = true;
-                    execute("UPDATE %s SET doc = ? WHERE tenant = ? AND chunk = ?", chunk.document(), tenant, BigDecimal.valueOf(i));
-                }
-                model.put(tenant + "/" + i, chunk);
-                if (i == 3000)
-                    flush();
+                chunk.isDocument = true;
+                execute("UPDATE %s SET doc = ? WHERE tenant = ? AND chunk = ?", chunk.document(), tenant, BigDecimal.valueOf(i));
             }
-            for (int state = 0; state < 2; state++)
-            {
-                for (Set<Integer> tenants : List.of(Set.of(0), Set.of(1), Set.of(0, 1)))
-                {
-                    float[] query = randomVector();
-                    List<String> expected = nearest(chunk -> true, query, model.size()).stream().filter(row -> tenants.contains(row.charAt(0) - '0')).limit(50).collect(Collectors.toList());
-                    assertThat(searchTenants(null, query, 50, tenants)).as("%s", tenants).isEqualTo(expected);
-                }
+            model.put(tenant + "/" + i, chunk);
+            if (i == 3000)
                 flush();
+        }
+        for (int state = 0; state < 2; state++)
+        {
+            for (Set<Integer> tenants : List.of(Set.of(0), Set.of(1), Set.of(0, 1)))
+            {
+                float[] query = randomVector();
+                List<String> expected = nearest(chunk -> true, query, model.size()).stream().filter(row -> tenants.contains(row.charAt(0) - '0')).limit(50).collect(Collectors.toList());
+                assertThat(searchTenants(null, query, 50, tenants)).as("%s", tenants).isEqualTo(expected);
             }
+            flush();
         }
     }
 
@@ -1269,26 +1260,23 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testNamedRowsWithAFilter()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTableWithIndexes("cosine");
+        float[] query = randomVector();
+        for (int i = 0; i < 900; i++)
         {
-            createTableWithIndexes("cosine");
-            float[] query = randomVector();
-            for (int i = 0; i < 900; i++)
-            {
-                insert("c" + i, 1, i < 20 ? 1 : 2, i < 20 ? randomVector() : near(query, 0.1, random));
-                if (i % 400 == 399)
-                    flush();
-            }
-            List<String> names = IntStream.range(0, 800).mapToObj(i -> "c" + i).collect(Collectors.toList());
-            String partitions = " WHERE id IN ('" + String.join("', '", names) + "', 'none') AND ";
-            for (String filter : new String[]{ null, "{\"kind\": 1}" })
-            {
-                List<String> expected = nearest(chunk -> filter == null || chunk.kind == 1, query, 900).stream().filter(names::contains).limit(10).collect(Collectors.toList());
-                long before = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
-                assertThat(search(query("id", filter, binary(query), 10).replaceFirst(" WHERE ", partitions))).as("%s", filter).isEqualTo(expected);
-                long reads = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - before;
-                assertThat(reads).isEqualTo(2L * (names.size() + 1));
-            }
+            insert("c" + i, 1, i < 20 ? 1 : 2, i < 20 ? randomVector() : near(query, 0.1, random));
+            if (i % 400 == 399)
+                flush();
+        }
+        List<String> names = IntStream.range(0, 800).mapToObj(i -> "c" + i).collect(Collectors.toList());
+        String partitions = " WHERE id IN ('" + String.join("', '", names) + "', 'none') AND ";
+        for (String filter : new String[]{ null, "{\"kind\": 1}" })
+        {
+            List<String> expected = nearest(chunk -> filter == null || chunk.kind == 1, query, 900).stream().filter(names::contains).limit(10).collect(Collectors.toList());
+            long before = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+            assertThat(search(query("id", filter, binary(query), 10).replaceFirst(" WHERE ", partitions))).as("%s", filter).isEqualTo(expected);
+            long reads = getCurrentColumnFamilyStore().metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - before;
+            assertThat(reads).isEqualTo(2L * (names.size() + 1));
         }
     }
 
@@ -1315,73 +1303,70 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testNearestInManyRowsOfPartitions()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
+        createTableOfPartitions();
+        int[] rows = { 2000, 1500, 1200, 30, 1, 2000 };
+        for (int part = 0; part < 3; part++)
         {
-            createTableOfPartitions();
-            int[] rows = { 2000, 1500, 1200, 30, 1, 2000 };
-            for (int part = 0; part < 3; part++)
+            for (int tenant = 0; tenant < rows.length; tenant++)
             {
-                for (int tenant = 0; tenant < rows.length; tenant++)
+                for (int i = part; i < rows[tenant]; i += 3)
                 {
-                    for (int i = part; i < rows[tenant]; i += 3)
-                    {
-                        Chunk chunk = new Chunk();
-                        chunk.isDocument = true;
-                        chunk.kind = i % 20;
-                        chunk.vector = randomVector();
-                        model.put(tenant + "/" + i, chunk);
-                        execute("INSERT INTO %s (tenant, chunk, doc, embedding) VALUES (?, ?, ?, ?)", tenant, BigDecimal.valueOf(i), chunk.document(), cqlVector(chunk.vector));
-                    }
+                    Chunk chunk = new Chunk();
+                    chunk.isDocument = true;
+                    chunk.kind = i % 20;
+                    chunk.vector = randomVector();
+                    model.put(tenant + "/" + i, chunk);
+                    execute("INSERT INTO %s (tenant, chunk, doc, embedding) VALUES (?, ?, ?, ?)", tenant, BigDecimal.valueOf(i), chunk.document(), cqlVector(chunk.vector));
                 }
-                if (part < 2)
-                    flush();
             }
-            // the text and the vector of a row are in other sstables then
-            for (int i = 0; i < 1500; i += 10)
-            {
-                Chunk chunk = model.get("1/" + i);
-                chunk.kind = 21;
-                execute("UPDATE %s SET doc = ? WHERE tenant = 1 AND chunk = ?", chunk.document(), BigDecimal.valueOf(i));
-                chunk = model.get("0/" + i);
-                chunk.vector = randomVector();
-                execute("UPDATE %s SET embedding = ? WHERE tenant = 0 AND chunk = ?", cqlVector(chunk.vector), BigDecimal.valueOf(i));
-            }
-
-            for (int state = 0; state < 2; state++)
-            {
-                for (Set<Integer> tenants : List.of(Set.of(1), Set.of(0, 1, 2, 3, 4), Set.of(3, 4), Set.of(2, 4, 77)))
-                {
-                    for (String filter : new String[]{ null, "{\"kind\": {\"$gte\": 5}}" })
-                    {
-                        Set<String> wanted = model.keySet().stream().filter(row -> tenants.contains(Integer.parseInt(row.substring(0, row.indexOf('/'))))).collect(Collectors.toSet());
-                        int found = 0;
-                        int expected = 0;
-                        for (int i = 0; i < 20; i++)
-                        {
-                            float[] query = randomVector();
-                            List<String> nearest = nearest(chunk -> filter == null || chunk.kind >= 5, query, model.size()).stream().filter(wanted::contains).limit(10).collect(Collectors.toList());
-                            List<String> ids = searchTenants(filter, query, 10, tenants);
-                            assertThat(ids).as("%s, %s", tenants, filter).hasSameSizeAs(nearest).doesNotHaveDuplicates().isSubsetOf(wanted);
-                            assertThat(ids).allMatch(id -> filter == null || model.get(id).kind >= 5);
-                            assertThat(ids.stream().map(id -> cosine(model.get(id).vector, query))).isSortedAccordingTo(Comparator.reverseOrder());
-                            expected += nearest.size();
-                            nearest.retainAll(ids);
-                            found += nearest.size();
-                        }
-                        assertThat((double) found / expected).as("%s, %s", tenants, filter).isGreaterThanOrEqualTo(0.95);
-                    }
-                }
+            if (part < 2)
                 flush();
-                compact();
-            }
-
-            // Each partition uses the full rerank_k.
-            float[] query = randomVector();
-            long whole = 0;
-            for (int tenant : new int[]{ 0, 1, 2 })
-                whole += comparedVectors(query, Set.of(tenant));
-            assertThat(comparedVectors(query, Set.of(0, 1, 2))).isPositive().isEqualTo(whole);
         }
+        // the text and the vector of a row are in other sstables then
+        for (int i = 0; i < 1500; i += 10)
+        {
+            Chunk chunk = model.get("1/" + i);
+            chunk.kind = 21;
+            execute("UPDATE %s SET doc = ? WHERE tenant = 1 AND chunk = ?", chunk.document(), BigDecimal.valueOf(i));
+            chunk = model.get("0/" + i);
+            chunk.vector = randomVector();
+            execute("UPDATE %s SET embedding = ? WHERE tenant = 0 AND chunk = ?", cqlVector(chunk.vector), BigDecimal.valueOf(i));
+        }
+
+        for (int state = 0; state < 2; state++)
+        {
+            for (Set<Integer> tenants : List.of(Set.of(1), Set.of(0, 1, 2, 3, 4), Set.of(3, 4), Set.of(2, 4, 77)))
+            {
+                for (String filter : new String[]{ null, "{\"kind\": {\"$gte\": 5}}" })
+                {
+                    Set<String> wanted = model.keySet().stream().filter(row -> tenants.contains(Integer.parseInt(row.substring(0, row.indexOf('/'))))).collect(Collectors.toSet());
+                    int found = 0;
+                    int expected = 0;
+                    for (int i = 0; i < 20; i++)
+                    {
+                        float[] query = randomVector();
+                        List<String> nearest = nearest(chunk -> filter == null || chunk.kind >= 5, query, model.size()).stream().filter(wanted::contains).limit(10).collect(Collectors.toList());
+                        List<String> ids = searchTenants(filter, query, 10, tenants);
+                        assertThat(ids).as("%s, %s", tenants, filter).hasSameSizeAs(nearest).doesNotHaveDuplicates().isSubsetOf(wanted);
+                        assertThat(ids).allMatch(id -> filter == null || model.get(id).kind >= 5);
+                        assertThat(ids.stream().map(id -> cosine(model.get(id).vector, query))).isSortedAccordingTo(Comparator.reverseOrder());
+                        expected += nearest.size();
+                        nearest.retainAll(ids);
+                        found += nearest.size();
+                    }
+                    assertThat((double) found / expected).as("%s, %s", tenants, filter).isGreaterThanOrEqualTo(0.95);
+                }
+            }
+            flush();
+            compact();
+        }
+
+        // Each partition uses the full rerank_k.
+        float[] query = randomVector();
+        long whole = 0;
+        for (int tenant : new int[]{ 0, 1, 2 })
+            whole += comparedVectors(query, Set.of(tenant));
+        assertThat(comparedVectors(query, Set.of(0, 1, 2))).isPositive().isEqualTo(whole);
     }
 
     /**

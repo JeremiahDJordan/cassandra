@@ -33,7 +33,6 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
@@ -41,7 +40,6 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.NodeToolResult;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.sai.IndexCreatedDuringStreamingTest.BBHelper;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
@@ -64,14 +62,12 @@ public class JsonIndexStreamingTest extends JsonIndexTestBase
     private static final int REPAIR_QUERIES = 15;
 
     private static Cluster cluster;
-    private static WithProperties properties;
     private static IInvokableInstance sender;
     private static IInvokableInstance receiver;
 
     @BeforeClass
     public static void setupCluster() throws IOException
     {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
         cluster = init(Cluster.build(2)
                               .withConfig(config -> config.with(NETWORK, GOSSIP)
                                                           .set("hinted_handoff_enabled", false)
@@ -90,11 +86,8 @@ public class JsonIndexStreamingTest extends JsonIndexTestBase
     @AfterClass
     public static void closeCluster()
     {
-        try (WithProperties restore = properties)
-        {
-            if (cluster != null)
-                cluster.close();
-        }
+        if (cluster != null)
+            cluster.close();
     }
 
     @After

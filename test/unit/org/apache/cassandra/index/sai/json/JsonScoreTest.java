@@ -24,9 +24,7 @@ import java.util.stream.Collectors;
 
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonTableModel;
@@ -148,11 +146,8 @@ public class JsonScoreTest extends JsonTextIndexTester
         TextModel.Search search = new TextModel.Search("shoe box", Map.of("title", 1.0), false, 0, 0, false);
         String ids = rows.keySet().stream().map(id -> '\'' + id + '\'').collect(Collectors.joining(", "));
         String query = select("{\"sort\": " + search.sort() + '}', 10).replace("WHERE ", "WHERE id IN (" + ids + ") AND ");
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            assertScores(query, new TextModel(search, TextModel.Counts.of(search, rows.values())), rows);
-            assertThat(scores(query, 10)).hasSize(4);
-        }
+        assertScores(query, new TextModel(search, TextModel.Counts.of(search, rows.values())), rows);
+        assertThat(scores(query, 10)).hasSize(4);
     }
 
     @Test
@@ -194,18 +189,15 @@ public class JsonScoreTest extends JsonTextIndexTester
         createTable("CREATE TABLE %s (a int, b int, doc text, PRIMARY KEY ((a, b)))");
         createTextIndex("{'text_paths': 'title'}");
         execute("INSERT INTO %s (a, b, doc) VALUES (1, 2, '{\"title\": \"red shoe\"}')");
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true))
-        {
-            String expr = "expr(" + index + ", '" + RED_SHOE + "')";
-            Object[][] rows = getRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND b = 2 AND " + expr + " LIMIT 10"));
-            assertThat(rows).hasNumberOfRows(1);
-            assertRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND (b = 2 AND " + expr + ") LIMIT 10"), rows);
-            assertRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND (b = 2 AND (" + expr + ")) LIMIT 10"), rows);
+        String expr = "expr(" + index + ", '" + RED_SHOE + "')";
+        Object[][] rows = getRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND b = 2 AND " + expr + " LIMIT 10"));
+        assertThat(rows).hasNumberOfRows(1);
+        assertRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND (b = 2 AND " + expr + ") LIMIT 10"), rows);
+        assertRows(execute("SELECT b, score() FROM %s WHERE a = 1 AND (b = 2 AND (" + expr + ")) LIMIT 10"), rows);
 
-            String either = " FROM %s WHERE a = 1 AND b = 2 AND (doc = 'x' OR " + expr + ") LIMIT 10 ALLOW FILTERING";
-            assertInvalidThrow(InvalidRequestException.class, "SELECT b" + either);
-            assertInvalidMessage(NO_SCORE, "SELECT b, score()" + either);
-        }
+        String either = " FROM %s WHERE a = 1 AND b = 2 AND (doc = 'x' OR " + expr + ") LIMIT 10 ALLOW FILTERING";
+        assertInvalidThrow(InvalidRequestException.class, "SELECT b" + either);
+        assertInvalidMessage(NO_SCORE, "SELECT b, score()" + either);
     }
 
     @Test

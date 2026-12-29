@@ -23,15 +23,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.Uninterruptibles;
-import org.junit.AfterClass;
 import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
-import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.sai.disk.json.DocumentKeys;
 import org.apache.cassandra.inject.Injections;
@@ -45,21 +41,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class RowsOfPartitionsTest extends JsonSAITester
 {
-    private static WithProperties properties;
-
     private String index;
-
-    @BeforeClass
-    public static void allowClusterings()
-    {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true);
-    }
-
-    @AfterClass
-    public static void restoreProperties()
-    {
-        properties.close();
-    }
 
     @Before
     public void createTableWithIndex()

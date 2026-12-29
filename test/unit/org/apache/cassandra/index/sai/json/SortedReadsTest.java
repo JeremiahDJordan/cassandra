@@ -94,7 +94,6 @@ public class SortedReadsTest extends JsonIndexTester
     @BeforeClass
     public static void setUpClass()
     {
-        CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS.setBoolean(true);
         CassandraRelevantProperties.SENSORS_FACTORY.setString(ActiveSensorsFactory.class.getName());
         JsonIndexTester.setUpClass();
     }

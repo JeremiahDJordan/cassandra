@@ -62,8 +62,7 @@ public abstract class JsonPartitionsTester extends JsonCQLTester
     @BeforeClass
     public static void allowNamedPartitions()
     {
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_NAMED_PARTITIONS, true)
-                                         .set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0);
+        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 0);
     }
 
     @AfterClass

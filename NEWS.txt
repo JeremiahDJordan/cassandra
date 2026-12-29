@@ -893,6 +893,9 @@ New features
       any word. No phrase goes from one string of an array into the next. The index finds the documents with all words,
       and these are read, so that a phrase of frequent words can be too expensive without another condition. With "$not"
       all documents are read that the other conditions let through.
+      In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
+      or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
+      LIMIT, a condition on a clustering column or the path _id.
     - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
       polygon, its edge included:
         {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}
