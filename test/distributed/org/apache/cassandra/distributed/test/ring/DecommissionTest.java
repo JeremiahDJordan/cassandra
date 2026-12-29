@@ -171,11 +171,9 @@ public class DecommissionTest extends TestBaseImpl
     {
         // Initially, all nodes should be in dc1/rack1. Node 3 will be decommissioned and a new node added re-using
         // node 3's address. When the new node registers, it should be in dc2/rack2.
-        // For now, this requires the accord service to disabled. See CASSANDRA-21026
         try (Cluster cluster = builder().withNodes(3)
                                         .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(4))
-                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
-                                                                    .set("accord.enabled", false))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP))
                                         .withNodeIdTopology(networkTopology(3, (id) -> dcAndRack("dc1", "rack1")))
                                         .start())
         {

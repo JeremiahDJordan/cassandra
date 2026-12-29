@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Fix a new node running Accord with the id of a node that has left, whose address it has (CASSANDRA-21026)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)
